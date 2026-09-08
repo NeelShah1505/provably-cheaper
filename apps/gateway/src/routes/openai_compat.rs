@@ -364,6 +364,7 @@ pub(crate) fn clamp_max_tokens(request: &mut NormalizedRequest, ceiling: u32) ->
 /// it: the entire baseline becomes the saving, priced through `baseline_of` so a cached
 /// response that itself used the *provider's* own prompt cache reports the saving the
 /// customer actually avoided rather than an inflated full-rate figure.
+#[allow(clippy::too_many_arguments)]
 fn cache_hit_outcome(
     state: &AppState,
     request_id: Uuid,
@@ -726,7 +727,9 @@ pub async fn execute_with_headroom(
     // without Aegis includes the tokens that were saved by compression.
     let uncompressed_tokens = if compression.tokens_saved() > 0 {
         crate::types::TokenUsage {
-            input_tokens: tokens.input_tokens.saturating_add(compression.tokens_saved()),
+            input_tokens: tokens
+                .input_tokens
+                .saturating_add(compression.tokens_saved()),
             ..tokens
         }
     } else {
@@ -2195,11 +2198,27 @@ pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> R
 
     // Virtual routing tier models
     let virtual_models = [
-        ("auto", "Aegis Smart Auto-Routing (Complexity-Based)", "auto"),
-        ("economy", "Aegis Economy Routing (Cheapest Capable)", "cheap"),
+        (
+            "auto",
+            "Aegis Smart Auto-Routing (Complexity-Based)",
+            "auto",
+        ),
+        (
+            "economy",
+            "Aegis Economy Routing (Cheapest Capable)",
+            "cheap",
+        ),
         ("speed", "Aegis Speed Routing (Lowest Latency)", "mid"),
-        ("quality", "Aegis Quality Routing (Flagship Reasoning)", "frontier"),
-        ("balanced", "Aegis Balanced Routing (Optimized Cost & Latency)", "mid"),
+        (
+            "quality",
+            "Aegis Quality Routing (Flagship Reasoning)",
+            "frontier",
+        ),
+        (
+            "balanced",
+            "Aegis Balanced Routing (Optimized Cost & Latency)",
+            "mid",
+        ),
     ];
 
     for (id, name, tier) in virtual_models {

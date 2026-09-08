@@ -559,7 +559,8 @@ async fn stream_messages(
         None
     };
 
-    let configured_providers = crate::routes::openai_compat::get_configured_providers(state, auth_context.org_id).await;
+    let configured_providers =
+        crate::routes::openai_compat::get_configured_providers(state, auth_context.org_id).await;
     // Was hardcoded `policy: None` — every organisation policy (deny/pin/tier/routing_mode
     // rules) was silently unenforceable for any caller using Anthropic's native wire
     // format, with no error or warning anywhere: `/v1/messages` traffic simply never

@@ -634,6 +634,8 @@ mod tests {
         let params = &body["tools"][0]["functionDeclarations"][0]["parameters"];
         assert!(params.get("$schema").is_none());
         assert!(params.get("additionalProperties").is_none());
-        assert!(params["properties"]["query"].get("exclusiveMinimum").is_none());
+        assert!(params["properties"]["query"]
+            .get("exclusiveMinimum")
+            .is_none());
     }
 }

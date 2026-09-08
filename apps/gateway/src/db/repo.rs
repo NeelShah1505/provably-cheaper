@@ -1098,14 +1098,12 @@ pub async fn revoke_api_key(pool: &PgPool, org_id: Uuid, key_id: Uuid) -> Result
 
 /// Permanently delete an API key row from the database.
 pub async fn delete_api_key(pool: &PgPool, org_id: Uuid, key_id: Uuid) -> Result<bool> {
-    let result = sqlx::query(
-        "DELETE FROM api_keys WHERE id = $1 AND org_id = $2",
-    )
-    .bind(key_id)
-    .bind(org_id)
-    .execute(pool)
-    .await
-    .map_err(AegisError::Database)?;
+    let result = sqlx::query("DELETE FROM api_keys WHERE id = $1 AND org_id = $2")
+        .bind(key_id)
+        .bind(org_id)
+        .execute(pool)
+        .await
+        .map_err(AegisError::Database)?;
     Ok(result.rows_affected() > 0)
 }
 
