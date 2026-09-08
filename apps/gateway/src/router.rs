@@ -134,6 +134,7 @@ pub fn build_router(state: AppState) -> Router {
             post(management::complete_onboarding),
         )
         .route("/api/requests", get(management::list_requests))
+        .route("/api/requests/{id}", get(management::get_request))
         .route(
             "/api/savings/report.csv",
             get(management::savings_report_csv),
@@ -196,6 +197,14 @@ pub fn build_router(state: AppState) -> Router {
             post(admin::refresh_openrouter_reference),
         )
         .route("/api/admin/audit", get(admin::audit_log))
+        .route(
+            "/api/admin/orgs",
+            get(admin::list_orgs).post(admin::create_org),
+        )
+        .route(
+            "/api/admin/orgs/{id}",
+            get(admin::org_detail).patch(admin::update_org),
+        )
         .route(
             "/api/admin/providers/{provider}/reset",
             post(admin::reset_circuit),

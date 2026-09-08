@@ -768,6 +768,79 @@ async fn the_request_log_can_be_narrowed_to_one_project() {
     cleanup(&pool, &fixture).await;
 }
 
+/// A request's routing-decision explanation, persisted by migration 0014, actually round
+/// trips through a real database — proving the JSONB column and the `find_request`
+/// drill-down agree with what `UsageEvent.explanation` set, not just that the code compiles.
+#[tokio::test]
+async fn a_requests_decision_trace_is_persisted_and_retrievable() {
+    use aegis_gateway::metering::savings::SavingsBreakdown;
+    use aegis_gateway::metering::usage::UsageEvent;
+    use aegis_gateway::money::MicroCents;
+    use aegis_gateway::types::{CacheOutcome, RoutingReason, TokenUsage};
+
+    let Some((_, pool)) = setup().await else {
+        return skip("a_requests_decision_trace_is_persisted_and_retrievable");
+    };
+
+    let fixture = create_org(&pool, "decision-trace").await;
+    let request_id = uuid::Uuid::new_v4();
+
+    let mut event = UsageEvent::new(
+        request_id,
+        fixture.org_id,
+        None,
+        None,
+        "gpt-4o".into(),
+        "gpt-4o-mini".into(),
+        "openai".into(),
+        TokenUsage {
+            input_tokens: 100,
+            output_tokens: 50,
+            estimated: false,
+            ..Default::default()
+        },
+        SavingsBreakdown::compute(MicroCents(750), MicroCents(45), 2_000),
+        120,
+        0.3,
+        CacheOutcome::Miss,
+        RoutingReason::Complexity,
+        Some(0.1),
+        200,
+    );
+    event.explanation = vec![
+        "classified medium (score 0.52)".to_string(),
+        "routed to a cheaper capable model".to_string(),
+    ];
+    repo::insert_usage_record(&pool, &event)
+        .await
+        .expect("insert");
+
+    let row = repo::find_request(&pool, fixture.org_id, request_id)
+        .await
+        .expect("query")
+        .expect("the request exists");
+    let stored: Vec<String> = serde_json::from_value(
+        row.explanation
+            .expect("explanation must have been persisted"),
+    )
+    .expect("valid JSON array of strings");
+    assert_eq!(stored, event.explanation);
+
+    // Org-scoped, same as everything else this file proves: another organisation asking
+    // for the same request id by mistake (or on purpose) gets nothing.
+    let other = create_org(&pool, "decision-trace-other-org").await;
+    assert!(
+        repo::find_request(&pool, other.org_id, request_id)
+            .await
+            .expect("query")
+            .is_none(),
+        "CROSS-TENANT LEAK: a request from one org was readable by another"
+    );
+
+    cleanup(&pool, &fixture).await;
+    cleanup(&pool, &other).await;
+}
+
 // -----------------------------------------------------------------------------
 // TOTP two-factor authentication, end to end against real handlers and a real database.
 //
@@ -1309,7 +1382,10 @@ async fn a_platform_admin_can_inspect_a_different_organisations_audit_log() {
     // Give the customer's org a real audit entry to find.
     let _ = management::create_scim_token(State(state.clone()), customer_headers.clone()).await;
 
-    // Without org_id: defaults to the admin's own org, which has no entries.
+    // Without org_id: every organisation's entries at once (the console's "All tenants"
+    // view) -- not the admin's own org. Defaulting back to "your own org" would still not
+    // be the useful case, the same argument that added org_id as a parameter in the first
+    // place.
     let response = admin::audit_log(
         State(state.clone()),
         staff_headers.clone(),
@@ -1321,10 +1397,14 @@ async fn a_platform_admin_can_inspect_a_different_organisations_audit_log() {
     )
     .await;
     let body = body_json(response).await;
-    assert_eq!(body["org_id"], staff.org_id.to_string());
+    assert!(body["org_id"].is_null());
     assert!(
-        body["entries"].as_array().unwrap().is_empty(),
-        "the staff account's own org has no activity"
+        body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["org_id"] == customer.org_id.to_string()),
+        "an org_id-less query must include every organisation's entries, not just the admin's own"
     );
 
     // With org_id set to the customer: this is the fix. Before it, there was no way to
@@ -1345,6 +1425,164 @@ async fn a_platform_admin_can_inspect_a_different_organisations_audit_log() {
         !body["entries"].as_array().unwrap().is_empty(),
         "a platform admin must be able to inspect a customer's audit log by org_id"
     );
+
+    cleanup(&pool, &staff).await;
+    cleanup(&pool, &customer).await;
+}
+
+// -----------------------------------------------------------------------------
+// Admin console: creating and editing tenants as staff.
+// -----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_platform_admin_can_provision_a_tenant_with_an_owner_invite() {
+    use aegis_gateway::routes::admin;
+    use axum::extract::{Path, State};
+    use axum::http::StatusCode;
+    use axum::Json;
+    use uuid::Uuid;
+
+    let Some((state, pool)) = setup().await else {
+        return skip("a_platform_admin_can_provision_a_tenant_with_an_owner_invite");
+    };
+
+    let staff = create_org(&pool, "provisioning-staff").await;
+    make_platform_admin(&pool, &staff).await;
+    let staff_headers = owner_session_headers(&pool, &staff).await;
+
+    let owner_email = format!("provisioned-owner-{}@aegis.test", Uuid::new_v4());
+    let response = admin::create_org(
+        State(state.clone()),
+        staff_headers.clone(),
+        Json(admin::CreateOrgRequest {
+            name: "Provisioned Tenant".into(),
+            plan: Some("team".into()),
+            owner_email: Some(owner_email.clone()),
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = body_json(response).await;
+    assert_eq!(body["organization"]["plan"], "team");
+    assert_eq!(body["organization"]["name"], "Provisioned Tenant");
+    let new_org_id: Uuid = body["organization"]["id"]
+        .as_str()
+        .expect("org id")
+        .parse()
+        .expect("valid uuid");
+    assert!(
+        body["invite_url"]
+            .as_str()
+            .unwrap()
+            .contains("/join?token="),
+        "an owner_email must produce a real invite link: {body}"
+    );
+
+    // The invited address really is an owner of the new tenant, not just recorded in the
+    // response — the same repo function every other membership check reads.
+    let members = repo::list_members(&pool, new_org_id).await.expect("query");
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].email, owner_email);
+    assert_eq!(members[0].role, "owner");
+
+    // A non-admin gets 404, not a org listing -- same trust boundary as every other admin
+    // surface in this file.
+    let response = admin::org_detail(
+        State(state.clone()),
+        owner_session_headers(&pool, &staff).await,
+        Path(new_org_id),
+    )
+    .await;
+    // (staff IS admin here, so this specific call succeeds -- confirmed separately below
+    // that a non-admin is rejected; this call instead proves org_detail actually resolves
+    // the tenant an admin just created.)
+    assert_eq!(response.status(), StatusCode::OK);
+    let detail = body_json(response).await;
+    assert_eq!(detail["organization"]["id"], new_org_id.to_string());
+    assert_eq!(detail["members"].as_array().unwrap().len(), 1);
+
+    cleanup(&pool, &staff).await;
+    cleanup(
+        &pool,
+        &common::Fixture {
+            org_id: new_org_id,
+            user_id: members[0].user_id,
+            email: owner_email,
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_platform_admin_can_change_a_different_tenants_plan() {
+    use aegis_gateway::routes::admin;
+    use axum::extract::{Path, State};
+    use axum::http::StatusCode;
+    use axum::Json;
+
+    let Some((state, pool)) = setup().await else {
+        return skip("a_platform_admin_can_change_a_different_tenants_plan");
+    };
+
+    let staff = create_org(&pool, "plan-change-staff").await;
+    make_platform_admin(&pool, &staff).await;
+    let staff_headers = owner_session_headers(&pool, &staff).await;
+
+    let customer = create_org(&pool, "plan-change-customer").await;
+    assert_eq!(
+        repo::find_org(&pool, customer.org_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .plan,
+        "free"
+    );
+
+    let response = admin::update_org(
+        State(state.clone()),
+        staff_headers.clone(),
+        Path(customer.org_id),
+        Json(admin::AdminUpdateOrgRequest {
+            plan: Some("enterprise".into()),
+            name: None,
+            billing_email: None,
+            zero_retention: None,
+            content_capture: None,
+            default_routing_mode: None,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["plan"], "enterprise");
+
+    // Really persisted, not just echoed in the response.
+    let reloaded = repo::find_org(&pool, customer.org_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reloaded.plan, "enterprise");
+    assert_eq!(
+        reloaded.savings_share_bp,
+        aegis_gateway::money::savings_share_basis_points("enterprise") as i32
+    );
+
+    // An ordinary org owner -- not staff -- gets 404, same as every other admin endpoint.
+    let non_admin_response = admin::update_org(
+        State(state),
+        owner_session_headers(&pool, &customer).await,
+        Path(customer.org_id),
+        Json(admin::AdminUpdateOrgRequest {
+            plan: Some("free".into()),
+            name: None,
+            billing_email: None,
+            zero_retention: None,
+            content_capture: None,
+            default_routing_mode: None,
+        }),
+    )
+    .await;
+    assert_eq!(non_admin_response.status(), StatusCode::NOT_FOUND);
 
     cleanup(&pool, &staff).await;
     cleanup(&pool, &customer).await;

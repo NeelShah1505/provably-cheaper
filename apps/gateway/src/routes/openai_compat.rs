@@ -256,6 +256,7 @@ impl PipelineOutcome {
         event.cache_savings_mc = self.savings_components.cache_savings.as_i64();
         event.cache_bust_hits = self.cache_bust_hits as u32;
         event.region = Some(region.to_string());
+        event.explanation = self.explanation.clone();
         // Who sent it, when the key names a person. Set here rather than passed into
         // `UsageEvent::new` because that constructor is already at fifteen positional
         // arguments and a sixteenth silently mis-ordered would be a billing bug nobody
@@ -990,27 +991,38 @@ pub(crate) struct StreamAttempt {
 }
 
 /// Providers for which credentials exist for this org or in the shared pool.
+///
+/// If the organisation has configured their own BYOK credentials, ONLY their configured
+/// providers are reachable: requests must not bleed into or route to server shared keys.
+/// Only when the organisation has zero BYOK credentials configured (e.g. Free plan) does
+/// it fall back to the platform's shared provider keys.
 pub(crate) async fn get_configured_providers(
     state: &AppState,
     org_id: Uuid,
 ) -> Option<std::collections::HashSet<String>> {
-    let mut providers = std::collections::HashSet::new();
+    let mut org_providers = std::collections::HashSet::new();
     if let Some(pool) = state.db.as_ref() {
         if let Ok(creds) = crate::db::repo::list_credentials(pool, org_id).await {
             for c in creds {
-                providers.insert(c.provider);
+                org_providers.insert(c.provider);
             }
         }
     }
+
+    if !org_providers.is_empty() {
+        return Some(org_providers);
+    }
+
+    let mut shared = std::collections::HashSet::new();
     for (p, keys) in &state.config.shared_provider_keys {
         if !keys.is_empty() {
-            providers.insert(p.clone());
+            shared.insert(p.clone());
         }
     }
-    if providers.is_empty() {
+    if shared.is_empty() {
         None
     } else {
-        Some(providers)
+        Some(shared)
     }
 }
 
@@ -1325,29 +1337,48 @@ fn is_reasoning_model(model: &str) -> bool {
 }
 
 /// Find a credential for a provider: the organisation's own key first, ours second.
+/// If the organisation has configured BYOK provider credentials, requests are strictly
+/// scoped to their configured providers: missing credentials fail with a helpful error
+/// rather than silently leaking into the server's shared key pool.
 pub(crate) async fn resolve_credential(
     state: &AppState,
     auth: &AuthContext,
     provider_id: &str,
 ) -> Result<Credential> {
+    let mut has_org_credentials = false;
+    let mut configured_list = Vec::new();
     if let Some(pool) = state.db.as_ref() {
-        if let Some(stored) =
-            crate::db::repo::find_default_credential(pool, auth.org_id, provider_id).await?
-        {
-            let plaintext = crate::crypto::decrypt(&state.config.master_key, &stored.encrypted_key)
-                .map_err(|_| {
-                    // A credential that will not decrypt means the master key changed.
-                    // Say so plainly rather than surfacing an opaque crypto error.
-                    AegisError::Internal(format!(
-                        "stored credential for {provider_id} could not be decrypted"
-                    ))
-                })?;
-            let key = String::from_utf8(plaintext).map_err(|_| AegisError::Crypto)?;
-            return Ok(match stored.base_url {
-                Some(base_url) => Credential::with_base_url(key, base_url),
-                None => Credential::new(key),
-            });
+        if let Ok(creds) = crate::db::repo::list_credentials(pool, auth.org_id).await {
+            if !creds.is_empty() {
+                has_org_credentials = true;
+                for c in &creds {
+                    configured_list.push(c.provider.clone());
+                }
+                if let Some(stored) = creds.into_iter().find(|c| c.provider == provider_id) {
+                    let plaintext =
+                        crate::crypto::decrypt(&state.config.master_key, &stored.encrypted_key)
+                            .map_err(|_| {
+                                // A credential that will not decrypt means the master key changed.
+                                // Say so plainly rather than surfacing an opaque crypto error.
+                                AegisError::Internal(format!(
+                                    "stored credential for {provider_id} could not be decrypted"
+                                ))
+                            })?;
+                    let key = String::from_utf8(plaintext).map_err(|_| AegisError::Crypto)?;
+                    return Ok(match stored.base_url {
+                        Some(base_url) => Credential::with_base_url(key, base_url),
+                        None => Credential::new(key),
+                    });
+                }
+            }
         }
+    }
+
+    if has_org_credentials {
+        return Err(AegisError::Config(format!(
+            "No API key configured for provider '{provider_id}'. Your organisation has BYOK keys configured for: [{}]. Please add a {provider_id} key under Providers or request a model from your configured providers.",
+            configured_list.join(", ")
+        )));
     }
 
     state
@@ -1714,6 +1745,7 @@ async fn stream_chat(
     let auth_for_stream = auth_context.clone();
     let estimated_input = request.estimated_input_tokens();
     let complexity = decision.complexity_score;
+    let explanation = decision.explanation.clone();
     let routing_reason = if used_fallback {
         RoutingReason::Fallback
     } else {
@@ -1837,6 +1869,7 @@ async fn stream_chat(
             // cannot express.
             200,
         );
+        event.explanation = explanation;
         // A stream that died partway still failed, and the circuit breaker has to hear
         // about it or the next request routes straight back into the same provider. This
         // is the only place a mid-stream failure can be observed — by the time the error
@@ -2163,9 +2196,15 @@ pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> R
         .filter(|m| ceiling.is_none_or(|ceiling| m.tier <= ceiling))
         .filter(|m| match &allowlist {
             None => true,
-            Some(allowed) => allowed
-                .iter()
-                .any(|a| a == &m.model_id || a == m.bare_name()),
+            Some(allowed) => allowed.iter().any(|a| {
+                let a = a.trim();
+                a == "*"
+                    || a == m.model_id
+                    || a == m.bare_name()
+                    || a == m.provider
+                    || a == format!("{}/*", m.provider)
+                    || (a.ends_with("/*") && m.model_id.starts_with(&a[..a.len() - 1]))
+            }),
         })
         .filter(|m| match &configured_providers {
             Some(configured) => {

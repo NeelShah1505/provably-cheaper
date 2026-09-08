@@ -119,6 +119,7 @@ fn advertised_routes() -> Vec<(&'static str, &'static str)> {
         ("GET", "/api/usage/chargeback"),
         ("GET", "/api/usage/chargeback.csv"),
         ("GET", "/api/requests"),
+        ("GET", "/api/requests/00000000-0000-0000-0000-000000000000"),
         ("POST", "/api/me/onboarding-complete"),
         ("GET", "/api/savings/report.csv"),
         ("GET", "/api/audit-log.jsonl"),
@@ -131,6 +132,16 @@ fn advertised_routes() -> Vec<(&'static str, &'static str)> {
         ("GET", "/api/admin/routing"),
         ("GET", "/api/admin/pricing"),
         ("GET", "/api/admin/audit"),
+        ("GET", "/api/admin/orgs"),
+        ("POST", "/api/admin/orgs"),
+        (
+            "GET",
+            "/api/admin/orgs/00000000-0000-0000-0000-000000000000",
+        ),
+        (
+            "PATCH",
+            "/api/admin/orgs/00000000-0000-0000-0000-000000000000",
+        ),
         ("POST", "/api/admin/providers/openai/reset"),
         // Enterprise: SCIM 2.0 and SSO.
         ("GET", "/scim/v2/ServiceProviderConfig"),
@@ -200,6 +211,7 @@ async fn the_management_api_rejects_anonymous_callers_rather_than_serving_them()
         ("GET", "/api/billing/credits"),
         ("GET", "/api/requests"),
         ("GET", "/api/admin/audit"),
+        ("GET", "/api/admin/orgs"),
         ("GET", "/scim/v2/Users"),
     ];
 

@@ -555,6 +555,7 @@ async fn per_person_usage_summaries_only_include_that_persons_own_keys() {
         tokens_saved_by_compression: 0,
         techniques_fired: None,
         cache_bust_hits: 0,
+        explanation: Vec::new(),
         region: None,
         reserved_mc: 0,
         reserved_tokens: 0,

@@ -275,6 +275,10 @@ pub struct RequestLogRow {
     /// `#[sqlx(default)]` so a database that predates this column still binds.
     #[sqlx(default)]
     pub team_id: Option<Uuid>,
+    /// The routing decision's own explanation, persisted since migration 0014. `None` on
+    /// every request that predates it, or on a path that built no explanation.
+    #[sqlx(default)]
+    pub explanation: Option<serde_json::Value>,
 }
 
 /// Everything the hot path needs about a key, resolved in one query.
@@ -627,6 +631,77 @@ pub async fn create_org_with_owner(
 
     tx.commit().await.map_err(AegisError::Database)?;
     Ok(org)
+}
+
+/// Create an organisation with no owner yet — staff-provisioned, deliberately different
+/// from `create_org_with_owner`: there is no membership row to insert atomically with it,
+/// because there is no user to attach it to. The caller (an admin console) is expected to
+/// immediately generate an owner invite for it; an org left in this state with no invite
+/// ever sent is unreachable, same as one `create_org_with_owner` failed to give an owner.
+///
+/// `plan` sets `savings_share_bp` to the documented rate for that plan
+/// (`money::savings_share_basis_points`) rather than always `0` — a tenant provisioned
+/// directly onto Team or Enterprise should not silently bill at the Free rate.
+pub async fn create_org_admin(
+    pool: &PgPool,
+    name: &str,
+    slug: &str,
+    plan: &str,
+) -> Result<Organization> {
+    sqlx::query_as::<_, Organization>(
+        "INSERT INTO organizations (name, slug, plan, savings_share_bp)
+         VALUES ($1, $2, $3, $4)
+         RETURNING id, name, slug, plan, savings_share_bp, billing_email, zero_retention,
+                   content_capture, region, stripe_customer_id, created_at",
+    )
+    .bind(name)
+    .bind(slug)
+    .bind(plan)
+    .bind(crate::money::savings_share_basis_points(plan) as i32)
+    .fetch_one(pool)
+    .await
+    .map_err(map_unique_violation("that organisation slug is taken"))
+}
+
+/// One row of the admin console's tenant list — every `Organization` field the list view
+/// needs, plus a lightweight month-to-date rollup so a platform operator can eyeball spend
+/// without opening each org individually.
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct AdminOrgSummary {
+    pub id: Uuid,
+    pub name: String,
+    pub slug: String,
+    pub plan: String,
+    pub savings_share_bp: i32,
+    pub created_at: DateTime<Utc>,
+    pub month_to_date_spend_mc: i64,
+    pub month_to_date_requests: i64,
+}
+
+/// Every organisation, for the admin console — staff only. One query, not N+1: the
+/// month-to-date aggregate is a single `LEFT JOIN` + `GROUP BY` across every org at once,
+/// the same discipline `usage_summary_for_team` already follows for a single one.
+pub async fn list_orgs_with_usage_rollup(
+    pool: &PgPool,
+    month_start: DateTime<Utc>,
+) -> Result<Vec<AdminOrgSummary>> {
+    sqlx::query_as::<_, AdminOrgSummary>(
+        "SELECT o.id, o.name, o.slug, o.plan, o.savings_share_bp, o.created_at,
+                COALESCE(u.spend_mc, 0)::BIGINT AS month_to_date_spend_mc,
+                COALESCE(u.requests, 0)::BIGINT AS month_to_date_requests
+         FROM organizations o
+         LEFT JOIN (
+             SELECT org_id, SUM(actual_cost_mc)::BIGINT AS spend_mc, COUNT(*)::BIGINT AS requests
+             FROM usage_records
+             WHERE created_at >= $1
+             GROUP BY org_id
+         ) u ON u.org_id = o.id
+         ORDER BY o.created_at DESC",
+    )
+    .bind(month_start)
+    .fetch_all(pool)
+    .await
+    .map_err(AegisError::Database)
 }
 
 /// Fetch an organisation the user belongs to.
@@ -1622,10 +1697,11 @@ pub async fn insert_usage_record(
              cache_type, routing_reason, complexity_score_milli, tokens_saved_by_compression,
              status_code, error_type, created_at, cached_input_tokens, cache_write_tokens,
              input_cost_mc, output_cost_mc, user_id, routing_savings_mc,
-             compression_savings_mc, cache_savings_mc, cache_bust_hits, techniques_fired)
+             compression_savings_mc, cache_savings_mc, cache_bust_hits, techniques_fired,
+             explanation)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
                  $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30,
-                 $31, $32, $33, $34)
+                 $31, $32, $33, $34, $35)
          ON CONFLICT (request_id, created_at) DO NOTHING",
     )
     .bind(event.request_id)
@@ -1662,6 +1738,7 @@ pub async fn insert_usage_record(
     .bind(event.cache_savings_mc)
     .bind(event.cache_bust_hits as i32)
     .bind(&event.techniques_fired)
+    .bind(serde_json::to_value(&event.explanation).ok())
     .execute(pool)
     .await
     .map_err(AegisError::Database)?;
@@ -1796,7 +1873,7 @@ pub async fn list_requests(
                 latency_ms, cache_hit, cache_type, routing_reason,
                 complexity_score_milli,
                 COALESCE(tokens_saved_by_compression, 0) AS tokens_saved_by_compression,
-                status_code, created_at, team_id
+                status_code, created_at, team_id, explanation
          FROM usage_records
          WHERE org_id = $1 AND created_at >= $2 AND created_at < $3
                AND ($6::uuid IS NULL OR team_id = $6)
@@ -1810,6 +1887,36 @@ pub async fn list_requests(
     .bind(offset.max(0))
     .bind(team_id)
     .fetch_all(pool)
+    .await
+    .map_err(AegisError::Database)
+}
+
+/// One request's full detail, org-scoped — the drill-down `list_requests` never offered
+/// (that endpoint is deliberately list-only, no way to ask for one row by id).
+/// Org-scoped in the `WHERE` clause itself, same tenant-isolation discipline as everything
+/// else here: a request belonging to a different organisation matches nothing and this
+/// returns `Ok(None)`, indistinguishable from "no such request."
+pub async fn find_request(
+    pool: &PgPool,
+    org_id: Uuid,
+    request_id: Uuid,
+) -> Result<Option<RequestLogRow>> {
+    sqlx::query_as::<_, RequestLogRow>(
+        "SELECT request_id, requested_model, served_model, provider, input_tokens,
+                output_tokens, COALESCE(cached_input_tokens, 0) AS cached_input_tokens,
+                baseline_cost_mc, actual_cost_mc, COALESCE(input_cost_mc, 0) AS input_cost_mc,
+                COALESCE(output_cost_mc, 0) AS output_cost_mc, gross_savings_mc,
+                latency_ms, cache_hit, cache_type, routing_reason,
+                complexity_score_milli,
+                COALESCE(tokens_saved_by_compression, 0) AS tokens_saved_by_compression,
+                status_code, created_at, team_id, explanation
+         FROM usage_records
+         WHERE org_id = $1 AND request_id = $2
+         LIMIT 1",
+    )
+    .bind(org_id)
+    .bind(request_id)
+    .fetch_optional(pool)
     .await
     .map_err(AegisError::Database)
 }
@@ -1913,6 +2020,26 @@ pub async fn list_audit_logs(
          FROM audit_logs WHERE org_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
     )
     .bind(org_id)
+    .bind(limit.clamp(1, 10_000))
+    .bind(offset.max(0))
+    .fetch_all(pool)
+    .await
+    .map_err(AegisError::Database)
+}
+
+/// Read the audit log across every organisation — staff only, never reachable from a
+/// customer-facing route. A separate function rather than making `org_id` optional on
+/// `list_audit_logs`, so that function's one real caller (a customer's own scoped export)
+/// keeps a compile-time guarantee it can never accidentally see another org's entries.
+pub async fn list_audit_logs_all_orgs(
+    pool: &PgPool,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<AuditEntry>> {
+    sqlx::query_as::<_, AuditEntry>(
+        "SELECT id, org_id, user_id, action, resource_type, resource_id, metadata, created_at
+         FROM audit_logs ORDER BY created_at DESC LIMIT $1 OFFSET $2",
+    )
     .bind(limit.clamp(1, 10_000))
     .bind(offset.max(0))
     .fetch_all(pool)

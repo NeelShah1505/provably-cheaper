@@ -9,13 +9,16 @@
 use crate::db::repo;
 use crate::error::{AegisError, Result};
 use crate::middleware::auth::{self, AuthContext};
+use crate::routes::management;
 use crate::workers::reconciliation;
 use crate::AppState;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use chrono::{Datelike, TimeZone, Utc};
 use serde::Deserialize;
+use uuid::Uuid;
 
 /// Authenticate and require staff privileges.
 async fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<AuthContext> {
@@ -26,6 +29,39 @@ async fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<AuthCont
         return Err(AegisError::NotFound("not found".into()));
     }
     Ok(context)
+}
+
+/// Write an audit entry scoped to `target_org_id` — the tenant an admin action is *about*,
+/// not the admin's own org (which is usually a different one, or none at all for a
+/// pure-staff account). `management::audit` hardcodes the caller's own org and can't be
+/// reused here for that reason; this calls the same `repo::write_audit_log` it wraps.
+/// Fire-and-forget, same as `management::audit`: an audit-log write failing must never
+/// fail the action it is recording.
+async fn admin_audit(
+    state: &AppState,
+    admin_user_id: Option<Uuid>,
+    target_org_id: Uuid,
+    action: &str,
+    resource_type: &str,
+    resource_id: Option<Uuid>,
+    metadata: Option<serde_json::Value>,
+) {
+    let Some(pool) = state.db.as_ref() else {
+        return;
+    };
+    if let Err(e) = repo::write_audit_log(
+        pool,
+        target_org_id,
+        admin_user_id,
+        action,
+        resource_type,
+        resource_id,
+        metadata,
+    )
+    .await
+    {
+        tracing::error!(error = %e, action, "admin audit log write failed");
+    }
 }
 
 /// `GET /api/admin/metrics` — system health.
@@ -266,6 +302,11 @@ pub struct AdminAuditQuery {
 /// admin's own org membership has nothing to do with which customer they are looking at.
 /// Found in the enterprise readiness audit.
 ///
+/// `org_id` is now genuinely optional: omit it for every organisation's entries at once
+/// (the console's "All tenants" view), or name one to scope down — completing the same
+/// argument that added the parameter in the first place, since a bare admin visit to this
+/// endpoint defaulting back to "your own org" would still not be the useful case.
+///
 /// Scoping is enforced by `is_admin` alone, deliberately: this is the one place in the
 /// codebase where reading *any* organisation's data on request is the correct behaviour,
 /// not a tenant-isolation violation — the same trust boundary every other staff-only admin
@@ -276,17 +317,16 @@ pub async fn audit_log(
     Query(query): Query<AdminAuditQuery>,
 ) -> Response {
     match async {
-        let context = require_admin(&state, &headers).await?;
-        let org_id = query.org_id.unwrap_or(context.org_id);
-        let entries = repo::list_audit_logs(
-            state.db()?,
-            org_id,
-            query.limit.unwrap_or(500),
-            query.offset.unwrap_or(0),
-        )
-        .await?;
+        require_admin(&state, &headers).await?;
+        let pool = state.db()?;
+        let limit = query.limit.unwrap_or(500);
+        let offset = query.offset.unwrap_or(0);
+        let entries = match query.org_id {
+            Some(org_id) => repo::list_audit_logs(pool, org_id, limit, offset).await?,
+            None => repo::list_audit_logs_all_orgs(pool, limit, offset).await?,
+        };
         Ok::<_, AegisError>(
-            Json(serde_json::json!({"org_id": org_id, "entries": entries})).into_response(),
+            Json(serde_json::json!({"org_id": query.org_id, "entries": entries})).into_response(),
         )
     }
     .await
@@ -312,6 +352,288 @@ pub async fn reset_circuit(
         Ok::<_, AegisError>(
             (StatusCode::OK, Json(serde_json::json!({"reset": provider}))).into_response(),
         )
+    }
+    .await
+    {
+        Ok(response) => response,
+        Err(e) => e.into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tenants — create, list, inspect, and edit any organisation.
+//
+// The one thing `is_admin` never had a real UI for: everywhere else in this codebase, an
+// org's own settings/plan/budgets/policies are reachable only by that org's own session
+// (`context.org_id`). These four endpoints are the deliberate exception — staff acting on
+// behalf of a customer, the same trust boundary `audit_log` above already sits behind.
+// ---------------------------------------------------------------------------
+
+/// The first day of the UTC month containing `now` — used to bound the admin org list's
+/// month-to-date rollup the same way every other "this month" figure in this codebase is
+/// bounded.
+fn month_start(now: chrono::DateTime<Utc>) -> chrono::DateTime<Utc> {
+    Utc.with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
+        .single()
+        .unwrap_or(now)
+}
+
+/// `GET /api/admin/orgs` — every tenant, with a month-to-date spend/requests rollup.
+pub async fn list_orgs(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    match async {
+        require_admin(&state, &headers).await?;
+        let orgs = repo::list_orgs_with_usage_rollup(state.db()?, month_start(Utc::now())).await?;
+        Ok::<_, AegisError>(Json(serde_json::json!({"organizations": orgs})).into_response())
+    }
+    .await
+    {
+        Ok(response) => response,
+        Err(e) => e.into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateOrgRequest {
+    pub name: String,
+    /// Defaults to `"free"` — an admin provisioning a tenant straight onto a paid plan
+    /// (a sales-assisted Enterprise deal, most often) can say so directly rather than
+    /// creating it free and immediately changing it.
+    #[serde(default)]
+    pub plan: Option<String>,
+    /// When given, immediately invites this address as the tenant's first owner — the
+    /// exact same invite email and token mechanism `POST /api/org/members/invite` sends
+    /// today, see `management::add_member_and_send_invite`. Omit to provision the org
+    /// itself now and invite an owner later.
+    #[serde(default)]
+    pub owner_email: Option<String>,
+}
+
+/// `POST /api/admin/orgs` — provision a tenant.
+pub async fn create_org(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<CreateOrgRequest>,
+) -> Response {
+    match async {
+        let context = require_admin(&state, &headers).await?;
+        let pool = state.db()?;
+
+        let name = request.name.trim();
+        if name.is_empty() {
+            return Err(AegisError::BadRequest(
+                "a tenant name must not be empty".into(),
+            ));
+        }
+        let plan = request.plan.as_deref().unwrap_or("free");
+        if !crate::billing::stripe::is_valid_plan(plan) {
+            return Err(AegisError::BadRequest(format!("unknown plan {plan:?}")));
+        }
+
+        let suffix = Uuid::new_v4().simple().to_string()[..8].to_string();
+        let slug = management::slug_from_name(name, &suffix);
+        let org = repo::create_org_admin(pool, name, &slug, plan).await?;
+
+        admin_audit(
+            &state,
+            context.user_id,
+            org.id,
+            "org.created",
+            "organization",
+            Some(org.id),
+            Some(serde_json::json!({"plan": plan, "created_by_admin": true})),
+        )
+        .await;
+
+        let mut invite_url = None;
+        let mut email_sent = None;
+        if let Some(email) = request
+            .owner_email
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !management::is_plausible_email(email) {
+                return Err(AegisError::BadRequest(
+                    "enter a valid owner email address".into(),
+                ));
+            }
+            let (_user_id, url, sent) = management::add_member_and_send_invite(
+                &state,
+                &headers,
+                org.id,
+                &org.name,
+                email,
+                "owner",
+                context.user_id,
+            )
+            .await?;
+            admin_audit(
+                &state,
+                context.user_id,
+                org.id,
+                "org.owner_invited",
+                "user",
+                None,
+                Some(serde_json::json!({"email": email})),
+            )
+            .await;
+            invite_url = Some(url);
+            email_sent = Some(sent);
+        }
+
+        Ok::<_, AegisError>(
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({
+                    "organization": org,
+                    "invite_url": invite_url,
+                    "email_sent": email_sent,
+                })),
+            )
+                .into_response(),
+        )
+    }
+    .await
+    {
+        Ok(response) => response,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `GET /api/admin/orgs/{id}` — one tenant's full detail: settings, budgets, policies, and
+/// projects in one screen, assembled from resources that already exist per-org — the
+/// direct answer to "everything about this tenant," today scattered across four pages a
+/// self-service org's own session would visit separately.
+pub async fn org_detail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(org_id): Path<Uuid>,
+) -> Response {
+    match async {
+        require_admin(&state, &headers).await?;
+        let pool = state.db()?;
+
+        let organization = repo::find_org(pool, org_id)
+            .await?
+            .ok_or_else(|| AegisError::NotFound("tenant not found".into()))?;
+        let budgets = repo::list_budgets(pool, org_id).await?;
+        let policies = repo::list_policies(pool, org_id).await?;
+        let teams = repo::list_teams(pool, org_id).await?;
+        let members = repo::list_members(pool, org_id).await?;
+
+        Ok::<_, AegisError>(
+            Json(serde_json::json!({
+                "organization": organization,
+                "budgets": budgets,
+                "policies": policies,
+                "teams": teams,
+                "members": members,
+            }))
+            .into_response(),
+        )
+    }
+    .await
+    {
+        Ok(response) => response,
+        Err(e) => e.into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AdminUpdateOrgRequest {
+    #[serde(default)]
+    pub plan: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub billing_email: Option<String>,
+    #[serde(default)]
+    pub zero_retention: Option<bool>,
+    #[serde(default)]
+    pub content_capture: Option<bool>,
+    #[serde(default)]
+    pub default_routing_mode: Option<String>,
+}
+
+/// `PATCH /api/admin/orgs/{id}` — change a tenant's plan and/or settings as staff.
+///
+/// The one capability this project's own history flagged as missing: `repo::update_org_plan`
+/// existed and was called from the Stripe webhook, but nothing let a human call it —
+/// support could not comp a plan, fix a mis-billed tenant, or hand-provision Enterprise
+/// without a direct database write. `repo::update_org_settings` has the same gap one level
+/// down: reachable only via the org's own `PATCH /api/org`, never as staff acting for them.
+pub async fn update_org(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(org_id): Path<Uuid>,
+    Json(request): Json<AdminUpdateOrgRequest>,
+) -> Response {
+    match async {
+        let context = require_admin(&state, &headers).await?;
+        let pool = state.db()?;
+
+        if let Some(plan) = request.plan.as_deref() {
+            if !crate::billing::stripe::is_valid_plan(plan) {
+                return Err(AegisError::BadRequest(format!("unknown plan {plan:?}")));
+            }
+            let savings_share_bp = crate::money::savings_share_basis_points(plan) as i32;
+            repo::update_org_plan(pool, org_id, plan, savings_share_bp).await?;
+            admin_audit(
+                &state,
+                context.user_id,
+                org_id,
+                "org.plan_changed",
+                "organization",
+                Some(org_id),
+                Some(serde_json::json!({"plan": plan})),
+            )
+            .await;
+        }
+
+        let default_routing_mode = request
+            .default_routing_mode
+            .as_deref()
+            .map(management::validate_routing_mode)
+            .transpose()?;
+
+        let has_settings_change = request.name.is_some()
+            || request.billing_email.is_some()
+            || request.zero_retention.is_some()
+            || request.content_capture.is_some()
+            || default_routing_mode.is_some();
+
+        let organization = if has_settings_change {
+            let updated = repo::update_org_settings(
+                pool,
+                org_id,
+                request.name.as_deref(),
+                request.billing_email.as_deref(),
+                request.zero_retention,
+                request.content_capture,
+                default_routing_mode.as_deref(),
+            )
+            .await?;
+            admin_audit(
+                &state,
+                context.user_id,
+                org_id,
+                "org.settings_changed_by_admin",
+                "organization",
+                Some(org_id),
+                Some(serde_json::json!({
+                    "zero_retention": updated.zero_retention,
+                    "content_capture": updated.content_capture,
+                })),
+            )
+            .await;
+            updated
+        } else {
+            repo::find_org(pool, org_id)
+                .await?
+                .ok_or_else(|| AegisError::NotFound("tenant not found".into()))?
+        };
+
+        Ok::<_, AegisError>(Json(organization).into_response())
     }
     .await
     {
@@ -365,6 +687,32 @@ mod tests {
                 }),
             )
             .await,
+            list_orgs(State(state.clone()), headers.clone()).await,
+            create_org(
+                State(state.clone()),
+                headers.clone(),
+                Json(CreateOrgRequest {
+                    name: "unused".into(),
+                    plan: None,
+                    owner_email: None,
+                }),
+            )
+            .await,
+            org_detail(State(state.clone()), headers.clone(), Path(Uuid::nil())).await,
+            update_org(
+                State(state.clone()),
+                headers.clone(),
+                Path(Uuid::nil()),
+                Json(AdminUpdateOrgRequest {
+                    plan: None,
+                    name: None,
+                    billing_email: None,
+                    zero_retention: None,
+                    content_capture: None,
+                    default_routing_mode: None,
+                }),
+            )
+            .await,
         ] {
             assert!(
                 response.status() == StatusCode::UNAUTHORIZED
@@ -373,5 +721,20 @@ mod tests {
                 response.status()
             );
         }
+    }
+
+    #[test]
+    fn month_start_finds_the_first_of_the_month_at_midnight_utc() {
+        let mid_month = Utc.with_ymd_and_hms(2026, 3, 17, 14, 32, 9).unwrap();
+        assert_eq!(
+            month_start(mid_month),
+            Utc.with_ymd_and_hms(2026, 3, 1, 0, 0, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn month_start_on_the_first_itself_stays_put() {
+        let already_first = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        assert_eq!(month_start(already_first), already_first);
     }
 }

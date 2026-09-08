@@ -111,6 +111,14 @@ pub struct UsageEvent {
     #[serde(default)]
     pub techniques_fired: Option<serde_json::Value>,
 
+    /// The routing decision's own explanation of itself, in the customer's terms — the
+    /// same strings that go out on the `x-aegis-routing-explanation` response header of the
+    /// live call. Empty on a path that builds no explanation (a rejection before routing
+    /// ran, a test fixture). Persisted so a *past* request has a decision trace to show,
+    /// not just the one that was live when it happened.
+    #[serde(default)]
+    pub explanation: Vec<String>,
+
     /// Volatile spans (timestamps, UUIDs, request ids, nonces) found in the system prompt
     /// that would bust the provider's own prefix cache on every turn. Detect-only — see
     /// [`crate::engine::cache_bust`]. Zero on a cache hit, since no provider was called.
@@ -205,6 +213,7 @@ impl UsageEvent {
             tokens_saved_by_compression: 0,
             techniques_fired: None,
             cache_bust_hits: 0,
+            explanation: Vec::new(),
             created_at: Utc::now(),
         }
     }
@@ -259,6 +268,7 @@ impl UsageEvent {
             tokens_saved_by_compression: 0,
             techniques_fired: None,
             cache_bust_hits: 0,
+            explanation: Vec::new(),
             created_at: Utc::now(),
         }
     }

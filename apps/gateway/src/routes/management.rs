@@ -201,11 +201,11 @@ pub fn is_plausible_email(email: &str) -> bool {
 }
 
 /// Derive an organisation slug from an email address.
-pub fn slug_from_email(email: &str, suffix: &str) -> String {
-    let local: String = email
-        .split('@')
-        .next()
-        .unwrap_or("org")
+/// Shared sanitisation for both `slug_from_email` and `slug_from_name`: lowercase
+/// alphanumeric, everything else collapsed to a dash, trimmed, `"org"` if nothing usable
+/// survives.
+fn sanitize_slug_part(raw: &str) -> String {
+    let cleaned: String = raw
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() {
@@ -215,9 +215,24 @@ pub fn slug_from_email(email: &str, suffix: &str) -> String {
             }
         })
         .collect();
-    let trimmed = local.trim_matches('-');
-    let base = if trimmed.is_empty() { "org" } else { trimmed };
-    format!("{base}-{suffix}")
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        "org".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn slug_from_email(email: &str, suffix: &str) -> String {
+    let local = email.split('@').next().unwrap_or("org");
+    format!("{}-{suffix}", sanitize_slug_part(local))
+}
+
+/// Same idea, for an admin-chosen tenant name rather than an email's local part — used by
+/// `admin::create_org`, where there is no email to derive a slug from until (or unless) an
+/// owner is invited.
+pub(crate) fn slug_from_name(name: &str, suffix: &str) -> String {
+    format!("{}-{suffix}", sanitize_slug_part(name))
 }
 
 /// `POST /api/auth/signup`
@@ -880,7 +895,7 @@ const VALID_ROUTING_MODES: [&str; 5] = ["passthrough", "quality", "balanced", "e
 /// 500 instead of the same forgiving behaviour the header gets. Normalising here closes
 /// that gap with a clean 400 for anything genuinely unrecognised, and silent lowercasing
 /// for anything that's merely differently cased.
-fn validate_routing_mode(mode: &str) -> Result<String> {
+pub(crate) fn validate_routing_mode(mode: &str) -> Result<String> {
     let normalized = mode.trim().to_ascii_lowercase();
     if VALID_ROUTING_MODES.contains(&normalized.as_str()) {
         Ok(normalized)
@@ -1183,18 +1198,15 @@ pub async fn invite_member(
             return Err(AegisError::BadRequest("enter a valid email address".into()));
         }
 
-        // An invited address that has no account yet gets a placeholder user with no
-        // password, so the membership exists before they sign up. They set a password
-        // through the reset flow, which is also the email-verification step.
-        let user = match repo::find_user_by_email(pool, &request.email).await? {
-            Some(user) => user,
-            None => repo::create_user(pool, &request.email, None, None).await?,
-        };
+        let org = repo::find_org(pool, context.org_id).await?;
+        let org_name = org.as_ref().map(|o| o.name.as_str()).unwrap_or("Aegis");
 
-        repo::add_member(
-            pool,
+        let (user_id, invite_url, email_sent) = add_member_and_send_invite(
+            &state,
+            &headers,
             context.org_id,
-            user.id,
+            org_name,
+            &request.email,
             &request.role,
             context.user_id,
         )
@@ -1205,37 +1217,81 @@ pub async fn invite_member(
             &context,
             "member.invited",
             "user",
-            Some(user.id),
+            Some(user_id),
             Some(serde_json::json!({"role": request.role})),
         )
         .await;
 
-        // Generate a single-use 7-day invite token and store it in auth_tokens
-        let token = crypto::generate_session_token();
-        let expires_at = Utc::now() + Duration::days(7);
-        repo::create_auth_token(pool, user.id, &token.hash, "invite", expires_at).await?;
+        Ok::<_, AegisError>(respond(
+            StatusCode::CREATED,
+            serde_json::json!({
+                "invited": request.email,
+                "role": request.role,
+                "invite_url": invite_url,
+                "email_sent": email_sent,
+            }),
+        ))
+    }
+    .await
+    {
+        Ok(response) => response,
+        Err(e) => e.into_response(),
+    }
+}
 
-        let org = repo::find_org(pool, context.org_id).await?;
-        let org_name = org.as_ref().map(|o| o.name.as_str()).unwrap_or("Aegis");
+/// Add `email` to `org_id` with `role`, generating a single-use 7-day invite token and
+/// sending the same email `invite_member` has always sent — shared so a brand-new
+/// admin-provisioned tenant's first owner (see `admin::create_org`) gets byte-identical
+/// treatment to an existing org inviting a peer, rather than a second copy of this email
+/// template drifting from the first.
+///
+/// An invited address that has no account yet gets a placeholder user with no password, so
+/// the membership exists before they sign up — they set a password through this same link,
+/// which is also the email-verification step. Returns the new/found user's id, the invite
+/// URL, and whether the email actually sent (Resend unconfigured just logs it — see
+/// `budget_alerts::send_email_full` — so a caller must not treat `false` as failure).
+pub(crate) async fn add_member_and_send_invite(
+    state: &AppState,
+    headers: &HeaderMap,
+    org_id: Uuid,
+    org_name: &str,
+    email: &str,
+    role: &str,
+    invited_by: Option<Uuid>,
+) -> Result<(Uuid, String, bool)> {
+    let pool = state.db()?;
 
-        let encoded_email = url::form_urlencoded::byte_serialize(request.email.as_bytes()).collect::<String>();
-        let base_url = headers
-            .get("origin")
-            .and_then(|h| h.to_str().ok())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(state.config.app_url.as_str());
-        let invite_url = format!("{}/join?token={}&email={}", base_url, token.plaintext, encoded_email);
+    let user = match repo::find_user_by_email(pool, email).await? {
+        Some(user) => user,
+        None => repo::create_user(pool, email, None, None).await?,
+    };
 
-        let subject = format!("You've been invited to join {} on Aegis", org_name);
-        let text = format!(
-            "You have been invited to join {org_name} on Aegis with the role of {role}.\n\n\
-             Click the link below to set your password and access your account:\n\
-             {invite_url}\n\n\
-             This link expires in 7 days.",
-            role = request.role
-        );
-        let html = format!(
-            r#"<!DOCTYPE html>
+    repo::add_member(pool, org_id, user.id, role, invited_by).await?;
+
+    let token = crypto::generate_session_token();
+    let expires_at = Utc::now() + Duration::days(7);
+    repo::create_auth_token(pool, user.id, &token.hash, "invite", expires_at).await?;
+
+    let encoded_email = url::form_urlencoded::byte_serialize(email.as_bytes()).collect::<String>();
+    let base_url = headers
+        .get("origin")
+        .and_then(|h| h.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(state.config.app_url.as_str());
+    let invite_url = format!(
+        "{}/join?token={}&email={}",
+        base_url, token.plaintext, encoded_email
+    );
+
+    let subject = format!("You've been invited to join {} on Aegis", org_name);
+    let text = format!(
+        "You have been invited to join {org_name} on Aegis with the role of {role}.\n\n\
+         Click the link below to set your password and access your account:\n\
+         {invite_url}\n\n\
+         This link expires in 7 days.",
+    );
+    let html = format!(
+        r#"<!DOCTYPE html>
 <html>
 <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0f172a; color: #f8fafc; padding: 40px 20px;">
   <div style="max-width: 520px; margin: 0 auto; background: #1e293b; border-radius: 16px; border: 1px solid #334155; padding: 32px; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.1);">
@@ -1257,37 +1313,23 @@ pub async fn invite_member(
   </div>
 </body>
 </html>"#,
-            org_name = org_name,
-            role = request.role,
-            invite_url = invite_url
-        );
+        org_name = org_name,
+        role = role,
+        invite_url = invite_url
+    );
 
-        let email_sent = crate::workers::budget_alerts::send_email_full(
-            &state.http,
-            &state.config,
-            &request.email,
-            &subject,
-            &text,
-            Some(&html),
-        )
-        .await
-        .unwrap_or(false);
-
-        Ok::<_, AegisError>(respond(
-            StatusCode::CREATED,
-            serde_json::json!({
-                "invited": request.email,
-                "role": request.role,
-                "invite_url": invite_url,
-                "email_sent": email_sent,
-            }),
-        ))
-    }
+    let email_sent = crate::workers::budget_alerts::send_email_full(
+        &state.http,
+        &state.config,
+        email,
+        &subject,
+        &text,
+        Some(&html),
+    )
     .await
-    {
-        Ok(response) => response,
-        Err(e) => e.into_response(),
-    }
+    .unwrap_or(false);
+
+    Ok((user.id, invite_url, email_sent))
 }
 
 /// `POST /api/auth/accept-invite`
@@ -2695,6 +2737,28 @@ pub async fn list_requests(
     }
 }
 
+/// `GET /api/requests/{id}` — one request's full detail, including its decision trace.
+/// `/api/requests` itself is deliberately list-only; this is the drill-down a click on a
+/// row opens.
+pub async fn get_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(request_id): Path<Uuid>,
+) -> Response {
+    match async {
+        let context = require_reader(&state, &headers).await?;
+        let row = repo::find_request(state.analytics_db()?, context.org_id, request_id)
+            .await?
+            .ok_or_else(|| AegisError::NotFound("request not found".into()))?;
+        Ok::<_, AegisError>(respond(StatusCode::OK, row))
+    }
+    .await
+    {
+        Ok(response) => response,
+        Err(e) => e.into_response(),
+    }
+}
+
 /// `GET /api/savings/report.csv` — finance-grade export.
 pub async fn savings_report_csv(
     State(state): State<AppState>,
@@ -2894,7 +2958,9 @@ pub async fn billing_plan(State(state): State<AppState>, headers: HeaderMap) -> 
 /// cookie and a reader role, and neither of those routes accepts that combination.
 pub async fn model_catalogue(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match async {
-        require_reader(&state, &headers).await?;
+        let context = require_reader(&state, &headers).await?;
+        let configured_providers =
+            crate::routes::openai_compat::get_configured_providers(&state, context.org_id).await;
 
         let pricing = state.pricing();
         let all: Vec<_> = pricing.all().collect();
@@ -2935,6 +3001,16 @@ pub async fn model_catalogue(State(state): State<AppState>, headers: HeaderMap) 
                     0
                 };
 
+                let is_reachable = match &configured_providers {
+                    Some(configured) => {
+                        configured.contains(&m.provider)
+                            || (configured.contains("openrouter")
+                                && (m.provider == "openrouter"
+                                    || m.model_id.starts_with("openrouter/")))
+                    }
+                    None => true,
+                };
+
                 serde_json::json!({
                     "model_id": m.model_id,
                     "provider": m.provider,
@@ -2948,6 +3024,7 @@ pub async fn model_catalogue(State(state): State<AppState>, headers: HeaderMap) 
                     "supports_vision": m.supports_vision,
                     "supports_tools": m.supports_tools,
                     "is_active": m.is_active,
+                    "is_reachable": is_reachable,
                     // Provenance travels with the price. A number nobody can trace is a
                     // number nobody should bill against.
                     "source": m.source,
@@ -2972,6 +3049,13 @@ pub async fn model_catalogue(State(state): State<AppState>, headers: HeaderMap) 
         });
 
         let active = models.iter().filter(|m| m["is_active"] == true).count();
+        let configured_list: Vec<String> = configured_providers
+            .map(|set| {
+                let mut v: Vec<String> = set.into_iter().collect();
+                v.sort();
+                v
+            })
+            .unwrap_or_default();
 
         Ok::<_, AegisError>(respond(
             StatusCode::OK,
@@ -2979,6 +3063,7 @@ pub async fn model_catalogue(State(state): State<AppState>, headers: HeaderMap) 
                 "models": models,
                 "count": models.len(),
                 "active_count": active,
+                "configured_providers": configured_list,
             }),
         ))
     }
