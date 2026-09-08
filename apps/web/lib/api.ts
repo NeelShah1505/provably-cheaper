@@ -158,6 +158,41 @@ export interface Organization {
   default_routing_mode: RoutingMode | null;
 }
 
+/** `GET /api/admin/orgs` — every tenant, staff-only, with a lightweight rollup so a
+ *  platform operator can eyeball spend without opening each one individually. */
+export interface AdminOrgSummary {
+  id: string;
+  name: string;
+  slug: string;
+  plan: string;
+  savings_share_bp: number;
+  created_at: string;
+  month_to_date_spend_mc: number;
+  month_to_date_requests: number;
+}
+
+/** `GET /api/admin/orgs/{id}` — one tenant's full detail: settings, budgets, policies,
+ *  projects, and members, assembled from resources that already exist per-org. */
+export interface AdminOrgDetail {
+  organization: Organization;
+  budgets: Budget[];
+  policies: Policy[];
+  teams: Team[];
+  members: Member[];
+}
+
+/** One row of `GET /api/admin/audit` / `GET /api/audit-log.jsonl`. */
+export interface AuditEntry {
+  id: number;
+  org_id: string;
+  user_id: string | null;
+  action: string;
+  resource_type: string;
+  resource_id: string | null;
+  metadata: Record<string, unknown> | null;
+  created_at: string;
+}
+
 export interface User {
   id: string;
   email: string;
@@ -268,6 +303,10 @@ export interface RequestLogRow {
   created_at: string;
   /** The project this request was attributed to, if the key that made it belongs to one. */
   team_id?: string | null;
+  /** The routing decision's own step-by-step explanation of itself, persisted since
+   *  migration 0014. `null`/absent on a request that predates it, or on a path that built
+   *  no explanation. */
+  explanation?: string[] | null;
 }
 
 export interface ProviderCredential {
@@ -334,6 +373,8 @@ export interface ModelPrice {
   supports_vision: boolean;
   supports_tools: boolean;
   is_active: boolean;
+  /** Whether the caller's organisation has active provider credentials to reach this model. */
+  is_reachable?: boolean;
   /** Where this price came from. A number nobody can trace is a number nobody should bill against. */
   source: string;
 }
@@ -540,6 +581,11 @@ export const api = {
     return apiRequest<{ requests: RequestLogRow[] }>(`/api/requests?${params}`);
   },
 
+  /** One request's full detail, including its decision trace. `/api/requests` itself is
+   *  list-only — this is the drill-down a click on a row opens. */
+  requestDetail: (requestId: string) =>
+    apiRequest<RequestLogRow>(`/api/requests/${requestId}`),
+
   listProviders: () =>
     apiRequest<{ providers: ProviderCredential[] }>("/api/providers"),
 
@@ -568,9 +614,12 @@ export const api = {
   /** URL for the CSV export. A direct link, so the browser handles the download. */
 
   models: () =>
-    apiRequest<{ models: ModelPrice[]; count: number; active_count: number }>(
-      "/api/models",
-    ),
+    apiRequest<{
+      models: ModelPrice[];
+      count: number;
+      active_count: number;
+      configured_providers?: string[];
+    }>("/api/models"),
 
   listTeams: () => apiRequest<{ teams: Team[] }>("/api/org/teams"),
 
@@ -703,4 +752,59 @@ export const api = {
     }),
 
   savingsCsvUrl: () => `${getApiUrl()}/api/savings/report.csv`,
+
+  /**
+   * The internal admin console — `/api/admin/*`. Every call here 404s for a caller whose
+   * session isn't `is_admin` (an internal surface deliberately doesn't confirm its own
+   * existence to a caller who cannot use it), so a component built on these should only
+   * ever render behind `useAuth().isAdmin`.
+   */
+  admin: {
+    listOrgs: () =>
+      apiRequest<{ organizations: AdminOrgSummary[] }>("/api/admin/orgs"),
+
+    createOrg: (input: { name: string; plan?: string; owner_email?: string }) =>
+      apiRequest<{
+        organization: Organization;
+        invite_url: string | null;
+        email_sent: boolean | null;
+      }>("/api/admin/orgs", { method: "POST", body: input }),
+
+    orgDetail: (orgId: string) =>
+      apiRequest<AdminOrgDetail>(`/api/admin/orgs/${orgId}`),
+
+    updateOrg: (
+      orgId: string,
+      input: {
+        plan?: string;
+        name?: string;
+        billing_email?: string;
+        zero_retention?: boolean;
+        content_capture?: boolean;
+        default_routing_mode?: RoutingMode;
+      },
+    ) =>
+      apiRequest<Organization>(`/api/admin/orgs/${orgId}`, {
+        method: "PATCH",
+        body: input,
+      }),
+
+    /** Omit `orgId` for every organisation's entries at once (the console's "All
+     *  tenants" view). */
+    auditLog: (orgId?: string, limit?: number, offset?: number) => {
+      const params = new URLSearchParams();
+      if (orgId) params.set("org_id", orgId);
+      if (limit) params.set("limit", String(limit));
+      if (offset) params.set("offset", String(offset));
+      const suffix = params.toString() ? `?${params}` : "";
+      return apiRequest<{ org_id: string | null; entries: AuditEntry[] }>(
+        `/api/admin/audit${suffix}`,
+      );
+    },
+
+    metrics: () => apiRequest<Record<string, unknown>>("/api/admin/metrics"),
+    routingIntelligence: () =>
+      apiRequest<{ arms: Record<string, unknown>[] }>("/api/admin/routing"),
+    pricingTable: () => apiRequest<Record<string, unknown>>("/api/admin/pricing"),
+  },
 };

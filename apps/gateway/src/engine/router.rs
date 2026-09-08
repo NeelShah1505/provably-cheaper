@@ -795,11 +795,24 @@ fn is_allowed(model_id: &str, inputs: &RoutingInputs<'_>) -> bool {
     match &inputs.allowed_models {
         None => true,
         Some(allowed) => allowed.iter().any(|a| {
-            a == model_id
-                || model_id
-                    .split_once('/')
-                    .map(|(_, bare)| bare == a)
-                    .unwrap_or(false)
+            let a = a.trim();
+            if a == "*" || a == model_id {
+                return true;
+            }
+            if let Some(prefix) = a.strip_suffix("/*") {
+                if model_id.starts_with(&format!("{prefix}/")) {
+                    return true;
+                }
+            }
+            if let Some((provider, bare)) = model_id.split_once('/') {
+                if a == provider || a == bare {
+                    return true;
+                }
+            }
+            if a == infer_provider(model_id) {
+                return true;
+            }
+            false
         }),
     }
 }
@@ -1904,5 +1917,30 @@ mod tests {
             decision.provider, "google",
             "should route to configured google provider rather than unconfigured openai"
         );
+    }
+
+    #[test]
+    fn is_allowed_supports_provider_scoping() {
+        let inputs_google = RoutingInputs {
+            allowed_models: Some(vec!["google".to_string()]),
+            ..RoutingInputs::default()
+        };
+        assert!(is_allowed("google/gemini-1.5-flash", &inputs_google));
+        assert!(is_allowed("gemini-1.5-pro", &inputs_google));
+        assert!(!is_allowed("groq/llama-3.3-70b-versatile", &inputs_google));
+        assert!(!is_allowed("openai/gpt-4o", &inputs_google));
+
+        let inputs_groq_wildcard = RoutingInputs {
+            allowed_models: Some(vec!["groq/*".to_string()]),
+            ..RoutingInputs::default()
+        };
+        assert!(is_allowed(
+            "groq/llama-3.3-70b-versatile",
+            &inputs_groq_wildcard
+        ));
+        assert!(!is_allowed(
+            "google/gemini-1.5-flash",
+            &inputs_groq_wildcard
+        ));
     }
 }

@@ -39,17 +39,26 @@ const TIER_LABELS: Record<Tier, string> = {
  */
 export default function ModelsPage() {
   const [models, setModels] = useState<ModelPrice[]>([]);
+  const [configuredProviders, setConfiguredProviders] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [tier, setTier] = useState<Tier>("all");
   const [showRetired, setShowRetired] = useState(false);
+  const [reachableOnly, setReachableOnly] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
     api
       .models()
       .then((response) => {
-        if (!cancelled) setModels(response.models);
+        if (!cancelled) {
+          setModels(response.models);
+          const provs = response.configured_providers ?? [];
+          setConfiguredProviders(provs);
+          if (provs.length > 0) {
+            setReachableOnly(true);
+          }
+        }
       })
       .catch((caught: unknown) => {
         if (!cancelled) {
@@ -70,27 +79,52 @@ export default function ModelsPage() {
 
   const visible = useMemo(
     () =>
-      models.filter(
-        (model) =>
-          (tier === "all" || model.tier === tier) &&
-          (showRetired || model.is_active),
-      ),
-    [models, tier, showRetired],
+      models.filter((model) => {
+        if (tier !== "all" && model.tier !== tier) return false;
+        if (!showRetired && !model.is_active) return false;
+        if (reachableOnly && configuredProviders.length > 0 && !model.is_reachable) return false;
+        return true;
+      }),
+    [models, tier, showRetired, reachableOnly, configuredProviders],
   );
 
   const retiredCount = models.filter((model) => !model.is_active).length;
+  const reachableCount = models.filter(
+    (model) => model.is_reachable && (showRetired || model.is_active),
+  ).length;
 
   return (
     <>
       <SectionHeader
         eyebrow="Catalogue"
         title="Models and pricing"
-        description="Every model Aegis can route to, priced per million tokens at a 3:1 input-to-output blend. The saving column is what the router would gain by substituting the cheapest model in the same capability tier."
+        description="Every model Aegis can route to, priced per million tokens at a 3:1 input-to-output blend. Models matching your configured provider API keys are highlighted as reachable."
       />
 
       {error && (
         <div className="mb-6">
           <ErrorState message={error} />
+        </div>
+      )}
+
+      {configuredProviders.length > 0 && (
+        <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] p-4 shadow-[2px_2px_0_var(--shadow-color)]">
+          <div className="flex items-center gap-2">
+            <span className="flex h-2.5 w-2.5 rounded-full bg-[var(--color-positive)] animate-pulse" />
+            <span className="text-xs font-bold text-[var(--color-ink)]">
+              Active Provider Keys:
+            </span>
+            <div className="flex flex-wrap gap-1.5">
+              {configuredProviders.map((p) => (
+                <Badge key={p} tone="accent" size="sm">
+                  {p}
+                </Badge>
+              ))}
+            </div>
+          </div>
+          <span className="text-xs font-medium text-[var(--color-muted)]">
+            Auto-routing strictly stays within these active endpoints.
+          </span>
         </div>
       )}
 
@@ -118,8 +152,20 @@ export default function ModelsPage() {
             ))}
           </div>
 
+          {configuredProviders.length > 0 && (
+            <label className="flex items-center gap-2 text-xs font-bold text-[var(--color-ink)] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={reachableOnly}
+                onChange={(event) => setReachableOnly(event.target.checked)}
+                className="h-3.5 w-3.5 accent-[var(--color-accent)]"
+              />
+              Reachable only ({reachableCount})
+            </label>
+          )}
+
           {retiredCount > 0 && (
-            <label className="flex items-center gap-2 text-xs font-bold text-[var(--color-muted)]">
+            <label className="flex items-center gap-2 text-xs font-bold text-[var(--color-muted)] cursor-pointer">
               <input
                 type="checkbox"
                 checked={showRetired}
@@ -146,6 +192,7 @@ export default function ModelsPage() {
             <tr>
               <Th>Model</Th>
               <Th>Provider</Th>
+              <Th>Reachability</Th>
               <Th>Tier</Th>
               <Th align="right">Input /Mtok</Th>
               <Th align="right">Output /Mtok</Th>
@@ -181,6 +228,17 @@ export default function ModelsPage() {
                   </div>
                 </Td>
                 <Td muted>{model.provider}</Td>
+                <Td>
+                  {model.is_reachable ? (
+                    <Badge tone="success" size="sm">
+                      Reachable
+                    </Badge>
+                  ) : (
+                    <Badge tone="neutral" size="sm">
+                      Key needed
+                    </Badge>
+                  )}
+                </Td>
                 <Td>
                   <Badge
                     tone={

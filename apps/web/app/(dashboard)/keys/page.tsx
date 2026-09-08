@@ -47,6 +47,7 @@ export default function KeysPage() {
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [newKeyName, setNewKeyName] = useState("");
+  const [providerScope, setProviderScope] = useState<string>("all");
   const [created, setCreated] = useState<CreatedKey | null>(null);
   const [copied, setCopied] = useState(false);
   const [savingModeFor, setSavingModeFor] = useState<string | null>(null);
@@ -73,9 +74,14 @@ export default function KeysPage() {
 
     setCreating(true);
     try {
-      const response = await api.createKey({ name: newKeyName.trim() });
+      const allowed_models = providerScope === "all" ? undefined : [providerScope];
+      const response = await api.createKey({
+        name: newKeyName.trim(),
+        allowed_models,
+      });
       setCreated(response);
       setNewKeyName("");
+      setProviderScope("all");
       setCopied(false);
       await load();
     } catch (caught) {
@@ -191,6 +197,27 @@ export default function KeysPage() {
                 hint="A name you will recognise in six months."
               />
             </div>
+            <div className="w-full sm:w-56">
+              <label
+                htmlFor="provider-scope"
+                className="block text-sm font-medium text-[var(--color-muted)] mb-1"
+              >
+                Allowed Scope
+              </label>
+              <select
+                id="provider-scope"
+                value={providerScope}
+                onChange={(event) => setProviderScope(event.target.value)}
+                className="w-full rounded-xl border border-[var(--color-ink)] bg-[var(--color-surface2)] px-3 py-2 text-xs font-bold text-[var(--color-ink)]"
+              >
+                <option value="all">All configured providers</option>
+                <option value="google">Google Gemini only</option>
+                <option value="groq">Groq only</option>
+                <option value="openrouter">OpenRouter only</option>
+                <option value="openai">OpenAI only</option>
+                <option value="anthropic">Anthropic only</option>
+              </select>
+            </div>
             <Button type="submit" disabled={creating || !newKeyName.trim()}>
               {creating ? "Creating…" : "Create key"}
             </Button>
@@ -221,6 +248,7 @@ export default function KeysPage() {
               <tr>
                 <Th>Name</Th>
                 <Th>Key</Th>
+                <Th>Allowed Scope</Th>
                 <Th>Rate limit</Th>
                 <Th>Budget</Th>
                 <Th>Routing mode</Th>
@@ -234,7 +262,7 @@ export default function KeysPage() {
                 return (
                   <tr key={key.id} className={revoked ? "opacity-50" : undefined}>
                     <Td>
-                      <span className="text-[var(--color-ink)]">{key.name}</span>
+                      <span className="text-[var(--color-ink)] font-bold">{key.name}</span>
                       {revoked && (
                         <span className="ml-2">
                           <Badge tone="danger">revoked</Badge>
@@ -243,6 +271,21 @@ export default function KeysPage() {
                     </Td>
                     <Td mono muted>
                       {key.key_prefix}…
+                    </Td>
+                    <Td>
+                      {key.allowed_models && key.allowed_models.length > 0 ? (
+                        <div className="flex flex-wrap gap-1">
+                          {key.allowed_models.map((m) => (
+                            <Badge key={m} tone="accent" size="sm">
+                              {m}
+                            </Badge>
+                          ))}
+                        </div>
+                      ) : (
+                        <span className="text-[11px] font-medium text-[var(--color-muted-light)]">
+                          All configured
+                        </span>
+                      )}
                     </Td>
                     <Td mono>{key.rate_limit_per_minute}/min</Td>
                     <Td mono>

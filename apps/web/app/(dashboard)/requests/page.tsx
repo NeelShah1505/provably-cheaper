@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { api, ApiError, type RequestLogRow, type Team } from "@/lib/api";
 import {
   AttributionChip,
@@ -21,6 +21,7 @@ import {
   formatTimestamp,
   formatUsd,
 } from "@/lib/format";
+import { DecisionTrace } from "@/components/decision-trace";
 
 /**
  * The request log.
@@ -35,6 +36,7 @@ export default function RequestsPage() {
   const [teamId, setTeamId] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
 
   // The team list is fetched once — it doesn't change while filtering — and best-effort:
   // an org with no team-management feature simply gets an empty list back, and the filter
@@ -137,7 +139,16 @@ export default function RequestsPage() {
               </thead>
               <tbody>
                 {rows.map((row) => (
-                  <tr key={row.request_id}>
+                  <Fragment key={row.request_id}>
+                  <tr
+                    onClick={() =>
+                      setExpandedId((current) =>
+                        current === row.request_id ? null : row.request_id,
+                      )
+                    }
+                    className="cursor-pointer hover:bg-[var(--color-surface2)]"
+                    title="Click to see this request's decision trace"
+                  >
                     <Td muted mono>{formatTimestamp(row.created_at)}</Td>
                     {teams.length > 0 && (
                       <Td muted={!row.team_id}>{projectName(row.team_id)}</Td>
@@ -204,6 +215,17 @@ export default function RequestsPage() {
                       <StatusBadge status={row.status_code} />
                     </Td>
                   </tr>
+                  {expandedId === row.request_id && (
+                    <tr>
+                      <td
+                        colSpan={teams.length > 0 ? 10 : 9}
+                        className="border-b border-[var(--color-line)] bg-[var(--color-surface2)] px-4 py-4"
+                      >
+                        <DecisionTrace steps={row.explanation ?? []} />
+                      </td>
+                    </tr>
+                  )}
+                  </Fragment>
                 ))}
               </tbody>
             </TableShell>
