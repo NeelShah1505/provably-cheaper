@@ -4,7 +4,7 @@
 > This file is the handoff protocol. It tells you where the project is, what genuinely
 > works, what does not, what was decided and why, and exactly what to do next.
 >
-> **Last updated:** 2026-09-07
+> **Last updated:** 2026-09-08
 > **Updated by:** Claude Sonnet 5 (Claude Code)
 > **Update this file before ending any session.** See `CLAUDE.md`.
 
@@ -101,6 +101,31 @@ Detail with per-criterion evidence: `docs/PHASES.md`. Machine-readable: `.aegis/
 ---
 
 ## Current Focus
+
+**Session 16 (2026-09-08): a second contributor (a collaborator on the GitHub repo, first
+appearance in this project's history) pushed real work to `main` — merged in cleanly.**
+`git ls-remote origin` was the only reliable way to confirm the push had actually landed
+(their IDE saying "up to date with origin/main" was true but uninformative — it's also what
+you'd see if they'd only pulled and never pushed anything, which is what it looked like at
+first). Once confirmed, `git merge --ff-only origin/main` fast-forwarded cleanly — their
+branch's merge-base with mine was my own exact last commit, so this was a pure
+fast-forward, not a real three-way merge, and nothing of today's or yesterday's work was
+at risk. Their contribution: `afad7e8` (Gemini tool-schema sanitization, default
+pricing-alias registration on DB load, graceful fallback for an unconfigured model) plus
+two of their own merge commits catching their branch up to my sessions 14/15. Full
+verification after merging: 910 lib tests (one more than before — they added one), full
+integration suite green, `tsc`/eslint/design-tokens/`next build` (24/24 routes) all clean.
+One real defect from their merge resolution: `cache_hit_outcome`'s
+`#[allow(clippy::too_many_arguments)]` was dropped, caught immediately by
+`clippy --all-targets -D warnings` and restored, alongside `cargo fmt` fixing formatting
+drift across 4 files from commits that hadn't been formatted before push. Pushed as
+`9926780`. **Left alone, on purpose**: this session's own pre-existing local uncommitted
+changes from 2026-09-07 (`google.rs`, several dashboard pages, an `IntegrationGuides.tsx`
+rewrite — present since before this session even started, never explained) are safely in
+`git stash` (`stash@{0}`), not lost, not applied, not discarded — the user has not yet said
+what they are or what to do with them. **Do not pop or drop that stash without asking** —
+some of it (`google.rs`) now conflicts conceptually with the collaborator's own real fix to
+the same file, so reapplying it blind could silently undo their work.
 
 **Session 15 (2026-09-07), newest: the user asked for the dashboard to actually look
 different per plan (Free/Pro/Team/Enterprise), a quick onboarding walkthrough for Team/
@@ -258,8 +283,9 @@ before building it.
 
 ## What Actually Works — Verified
 
-**As of session 15's final commit (2026-09-07):** `cargo test --lib` → **909 passing, 0
-failing, 0 ignored**. Full `cargo test` (lib + every integration binary) → **974 passing**.
+**As of session 16's final commit (2026-09-08):** `cargo test --lib` → **910 passing, 0
+failing, 0 ignored** (909 was session 15's own count; a collaborator's merged commit added
+one more). Full `cargo test` (lib + every integration binary) → **975 passing**.
 `clippy --all-targets -D warnings` clean. `cargo fmt --check` clean. Dashboard: `tsc
 --noEmit`, `eslint . && check-design-tokens.mjs` clean, `next build` produces 24 static
 routes with no errors. (The two paragraphs below are session 6/7's own numbers, left as
@@ -544,7 +570,8 @@ Covered by tests (not hand-executed against live infra):
 | No provider API key supplied | Cannot confirm a real end-to-end completion or check a real invoice | The mock provider exercises the whole pipeline, including a 64-concurrency load pass. Needs one real key (user selected Google Gemini) to close. |
 | No GCP service account for Vertex AI (new, session 5) | Vertex's OAuth2 token exchange and `generateContent` call are untested against real Google infrastructure | 14 tests cover everything that doesn't require a live GCP project (JWT construction, credential parsing, request-body shape). Needs a real service-account JSON key, scoped to a project with the Vertex AI API enabled, to close. |
 | `gh auth` token is invalid (new, session 6) | `gh pr create` fails outright — `gh auth status` reports "The token in default is invalid." Every session-6 fix went directly to `origin/main` as a result, consistent with the pattern already established in prior sessions and not objected to by the user. | User runs `gh auth login -h github.com`; a stale `fix/enterprise-audit-remediation` branch from the failed PR attempt was left pointing at an ancestor of `main` (zero unique commits) — safe to delete once `gh` or local git push access works, currently blocked by the same permission classifier that also requires explicit confirmation for branch deletion. |
-| **Unresolved incident (new, session 15): a friend visiting `/dashboard` landed on the founder's own account.** Audited the actual auth path (cookies, session lookup, `authenticate_management`) and found no code-level bypass — see the session 15 log entry for the full trace. | Unknown until the user says what actually happened, so genuinely unknown whether this is a real vulnerability or expected session-persistence/shared-credential behaviour. | Asked the user directly (dismissed); leading hypothesis is the well-known `dev@aegis.local` seed credential being reachable over this machine's LAN-mode dev server, **not acted on without confirmation**. Next agent: do not silently "fix" the seed account or session code without the user first confirming what the friend actually did to reach the dashboard — read this table row and the session 15 log entry before touching either. |
+| **Unresolved incident (new, session 15): a friend visiting `/dashboard` landed on the founder's own account.** Audited the actual auth path (cookies, session lookup, `authenticate_management`) and found no code-level bypass — see the session 15 log entry for the full trace. | Unknown until the user says what actually happened, so genuinely unknown whether this is a real vulnerability or expected session-persistence/shared-credential behaviour. | Asked the user directly (dismissed); leading hypothesis is the well-known `dev@aegis.local` seed credential being reachable over this machine's LAN-mode dev server, **not acted on without confirmation**. Next agent: do not silently "fix" the seed account or session code without the user first confirming what the friend actually did to reach the dashboard — read this table row and the session 15 log entry before touching either. Session 16 note: a friend (plausibly the same person) turned out to be a real GitHub collaborator on this repo with genuine write access — a different access surface than the dashboard incident, not a resolution of it, but worth knowing both exist for the same person. |
+| **Stashed local edits, unexplained (new, session 16).** `git stash` (`stash@{0}`) holds uncommitted changes to `google.rs`, several dashboard pages, and an `IntegrationGuides.tsx` rewrite, dated 2026-09-07 — present in the working tree since before session 15 even started, origin never established, not created by any agent this project's memory has a record of. | Nobody knows what these are or whether they're safe/complete/wanted. `google.rs` specifically now also differs from the collaborator's real, merged, tested fix to the same file — reapplying the stash blind risks silently undoing that fix. | **Do not `git stash pop`/`apply` without the user first saying what these edits are and confirming they should still land.** If the user says to drop them, `git stash drop`; if they're wanted, diff them against the current `google.rs` by hand before reapplying, don't trust a mechanical merge. |
 
 ---
 
@@ -995,6 +1022,31 @@ Each of these cost real time during the build.
 ## Session Log
 
 Newest first.
+
+### 2026-09-08 — Session 16 — Claude Sonnet 5
+
+The user asked to push yesterday's work to `main` (done — `3cdb309`), then said a friend
+had pushed code and asked for it to be pulled and merged. `git fetch`/`git ls-remote origin`
+repeatedly showed nothing new for several turns; the user's own belief that a push had
+happened turned out to be ahead of reality each time it was checked, which is worth naming
+plainly rather than smoothing over — three separate `ls-remote` checks across the
+conversation all agreed origin hadn't moved, until a fourth one did. When it finally showed
+a real diverged `main` (`c96597c`), the collaborator (a friend with real GitHub write access
+to this repo — new to this project's history) had pushed a clean merge of their own branch
+with mine. `git merge-base main origin/main` was my own exact last commit, so
+`git merge --ff-only origin/main` fast-forwarded with zero conflicts. Before merging, the
+session's own pre-existing uncommitted local changes (dated 2026-09-07, present since
+before this session began, origin never explained) were moved into `git stash` rather than
+discarded or blindly merged — one of those files (`providers/google.rs`) is also touched by
+the collaborator's real incoming fix, so silently reapplying stale local edits over it could
+have undone their work. Full verification after the fast-forward: 910 lib tests (was 909 —
+the collaborator added one), full integration suite green, `tsc --noEmit`/eslint/
+design-tokens/`next build` (24/24 routes) all clean. One real defect surfaced by
+`clippy --all-targets -D warnings`: their merge resolution had dropped
+`cache_hit_outcome`'s `#[allow(clippy::too_many_arguments)]` (present on both sides
+individually, missing from the merge result) — restored, alongside `cargo fmt` fixing
+formatting drift across 4 files from commits pushed without running it first. Pushed as
+`9926780`. The stashed local changes remain unresolved — see Current Focus and Blockers.
 
 ### 2026-09-07 — Session 15 — Claude Sonnet 5
 
