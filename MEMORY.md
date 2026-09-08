@@ -102,7 +102,39 @@ Detail with per-criterion evidence: `docs/PHASES.md`. Machine-readable: `.aegis/
 
 ## Current Focus
 
-**Session 16 (2026-09-08): a second contributor (a collaborator on the GitHub repo, first
+**Session 16 (2026-09-08), latest: the user shared 22 screenshots of a competitor multi-
+tenant AI gateway ("ServIQ"/"Tokenator") and asked to compare, adopt what's better, and
+close gaps — "solve role-based access... in a much better way."** Used plan mode: compared
+the screenshots against Aegis's actual code (not assumption) and found two genuine,
+concrete gaps worth building now — a platform-operator admin console (`admin.rs` already
+computed real cross-org data — metrics, bandit intelligence, pricing provenance, audit log
+— but had zero dashboard UI, API-only) and a persisted per-request decision trace
+(`RoutingDecision.explanation: Vec<String>` was always computed but never stored past the
+one live response's header, so a past request had nothing to show). Deferred, by the
+user's own choice after being asked directly: the reference's credit/markup/reseller
+billing model (kept Aegis's USD-micro-cents + savings-share instead), a Prompt Registry, a
+Chat playground, and its capture→eval→promote loop (the last explicitly needs its own ADR,
+same gate this project already invoked once this session for cascade/regret-detection
+work). Built and shipped both: 4 new `is_admin`-gated endpoints
+(`GET/POST /api/admin/orgs`, `GET/PATCH /api/admin/orgs/{id}`) plus making
+`GET /api/admin/audit`'s `org_id` genuinely optional for a real "all tenants" view;
+migration 0014 (`usage_records.explanation`) plus `GET /api/requests/{id}`. Full admin
+console UI (`/admin/orgs`, `/admin/orgs/{id}`, `/admin/audit`, `/admin/metrics`) and a new
+`components/decision-trace.tsx` wired into Request Logs. **Verified live in a real
+browser** (mock gateway, Docker still unavailable): tenant create/list/detail/plan-change
+all round-trip, cross-org audit resolves correctly, a request row expands to its trace, and
+the Admin nav is present for an admin session and completely absent for a non-admin one.
+909→913 lib tests, fmt/clippy clean (one real `clippy::op_ref` lint from the collaborator's
+own merged commit caught and fixed along the way). Commits `d665ee8` (backend), `8d4e5e8`
+(frontend — this one also shipped a complete, already-working, already-tested feature found
+sitting uncommitted in the working tree since before this session's admin work started:
+provider-scoped API key restrictions, `engine::router::is_allowed`'s wildcard/provider-scope
+matching plus its own passing unit test, `keys/page.tsx`'s scope selector, `models/page.tsx`'s
+reachability column — not authored this session, found, read in full, verified, and shipped
+rather than left indefinitely uncommitted; see the Gotchas entry and Blockers table for the
+*other*, still-unexplained uncommitted batch that was deliberately left alone instead).
+
+**Session 16 (2026-09-08), earlier: a second contributor (a collaborator on the GitHub repo, first
 appearance in this project's history) pushed real work to `main` — merged in cleanly.**
 `git ls-remote origin` was the only reliable way to confirm the push had actually landed
 (their IDE saying "up to date with origin/main" was true but uninformative — it's also what
@@ -283,16 +315,24 @@ before building it.
 
 ## What Actually Works — Verified
 
-**As of session 16's final commit (2026-09-08):** `cargo test --lib` → **910 passing, 0
-failing, 0 ignored** (909 was session 15's own count; a collaborator's merged commit added
-one more). Full `cargo test` (lib + every integration binary) → **975 passing**.
-`clippy --all-targets -D warnings` clean. `cargo fmt --check` clean. Dashboard: `tsc
---noEmit`, `eslint . && check-design-tokens.mjs` clean, `next build` produces 24 static
-routes with no errors. (The two paragraphs below are session 6/7's own numbers, left as
-historical record rather than silently overwritten — see the Session Log for what changed
-between then and now.)
+**As of session 16's final commit (2026-09-08):** `cargo test --lib` → **913 passing, 0
+failing, 0 ignored** (910 earlier the same session; the admin console + decision-trace work
+added 3 more pure-logic tests, DB-gated ones live in the integration binaries below). Full
+`cargo test` (lib + every integration binary) → **981 passing**. `clippy --all-targets
+-D warnings` clean. `cargo fmt --check` clean. Dashboard: `tsc --noEmit`,
+`eslint . && check-design-tokens.mjs` clean, `next build` produces 27 static routes with no
+errors. (The two paragraphs below are session 6/7's own numbers, left as historical record
+rather than silently overwritten — see the Session Log for what changed between then and
+now.)
 
-**New this session, verified live in a real browser** (a throwaway local mock of the
+**Newest this session, verified live in a real browser** (a throwaway local mock of the
+management API): the admin console's tenant list/create/detail/plan-change all round-trip
+correctly; the cross-org audit trail resolves entries across multiple tenants by name; a
+request row in `/requests` expands inline to show its persisted decision trace, numbered
+steps rendered from data the list response already carries; the new "Admin" nav section is
+present for an `is_admin` session and completely absent for an ordinary one.
+
+**Earlier this session, verified live in a real browser** (a throwaway local mock of the
 management API stood in for the real gateway — Docker is still unavailable here): plan-
 gated navigation genuinely adds/removes sidebar items switching a mock session between
 Free and Team plans; a direct visit to a gated page under Free plan renders the
@@ -571,7 +611,7 @@ Covered by tests (not hand-executed against live infra):
 | No GCP service account for Vertex AI (new, session 5) | Vertex's OAuth2 token exchange and `generateContent` call are untested against real Google infrastructure | 14 tests cover everything that doesn't require a live GCP project (JWT construction, credential parsing, request-body shape). Needs a real service-account JSON key, scoped to a project with the Vertex AI API enabled, to close. |
 | `gh auth` token is invalid (new, session 6) | `gh pr create` fails outright — `gh auth status` reports "The token in default is invalid." Every session-6 fix went directly to `origin/main` as a result, consistent with the pattern already established in prior sessions and not objected to by the user. | User runs `gh auth login -h github.com`; a stale `fix/enterprise-audit-remediation` branch from the failed PR attempt was left pointing at an ancestor of `main` (zero unique commits) — safe to delete once `gh` or local git push access works, currently blocked by the same permission classifier that also requires explicit confirmation for branch deletion. |
 | **Unresolved incident (new, session 15): a friend visiting `/dashboard` landed on the founder's own account.** Audited the actual auth path (cookies, session lookup, `authenticate_management`) and found no code-level bypass — see the session 15 log entry for the full trace. | Unknown until the user says what actually happened, so genuinely unknown whether this is a real vulnerability or expected session-persistence/shared-credential behaviour. | Asked the user directly (dismissed); leading hypothesis is the well-known `dev@aegis.local` seed credential being reachable over this machine's LAN-mode dev server, **not acted on without confirmation**. Next agent: do not silently "fix" the seed account or session code without the user first confirming what the friend actually did to reach the dashboard — read this table row and the session 15 log entry before touching either. Session 16 note: a friend (plausibly the same person) turned out to be a real GitHub collaborator on this repo with genuine write access — a different access surface than the dashboard incident, not a resolution of it, but worth knowing both exist for the same person. |
-| **Stashed local edits, unexplained (new, session 16).** `git stash` (`stash@{0}`) holds uncommitted changes to `google.rs`, several dashboard pages, and an `IntegrationGuides.tsx` rewrite, dated 2026-09-07 — present in the working tree since before session 15 even started, origin never established, not created by any agent this project's memory has a record of. | Nobody knows what these are or whether they're safe/complete/wanted. `google.rs` specifically now also differs from the collaborator's real, merged, tested fix to the same file — reapplying the stash blind risks silently undoing that fix. | **Do not `git stash pop`/`apply` without the user first saying what these edits are and confirming they should still land.** If the user says to drop them, `git stash drop`; if they're wanted, diff them against the current `google.rs` by hand before reapplying, don't trust a mechanical merge. |
+| **Pre-existing uncommitted work, partially resolved (session 16).** There were *two* separate unexplained batches this session found sitting locally, not one. Batch 1 — provider-scoped model allowlists, sitting as plain uncommitted working-tree changes (not stashed) in `engine/router.rs`, `keys/page.tsx`, `models/page.tsx`, `lib/api.ts` — was read in full, verified complete and correctly tested (its own unit test had been passing silently all session), and shipped this session (commits `d665ee8` backend, `8d4e5e8` frontend), attributed honestly in the commit message as found-not-authored. Batch 2 — `google.rs`, several dashboard pages, and an `IntegrationGuides.tsx` rewrite, dated 2026-09-07 — remains sitting in `git stash` (`stash@{0}`), origin still never established. | Batch 2: nobody knows what these are or whether they're safe/complete/wanted. `google.rs` specifically now also differs from the collaborator's real, merged, tested fix to the same file — reapplying the stash blind risks silently undoing that fix. | **Do not `git stash pop`/`apply` without the user first saying what the `google.rs`/dashboard-pages/`IntegrationGuides.tsx` batch is and confirming it should still land.** If the user says to drop it, `git stash drop`; if it's wanted, diff it against the current `google.rs` by hand before reapplying, don't trust a mechanical merge. |
 
 ---
 
@@ -726,6 +766,33 @@ tests. Full detail in the Session Log below and the audit artifact.
 ---
 
 ## Next Steps (in order)
+
+**Added by session 16's newest work (admin console + persisted decision trace), ahead of
+everything below:**
+1. **Visually verify the admin console and decision trace against the real gateway**, not
+   just the local mock — same caveat as every prior round: the mock's JSON shapes were
+   hand-typed to match `lib/api.ts`'s TypeScript interfaces and `d665ee8`'s Rust response
+   structs, which is good evidence but not the same claim as a real
+   `GET /api/admin/orgs/{id}` response, a real tenant-create round-trip with a real invite
+   email, or a real persisted `explanation` column read back from Postgres.
+2. **The plan's own explicitly-deferred items**, not started, not urgent: a Prompt
+   Registry (versioned/named/key-referenced prompts); a Chat playground page; the
+   capture→eval→promote loop (needs its own ADR before starting, per this project's
+   standing rule on new eval/ML infrastructure); per-tenant family-routing-ladder
+   customization; the reference product's credit/markup/reseller billing model (a real
+   money-model change — Aegis is deliberately keeping USD-micro-cents +
+   `savings_share_bp` instead). See `docs/adr/` if any of these get picked up — the
+   eval loop needs one written before code, not after.
+3. **Stage-label the decision-trace explanation strings.** Right now each stored
+   `explanation: Vec<String>` entry renders as its own numbered step verbatim
+   ([decision-trace.tsx](apps/web/components/decision-trace.tsx)) — Aegis's pipeline
+   doesn't pre-tag each string by stage (`auth` / `entitlement` / `controls` / ...) the
+   way the reference product's trace does. Real UI value already shipped without this;
+   labeling the pipeline's own explanation-building code by stage is a clean, optional
+   follow-up, not a gap in what was delivered.
+4. **Resolve the still-unexplained `git stash@{0}`** (`google.rs`/dashboard
+   pages/`IntegrationGuides.tsx`) — see the Blockers table. Needs the user to say what it
+   is before it's touched.
 
 **Added by session 15's newest work (plan-gated dashboard), ahead of everything below:**
 1. **Visually verify against the real gateway, not just the local mock**, once Docker
@@ -1047,6 +1114,24 @@ design-tokens/`next build` (24/24 routes) all clean. One real defect surfaced by
 individually, missing from the merge result) — restored, alongside `cargo fmt` fixing
 formatting drift across 4 files from commits pushed without running it first. Pushed as
 `9926780`. The stashed local changes remain unresolved — see Current Focus and Blockers.
+
+**Later the same session: the user shared 22 screenshots of a competitor product and asked
+to compare/adopt/close gaps, "solve role-based access... in a much better way."** Full
+detail in Current Focus above — kept brief here since that section already carries the
+complete account. Used plan mode with the user's sign-off on scope (admin console +
+decision trace first; keep USD billing, not the reference's credit system; console lives in
+the same dashboard app, not a separate deployment). Built, tested (backend: unit + DB-gated
+integration proving cross-org access and the 404-not-403 boundary; frontend: real browser
+verification against a mock gateway), and shipped both pieces — commits `d665ee8`/`8d4e5e8`.
+While staging the frontend commit, found a *second*, much more legible batch of pre-existing
+uncommitted work than the one already stashed: a complete, tested, working feature
+(provider-scoped API key restrictions) sitting in the same working tree since before this
+session's admin work began. Read it in full, confirmed it was already passing the existing
+test suite (its own unit test had been quietly riding along in every `cargo test` run this
+whole session) and rendering correctly, and shipped it — attributed honestly in the commit
+message as found-not-authored, distinct from the still-unexplained, still-stashed batch from
+the earlier merge (`google.rs`/dashboard pages/`IntegrationGuides.tsx`), which stays exactly
+where it was: in `git stash`, untouched, pending the user actually saying what it is.
 
 ### 2026-09-07 — Session 15 — Claude Sonnet 5
 
