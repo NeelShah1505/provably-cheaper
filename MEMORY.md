@@ -161,6 +161,21 @@ the frontend redesign itself — deliberately sequenced *after* structural chang
 People/Teams/Projects, adding Analytics/Organization pages) so design work doesn't get
 thrown away when pages move.
 
+**Also this session, on a separate request**: a full competitive research pass —
+[`docs/research/2026-09-09-llm-gateway-competitive-analysis.md`](docs/research/2026-09-09-llm-gateway-competitive-analysis.md)
+— comparing Aegis's actual caching/routing code against 10 other LLM gateways/libraries
+(LiteLLM, Bifrost, Kong, Portkey, Cloudflare, OpenRouter, Not Diamond, Helicone, GPTCache,
+Experiential, OmniRoute). Started, interrupted mid-draft by the backlog request above,
+finished afterward once the founder confirmed it was still wanted. Net finding: the
+caching/routing "gap" the founder asked to check for is real but narrow (8 concrete,
+ranked proposals in the doc's §3 — mainly the semantic cache having no eviction/TTL at all,
+and no per-request cache-control) — the overall architecture (three-tier cache, one
+composite routing decision, persisted decision trace) is already more sophisticated than
+anything documented across the ten products surveyed. One section (Helicone) is flagged
+lower-confidence in the doc itself — WebFetch/WebSearch tool access dropped mid-session and
+never came back for that one competitor; recalled from general knowledge, not freshly
+verified, and should be re-checked before anything in it informs a real decision.
+
 ---
 
 **Session 16 (2026-09-08), latest: the user shared 22 screenshots of a competitor multi-
