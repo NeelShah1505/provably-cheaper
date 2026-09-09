@@ -136,6 +136,16 @@ pub async fn run(state: AppState) {
                 tracing::error!(error = %e, "expired durable cache purge failed");
             }
         }
+
+        // And the semantic tier's vectors in the same window — it used to be the only
+        // cache tier with no expiry story at all (competitive analysis §3.1).
+        if is_session_purge_window(now)
+            && claim(state.store.as_ref(), "semantic-cache-purge", &day_key(now)).await
+        {
+            if let Err(e) = purge_expired_semantic_entries(&state).await {
+                tracing::error!(error = %e, "expired semantic cache purge failed");
+            }
+        }
     }
 }
 
@@ -158,6 +168,24 @@ async fn purge_expired_cache_entries(state: &AppState) -> Result<()> {
     let purged = crate::db::repo::purge_expired_cache_entries(pool).await?;
     if purged > 0 {
         tracing::info!(purged, "purged expired durable cache entries");
+    }
+    Ok(())
+}
+
+/// Delete semantic-cache vectors past their (sliding) TTL, one collection per org.
+///
+/// Same position as the durable purge: `SemanticCache::get` already refuses expired
+/// entries lazily, so this is Qdrant collection hygiene, not correctness. The count is
+/// only real for stores that can report it — Qdrant's delete endpoint does not.
+async fn purge_expired_semantic_entries(state: &AppState) -> Result<()> {
+    let pool = state.db()?;
+    let cutoff = Utc::now().timestamp() - state.config.semantic_cache_ttl.as_secs() as i64;
+    let mut purged = 0u64;
+    for org_id in crate::db::repo::list_org_ids(pool).await? {
+        purged += state.semantic_store.purge_expired(org_id, cutoff).await?;
+    }
+    if purged > 0 {
+        tracing::info!(purged, "purged expired semantic cache entries");
     }
     Ok(())
 }

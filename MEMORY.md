@@ -4,8 +4,8 @@
 > This file is the handoff protocol. It tells you where the project is, what genuinely
 > works, what does not, what was decided and why, and exactly what to do next.
 >
-> **Last updated:** 2026-09-09
-> **Updated by:** Claude (Claude Code) — session 17
+> **Last updated:** 2026-09-10
+> **Updated by:** Claude (Claude Code) — session 18
 > **Update this file before ending any session.** See `CLAUDE.md`.
 
 ---
@@ -101,6 +101,49 @@ Detail with per-criterion evidence: `docs/PHASES.md`. Machine-readable: `.aegis/
 ---
 
 ## Current Focus
+
+**Session 18 (2026-09-10): the user pasted the competitive-analysis doc's path — the
+instruction was its "Recommended build order" (§3.9 + §3.1 first).** Found the working
+tree mid-implementation from an interrupted session (semantic.rs/config.rs/
+openai_compat.rs modified, non-compiling: a parse ambiguity in the TTL check, a referenced
+`SEMANTIC_MAX_CONVERSATION_MESSAGES` constant never defined, ~10 stale test arities).
+Completed the work rather than restarting it. Shipped, as one commit:
+
+1. **§3.9 — identity guards on semantic hits.** New `SemanticContext` (built per request)
+   is now required by `SemanticCache::get`/`put`: a stored entry only serves when its
+   *requested* model matches (not just `served_model`), its sampling-params digest matches
+   (SHA-256 over temperature/top_p/max_tokens, fixed 6-decimal rendering so equal values
+   always digest equally — same convention as the exact fingerprint), it is inside the
+   sliding TTL, and it did not come from the very conversation now asking (the affinity
+   key — GPTCache's session filter). Every rejection is a miss logged at debug with a
+   reason string, never an error. Legacy entries (empty identity fields via
+   `#[serde(default)]`) can never match and age out through the purge.
+2. **§3.1 — sliding TTL + scheduled purge for the semantic tier.** New
+   `AEGIS_SEMANTIC_CACHE_TTL_SECS` (default 7d). A hit renews the entry's lease
+   (best-effort re-upsert; a failed refresh never fails the request); a *rejected* match
+   must not renew. New `VectorStore::purge_expired` (default no-op; Memory returns a real
+   count; Qdrant range-deletes on `stored_at`, treats 404 as "no collection", returns 0
+   because the delete endpoint reports no count), wired into the scheduler's 04:00 IST
+   window under its own claim name (`semantic-cache-purge`), iterating a new
+   `repo::list_org_ids`.
+3. **§3.10 — multi-turn guard.** Requests with more than
+   `SEMANTIC_MAX_CONVERSATION_MESSAGES` (=3, Bifrost's documented default) messages skip
+   the semantic tier entirely: past that, a conversation is an agent loop, not a Q&A
+   repeat. Affinity-key computation moved pre-compression so routing affinity and the
+   conversation guard partition conversations identically — a deliberate behavior change
+   (one-time invalidation of in-flight Redis affinity pins on upgrade).
+4. **Two real bugs found while finishing:** `MemoryVectorStore::upsert` pushed instead of
+   replacing by entry id — with the new TTL-refresh-on-hit, every hit would have grown
+   the collection by one forever (Qdrant was already safe: entry id = point id). Now
+   replace-by-id in both backends, regression-tested. And the purge trait method existed
+   with zero callers — the exact "built but not wired" class this project tracks.
+
+Verified: `cargo fmt --check`, `clippy --all-targets -D warnings` clean, `cargo test`
+949 lib / 1019 full (up from 916/986; +33 tests covering every guard: expiry,
+model/params mismatch, same-conversation suppression, renew-on-hit-only, no-duplicate
+upsert, legacy-entry deadness, purge selectivity, digest stability).
+
+---
 
 **Session 17 (2026-09-09): the user pasted a raw product-backlog note (nav/RBAC, a
 frontend redesign, project-creation flow, analytics, API-key management, provider health)
@@ -886,18 +929,18 @@ tests. Full detail in the Session Log below and the audit artifact.
 
 ## Next Steps (in order)
 
-**Added by session 17's competitive research, ahead of everything below — the actionable
-output of `docs/research/2026-09-09-llm-gateway-competitive-analysis.md` §3; the doc's own
-"Recommended build order" note is the order:**
-1. **§3.9 + §3.1 first, before anything makes the semantic tier reachable in production**
-   (the remote-embedding opt-in shipped session 15): guard semantic hits on
-   model/sampling-params match (§3.9 — a correctness hole; Bifrost and Portkey both guard
-   it) and give the semantic tier the sliding-TTL + scheduled purge the durable tier
-   already has (§3.1). Both small; neither should wait for the tier to have real traffic.
-2. Then the cache control surfaces (§3.2 per-request cache-control header; §3.12
-   Helicone-style ignore-fields — the remedy to what `engine::cache_bust` only detects;
-   §3.3 per-tenant TTL ceilings), §3.10 multi-turn/stale-answer guards, §3.11
-   inverse-square load-spreading, and the routing-signal items (§3.4–§3.7).
+**Added by session 17's competitive research (§3.9/§3.1/§3.10 now DONE by session 18 —
+see Current Focus); the actionable output of
+`docs/research/2026-09-09-llm-gateway-competitive-analysis.md` §3, in the doc's own
+"Recommended build order":**
+1. ~~§3.9 + §3.1 first~~ **done, session 18** — semantic hits now guarded on
+   model/sampling-params match, the tier has the sliding-TTL + scheduled purge, and the
+   multi-turn guard (§3.10) landed with them. Nothing shipped for it yet beyond unit
+   tests: no live verification against a real Qdrant (Docker still unavailable).
+2. **Next from §3: the cache-control surfaces** — §3.2 per-request cache-control header;
+   §3.12 Helicone-style ignore-fields (the remedy to what `engine::cache_bust` only
+   detects); §3.3 per-tenant TTL ceilings. Then §3.11 inverse-square load-spreading,
+   and the routing-signal items (§3.4–§3.7).
 3. Nothing in §4.2 (Fusion ensemble, traffic-informed distillation) without an ADR —
    the same standing gate as cascade/regret-detection.
 
@@ -1242,6 +1285,28 @@ Each of these cost real time during the build.
 ## Session Log
 
 Newest first.
+
+### 2026-09-10 — Session 18 — Claude (gateway: semantic-cache guards)
+
+Full account in Current Focus above. Operational notes for the next agent:
+
+1. **Recovered an interrupted session's half-done work again.** Session start: three
+   modified gateway files, non-compiling (the same pattern sessions 16/17 recorded — a
+   fourth occurrence if counted the same way, though this one's origin is clearly the
+   §3.9/§3.1 implementation itself being cut off, not an unexplained batch). Completed it
+   to the full verification bar rather than reverting.
+2. **A latent bug the interrupted work would have shipped:** `MemoryVectorStore::upsert`
+   appended; combined with the new refresh-on-hit, every semantic hit would have grown the
+   dev/test store by one entry forever. Fixed to replace-by-id (matching Qdrant's
+   point-id-keyed upsert semantics) with a regression test asserting `count == 1` after a
+   hit.
+3. **Qdrant purge counts are structurally zero**: the REST delete endpoint returns no
+   removed-count, so `purge_expired` logs nothing for the Qdrant backend even when it
+   deletes. The Memory backend reports real counts (tests rely on this). Not a bug —
+   documented in the trait — but don't "fix" the log line to expect a count.
+4. `docs/research/…§3.9/§3.1/§3.10` are now implemented; the doc itself was not edited to
+   mark them done — the doc is dated research, MEMORY.md is the tracker.
+
 
 ### 2026-09-09 — Session 17 — Claude (research only)
 

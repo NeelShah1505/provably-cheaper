@@ -139,6 +139,12 @@ pub struct Config {
     /// exact behaviour today, where a remote embedder's `is_local() == false` skips the
     /// semantic tier entirely. See `routes::openai_compat::semantic_lookup_worth_it`.
     pub semantic_cache_allow_remote_embedding: bool,
+    /// How long a semantic-cache entry stays servable, sliding on every hit — the same
+    /// TTL-plus-purge discipline the durable tier has (ADR-008) and the semantic tier
+    /// lacked entirely until the competitive analysis flagged it (§3.1). A stale
+    /// semantic hit degrades *silently*, which makes it the most sensitive tier to leave
+    /// unexpired.
+    pub semantic_cache_ttl: Duration,
     /// How long a query that has been asked more than once stays in the durable
     /// (Postgres, encrypted) cache tier, sliding on every further hit.
     ///
@@ -230,6 +236,10 @@ impl Config {
             )
             .as_deref()
                 == Some("true"),
+            semantic_cache_ttl: Duration::from_secs(num(
+                "AEGIS_SEMANTIC_CACHE_TTL_SECS",
+                7 * 24 * 3600,
+            )?),
             durable_cache_ttl_days: num("AEGIS_DURABLE_CACHE_TTL_DAYS", 30)?,
             max_tokens_per_request: num("AEGIS_MAX_TOKENS_PER_REQUEST", 16_384)?,
 
@@ -275,6 +285,7 @@ impl Config {
             provider_health_interval_hours: 6,
             semantic_similarity_threshold: 0.95,
             semantic_cache_allow_remote_embedding: false,
+            semantic_cache_ttl: Duration::from_secs(7 * 24 * 3600),
             durable_cache_ttl_days: 30,
             max_tokens_per_request: 16_384,
             free_tier_monthly_requests: 10_000,

@@ -87,8 +87,8 @@ impl RegretDetector {
     ///
     /// No-op for zero-retention organisations and for non-downgrades.
     #[allow(clippy::too_many_arguments)] // same shape as `cache_hit_outcome`; a struct
-    // here would just move the seven values one line up without making any call site
-    // clearer.
+                                         // here would just move the seven values one line up without making any call site
+                                         // clearer.
     pub fn record_downgrade(
         &self,
         subject: &RegretSubject,

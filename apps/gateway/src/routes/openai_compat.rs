@@ -314,6 +314,14 @@ impl OverheadClock {
     }
 }
 
+/// Past this many messages, a conversation is an agent loop, not a Q&A repeat: a
+/// similar-looking question is almost certainly a follow-up whose correct answer depends
+/// on the turns in between. The semantic tier skips such conversations entirely — lookup
+/// *and* store. Bifrost ships the same guard as `conversation_history_threshold` with a
+/// default of 3 (competitive analysis §3.10); this is that value, arrived at
+/// independently.
+pub(crate) const SEMANTIC_MAX_CONVERSATION_MESSAGES: usize = 3;
+
 /// Derives a deterministic affinity key for a multi-turn conversation.
 ///
 /// Hashes org_id, system prompt text, and the first user message.
@@ -697,11 +705,20 @@ pub async fn execute_with_headroom(
     // Classified once, up front, rather than only inside the old `is_local()`-gated branch:
     // its `complexity` now feeds `semantic_lookup_worth_it` below, and its `domain` still
     // scopes the cache lookup exactly as before — one classification serving both, not two.
+    //
+    // Two more guards (competitive analysis §3.9/§3.10): the stored entry must match this
+    // request's model and sampling params (`SemanticContext`), and conversations longer
+    // than `SEMANTIC_MAX_CONVERSATION_MESSAGES` skip the tier entirely — in a long agent
+    // conversation, a similar question is a follow-up, not a repeat.
     let semantic_classification = Classifier::new().classify(&request);
+    // Computed once here, reused at routing — the semantic tier's same-conversation
+    // suppression and routing's KV-cache affinity must partition conversations the same way.
+    let affinity_key = conversation_affinity_key(auth.org_id, &request);
     let mut request_embedding: Option<Vec<f32>> = None;
     if smart_caching_enabled
         && !auth.zero_retention
         && fingerprint::cacheability(&request, auth.zero_retention).is_cacheable()
+        && request.messages.len() <= SEMANTIC_MAX_CONVERSATION_MESSAGES
         && semantic_lookup_worth_it(
             state.embedder.is_local(),
             state.config.semantic_cache_allow_remote_embedding,
@@ -716,8 +733,15 @@ pub async fn execute_with_headroom(
                 state.config.semantic_similarity_threshold,
                 domain,
             );
+            let semantic_context = semantic::SemanticContext::of(&request, affinity_key.clone());
             if let Ok(Some(hit)) = semantic_cache
-                .get(&embedding, auth.org_id, auth.zero_retention)
+                .get(
+                    &embedding,
+                    auth.org_id,
+                    auth.zero_retention,
+                    &semantic_context,
+                    state.config.semantic_cache_ttl,
+                )
                 .await
             {
                 // Now that we know these two different wordings mean the same thing,
@@ -778,7 +802,8 @@ pub async fn execute_with_headroom(
     };
     let compression = compressor::compress(&mut request, &compressor_config);
     // ---- [6] Routing with Conversation Affinity ----------------------------------
-    let affinity_key = conversation_affinity_key(auth.org_id, &request);
+    // `affinity_key` was already computed before the semantic lookup (its
+    // same-conversation guard needs the same partition) and is reused here.
     let affinity_model = if let Some(ref key) = affinity_key {
         state.store.get(key).await.ok().flatten()
     } else {
@@ -918,17 +943,21 @@ pub async fn execute_with_headroom(
 
     // ---- [5b] Populate the semantic cache -------------------------------------------
     // Only when we already paid for an embedding above while checking for a semantic hit
-    // — never a second embedding call for the same request.
+    // — never a second embedding call for the same request. The entry is stamped with
+    // the request's model/params/conversation so every future lookup's guard has
+    // something to enforce against.
     if let Some(embedding) = request_embedding {
         let semantic_cache = SemanticCache::new(
             state.semantic_store.as_ref(),
             state.config.semantic_similarity_threshold,
         );
+        let semantic_context = semantic::SemanticContext::of(&request, affinity_key.clone());
         let _ = semantic_cache
             .put(
                 embedding,
                 auth.org_id,
                 auth.zero_retention,
+                &semantic_context,
                 &response,
                 &served_model,
             )

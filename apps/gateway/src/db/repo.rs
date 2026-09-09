@@ -742,6 +742,18 @@ pub async fn find_org(pool: &PgPool, org_id: Uuid) -> Result<Option<Organization
     .map_err(AegisError::Database)
 }
 
+/// Every organisation id, nothing else.
+///
+/// For maintenance jobs that iterate tenants (the semantic-cache purge). Ids only: the
+/// nightly window has no use for org data, and a lighter query keeps it cheap at any
+/// tenant count.
+pub async fn list_org_ids(pool: &PgPool) -> Result<Vec<Uuid>> {
+    sqlx::query_scalar("SELECT id FROM organizations ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .map_err(AegisError::Database)
+}
+
 /// Every organisation a user belongs to.
 pub async fn list_orgs_for_user(pool: &PgPool, user_id: Uuid) -> Result<Vec<Organization>> {
     sqlx::query_as::<_, Organization>(
