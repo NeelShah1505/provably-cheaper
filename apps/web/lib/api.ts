@@ -323,6 +323,32 @@ export interface ProjectAnalyticsResponse {
   projects: TeamUsageRow[];
 }
 
+/** One provider's credential reachability, from the periodic sweep. */
+export interface ProviderHealthRow {
+  provider: string;
+  credentials: number;
+  reachable: number;
+  unreachable: number;
+  /** Never probed. Unknown, not broken — must not render as a failure. */
+  unchecked: number;
+  last_checked_at: string | null;
+}
+
+/** `GET /api/providers/health` */
+export interface ProviderHealthResponse {
+  providers: ProviderHealthRow[];
+  totals: {
+    providers: number;
+    credentials: number;
+    reachable: number;
+    unreachable: number;
+    unchecked: number;
+  } | null;
+  /** When the most recent credential in this org was last checked. */
+  checked_at: string | null;
+  interval_hours?: number;
+}
+
 export interface RequestLogRow {
   request_id: string;
   requested_model: string;
@@ -646,11 +672,19 @@ export const api = {
   deleteProvider: (id: string) =>
     apiRequest<{ deleted: boolean }>(`/api/providers/${id}`, { method: "DELETE" }),
 
+  /**
+   * A deep test: sends a real completion, so it proves the key can actually *complete* and
+   * costs a few tokens at the provider. Explicit user action only — the periodic sweep
+   * behind {@link providerHealth} uses a free reachability probe instead.
+   */
   testProvider: (id: string) =>
     apiRequest<{ ok: boolean; provider: string; error: string | null }>(
       `/api/providers/${id}/test`,
       { method: "POST" },
     ),
+
+  /** Reachability of every configured credential, as of the last background sweep. */
+  providerHealth: () => apiRequest<ProviderHealthResponse>("/api/providers/health"),
 
   billingPlan: () => apiRequest<BillingPlan>("/api/billing/plan"),
 

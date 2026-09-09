@@ -302,9 +302,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         // docs/runbooks/pricing-update.md. A manual POST /api/admin/pricing/reload exists
         // for "I don't want to wait".
         tokio::spawn(workers::pricing_refresh::run(state.clone()));
+        // Reachability of the customer's own BYOK credentials, on a slow cadence and with
+        // a zero-cost probe -- see the module docs for why this cannot be the same probe
+        // the manual "Test" button uses.
+        tokio::spawn(workers::provider_health::run(state.clone()));
         tracing::info!(
             workers = "usage_writer, partitions, scheduler, reconciliation, budget_alerts, \
-                       health_probe, pricing_refresh",
+                       health_probe, pricing_refresh, provider_health",
             "background workers started"
         );
     } else {

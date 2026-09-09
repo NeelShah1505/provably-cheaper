@@ -1309,6 +1309,69 @@ pub async fn delete_credential(pool: &PgPool, org_id: Uuid, credential_id: Uuid)
     Ok(result.rows_affected() > 0)
 }
 
+/// Every provider credential in the system, for the periodic health sweep.
+///
+/// **The one query in this file that is deliberately not org-scoped.** The rule in
+/// `CLAUDE.md` exists to stop a *request handler* reading across tenants; a platform
+/// background worker that has to check every tenant's credentials cannot be org-scoped by
+/// definition, the same exception `list_budget_alert_rules` already relies on. Nothing
+/// derived from this ever reaches a customer response — the sweep writes each result back
+/// against that credential's own row, and the read path
+/// ([`provider_health_summary`]) *is* org-scoped.
+pub async fn list_credentials_for_health_sweep(pool: &PgPool) -> Result<Vec<ProviderCredential>> {
+    sqlx::query_as::<_, ProviderCredential>(
+        "SELECT id, org_id, provider, encrypted_key, key_hint, base_url, label,
+                is_default, last_tested_at, last_test_ok, created_at
+         FROM provider_credentials
+         ORDER BY org_id, provider",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(AegisError::Database)
+}
+
+/// One provider's reachability, as the dashboard's system check displays it.
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct ProviderHealthRow {
+    pub provider: String,
+    /// Credentials configured for this provider in this organisation.
+    pub credentials: i64,
+    /// Of those, how many the last sweep could reach.
+    pub reachable: i64,
+    /// How many failed their last check — a wrong key, a revoked key, or an outage.
+    pub unreachable: i64,
+    /// How many have never been checked at all. Distinct from "unreachable": an unchecked
+    /// credential is unknown, not broken, and the UI must not colour it red.
+    pub unchecked: i64,
+    /// The most recent check across this provider's credentials, if any.
+    pub last_checked_at: Option<DateTime<Utc>>,
+}
+
+/// One organisation's provider reachability, one row per provider.
+pub async fn provider_health_summary(
+    pool: &PgPool,
+    org_id: Uuid,
+) -> Result<Vec<ProviderHealthRow>> {
+    sqlx::query_as::<_, ProviderHealthRow>(
+        "SELECT provider,
+                COUNT(*)::BIGINT AS credentials,
+                COALESCE(SUM(CASE WHEN last_test_ok THEN 1 ELSE 0 END), 0)::BIGINT AS reachable,
+                COALESCE(SUM(CASE WHEN last_test_ok = false THEN 1 ELSE 0 END), 0)::BIGINT
+                    AS unreachable,
+                COALESCE(SUM(CASE WHEN last_tested_at IS NULL THEN 1 ELSE 0 END), 0)::BIGINT
+                    AS unchecked,
+                MAX(last_tested_at) AS last_checked_at
+         FROM provider_credentials
+         WHERE org_id = $1
+         GROUP BY provider
+         ORDER BY provider",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(AegisError::Database)
+}
+
 /// Record the outcome of a credential test.
 pub async fn record_credential_test(
     pool: &PgPool,

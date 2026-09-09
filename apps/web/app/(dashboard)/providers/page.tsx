@@ -1,7 +1,12 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { api, ApiError, type ProviderCredential } from "@/lib/api";
+import {
+  api,
+  ApiError,
+  type ProviderCredential,
+  type ProviderHealthResponse,
+} from "@/lib/api";
 import {
   Badge,
   Button,
@@ -44,6 +49,7 @@ export default function ProvidersPage() {
   const [error, setError] = useState<string | null>(null);
   const [testing, setTesting] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<Record<string, string>>({});
+  const [health, setHealth] = useState<ProviderHealthResponse | null>(null);
 
   const [provider, setProvider] = useState<string>("openai");
   const [apiKey, setApiKey] = useState("");
@@ -55,6 +61,9 @@ export default function ProvidersPage() {
     try {
       const response = await api.listProviders();
       setCredentials(response.providers);
+      // Best-effort: the health sweep is a nicety on top of the list, so a failure here
+      // must not take the page down with it.
+      api.providerHealth().then(setHealth).catch(() => setHealth(null));
       setError(null);
     } catch (caught) {
       setError(
@@ -158,6 +167,8 @@ export default function ProvidersPage() {
           <ErrorState message={error} />
         </div>
       )}
+
+      <ProviderHealthPanel health={health} />
 
       {canWrite ? (
       <Card className="mb-6 p-5">
@@ -279,7 +290,10 @@ export default function ProvidersPage() {
                       {credential.provider}
                     </span>
                     {credential.is_default && <Badge tone="accent">default</Badge>}
-                    {credential.last_test_ok === true && <Badge tone="accent">verified</Badge>}
+                    {/* `success`, not `accent`: accent is the same terracotta family as
+                        `danger`, so "verified" and "failing" read as near-identical chips
+                        at a glance — the exact opposite of what a status badge is for. */}
+                    {credential.last_test_ok === true && <Badge tone="success">verified</Badge>}
                     {credential.last_test_ok === false && (
                       <Badge tone="danger">failing</Badge>
                     )}
@@ -317,5 +331,74 @@ export default function ProvidersPage() {
         )}
       </Card>
     </>
+  );
+}
+
+/**
+ * The system check: what the last background sweep found.
+ *
+ * Three states, kept deliberately distinct — reachable, unreachable, and *unchecked*.
+ * Collapsing "we have not looked" into "it failed" would put a red mark against a key that
+ * may be perfectly fine, which is exactly the kind of false alarm that teaches people to
+ * ignore a health display.
+ */
+function ProviderHealthPanel({ health }: { health: ProviderHealthResponse | null }) {
+  if (!health || !health.totals || health.totals.credentials === 0) return null;
+
+  const { totals, checked_at, interval_hours } = health;
+  const allGood = totals.unreachable === 0 && totals.unchecked === 0;
+
+  return (
+    <Card className="mb-6 p-5">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h3 className="text-sm font-bold text-[var(--color-ink)]">System check</h3>
+        <p className="font-mono text-[11px] text-[var(--color-muted-light)]">
+          {checked_at
+            ? `last checked ${formatRelative(checked_at)}`
+            : "no check has run yet"}
+          {interval_hours ? ` · every ${interval_hours}h` : null}
+        </p>
+      </div>
+
+      <p className="mt-1 text-xs font-medium text-[var(--color-muted-light)]">
+        {allGood
+          ? `All ${totals.credentials} configured ${totals.credentials === 1 ? "key" : "keys"} were reachable at the last check.`
+          : `${totals.reachable} of ${totals.credentials} configured keys reachable across ${totals.providers} ${totals.providers === 1 ? "provider" : "providers"}.`}
+      </p>
+
+      <div className="mt-4 flex flex-wrap gap-2">
+        {health.providers.map((row) => {
+          const tone =
+            row.unreachable > 0 ? "danger" : row.unchecked > 0 ? "warn" : "success";
+          const detail =
+            row.unreachable > 0
+              ? `${row.unreachable} unreachable`
+              : row.unchecked > 0
+                ? `${row.unchecked} unchecked`
+                : `${row.reachable} reachable`;
+          return (
+            <span
+              key={row.provider}
+              className="inline-flex items-center gap-2 rounded-full border border-[var(--color-line)] bg-[var(--color-surface2)] px-3 py-1"
+            >
+              <span className="font-mono text-[11px] font-bold text-[var(--color-ink)]">
+                {row.provider}
+              </span>
+              <Badge tone={tone} size="sm">
+                {detail}
+              </Badge>
+            </span>
+          );
+        })}
+      </div>
+
+      {totals.unreachable > 0 && (
+        <p className="mt-3 text-xs font-medium leading-relaxed text-[var(--color-muted)]">
+          An unreachable key is usually a typo, a rotated secret, or an account out of
+          quota. Routing skips it and falls back to another provider — which still works,
+          but costs more than the key you configured. Use Test below for the exact error.
+        </p>
+      )}
+    </Card>
   );
 }

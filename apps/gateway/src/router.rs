@@ -97,6 +97,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/providers/{id}", delete(management::delete_provider))
         .route("/api/providers/{id}/test", post(management::test_provider))
+        // Reachability of every configured credential, from the periodic sweep.
+        .route("/api/providers/health", get(management::provider_health))
         // Self-service SCIM token issuance. repo::create_scim_token existed and was
         // tested; nothing in the API ever called it, so a customer could not turn on SCIM
         // without a direct database write on our side. Found in the enterprise readiness

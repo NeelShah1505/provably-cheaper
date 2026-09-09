@@ -1547,6 +1547,57 @@ pub async fn list_providers(State(state): State<AppState>, headers: HeaderMap) -
     }
 }
 
+/// `GET /api/providers/health` — the system check: which of this organisation's provider
+/// credentials the last sweep could reach.
+///
+/// Reader-gated but writer-filtered for the same reason [`list_providers`] is: a viewer who
+/// cannot see that credentials exist should not learn how many there are from their health
+/// summary either.
+///
+/// The figures come from whatever `workers::provider_health` last recorded, so the response
+/// carries `checked_at` — a summary with no timestamp invites reading a stale "all good" as
+/// a live one.
+pub async fn provider_health(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    match async {
+        let context = require_reader(&state, &headers).await?;
+        if !context.can_write() {
+            return Ok::<_, AegisError>(respond(
+                StatusCode::OK,
+                serde_json::json!({"providers": [], "totals": null, "checked_at": null}),
+            ));
+        }
+
+        let rows = repo::provider_health_summary(state.db()?, context.org_id).await?;
+
+        let credentials: i64 = rows.iter().map(|r| r.credentials).sum();
+        let reachable: i64 = rows.iter().map(|r| r.reachable).sum();
+        let unreachable: i64 = rows.iter().map(|r| r.unreachable).sum();
+        let unchecked: i64 = rows.iter().map(|r| r.unchecked).sum();
+        let checked_at = rows.iter().filter_map(|r| r.last_checked_at).max();
+
+        Ok::<_, AegisError>(respond(
+            StatusCode::OK,
+            serde_json::json!({
+                "providers": rows,
+                "totals": {
+                    "providers": rows.len(),
+                    "credentials": credentials,
+                    "reachable": reachable,
+                    "unreachable": unreachable,
+                    "unchecked": unchecked,
+                },
+                "checked_at": checked_at,
+                "interval_hours": state.config.provider_health_interval_hours,
+            }),
+        ))
+    }
+    .await
+    {
+        Ok(response) => response,
+        Err(e) => e.into_response(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // SCIM token self-service
 //

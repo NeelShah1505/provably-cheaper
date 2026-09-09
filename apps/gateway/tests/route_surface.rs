@@ -114,6 +114,7 @@ fn advertised_routes() -> Vec<(&'static str, &'static str)> {
         ),
         // Reporting.
         ("GET", "/api/models"),
+        ("GET", "/api/providers/health"),
         ("GET", "/api/usage/summary"),
         ("GET", "/api/analytics/daily"),
         ("GET", "/api/analytics/projects"),

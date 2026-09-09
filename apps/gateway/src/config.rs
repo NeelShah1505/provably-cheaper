@@ -122,6 +122,9 @@ pub struct Config {
     pub default_rate_limit_per_minute: u32,
     /// Exact-cache TTL.
     pub cache_ttl: Duration,
+    /// How often every BYOK credential is probed for reachability, in hours. See
+    /// `workers::provider_health` for why this is a slow cadence rather than a fast one.
+    pub provider_health_interval_hours: u64,
     /// Minimum cosine similarity for a semantic cache hit. Part 5 stage [5b].
     pub semantic_similarity_threshold: f32,
     /// Allow a semantic-cache lookup to pay a **remote** embedder's network latency, on
@@ -208,6 +211,10 @@ impl Config {
 
             default_rate_limit_per_minute: num("AEGIS_DEFAULT_RATE_LIMIT", 60)?,
             cache_ttl: Duration::from_secs(num("AEGIS_CACHE_TTL_SECS", 86_400)?),
+            provider_health_interval_hours: num(
+                "AEGIS_PROVIDER_HEALTH_INTERVAL_HOURS",
+                crate::workers::provider_health::DEFAULT_SWEEP_INTERVAL_HOURS,
+            )?,
             semantic_similarity_threshold: fnum("AEGIS_SEMANTIC_THRESHOLD", 0.80)?,
             semantic_cache_allow_remote_embedding: opt(
                 "AEGIS_SEMANTIC_CACHE_ALLOW_REMOTE_EMBEDDING",
@@ -253,6 +260,7 @@ impl Config {
             request_deadline: Duration::from_secs(180),
             default_rate_limit_per_minute: 60,
             cache_ttl: Duration::from_secs(86_400),
+            provider_health_interval_hours: 6,
             semantic_similarity_threshold: 0.95,
             semantic_cache_allow_remote_embedding: false,
             durable_cache_ttl_days: 30,
