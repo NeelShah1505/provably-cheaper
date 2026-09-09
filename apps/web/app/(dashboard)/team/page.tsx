@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   api,
   ApiError,
@@ -99,6 +99,13 @@ export default function TeamPage() {
   const [newMemberRole, setNewMemberRole] = useState<"lead" | "member">("member");
   const [addingMember, setAddingMember] = useState(false);
 
+  // Set the instant a "Create team" submit succeeds, cleared on "Done" or once the panel
+  // is closed. Distinguishes "the panel is open because someone clicked Manage on an
+  // existing project" from "the panel is open because a project was just created and has
+  // nobody in it yet" — the two states call for different framing, not different code.
+  const [justCreatedTeamId, setJustCreatedTeamId] = useState<string | null>(null);
+  const managePanelRef = useRef<HTMLDivElement | null>(null);
+
   // Renaming the currently-managed project. Analytics need no reload of their own —
   // usage_summary_for_team is keyed by team_id, never by name — so a successful rename
   // just needs the team list and the open panel's own copy refreshed.
@@ -133,6 +140,15 @@ export default function TeamPage() {
     }
     void load();
   }, [hasTeamManagement]);
+
+  // The panel renders below a table that can already be a full page tall, so opening it
+  // (whether via "Manage" or straight off a fresh "Create team") has to actually bring it
+  // into view — otherwise "pick a lead" step of the flow is invisible below the fold.
+  useEffect(() => {
+    if (managingTeam) {
+      managePanelRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }, [managingTeam]);
 
   async function handleInvite(event: React.FormEvent) {
     event.preventDefault();
@@ -210,11 +226,20 @@ export default function TeamPage() {
 
     setCreatingTeam(true);
     try {
-      await api.createTeam(teamName.trim(), budget, teamMode || undefined);
+      const response = await api.createTeam(
+        teamName.trim(),
+        budget,
+        teamMode || undefined,
+      );
       setTeamName("");
       setTeamBudget("");
       setTeamMode("");
       await load();
+      // Make → pick a lead → add members, as one sequence: land straight in this
+      // project's own management panel instead of leaving the founder to find the
+      // "Manage" button for a project that has nobody in it yet.
+      setJustCreatedTeamId(response.team.id);
+      await openManagePanel(response.team, "lead");
     } catch (caught) {
       setError(
         caught instanceof ApiError ? caught.message : "Could not create the team.",
@@ -224,15 +249,19 @@ export default function TeamPage() {
     }
   }
 
-  async function handleManage(team: Team) {
-    if (managingTeam?.id === team.id) {
-      setManagingTeam(null);
-      return;
-    }
+  /**
+   * Load and open the roster/usage panel for one project.
+   *
+   * `defaultRole` seeds the "Add a person" role selector — `"lead"` right after creation,
+   * since the very next thing a founder does with a brand-new project is almost always
+   * naming who runs it, not adding a rank-and-file member first.
+   */
+  async function openManagePanel(team: Team, defaultRole: "lead" | "member" = "member") {
     setManagingTeam(team);
     setPanelError(null);
     setPanelLoading(true);
     setNewMemberId("");
+    setNewMemberRole(defaultRole);
     setEditingName(false);
     try {
       const [membersRes, usageRes] = await Promise.all([
@@ -252,6 +281,16 @@ export default function TeamPage() {
     }
   }
 
+  async function handleManage(team: Team) {
+    if (managingTeam?.id === team.id) {
+      setManagingTeam(null);
+      setJustCreatedTeamId(null);
+      return;
+    }
+    setJustCreatedTeamId(null);
+    await openManagePanel(team);
+  }
+
   async function handleAddTeamMember(event: React.FormEvent) {
     event.preventDefault();
     if (!managingTeam || !newMemberId) return;
@@ -263,6 +302,11 @@ export default function TeamPage() {
       const membersRes = await api.listTeamMembers(managingTeam.id);
       setTeamMembers(membersRes.members);
       setNewMemberId("");
+      // Once a lead is set, the next add is far more likely to be an ordinary member —
+      // the role picker should follow that, not keep defaulting to "lead" for everyone.
+      if (newMemberRole === "lead") {
+        setNewMemberRole("member");
+      }
     } catch (caught) {
       setPanelError(
         caught instanceof ApiError ? caught.message : "Could not add that person.",
@@ -622,7 +666,39 @@ export default function TeamPage() {
         ))}
 
       {managingTeam && (
+        <div ref={managePanelRef}>
         <Card className="mt-6 p-5">
+          {justCreatedTeamId === managingTeam.id && (
+            <div className="mb-5 rounded-xl border border-[var(--color-accent)] bg-[var(--color-accent-bg)] px-4 py-3">
+              <p className="text-xs font-bold text-[var(--color-accent-dark)]">
+                &ldquo;{managingTeam.name}&rdquo; is created — now add its people.
+              </p>
+              <p className="mt-1 text-xs font-medium leading-relaxed text-[var(--color-ink)]">
+                Pick a lead first: they can manage this project&rsquo;s keys, budget, and
+                routing default without full organisation admin access. Add as many
+                members below as this project needs, then Done.
+              </p>
+              <div className="mt-2 flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setJustCreatedTeamId(null)}
+                  className="text-xs font-bold text-[var(--color-accent-dark)] hover:underline"
+                >
+                  Done
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setJustCreatedTeamId(null);
+                    setManagingTeam(null);
+                  }}
+                  className="text-xs font-bold text-[var(--color-muted-light)] hover:underline"
+                >
+                  Skip for now
+                </button>
+              </div>
+            </div>
+          )}
           <div className="mb-4 flex items-start justify-between gap-4">
             <div className="min-w-0 flex-1">
               {editingName ? (
@@ -671,7 +747,13 @@ export default function TeamPage() {
                 change its usage history — figures follow the new name.
               </p>
             </div>
-            <Button variant="ghost" onClick={() => setManagingTeam(null)}>
+            <Button
+              variant="ghost"
+              onClick={() => {
+                setManagingTeam(null);
+                setJustCreatedTeamId(null);
+              }}
+            >
               Close
             </Button>
           </div>
@@ -813,6 +895,7 @@ export default function TeamPage() {
             </>
           )}
         </Card>
+        </div>
       )}
     </>
   );
