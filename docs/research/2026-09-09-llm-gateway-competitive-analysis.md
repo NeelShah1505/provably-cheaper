@@ -11,6 +11,14 @@
 > below). Each competitor's side is researched from primary sources (source code, official
 > docs) by a dedicated research pass; claims carry source URLs, and unverified claims are
 > marked. This document is the synthesis, not the raw research.
+>
+> **Provenance.** Bifrost, Helicone, GPTCache, Experiential and OmniRoute were verified
+> against primary sources (repository code and official docs, cited inline). The LiteLLM
+> and Portkey/Cloudflare sections were completed by a concurrent session on this machine
+> whose web fetches succeeded before a shared account rate limit cut the research passes
+> short; their specifics match the cited docs but were single-pass verified, not
+> double-checked. (The original Helicone section was recalled from memory and flagged
+> low-confidence in that pass; it has since been replaced with verified findings.)
 
 ---
 
@@ -94,7 +102,10 @@ per request. Threshold alerts delivered by a scheduled worker.
 ### 1.5 Known gaps (honest baseline, all pre-existing this session)
 
 1. **No in-process L1 cache** — every cacheable request pays a Redis round trip, and every
-   replica pays it independently.
+   replica pays it independently. Notably, **no surveyed competitor ships one either** —
+   the field's answer to multi-node consistency is a shared store, which our Redis hot
+   tier already is. A latency optimization, not a competitive gap; §3 deliberately does
+   not prioritize it.
 2. **No request coalescing** — N identical concurrent misses all reach the provider.
 3. **Streaming responses are never cached** (`Cacheability::Streaming` excludes them from
    lookup *and* store).
@@ -109,7 +120,7 @@ per request. Threshold alerts delivered by a scheduled worker.
 
 ## 2. Competitor findings
 
-One subsection per product. §2.7 (Helicone) is flagged lower-confidence — see its own note.
+One subsection per product. (Provenance in the header note above.)
 
 ### 2.1 LiteLLM
 
@@ -154,34 +165,60 @@ more defensible design, not something to weaken to match LiteLLM's approach.
 
 ### 2.2 Bifrost (Maxim AI)
 
-*Source: github.com/maximhq/bifrost (module tree), getmaxim.ai/bifrost docs and governance
-articles. Open source (Go), commercial hosting available. Markets itself as "50x faster
-than LiteLLM" with "<100µs overhead at 5k RPS" — a performance claim, not independently
-benchmarked here.*
+*Source: github.com/maximhq/bifrost source (plugins/semanticcache/\*.go,
+plugins/governance/\*.go, core/), docs.getbifrost.ai. Apache-2.0, ~7.9k stars, 23+
+providers, 100k+ LOC Go. Markets "<100µs overhead at 5k RPS"; the OSS deployment is
+effectively single-node (multi-node state sync is Enterprise-only).*
 
-- **Caching**: advertised as "Semantic Caching... based on semantic similarity to reduce
-  costs and latency," implemented as a `semanticcache` plugin inside a `framework/`
-  layer that also holds `configstore/`, `logstore/`, and `vectorstore/` — i.e. the vector
-  store is a first-class, swappable framework component, architecturally similar to
-  GPTCache's pluggable-pipeline philosophy (§2.8) rather than a single hard-coded backend.
-  Public docs describe this as "2-layer" (an exact-hash layer ahead of the vector-similarity
-  layer) but don't publish the hash construction or default threshold.
-- **Governance — a real, hierarchical budget model, close to Aegis's own**: Customer
-  (org-wide) contains Teams (department-level) contains Virtual Keys (credential-level),
-  and *every level holds its own independent budget, checked and charged in the same pass*
-  — a single request is counted against its virtual-key budget, its team budget, and its
-  customer budget simultaneously, and the request is admitted only if every level has
-  headroom. This is structurally the same shape as Aegis's org/team/user budget scopes
-  checked in one atomic pass (`middleware::budget::check_and_reserve`).
-- **Routing**: "intelligent request distribution across multiple API keys and providers,"
-  automatic fallback across 23+ providers, an "adaptive load balancer" — no scoring
-  algorithm published.
+- **Caching (`semanticcache` plugin) — verified from source**: no in-memory L1; a
+  "direct" (hash) path and a "semantic" (embedding) path, **both stored in the same
+  swappable external vector store** (Redis/Valkey, Qdrant, Weaviate, Pinecone). Direct
+  path: `request_hash` = xxhash64 of deeply-sorted canonical JSON (`input` lowercased +
+  trimmed, `params`), with set-shaped fields (tools, stop sequences) sorted before
+  hashing (map-iteration order would otherwise cause silent misses), plus a separate
+  `params_hash`; the entry ID is a deterministic **UUIDv5 over (cache key, request_hash,
+  params_hash, [provider, model])** — every filter is baked into the ID, so the exact
+  lookup is a single O(1) point-get. Defaults: TTL 5m, semantic threshold 0.8. Semantic
+  path (only on a direct miss): embedding through the gateway's own provider stack, then
+  nearest-neighbour with **hard filters on cache key, `params_hash`, and optionally
+  provider/model** — a near-duplicate prompt under different sampling parameters can
+  never cross-match. Per-request headers override TTL/threshold/no-store.
+- **Scoping**: a mandatory `x-bf-cache-key` header (tenant/session namespace) or the
+  cache bypasses entirely; no per-team cache configuration surface in OSS.
+- **Streaming**: an accumulator buffers chunks and writes exactly one entry on the final
+  chunk; hits replay chunk-by-chunk; a flag prevents re-caching a replayed hit. Writes
+  are async — the first identical request is always a miss.
+- **Multi-turn guard**: `conversation_history_threshold` (default **3**) skips caching
+  once a conversation exceeds N messages — a cheap correctness guard against exactly the
+  stale-answer risk LiteLLM's own semantic-cache warning describes (§2.1).
+- **Routing & retries**: per-request fallback chains where each rung re-runs the full
+  pipeline with its own retry budget; **three-way error classification** — 401/402/403
+  kill the credential and rotate with *no* backoff, 429 rotates *with* backoff
+  (account-level quota), 5xx/network retries the same key with jittered exponential
+  backoff; all credentials dead → a distinct `upstream_credentials_exhausted` error.
+  Circuit breakers and the adaptive (5s-recomputed) load balancer are Enterprise-only;
+  OSS routing is weighted-random key selection.
+- **Governance**: Customer → Team → Virtual Key → Provider-config nested budgets (float
+  USD, *not* integers), rate limits checked before budgets, **no cost reservation**
+  (in-flight spend can overshoot a limit), async post-call charging with
+  `RequestID+AttemptNumber` idempotency, rolling or UTC calendar/fiscal windows, and
+  **temporary budget overrides** (`max_limit + override_amount` for N cycles, without
+  mutating the stored config). OSS governance state is per-node; multi-node unsupported.
+- The **Complexity Router** (OSS, beta) is Bifrost's analogue of our classifier: embeds
+  the last user message against ≤750 reference phrases, abstains below a similarity
+  floor, and applies an **upward-only ratchet per session** (never downgrade
+  mid-session; 24h expiry; recognizes Codex/Claude Code session headers) — independently
+  converging on the same protect-quality instinct as our mode ladder's complex band.
+- **"Tool schema pruning" (from third-party comparison tables): not found** in the OSS
+  repo or docs — only MCP tool include-list narrowing exists. Treat the claim as
+  unverified or Enterprise marketing.
 
-**Worth adopting**: nothing new on governance — Aegis's own model already matches this
-shape and goes one step further (a 402 names *every* breached scope, not just the first
-one hit; Bifrost's public docs don't claim that granularity). The plugin-ized
-`vectorstore`/cache architecture is a reasonable structural pattern if Aegis ever needs a
-second semantic-cache backend, but is not urgent — Qdrant already serves that role.
+**Worth adopting**: the `params_hash` hard filter on semantic lookups (§3.9 — the single
+most valuable finding in this survey for us); `conversation_history_threshold` (§3.10);
+three-way retry classification with credential rotation (§3.14); calendar/fiscal budget
+windows + temporary overrides (a governance nicety our fixed rolling windows lack);
+the fully-scoped deterministic-ID trick if we ever move the exact tier into Qdrant
+itself.
 
 ### 2.3 Kong AI Gateway
 
@@ -325,23 +362,37 @@ advantage over Not Diamond's hosted model for enterprise buyers.
 
 ### 2.7 Helicone
 
-*Source: this section could not be freshly verified against primary sources — WebFetch/
-WebSearch tool access was unavailable for the remainder of this research pass (see the
-methodology note at the top of this document; every other section above WAS verified
-against a live fetch). What follows is recalled from general knowledge of the product,
-not confirmed against current docs, and should be treated as lower-confidence than every
-other row in this document until someone re-checks helicone.ai/features/caching directly.*
+*Source: github.com/Helicone/helicone + docs.helicone.ai (primary). Apache-2.0; the
+gateway itself runs on Cloudflare Workers with ClickHouse analytics off the critical
+path. (This section replaced an earlier from-memory draft flagged low-confidence —
+everything below is docs-verified.)*
 
-Helicone is proxy-based LLM observability with caching as a secondary feature, not its
-core product (unlike Portkey/Kong/Bifrost, where caching is a headline capability). Caching
-is opt-in per request via a `Helicone-Cache-Enabled: true` header, exact-match only (no
-semantic layer), with TTL set via a standard `Cache-Control: max-age=<seconds>` header. A
-distinguishing feature, if memory serves: a "bucket" mode that stores *several* cached
-responses per unique request and returns one at random (or round-robin) rather than always
-the same one — a deliberate compromise between "always identical" (a real cache hit) and
-"always fresh" (no caching at all), useful for use cases like eval/testing harnesses that
-want repeatable-but-not-identical outputs. **Not adopted as a finding**: given this section
-is unverified, nothing here should inform a build decision until re-confirmed.
+- **Caching: exact-match only, edge-replicated** — no semantic layer. Stored in
+  Cloudflare Workers KV (300+ PoPs), not Redis or ClickHouse. Key = hash of the cache
+  seed + request URL + **full request body** + selected headers + bucket index. The
+  control surface is ordinary headers: `Helicone-Cache-Enabled`; `Cache-Control:
+  max-age` (default 7 days, max 365); `Helicone-Cache-Bucket-Max-Size` (default 1, max
+  20 — a bucket >1 stores *multiple* responses per key and serves one at random, a
+  deliberate diversity compromise for eval/test workloads); `Helicone-Cache-Seed` (a
+  namespace; changing it pseudo-invalidates); and **`Helicone-Cache-Ignore-Keys`: a
+  comma-separated list of JSON fields excluded from the hash** — a caller whose agent
+  framework injects a per-turn `timestamp` or `prompt_cache_key` into every request can
+  exclude those fields and still hit the cache.
+- **Router**: configured entirely in the model string — `"gpt-4o-mini"` auto-routes to
+  the cheapest provider with instant failover; `"model/provider"` locks (no failover);
+  `"model/azure/<deployment>"` pins a BYOK deployment; `"a,a/b,c"` is an explicit
+  ordered fallback chain; `"!openai,..."` excludes. Failover triggers: 429, 401, 400,
+  408, 500+.
+- **Rate limits**: an IETF-style policy header (`"quota;w=<seconds>;u=<request|cents>;
+  s=<segment>"`) — **`u=cents` is spend-based rate limiting enforced at the edge** —
+  scoped globally, per-user, or per-property; strictly windowed, **no cumulative
+  budgets**, no soft/hard distinction; 429 with `Helicone-RateLimit-*` response headers.
+
+**Worth adopting**: `Ignore-Keys` (volatile-field exclusion) is the perfect complement to
+our cache-bust *detection* — today we can tell a customer "your framework busts your own
+provider cache" but cannot offer them the fix (§3.12); response buckets are a cheap
+diversity feature; the normalized rate-limit response headers echo OpenRouter's pattern
+(§2.5, §3.7).
 
 ### 2.8 GPTCache
 
@@ -350,105 +401,117 @@ several of the products above (and possibly Bifrost) are plausibly built on or i
 it; useful here as the reference architecture for "what a well-factored cache module looks
 like," independent of any one company's marketing.*
 
-- **A five-stage, fully swappable pipeline**: LLM Adapter (normalizes the calling API) →
-  Embedding Generator → Vector Store → Cache Storage → Similarity Evaluator. Each stage is
-  an interface with multiple implementations — embeddings via ONNX (a bundled
-  `paraphrase-albert-onnx` model, ships with the library so it works with zero external
-  config), OpenAI, Hugging Face, Cohere, fastText, or SentenceTransformers; similarity
-  evaluation via vector distance, a dedicated model-based duplicate detector
-  (`albert-duplicate-onnx`), exact string match, or BM25 ranking.
-- **A named, configurable similarity threshold** (`Config(similarity_threshold=0.2)`,
-  0–1 scale) — a single flat number, unlike Aegis's domain-adaptive threshold
-  (`adaptive_threshold`, 0.82–0.96 depending on task domain), which is a real point of
-  difference in Aegis's favor: GPTCache and most of the field ship one number for every
-  request shape.
-- **Real eviction policy choice**: LRU, FIFO, LFU, or random-replacement, selectable —
-  this is the one thing GPTCache does structurally that Aegis's semantic cache tier
-  currently does *not*: Aegis's `SemanticCache`/`VectorStore` has no eviction, TTL, or
-  capacity bound of any kind today (§3.1).
-- **Temperature-aware bypass**: higher `temperature` raises the probability of a
-  deliberate cache miss, on the reasoning that a caller explicitly asking for sampling
-  variety shouldn't reliably get a stored answer. Aegis independently arrived at the same
-  idea via a hard cutoff (`CACHE_TEMPERATURE_CEILING = 0.7` — never cached above it, always
-  eligible at or below it) rather than GPTCache's probabilistic curve; the binary cutoff is
-  simpler to reason about and to test, and is not obviously worse for a product whose whole
-  pitch is auditable savings — a probabilistic cache decision would be harder to explain to
-  a customer asking "why wasn't this cached."
+- **A staged, fully swappable pipeline** (order fixed in `cache.init`, source-verified):
+  enable-gate → **pre-process / context selection** (what text represents the request —
+  `last_content`, `all_content`, template-parameter hashing, plus RAG-context modes
+  including LLM-filtered `selective_context` and `summarization_context`) →
+  **embedding** (ONNX `paraphrase-albert-onnx` bundled; OpenAI/HF/Cohere/
+  SentenceTransformers/fastText) → **vector recall** (top-k; FAISS/Milvus/Qdrant/Redis/
+  pgvector/…) → **similarity evaluation / rerank** (vector distance, an ONNX
+  cross-encoder duplicate detector, Cohere rerank, time-weighted) → **session filter** →
+  post-process → scalar cache storage (SQLite default; Redis/Postgres/…) → **eviction**
+  (LRU/FIFO/LFU/random, in-process or Redis-backed).
+- The two stages most products dropped when they copied this pipeline are the two most
+  worth knowing: **context selection** — deciding *what embeds* is a design decision with
+  correctness consequences; Aegis's system-prompt + last-user-message choice
+  (`semantic::embedding_text`) is a context-selection policy, and a deliberate one — and
+  the **session filter**: a hit is suppressed if that answer was already served within
+  the *same conversation*, cheap insurance against the stale-repeat problem (§3.10).
+- **A single flat similarity threshold** for every request shape — configurable, but not
+  adaptive. Unlike Aegis's `adaptive_threshold` (`cache/semantic.rs:335`: Code 0.96 /
+  Reasoning 0.92 / Language-General 0.82–0.88), a genuine point of difference in Aegis's
+  favor.
+- **Real eviction policy choice** (LRU/FIFO/LFU/random) — the one thing GPTCache does
+  structurally that Aegis's semantic tier does not: `SemanticCache` has no eviction, TTL,
+  or capacity bound of any kind today (§3.1). GPTCache's own documented weakness is a
+  caution for ours: its eviction counted entry *lines*, not bytes — a self-documented
+  OOM risk.
+- **Temperature-aware probabilistic bypass** (post-process `temperature_softmax`:
+  temperature 0.0 always serves the cached answer, toward 2.0 increasingly bypasses).
+  Aegis independently arrived at the same instinct as a hard cutoff
+  (`CACHE_TEMPERATURE_CEILING = 0.7`); the binary cutoff is simpler to test and to
+  explain, and not obviously worse for a product whose pitch is auditable savings — a
+  probabilistic cache decision would be harder to explain to a customer asking "why
+  wasn't this cached."
 
 **Worth adopting**: an eviction/expiry policy for the semantic cache tier, full stop — see
-§3.1. GPTCache's specific choice of policy (LRU/FIFO/LFU/random) matters
-less than the fact that Aegis has none at all right now.
+§3.1; the session-filter concept, folded into §3.10's multi-turn guards.
 
 ### 2.9 Experiential
 
-*Source: github.com/experientiallabs/experiential (README), experientiallabs.ai. Small,
-early-stage, open source. The one product surveyed here whose core idea is genuinely
-different in kind, not just in degree, from what Aegis or any other gateway in this
-document does.*
+*Source: github.com/experientiallabs/experiential, source-verified
+(`exp/runtime/gateway/prompt_cache_affinity.py`, `budgets.py`,
+`native/src/waterfall.rs`), experientiallabs.ai. Early-stage (repo created 2026-06),
+~3.4k stars. Architecturally a **hybrid** — Python control plane plus a Rust native data
+plane compiled as a Python extension (PyO3) — not the pure-Rust gateway its positioning
+can make it appear.*
 
-Experiential is a BYOK/self-hosted/marketplace gateway (1000+ models, zero markup) whose
-distinguishing feature is that it **learns a router from the customer's own production
-traffic**: it collects OpenTelemetry traces as requests flow through, and an `exp build`
-command compiles those traces into "a custom router or model optimized for quality, speed,
-and cost." Beyond that, it can go one step further and **fine-tune an actual open model the
-customer owns** on that same traffic, via an integration with Tinker. Everything else about
-it — permissions, per-use-case budgets — is conventional gateway governance, not novel.
+- **No response cache at all — instead, provider prefix-cache affinity.** The caching
+  story is `prompt_cache_affinity.py`: hash the conversation's stable *stem* (the leading
+  system/developer messages), tenant-namespaced as SHA-256(org, identity, stem) → an
+  `xpl-…` routing hint that lands same-stem requests on the provider node holding the
+  warm prefix cache. Their cited measurement: shared-stem turns hit the provider cache
+  2/8 without the hint vs 7/8 with it. Same instinct as our conversation affinity (§1.2)
+  with a different anchor — and a third independent datapoint (with OpenRouter §2.5 and
+  OmniRoute §2.10) that provider-prefix-cache affinity is where the field converges.
+- **Streaming waterfall failover semantics** (Rust, `waterfall.rs`): an ordered ladder
+  of deployments where **no failover happens after the first semantic event reaches the
+  caller**; refusal deltas are buffered (≤64KB / 256 events) so a refusal-only attempt
+  can fail over invisibly; and each attempt's **first-byte timeout allowance scales with
+  input size** (flat base + slope × bytes/4), so a legitimate large prefill is not
+  misclassified as a dead lane.
+- **Budgets done the Aegis way** — the closest peer to our own model anywhere in this
+  survey: integer micro-USD, four nested scopes, **atomic reserve-before-admit then
+  settle**, an explicit lenient/strict policy for unpriced attempts, backfill of a new
+  limit against the period's prior attempts, and a **20% long-context pricing margin**
+  (inputs within 20% below a long-context tier reserve at the premium rate, preventing
+  settle-time overruns at exactly the boundary our Gemini `LongContextTier` models).
+- **The learned router** (the headline): collects OTel traces as requests flow through;
+  `exp build` compiles them into a per-customer routing policy, and can fine-tune an
+  open model the customer owns via Tinker.
 
-**Worth adopting, as a direction not a task**: Aegis's UCB1 bandit
-(`engine::bandit`) already does a live, lightweight version of "learn from real
-traffic" — it folds real outcome data into routing scores continuously. Experiential's
-idea is the much larger version of the same instinct: periodically training an actual
-small classifier (or eventually a distilled model) from Aegis's own accumulated routing
-outcomes, rather than relying on the hand-tuned classifier alone. This is explicitly a
-speculative, large, later-phase idea (§4.2), not something to start now — it would need its
-own design work and likely its own ADR given this project's standing rule on new eval/ML
-infrastructure.
+**Worth adopting, as a direction not a task**: the same instinct as our bandit, scaled
+up — see §4.2. Concretely adoptable now: the 20% long-context reservation margin and
+unknown-cost policy (§3.13); input-scaled first-byte allowance for streaming attempts
+(§3.15).
 
 ### 2.10 OmniRoute
 
-*Source: github.com/diegosouzapw/OmniRoute (README). **Read with real skepticism**: the
-README makes claims that don't hold up to scrutiny for a project of its apparent size and
-maturity — "550+ contributors," a live catalogue of "1.47 billion free tokens/month,"
-"16-factor live scoring" with no methodology shown, "36 CLI/agent compatibility." None of
-these numbers are independently verified here, and several read as generated/inflated
-marketing copy rather than measured facts. What follows extracts the underlying *feature
-ideas*, not the numbers — a reasonable idea is still worth having an opinion on regardless
-of who claims to have built it well.*
+*Source: github.com/diegosouzapw/OmniRoute + GitHub API repo metadata + README. **Repo
+metadata verified via API: 63,176 stars, 8,827 forks, created 2026-02-13, pushed
+2026-09-09 — genuinely major, not vaporware.** TypeScript, MIT, one OpenAI-compatible
+endpoint aimed at coding agents. Self-reported operational numbers ("1.47B free
+tokens/month", "352 providers", "15–95% compression savings") remain UNVERIFIED and read
+as marketing; the mechanics below are what the project documents.*
 
-- **"Combos"**: 19 named routing strategies, including cost-optimized (minimize $/request
-  from a live pricing catalogue), priority (drain each provider fully before the next), and
-  two genuinely distinct *modes*, not just scoring variants — **Auto** (a claimed
-  multi-factor composite score across health/quota/latency/task-fit/quality — conceptually
-  close to what Aegis's `select_at_tier` already does, though OmniRoute's specific "16
-  factors" is unverified) and **Fusion** (fan a request out to a panel of models, then a
-  judge model synthesizes one answer) — the latter is a real, distinct capability nothing
-  else surveyed in this document has, and nothing in Aegis has either.
-- **Multi-layer resilience, three independent tiers**: a provider-level circuit breaker
-  (trips on 5xx/408), an account-level cooldown (exponential backoff honouring
-  `Retry-After`), and a per-model lockout that isolates one failing model without
-  cascading to sibling models on the same provider. The *account-level* tier is more
-  granular than what Aegis's shared-key-pool health tracking does today (Aegis's health
-  scoring, per §1.3 above, is per-*provider*, not per-account-within-a-provider — relevant only if an org ever holds multiple credentials for the same
-  provider, which the schema already allows but nothing currently tracks separately).
-- **Prompt-prefix pinning**: routes a reusable prompt prefix consistently to the same
-  provider account so *that provider's own* server-side prefix cache stays warm across
-  calls. This is a blunter version of what Aegis already does — Aegis's conversation
-  affinity (§1.2) pins to the exact *model* that already built the KV cache, which is the
-  technically correct granularity (a KV cache is per-model, not merely per-account), and
-  Aegis additionally *detects* the far more common failure mode this doesn't address at
-  all: an agent framework silently busting its own prefix cache by embedding a fresh
-  timestamp/UUID into the system prompt every turn (`engine::cache_bust`, detect-only).
-  Nothing surveyed elsewhere in this document does that detection.
+- **Caching**: a semantic response cache, a `cache-optimized` combo strategy, and
+  **`cacheAffinity`** — pinning repeat prompt prefixes to the same upstream account so
+  *that provider's own* prefix cache stays warm — plus cache-savings telemetry headers.
+  The third independent convergence on provider-prefix-cache affinity in this survey
+  (with Experiential §2.9 and OpenRouter §2.5). Aegis's version (§1.2) pins to the exact
+  *model* that built the KV cache — the technically correct granularity — and
+  additionally detects the far more common adjacent failure mode: agent frameworks
+  busting their own prefix cache with fresh timestamps/UUIDs (`engine::cache_bust`) —
+  detection nobody else surveyed does.
+- **Routing**: 19 named strategies, including **reset-aware routing keyed to provider
+  quota-reset windows** (steer toward a provider whose quota window just rolled over —
+  an idea nothing else in this survey has) and quota-aware 4-tier fallback
+  (Subscription → API → Cheap → Free); provider circuit breakers, per-key cooldown +
+  backoff, and per-model lockout — one failing model is isolated without cascading to
+  sibling models on the same provider.
+- **"Fusion"**: fan a request out to a panel of models, then a judge model synthesizes
+  one answer — the one genuinely distinct capability in this survey that nothing else,
+  including Aegis, has (§4.2).
+- **"Auto"** (claimed multi-factor composite across health/quota/latency/task-fit) is
+  conceptually what Aegis's `select_at_tier` already does, with real weights instead of
+  an unverified "16 factors."
 
-**Worth adopting, cautiously and on the idea's own merits, not the source's claims**: a
-Fusion-style ensemble mode as an opt-in, expensive "maximum quality" tier — a real gap,
-genuinely useful for the rare high-stakes request, and not something copied from a verified
-working implementation (§4.2). **Worth adopting, concretely**: per-account (not just
-per-provider) health tracking, if/when an org holds multiple credentials for one provider —
-currently unaddressed in Aegis, a real and fairly cheap extension of the existing
-`fallback::HealthScore` machinery. **Not adopting**: the free-tier-key-arbitrage business
-model this project is actually built around — a different product entirely from a paid B2B
-gateway with contractual provider relationships and savings-share billing.
+**Worth adopting, cautiously and on the idea's own merits**: reset-aware routing (needs
+per-provider quota-window knowledge we don't model yet — a real, cheap, novel edge);
+per-model lockout as a health granularity between provider and credential; Fusion-style
+ensemble as a speculative later mode (§4.2). **Not adopting**: the free-tier-key
+arbitrage business model — a different product entirely from a paid B2B gateway with
+contractual provider relationships and savings-share billing.
 
 ---
 
@@ -456,6 +519,14 @@ gateway with contractual provider relationships and savings-share billing.
 
 Ranked by a mix of risk and how cheap the fix is, drawing on every competitor above, not
 just one.
+
+> **Recommended build order** (the section numbers are append-order from two research
+> passes; this paragraph is the actual priority): **§3.9 and §3.1 first** — both close
+> correctness holes in the semantic tier, which is about to become reachable for the
+> first time (the remote-embedding opt-in shipped session 15), so its guards should exist
+> before traffic can reach it. Then §3.2/§3.12/§3.3 (cache control surfaces), §3.10
+> (multi-turn guards), §3.11 (load-spreading), §3.4–§3.7 (routing signals, error
+> transparency), and §3.13–§3.15 (budget/streaming hardening) in that order.
 
 ### 3.1 The semantic cache tier has no eviction, TTL, or expiry at all — highest priority
 
@@ -553,6 +624,98 @@ customer turns on knowingly. Never the default. Needs its own eval harness and A
 any lossy technique ships, per this project's standing rule on new eval/ML infrastructure —
 the same gate already invoked for the semantic-cache and cascade/regret-detection work.
 
+### 3.9 Semantic hits ignore model and sampling parameters — correctness, highest priority
+
+`SemanticCache::get` (`cache/semantic.rs:361`) searches purely by embedding + threshold,
+and `SemanticEntry` records no model or sampling parameters. So "same wording, different
+settings" — temperature 0.0 vs 0.5, `max_tokens` 100 vs 4000, or the identical prompt
+sent to a *different requested model* — correctly misses the exact tier (different
+fingerprint) and then hits the semantic tier anyway, serving an answer computed under
+different conditions. Every surveyed implementation that thought about this guards it:
+Portkey requires an exact match on model/temperature/max_tokens even for a semantic hit
+(§2.4); Bifrost hard-filters on `params_hash` and optionally provider/model (§2.2).
+
+**Proposed**: store the requested model and a params digest on `SemanticEntry` (as Qdrant
+payload fields), and filter the similarity search on both. Small change; closes the last
+unguarded boundary of the tier.
+
+### 3.10 No multi-turn / stale-answer guards on the semantic tier
+
+Three products independently guard against serving a stale or self-repeating answer
+inside one conversation: Bifrost's `conversation_history_threshold` (skip caching past N
+messages, default 3 — §2.2), GPTCache's session filter (suppress a hit already served in
+this session — §2.8), and LiteLLM's explicit "poor fit for multi-turn/agentic workloads"
+warning (§2.1). Aegis has none: a 40-turn agent conversation whose final turn resembles
+turn 3's question can be served turn 3's answer.
+
+**Proposed**: a message-count ceiling for semantic lookup *and* store (Bifrost's default
+of 3 is a reasonable start), plus recording the conversation key so a hit can be
+suppressed when that exact conversation already consumed it. Cheap, and it directly
+protects the agentic workloads that are our target market.
+
+### 3.11 Winner-takes-all selection concentrates traffic on one provider
+
+`select_at_tier` sorts and takes the best candidate — every request with the same inputs
+lands on the same provider until its health degrades. OpenRouter's default instead
+selects among stable low-cost candidates **weighted by the inverse square of price**
+(§2.5), spreading load and surviving the cheapest provider being briefly slow; LiteLLM's
+`lowest_latency_buffer` (§2.1) is the same instinct applied to latency.
+
+**Proposed**: among candidates within a band of the best effective price (the existing
+25% domain band is the natural precedent), draw weighted by `1/price²` rather than taking
+the first. Deterministic per-request behaviour — which our reproducible decision traces
+need — is preserved by seeding the draw with the request id.
+
+### 3.12 Detection without remedy: volatile fields can't be excluded from the hash
+
+We detect the volatile system-prompt fields (timestamps/UUIDs) that bust provider prefix
+caches (`engine/cache_bust.rs`, detect-only by design). Helicone's `Ignore-Keys` (§2.7)
+is the remedy shape: a caller-declared list of JSON fields excluded from the cache hash,
+so a framework-injected `timestamp` stops defeating *our* exact tier too, not just the
+provider's.
+
+**Proposed**: an opt-in ignore-fields list (per-org setting and/or request header),
+normalized out in `fingerprint::compute()`. Must be opt-in: it changes the hash, so
+enabling it invalidates that tenant's existing cache entries by design.
+
+### 3.13 Reservation edge cases: long-context margins and unpriced models
+
+Experiential (§2.9) hardens the same reserve-then-settle model we use with two details we
+lack: reservations for inputs within 20% below a long-context price tier are taken at the
+premium rate — preventing settle-time overruns at exactly the boundary our Gemini
+`LongContextTier` models sit on — and unpriced models get an explicit lenient/strict
+policy, where our pricing-miss fallback reserves **$0**, i.e. under-reserves precisely
+when we know least.
+
+**Proposed**: a boundary margin on tiered-price projections in `budget::project_cost`,
+and a config for unpriced-model reservations (strict = refuse, lenient = reserve at a
+high default). Both are small extensions of existing code.
+
+### 3.14 Retry classification lumps credential death with transient failure
+
+Bifrost (§2.2) splits errors three ways — 401/402/403 kill the credential (rotate
+immediately, *no* backoff), 429 rotates with backoff, 5xx retries in place. Aegis's
+`fallback::is_retryable` treats 429/408/5xx identically against the same provider, so a
+dead BYOK credential burns the full retry budget plus backoff on every request before
+fallback fires.
+
+**Proposed**: classify auth failures as rotate-now (skip backoff, mark the credential
+dead for the remainder of the request), keep 429/5xx as in-place retries; with
+per-credential health (§3.5) the rotation has somewhere to record what it learned.
+Bifrost-style temporary budget overrides and calendar-aligned windows are a natural
+governance follow-on.
+
+### 3.15 Streaming attempts share one blunt timeout
+
+Experiential (§2.9) scales each streaming attempt's first-byte allowance by input size
+(flat base + slope × bytes/4) so a large prefill isn't misread as a dead lane, and
+freezes failover once the first event has reached the caller.
+
+**Proposed**: an input-scaled first-byte allowance inside `open_stream_with_fallback`,
+and an explicit test asserting no failover is attempted after first byte-out (we believe
+our streaming path already freezes post-first-byte — that belief should be a test, not a
+belief).
+
 ---
 
 ## 4. What we deliberately keep (differentiation)
@@ -627,6 +790,12 @@ independently verified against the actual module, not assumed from the architect
 - **Budget governance that reports every breach, not just the first.** Matches Bifrost's
   headline nested Customer→Team→Key model (§2.2) and exceeds its publicly documented
   granularity: a 402 names *every* scope breached in one pass, not the first one hit.
+- **Integer money with pre-dispatch atomic reservation.** Bifrost budgets in float USD
+  with no reservation (in-flight spend can overshoot a limit); Kong's dollar-based
+  limiting charges post-response (§2.3); Helicone has no cumulative budgets at all
+  (§2.7). Aegis's `i64` micro-cents + `check_and_reserve` + settle-exactly-once is the
+  strongest budget mechanics in this survey — Experiential (§2.9) is the only peer, and
+  its implementation is single-node SQLite.
 
 Net read: the caching and routing "gap" the founder asked this survey to check for is real
 in specific, narrow places (§3), not in the overall architecture — the three-tier cache,

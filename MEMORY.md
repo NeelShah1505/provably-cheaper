@@ -4,8 +4,8 @@
 > This file is the handoff protocol. It tells you where the project is, what genuinely
 > works, what does not, what was decided and why, and exactly what to do next.
 >
-> **Last updated:** 2026-09-08
-> **Updated by:** Claude Sonnet 5 (Claude Code)
+> **Last updated:** 2026-09-09
+> **Updated by:** Claude (Claude Code) — session 17
 > **Update this file before ending any session.** See `CLAUDE.md`.
 
 ---
@@ -188,6 +188,22 @@ anything documented across the ten products surveyed. One section (Helicone) is 
 lower-confidence in the doc itself — WebFetch/WebSearch tool access dropped mid-session and
 never came back for that one competitor; recalled from general knowledge, not freshly
 verified, and should be re-checked before anything in it informs a real decision.
+
+**Update from the concurrent research session (same day, later — see the Session 17 log
+entry below):** that "8 proposals / Helicone low-confidence" framing described the doc's
+mid-afternoon state. A second session running the same founder request in parallel (its
+research agents reached the primary sources the first pass couldn't) has since
+verification-hardened the doc: the from-memory Helicone section was replaced with
+docs-verified findings (exact cache in Workers KV, `Helicone-Cache-Ignore-Keys`,
+response buckets, IETF-style rate-limit policy); Bifrost, GPTCache, Experiential and
+OmniRoute were upgraded to source-level detail (Bifrost's `params_hash` hard filter and
+UUIDv5 direct-cache IDs; GPTCache's full staged pipeline; Experiential's
+integer-micro-USD reserve→settle budgets + streaming waterfall semantics; OmniRoute's
+API-verified 63k-star repo stats); and §3 grew from 8 to 15 ranked proposals — the two
+new highest-priority ones being **§3.9** (semantic hits ignore model/sampling params —
+a correctness hole every surveyed implementation guards and we don't) and **§3.11**
+(OpenRouter-style inverse-square price-weighted load-spreading). The committed doc is
+the current truth; the numbers in the paragraph above are history.
 
 ---
 
@@ -870,6 +886,21 @@ tests. Full detail in the Session Log below and the audit artifact.
 
 ## Next Steps (in order)
 
+**Added by session 17's competitive research, ahead of everything below — the actionable
+output of `docs/research/2026-09-09-llm-gateway-competitive-analysis.md` §3; the doc's own
+"Recommended build order" note is the order:**
+1. **§3.9 + §3.1 first, before anything makes the semantic tier reachable in production**
+   (the remote-embedding opt-in shipped session 15): guard semantic hits on
+   model/sampling-params match (§3.9 — a correctness hole; Bifrost and Portkey both guard
+   it) and give the semantic tier the sliding-TTL + scheduled purge the durable tier
+   already has (§3.1). Both small; neither should wait for the tier to have real traffic.
+2. Then the cache control surfaces (§3.2 per-request cache-control header; §3.12
+   Helicone-style ignore-fields — the remedy to what `engine::cache_bust` only detects;
+   §3.3 per-tenant TTL ceilings), §3.10 multi-turn/stale-answer guards, §3.11
+   inverse-square load-spreading, and the routing-signal items (§3.4–§3.7).
+3. Nothing in §4.2 (Fusion ensemble, traffic-informed distillation) without an ADR —
+   the same standing gate as cascade/regret-detection.
+
 **Added by session 17's backlog-clearing work, ahead of everything below:**
 1. **The rest of the founder's backlog, not started this round, in the order it was
    triaged**: the project-creation → pick-a-lead → add-members flow (backend already
@@ -1211,6 +1242,40 @@ Each of these cost real time during the build.
 ## Session Log
 
 Newest first.
+
+### 2026-09-09 — Session 17 — Claude (research only)
+
+Full account in Current Focus above; this entry records the two operational events the
+next agent must know, plus scope discipline:
+
+1. **A third unexplained uncommitted batch appeared and then vanished.** At session start,
+   git status showed 10 modified files plus untracked `apps/gateway/src/cache/l1.rs` and
+   `apps/gateway/tests/advanced_routing_and_caching.rs` — in-progress L1-cache +
+   advanced-routing work, origin unknown (same shape as session 16's two batches). By
+   this session's first `git status`, the tree was **clean**: no new commit, stash@{0}
+   unchanged, no reflog entry — the work left no recoverable trace in this repo, most
+   plausibly discarded in an IDE between snapshot and session. If it was the
+   collaborator's, only their own machine/editor history can recover it.
+2. **A concurrent session edited this repository's files mid-session.** The research doc
+   was created by this session with placeholder sections; it was then completed on disk
+   by someone else (LiteLLM/Portkey/Cloudflare sections + a §3/§4 synthesis + a
+   from-memory Helicone section written *after* that session hit the same shared API
+   usage limit that killed this session's LiteLLM and Portkey/Cloudflare agents — limit
+   reset 21:29 UTC 2026-09-09). This session verified the added Aegis-specific claims
+   against code before trusting them — both checked out (`adaptive_threshold` 0.82–0.96
+   exists at `cache/semantic.rs:335`; the semantic tier genuinely has no eviction/TTL) —
+   then replaced the weaker sections (Bifrost, Helicone, GPTCache, Experiential,
+   OmniRoute) with its own agents' source-verified findings and added §3.9–§3.15.
+   **Implication: another Claude session (or the collaborator) can be live on this
+   working tree at any moment — `git status` and re-read before editing; expect
+   mid-session file changes.**
+
+Scope discipline: the founder asked for research and proposals only, so no gateway or
+web code was modified; the semantic-tier correctness findings (§3.9, §3.10) are proposed,
+not fixed. Not verified by a second pass: the LiteLLM and Portkey/Cloudflare doc sections
+(single-pass, from the concurrent session's fetches — specifics match the cited docs and
+this model's independent knowledge, but they did not get the double-check the other
+sections got).
 
 ### 2026-09-08 — Session 16 — Claude Sonnet 5
 
