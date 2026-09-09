@@ -149,17 +149,30 @@ committed and verified:
    the UI's resulting display, since an empty array and a cleared scope look identical in the
    UI but are very different on the wire.
 
-All three: `cargo test` 916 lib / 986 full suite, `fmt`/`clippy --all-targets -D warnings`
-clean, `tsc`/`eslint`/design-tokens clean, `next build` 27 routes, each verified live in a
-real browser against a throwaway local mock (Docker still unavailable on this machine).
+Features 1–3: `cargo test` 916 lib / 986 full suite, `fmt`/`clippy --all-targets -D
+warnings` clean, `tsc`/`eslint`/design-tokens clean, `next build` 27 routes, each verified
+live in a real browser against a throwaway local mock (Docker still unavailable on this
+machine).
+
+4. **Project creation → pick a lead → add members, as one flow** (`36ed83b`): no new API
+   surface — every piece already existed (`POST /api/org/teams`,
+   `POST /api/org/teams/{id}/members` with a lead/member role, the existing per-project
+   management panel). The gap was pure sequencing: creating a project and adding its people
+   were two disconnected actions, with nothing telling a founder that "click Manage on the
+   row you just created" was the next step. `handleCreateTeam` now opens that project's own
+   management panel immediately on success, defaults the role selector to "lead" for the
+   first add, shows a dismissible intro banner explaining the lead/member distinction only
+   on a fresh creation (not on an ordinary re-open of an existing project's panel), resets
+   the role default back to "member" once a lead is set, and scrolls the panel into view.
+   Verified live in a browser with a real mutable roster in the mock (not a static fixture):
+   confirmed the added lead actually persists — via the roster list and the "Add a person"
+   candidate list correctly excluding her afterward — not just a UI state assumption.
 
 Deliberately not started this round, flagged to the user as bigger pieces once this batch
 lands: policy templates, an Organization page, a cross-tenant request log for admins,
-"clear logs" for a key, the project-creation → pick-a-lead → add-members flow (backend
-exists via `team_memberships.role`/`POST /api/org/teams/{id}/members`, UX flow needed), and
-the frontend redesign itself — deliberately sequenced *after* structural changes (splitting
-People/Teams/Projects, adding Analytics/Organization pages) so design work doesn't get
-thrown away when pages move.
+"clear logs" for a key, and the frontend redesign itself — deliberately sequenced *after*
+structural changes (splitting People/Teams/Projects, adding Analytics/Organization pages)
+so design work doesn't get thrown away when pages move.
 
 **Also this session, on a separate request**: a full competitive research pass —
 [`docs/research/2026-09-09-llm-gateway-competitive-analysis.md`](docs/research/2026-09-09-llm-gateway-competitive-analysis.md)
@@ -410,7 +423,10 @@ check renders three visually distinct reachable/unreachable/unchecked states; a 
 Allowed Scope chips correctly pre-populate from its current restriction on Edit, and
 clearing every chip and saving was confirmed — by reading the actual network request body,
 not just the resulting UI — to send `clear_allowed_models: true` rather than an empty array
-that would have silently locked the key out of every provider.
+that would have silently locked the key out of every provider; and creating a project on
+`/team` opened its management panel immediately with the intro banner and the role
+selector pre-set to "Lead," with an added lead's persistence confirmed via the roster and
+candidate lists, not just a UI-state assumption.
 
 **Session 16, verified live in a real browser** (a throwaway local mock of the
 management API): the admin console's tenant list/create/detail/plan-change all round-trip
