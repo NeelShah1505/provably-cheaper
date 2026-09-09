@@ -102,6 +102,67 @@ Detail with per-criterion evidence: `docs/PHASES.md`. Machine-readable: `.aegis/
 
 ## Current Focus
 
+**Session 17 (2026-09-09): the user pasted a raw product-backlog note (nav/RBAC, a
+frontend redesign, project-creation flow, analytics, API-key management, provider health)
+and asked to work through it, "features first, design later."** Triaged every item against
+the actual code before building anything — several claimed gaps turned out to already be
+shipped (key revoke/delete, per-project request-log filtering), several had the backend
+already built with only UI missing. Shipped three features this round, each independently
+committed and verified:
+
+1. **Daily analytics** (`d665ee8`-adjacent — new commit `14b4176`): `GET /api/analytics/daily`
+   (day-by-day series, optionally narrowed to one project, reader-gated) and
+   `GET /api/analytics/projects` (per-project comparison, writer-gated — org-wide by
+   construction, so a project lead must not read every other project's spend through it).
+   New `/analytics` dashboard page: an area chart (spend vs. saved) and a bar chart
+   (requests), both gap-filled to zero for quiet days rather than skipping them, a
+   project/range filter, and a per-project comparison table. A project lead sees the chart
+   but gets an explanatory note in place of the org-wide table, rather than an error.
+2. **Provider health sweep** (`f0ac355`): new `workers::provider_health`, sweeping every
+   org's BYOK credentials on a configurable interval (default 6h,
+   `AEGIS_PROVIDER_HEALTH_INTERVAL_HOURS`) and writing to the `last_tested_at`/`last_test_ok`
+   columns that have existed since migration 0001 but were previously only ever written by
+   the manual "Test" button. Deliberately **not** the same probe as that button — the manual
+   test sends a real chat completion (fine for one explicit click); a background sweep doing
+   that across every tenant forever would bill customers for requests they never made. The
+   sweep instead hits each provider's model-listing endpoint (same credential, zero cost),
+   and leaves a provider with no listing endpoint `unchecked` rather than guessing. New
+   `GET /api/providers/health` + a system-check panel on `/providers` with three visually
+   distinct states (reachable/unreachable/unchecked — unchecked must never render as a
+   failure). Fixed a real pre-existing contrast bug while in that file: "verified" and
+   "failing" credential badges both used red-family tones and were hard to tell apart.
+3. **Multi-provider key scope, editable after creation** (`4512e7a`): the "Allowed Scope"
+   selector at key creation was a single-provider dropdown covering only 5 of the 9
+   providers; there was also no way to edit a key's scope after creation despite
+   `PATCH /api/keys/{id}` already accepting `allowed_models`. Replaced with a multi-select
+   chip picker (`ScopeChips`), reused for a new inline "Edit" affordance on each key row.
+   **Found and fixed a real bug before shipping**: there was no way to *clear* a key's scope
+   back to unrestricted — `allowed_models: []` cannot mean that, because
+   `engine::router::is_allowed` treats an empty-but-present allowlist as "matches nothing," a
+   total lockout. A UI that let someone deselect every chip and save would have silently
+   locked their key out of every provider. Fixed with a new `clear_allowed_models: bool` on
+   `UpdateKeyRequest`, handled as a separate SQL `CASE` in `repo::update_api_key` rather than
+   folded into the existing `COALESCE` (which has no way to express "set this nullable column
+   back to NULL" without making omission and clearing indistinguishable). New DB-gated
+   integration test proves the full lifecycle. Verified live in a browser that the clear path
+   actually sends `clear_allowed_models: true` — read the real network request body, not just
+   the UI's resulting display, since an empty array and a cleared scope look identical in the
+   UI but are very different on the wire.
+
+All three: `cargo test` 916 lib / 986 full suite, `fmt`/`clippy --all-targets -D warnings`
+clean, `tsc`/`eslint`/design-tokens clean, `next build` 27 routes, each verified live in a
+real browser against a throwaway local mock (Docker still unavailable on this machine).
+
+Deliberately not started this round, flagged to the user as bigger pieces once this batch
+lands: policy templates, an Organization page, a cross-tenant request log for admins,
+"clear logs" for a key, the project-creation → pick-a-lead → add-members flow (backend
+exists via `team_memberships.role`/`POST /api/org/teams/{id}/members`, UX flow needed), and
+the frontend redesign itself — deliberately sequenced *after* structural changes (splitting
+People/Teams/Projects, adding Analytics/Organization pages) so design work doesn't get
+thrown away when pages move.
+
+---
+
 **Session 16 (2026-09-08), latest: the user shared 22 screenshots of a competitor multi-
 tenant AI gateway ("ServIQ"/"Tokenator") and asked to compare, adopt what's better, and
 close gaps — "solve role-based access... in a much better way."** Used plan mode: compared
@@ -315,17 +376,28 @@ before building it.
 
 ## What Actually Works — Verified
 
-**As of session 16's final commit (2026-09-08):** `cargo test --lib` → **913 passing, 0
-failing, 0 ignored** (910 earlier the same session; the admin console + decision-trace work
-added 3 more pure-logic tests, DB-gated ones live in the integration binaries below). Full
-`cargo test` (lib + every integration binary) → **981 passing**. `clippy --all-targets
+**As of session 17's latest commit (2026-09-09):** `cargo test --lib` → **916 passing, 0
+failing, 0 ignored** (913 at the end of session 16; the analytics/provider-health/key-scope
+work added 3 more pure-logic tests, DB-gated ones live in the integration binaries below).
+Full `cargo test` (lib + every integration binary) → **986 passing**. `clippy --all-targets
 -D warnings` clean. `cargo fmt --check` clean. Dashboard: `tsc --noEmit`,
 `eslint . && check-design-tokens.mjs` clean, `next build` produces 27 static routes with no
 errors. (The two paragraphs below are session 6/7's own numbers, left as historical record
 rather than silently overwritten — see the Session Log for what changed between then and
 now.)
 
-**Newest this session, verified live in a real browser** (a throwaway local mock of the
+**Newest this session (17), verified live in a real browser** (a throwaway local mock of
+the management API): `/analytics`'s project filter and range picker both re-scope the
+charts and stats correctly; quiet days with no traffic render as an honest drop to zero in
+both charts rather than being skipped; a member-role session sees the analytics chart but
+gets an explanatory note in place of the org-wide project table; `/providers`' new system
+check renders three visually distinct reachable/unreachable/unchecked states; a key's
+Allowed Scope chips correctly pre-populate from its current restriction on Edit, and
+clearing every chip and saving was confirmed — by reading the actual network request body,
+not just the resulting UI — to send `clear_allowed_models: true` rather than an empty array
+that would have silently locked the key out of every provider.
+
+**Session 16, verified live in a real browser** (a throwaway local mock of the
 management API): the admin console's tenant list/create/detail/plan-change all round-trip
 correctly; the cross-org audit trail resolves entries across multiple tenants by name; a
 request row in `/requests` expands inline to show its persisted decision trace, numbered
@@ -766,6 +838,25 @@ tests. Full detail in the Session Log below and the audit artifact.
 ---
 
 ## Next Steps (in order)
+
+**Added by session 17's backlog-clearing work, ahead of everything below:**
+1. **The rest of the founder's backlog, not started this round, in the order it was
+   triaged**: the project-creation → pick-a-lead → add-members flow (backend already
+   supports it — `team_memberships.role`, `POST /api/org/teams/{id}/members` — this is a UX
+   flow to build, not new API surface); policy templates; an Organization page; a
+   cross-tenant request log for admins (today's `/requests` is always the caller's own org —
+   an admin equivalent would mirror the `/admin/audit`'s "all orgs by default" pattern);
+   "clear logs" for a key.
+2. **The frontend redesign itself**, deliberately last: the founder's own backlog note asks
+   to split People/Teams/Projects and add new pages (Analytics — done this round —
+   Organization). Redesigning pages that are about to be restructured would be wasted
+   design work; sequence structure before paint.
+3. **Verify this round's three features against the real gateway**, not just the local
+   mock — same standing caveat as every prior round: the mock's JSON shapes are hand-typed
+   to match the real Rust response structs, which is good evidence but not the same claim as
+   a real `GET /api/analytics/projects` response with real multi-project data, a real
+   provider-health sweep actually catching a bad key, or a real `clear_allowed_models`
+   round-trip through Postgres.
 
 **Added by session 16's newest work (admin console + persisted decision trace), ahead of
 everything below:**
