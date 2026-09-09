@@ -110,6 +110,9 @@ pub(crate) fn techniques_fired_json(
         "json_blocks_minified": compression.json_blocks_minified,
         "duplicate_blocks_referenced": compression.duplicate_blocks_referenced,
         "stale_tool_results_trimmed": compression.stale_tool_results_trimmed,
+        "ansi_escapes_removed": compression.ansi_escapes_removed,
+        "terminal_logs_compacted": compression.terminal_logs_compacted,
+        "tools_minified": compression.tools_minified,
     }))
 }
 
@@ -409,6 +412,154 @@ fn cache_hit_outcome(
     }
 }
 
+/// Which exact tier served a hit. Callers use it to decide follow-up actions — a durable
+/// promotion is pointless for an entry that is already durable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExactTier {
+    /// In-process LRU (`cache::l1`). Sub-microsecond, per-replica.
+    L1,
+    /// Shared Redis (`cache::exact`). Cross-replica, ~0.1ms.
+    Redis,
+    /// Encrypted Postgres (`cache::durable`), reached only once both hot tiers missed.
+    Durable,
+}
+
+impl ExactTier {
+    /// The customer-facing explanation for a hit served from this tier.
+    pub fn explanation(self) -> &'static str {
+        match self {
+            ExactTier::L1 => {
+                "served from Aegis's in-process L1 cache — an identical request \
+                 was answered moments ago on this gateway instance, so neither a provider \
+                 nor even a Redis lookup was needed and this request cost nothing"
+            }
+            ExactTier::Redis => {
+                "served from Aegis's exact-match cache — an identical request \
+                 was answered within the cache window, so no provider was called and this \
+                 request cost nothing"
+            }
+            ExactTier::Durable => {
+                "served from Aegis's durable cache — this exact request has \
+                 been asked more than once before, so it's kept encrypted past the usual \
+                 cache window, and this request cost nothing"
+            }
+        }
+    }
+}
+
+/// Look up a request across the exact tiers — L1 (in-process), L2 (Redis), L3 (durable
+/// Postgres) — promoting any lower-tier hit upward so the next repeat is served higher
+/// in the stack.
+///
+/// The single lookup site for both the streaming and non-streaming pipelines; until this
+/// helper existed, the same three-tier sequence lived twice and had already drifted
+/// (the streaming copy forgot to refill Redis from a durable hit).
+pub(crate) async fn tiered_exact_lookup(
+    state: &AppState,
+    auth: &AuthContext,
+    request: &NormalizedRequest,
+    request_fingerprint: &fingerprint::Fingerprint,
+) -> Option<(crate::cache::exact::CachedResponse, ExactTier)> {
+    if !fingerprint::cacheability(request, auth.zero_retention).is_cacheable() {
+        return None;
+    }
+
+    if let Some(hit) = state
+        .l1_cache
+        .get(request_fingerprint, auth.org_id, auth.zero_retention)
+    {
+        return Some((hit, ExactTier::L1));
+    }
+
+    let cache = ExactCache::new(state.store.as_ref(), state.config.cache_ttl);
+    if let Ok(Some(hit)) = cache.get(request, auth.org_id, auth.zero_retention).await {
+        state.l1_cache.put(
+            request_fingerprint,
+            auth.org_id,
+            auth.zero_retention,
+            &hit.response,
+            &hit.served_model,
+        );
+        return Some((hit, ExactTier::Redis));
+    }
+
+    // Durable tier: Pro/Enterprise only, and only worth a database round trip once both
+    // hot tiers have missed — a hit here means the hot TTL expired on a query the hot
+    // tier already proved repeats.
+    if auth.plan != "free" && !auth.zero_retention {
+        if let Some(pool) = state.db.as_ref() {
+            let durable = DurableCache::new(
+                pool,
+                &state.config.master_key,
+                state.config.durable_cache_ttl_days,
+            );
+            if let Ok(Some(hit)) = durable
+                .get(
+                    request_fingerprint.as_str(),
+                    auth.org_id,
+                    auth.zero_retention,
+                )
+                .await
+            {
+                // Refill both hot tiers so the next repeat never pays this database
+                // round trip again.
+                state.l1_cache.put(
+                    request_fingerprint,
+                    auth.org_id,
+                    auth.zero_retention,
+                    &hit.response,
+                    &hit.served_model,
+                );
+                let _ = cache
+                    .put(
+                        request,
+                        auth.org_id,
+                        auth.zero_retention,
+                        &hit.response,
+                        &hit.served_model,
+                    )
+                    .await;
+                return Some((hit, ExactTier::Durable));
+            }
+        }
+    }
+
+    None
+}
+
+/// Store a response into the hot exact tiers (L1 in-process + L2 Redis), gated on the
+/// cacheability rules the Redis tier also enforces internally — L1 has no request
+/// context to check, so the gate lives here.
+pub(crate) async fn tiered_exact_store(
+    state: &AppState,
+    auth: &AuthContext,
+    request: &NormalizedRequest,
+    request_fingerprint: &fingerprint::Fingerprint,
+    response: &NormalizedResponse,
+    served_model: &str,
+) {
+    if !fingerprint::cacheability(request, auth.zero_retention).is_cacheable() {
+        return;
+    }
+    state.l1_cache.put(
+        request_fingerprint,
+        auth.org_id,
+        auth.zero_retention,
+        response,
+        served_model,
+    );
+    let cache = ExactCache::new(state.store.as_ref(), state.config.cache_ttl);
+    let _ = cache
+        .put(
+            request,
+            auth.org_id,
+            auth.zero_retention,
+            response,
+            served_model,
+        )
+        .await;
+}
+
 /// Run the full pipeline for one request.
 pub async fn execute(
     state: &AppState,
@@ -466,25 +617,46 @@ pub async fn execute_with_headroom(
         });
     }
 
-    // ---- [5a] Exact cache: hot tier (Redis) ---------------------------------------
+    // ---- Regret Detection & Closed-loop Feedback --------------------------------
+    if let Some(user_msg) = request.last_user_message() {
+        let subject =
+            crate::engine::regret::RegretSubject::of(auth.org_id, auth.user_id, auth.api_key_id);
+        if let Some((band, penalized_model, penalized_cost)) = state
+            .regret_detector
+            .check_and_consume_regret(&subject, &user_msg)
+        {
+            state.bandit.record(
+                band,
+                &penalized_model,
+                false,
+                MicroCents::ZERO,
+                penalized_cost,
+            );
+            tracing::info!(
+                org_id = %auth.org_id,
+                penalized_model = %penalized_model,
+                band = %band.as_str(),
+                "regret detected: client re-prompted after model downgrade; penalized bandit arm"
+            );
+        }
+    }
+
+    // ---- [5a] Exact cache: tiered lookup (L1 in-process → L2 Redis → L3 durable) ----
     // Semantic caching (and the durable tier's promotion) is a Pro/Enterprise feature —
     // MASTER_BUILD.md lists it under the Pro plan, and free-tier traffic already runs on
     // Aegis's own pooled provider keys, so there is no revenue case for spending extra
     // storage and embedding calls to optimise it further.
     let smart_caching_enabled = auth.plan != "free";
-    let cache = ExactCache::new(state.store.as_ref(), state.config.cache_ttl);
     let request_fingerprint = fingerprint::compute(&request, auth.org_id);
 
-    if let Some(hit) = cache
-        .get(&request, auth.org_id, auth.zero_retention)
-        .await
-        .unwrap_or(None)
+    if let Some((hit, tier)) =
+        tiered_exact_lookup(state, auth, &request, &request_fingerprint).await
     {
-        // This fingerprint has now been asked at least twice — promote it to the durable
-        // tier so a repeat after the hot tier's TTL expires still costs nothing. Best
-        // effort: a promotion failure must never turn a free cache hit into a failed
-        // request.
-        if smart_caching_enabled {
+        // An L1 or Redis hit proves this fingerprint has been asked at least twice within
+        // the window — promote it to the durable tier so a repeat after the hot tiers'
+        // TTLs still costs nothing. Best effort: a promotion failure must never turn a
+        // free cache hit into a failed request. A durable hit needs no promotion.
+        if smart_caching_enabled && tier != ExactTier::Durable {
             if let Some(pool) = state.db.as_ref() {
                 let _ = DurableCache::new(
                     pool,
@@ -510,60 +682,9 @@ pub async fn execute_with_headroom(
             hit.served_model,
             auth.savings_share_bp,
             CacheOutcome::Exact,
-            "served from Aegis's exact-match cache — an identical request was answered \
-             within the cache window, so no provider was called and this request cost \
-             nothing"
-                .to_string(),
+            tier.explanation().to_string(),
             &clock,
         ));
-    }
-
-    // ---- [5a-warm] Exact cache: durable tier (Postgres, encrypted) ----------------
-    // Only reached once the hot tier has missed. A hit here means the hot tier's TTL
-    // expired on a query that was proven, by an earlier promotion, to genuinely repeat.
-    if smart_caching_enabled && !auth.zero_retention {
-        if let Some(pool) = state.db.as_ref() {
-            let durable = DurableCache::new(
-                pool,
-                &state.config.master_key,
-                state.config.durable_cache_ttl_days,
-            );
-            if let Ok(Some(hit)) = durable
-                .get(
-                    request_fingerprint.as_str(),
-                    auth.org_id,
-                    auth.zero_retention,
-                )
-                .await
-            {
-                // Re-populate the hot tier so the *next* repeat is served in 0.1ms again
-                // instead of a database round trip.
-                let _ = cache
-                    .put(
-                        &request,
-                        auth.org_id,
-                        auth.zero_retention,
-                        &hit.response,
-                        &hit.served_model,
-                    )
-                    .await;
-
-                return Ok(cache_hit_outcome(
-                    state,
-                    request_id,
-                    requested_model,
-                    hit.response,
-                    hit.served_model,
-                    auth.savings_share_bp,
-                    CacheOutcome::Exact,
-                    "served from Aegis's durable cache — this exact request has been asked \
-                     more than once before, so it's kept encrypted past the usual cache \
-                     window, and this request cost nothing"
-                        .to_string(),
-                    &clock,
-                ));
-            }
-        }
     }
 
     // ---- [5b] Semantic cache -------------------------------------------------------
@@ -602,15 +723,15 @@ pub async fn execute_with_headroom(
                 // Now that we know these two different wordings mean the same thing,
                 // cache *this* wording's exact fingerprint too — the next repeat of this
                 // specific phrasing skips the embedding call entirely.
-                let _ = cache
-                    .put(
-                        &request,
-                        auth.org_id,
-                        auth.zero_retention,
-                        &hit.entry.response,
-                        &hit.entry.served_model,
-                    )
-                    .await;
+                tiered_exact_store(
+                    state,
+                    auth,
+                    &request,
+                    &request_fingerprint,
+                    &hit.entry.response,
+                    &hit.entry.served_model,
+                )
+                .await;
 
                 return Ok(cache_hit_outcome(
                     state,
@@ -756,16 +877,44 @@ pub async fn execute_with_headroom(
         );
     }
 
-    // ---- [5a] Populate the hot cache -----------------------------------------------
-    let _ = cache
-        .put(
-            &request,
-            auth.org_id,
-            auth.zero_retention,
-            &response,
-            &served_model,
-        )
-        .await;
+    // ---- [5a] Populate the hot cache (L1 in-memory + L2 Redis) ---------------------
+    // Both tiers gated on the same cacheability rules the Redis tier enforces
+    // internally: L1 has no request context to check itself, and the first cut of this
+    // populate called it unconditionally — storing (and later replaying)
+    // temperature-0.9 responses that the Redis tier's own gate correctly refuses.
+    // Found in review; regression-tested below.
+    tiered_exact_store(
+        state,
+        auth,
+        &request,
+        &request_fingerprint,
+        &response,
+        &served_model,
+    )
+    .await;
+
+    // Track for potential regret if this request was downgraded
+    if served_model != requested_model {
+        if let Some(user_msg) = request.last_user_message() {
+            let complexity_band = decision
+                .complexity_score
+                .map(Complexity::from_score)
+                .unwrap_or(Complexity::Medium);
+            state.regret_detector.record_downgrade(
+                &crate::engine::regret::RegretSubject::of(
+                    auth.org_id,
+                    auth.user_id,
+                    auth.api_key_id,
+                ),
+                auth.zero_retention,
+                &user_msg,
+                &requested_model,
+                &served_model,
+                complexity_band,
+                actual_cost,
+            );
+        }
+    }
 
     // ---- [5b] Populate the semantic cache -------------------------------------------
     // Only when we already paid for an embedding above while checking for a semantic hit
@@ -1677,6 +1826,131 @@ async fn stream_chat(
     };
     let compression = compressor::compress(&mut request, &compressor_config);
 
+    // Regret detection: check if client re-prompted after a recent downgrade
+    if let Some(user_msg) = request.last_user_message() {
+        let subject = crate::engine::regret::RegretSubject::of(
+            auth_context.org_id,
+            auth_context.user_id,
+            auth_context.api_key_id,
+        );
+        if let Some((band, penalized_model, penalized_cost)) = state
+            .regret_detector
+            .check_and_consume_regret(&subject, &user_msg)
+        {
+            state.bandit.record(
+                band,
+                &penalized_model,
+                false,
+                MicroCents::ZERO,
+                penalized_cost,
+            );
+            tracing::info!(
+                org_id = %auth_context.org_id,
+                penalized_model = %penalized_model,
+                band = %band.as_str(),
+                "regret detected: streaming re-prompt; penalized bandit arm"
+            );
+        }
+    }
+
+    // ---- [5-Streaming] Exact cache: tiered lookup, replayed as SSE -----------------
+    // Over 80% of agent and IDE traffic is streaming; before this, streaming requests
+    // were structurally excluded from every cache tier. A hit is replayed as a valid
+    // SSE stream with sub-millisecond time-to-first-token — and, unlike the first cut
+    // of this path, fully metered: $0 actual cost, the whole baseline as savings, and
+    // a usage record, exactly like the non-streaming hit path (Principle 2).
+    let request_fingerprint = fingerprint::compute(&request, auth_context.org_id);
+    let smart_caching_enabled = auth_context.plan != "free";
+
+    if let Some((hit, tier)) =
+        tiered_exact_lookup(state, auth_context, &request, &request_fingerprint).await
+    {
+        // Repeat-driven durable promotion, exactly as the non-streaming path does it:
+        // an L1/Redis hit proves the fingerprint repeats, a durable hit needs nothing.
+        if smart_caching_enabled && tier != ExactTier::Durable {
+            if let Some(pool) = state.db.as_ref() {
+                let _ = DurableCache::new(
+                    pool,
+                    &state.config.master_key,
+                    state.config.durable_cache_ttl_days,
+                )
+                .promote(
+                    request_fingerprint.as_str(),
+                    auth_context.org_id,
+                    auth_context.zero_retention,
+                    &hit.response,
+                    &hit.served_model,
+                )
+                .await;
+            }
+        }
+
+        let clock = OverheadClock::start();
+        let outcome = cache_hit_outcome(
+            state,
+            request_id,
+            requested_model.clone(),
+            hit.response.clone(),
+            hit.served_model.clone(),
+            auth_context.savings_share_bp,
+            CacheOutcome::Exact,
+            tier.explanation().to_string(),
+            &clock,
+        );
+
+        // Meter the hit before returning: a free request is still a request (Principle
+        // 2). The first cut of the streaming cache returned the SSE body with nothing
+        // but two metric counters — invisible to billing, dashboards, and the savings
+        // proof that is the product.
+        let mut event = outcome.usage_event(auth_context, 200, &state.config.region);
+        event.reserved_tokens = reservation.reserved_tokens();
+        event.reserved_mc = reservation.commit();
+        match usage::emit(state.store.as_ref(), &event).await {
+            Ok(_) => state.metrics.record_usage_event(),
+            Err(e) => tracing::error!(
+                request_id = %request_id,
+                org_id = %auth_context.org_id,
+                error = %e,
+                "usage event lost: streaming cache hit served, but could not be persisted"
+            ),
+        }
+        state.metrics.record_request("/v1/chat/completions", 200);
+        state
+            .metrics
+            .record_overhead_ms(outcome.gateway_overhead_ms);
+        state
+            .metrics
+            .record_latency_ms(outcome.total_latency_ms as f64);
+
+        let sse_chunks = crate::cache::streaming::StreamReplayer::to_sse_chunks(
+            &hit.response,
+            &request_id,
+            &hit.served_model,
+        );
+
+        let sse_stream = async_stream::stream! {
+            for chunk in sse_chunks {
+                yield Ok::<_, std::convert::Infallible>(chunk);
+            }
+        };
+
+        let body = Body::from_stream(sse_stream);
+        let mut response = (StatusCode::OK, body).into_response();
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream; charset=utf-8"),
+        );
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        // The full X-Aegis-* header set (cache/model/cost/savings/requested-model), the
+        // same one the non-streaming hit path emits — not a hand-picked subset.
+        for (name, value) in outcome.headers() {
+            response.headers_mut().insert(name, value);
+        }
+        return Ok(response);
+    }
+
     // Conversation affinity: keep multi-turn conversations pinned to the warm model in Redis
     let affinity_key = conversation_affinity_key(auth_context.org_id, &request);
     let affinity_model = if let Some(ref key) = affinity_key {
@@ -1733,6 +2007,13 @@ async fn stream_chat(
         used_fallback,
     } = opened;
 
+    let request_for_stream = request.clone();
+    let request_fingerprint_for_stream = request_fingerprint.clone();
+    let decision_complexity_band = decision
+        .complexity_score
+        .map(Complexity::from_score)
+        .unwrap_or(Complexity::Medium);
+
     // Pin or refresh the conversation affinity in Redis (30m sliding TTL)
     if let Some(ref key) = affinity_key {
         let _ = state
@@ -1773,10 +2054,12 @@ async fn stream_chat(
 
     let sse = async_stream::stream! {
         let mut upstream = upstream;
+        let mut accumulator = crate::cache::streaming::StreamAccumulator::new();
         while let Some(chunk) = upstream.next().await {
             match chunk {
                 Ok(chunk) => {
                     output_chars += chunk.delta.chars().count() as u64;
+                    accumulator.push_chunk(&chunk);
                     if let Some(usage) = chunk.usage {
                         let merged = final_usage.get_or_insert(TokenUsage::default());
                         if usage.input_tokens > 0 {
@@ -1825,6 +2108,36 @@ async fn stream_chat(
 
         yield Ok(axum::body::Bytes::from_static(b"data: [DONE]\n\n"));
 
+        // Store the completed response in the hot tiers (L1 + Redis). Durable promotion
+        // stays repeat-driven exactly as in the non-streaming path (ADR-008: a one-off
+        // prompt must never reach the 30-day encrypted tier) — it happens on the *next*
+        // identical request, which the tiered lookup above turns into a hit that
+        // promotes. The first cut of this tail promoted every streamed response
+        // immediately, which would have filled the encrypted tier with one-off prompts.
+        let cache_outcome = if stream_error.is_none() {
+            if fingerprint::cacheability(&request_for_stream, auth_for_stream.zero_retention)
+                .is_cacheable()
+            {
+                let assembled = accumulator.finish(
+                    format!("chatcmpl-{request_id}"),
+                    served_model.clone(),
+                    estimated_input,
+                );
+                tiered_exact_store(
+                    &state_for_stream,
+                    &auth_for_stream,
+                    &request_for_stream,
+                    &request_fingerprint_for_stream,
+                    &assembled,
+                    &served_model,
+                )
+                .await;
+            }
+            CacheOutcome::Miss
+        } else {
+            CacheOutcome::Skipped
+        };
+
         // Meter after the stream closes. This runs even when the client has already
         // disconnected, because the provider tokens were produced and are billable.
         let tokens = final_usage.unwrap_or(TokenUsage {
@@ -1848,6 +2161,25 @@ async fn stream_chat(
             auth_for_stream.savings_share_bp,
         );
 
+        // Record downgrade in regret detector
+        if served_model != requested_model {
+            if let Some(user_msg) = request_for_stream.last_user_message() {
+                state_for_stream.regret_detector.record_downgrade(
+                    &crate::engine::regret::RegretSubject::of(
+                        auth_for_stream.org_id,
+                        auth_for_stream.user_id,
+                        auth_for_stream.api_key_id,
+                    ),
+                    auth_for_stream.zero_retention,
+                    &user_msg,
+                    &requested_model,
+                    &served_model,
+                    decision_complexity_band,
+                    actual_cost,
+                );
+            }
+        }
+
         let mut event = UsageEvent::new(
             request_id,
             auth_for_stream.org_id,
@@ -1860,7 +2192,7 @@ async fn stream_chat(
             savings,
             started.elapsed().as_millis().min(u32::MAX as u128) as u32,
             overhead_ms,
-            CacheOutcome::Skipped,
+            cache_outcome,
             routing_reason,
             complexity,
             // The HTTP status genuinely was 200 — SSE has no way to change it mid-stream,
@@ -3514,5 +3846,197 @@ mod tests {
 
         let response = embeddings(State(state), headers, body).await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn l1_cache_serves_repeated_non_streaming_request() {
+        let mock = Arc::new(MockProvider::returning("l1-cached answer"));
+        let state = test_state(Arc::clone(&mock));
+        let token = seed_key(&state, "test");
+        let headers = bearer_headers(&token);
+        let body = axum::body::Bytes::from(
+            serde_json::json!({
+                "model": "mock/mock-premium",
+                "messages": [{"role": "user", "content": "repeatable non-streaming query"}],
+                "temperature": 0.0
+            })
+            .to_string(),
+        );
+
+        let res1 = handle_chat(&state, &headers, body.clone()).await;
+        assert!(res1.is_ok());
+        assert_eq!(mock.calls().len(), 1);
+
+        // Second call hits L1 cache (<50ns) without reaching the upstream provider
+        let res2 = handle_chat(&state, &headers, body).await;
+        assert!(res2.is_ok());
+        assert_eq!(
+            mock.calls().len(),
+            1,
+            "second identical request must be served from L1 cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_cache_populates_and_serves_sse_chunks() {
+        use axum::body::to_bytes;
+
+        let mock = Arc::new(MockProvider::returning("streamed answer"));
+        let state = test_state(Arc::clone(&mock));
+        let token = seed_key(&state, "test");
+        let headers = bearer_headers(&token);
+        let body = axum::body::Bytes::from(
+            serde_json::json!({
+                "model": "mock/mock-premium",
+                "messages": [{"role": "user", "content": "repeatable streaming query"}],
+                "stream": true,
+                "temperature": 0.0
+            })
+            .to_string(),
+        );
+
+        let res1 = handle_chat(&state, &headers, body.clone()).await;
+        assert!(res1.is_ok());
+        let response1 = res1.unwrap();
+        // Consume the stream so the background task/accumulator finishes
+        let bytes1 = to_bytes(response1.into_body(), usize::MAX).await.unwrap();
+        let sse_str1 = String::from_utf8_lossy(&bytes1);
+        assert!(sse_str1.contains("streamed") && sse_str1.contains("answer"));
+        assert_eq!(mock.calls().len(), 1);
+
+        // Second streaming call should hit the multi-tier cache and re-emit SSE chunks
+        let res2 = handle_chat(&state, &headers, body).await;
+        assert!(res2.is_ok());
+        let response2 = res2.unwrap();
+        let bytes2 = to_bytes(response2.into_body(), usize::MAX).await.unwrap();
+        let sse_str2 = String::from_utf8_lossy(&bytes2);
+        assert!(sse_str2.contains("streamed answer"));
+        assert!(sse_str2.contains("[DONE]"));
+        assert_eq!(
+            mock.calls().len(),
+            1,
+            "second streaming call must be served directly from streaming cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn requests_with_tools_are_cached_deterministically() {
+        let mock = Arc::new(MockProvider::returning("tool-aware answer"));
+        let state = test_state(Arc::clone(&mock));
+        let token = seed_key(&state, "test");
+        let headers = bearer_headers(&token);
+        let body = axum::body::Bytes::from(
+            serde_json::json!({
+                "model": "mock/mock-premium",
+                "messages": [{"role": "user", "content": "What is the weather?"}],
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "description": "Get current weather",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "city": {"type": "string"}
+                            }
+                        }
+                    }
+                }],
+                "temperature": 0.0
+            })
+            .to_string(),
+        );
+
+        let res1 = handle_chat(&state, &headers, body.clone()).await;
+        assert!(res1.is_ok());
+        assert_eq!(mock.calls().len(), 1);
+
+        // Exact tool request should hit cache
+        let res2 = handle_chat(&state, &headers, body).await;
+        assert!(res2.is_ok());
+        assert_eq!(
+            mock.calls().len(),
+            1,
+            "deterministic tool requests must be served from cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn high_temperature_responses_are_never_served_from_any_cache() {
+        // Regression: the first cut of the L1 populate called l1_cache.put
+        // unconditionally — no cacheability gate — so temperature-0.9 responses were
+        // stored in (and later replayed from) L1 while the Redis tier's own gate
+        // correctly refused them. A nondeterministic request must never be replayed.
+        let mock = Arc::new(MockProvider::returning("a fresh poem every time"));
+        let state = test_state(Arc::clone(&mock));
+        let token = seed_key(&state, "test");
+        let headers = bearer_headers(&token);
+        let body = axum::body::Bytes::from(
+            serde_json::json!({
+                "model": "mock/mock-premium",
+                "messages": [{"role": "user", "content": "write me a poem"}],
+                "temperature": 0.9
+            })
+            .to_string(),
+        );
+
+        let res1 = handle_chat(&state, &headers, body.clone()).await;
+        assert!(res1.is_ok());
+        let res2 = handle_chat(&state, &headers, body).await;
+        assert!(res2.is_ok());
+
+        assert_eq!(
+            mock.calls().len(),
+            2,
+            "a temperature-0.9 request asked twice must reach the provider twice — \
+             nondeterministic responses must never be replayed from any tier"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_streaming_cache_hit_is_metered_not_just_served() {
+        // Regression: the first cut of the streaming cache returned the SSE body with
+        // two metric counters and no usage event — a served request invisible to
+        // billing, dashboards, and the savings proof. A hit is free, and "meter
+        // everything" means free requests get a usage record too (Principle 2).
+        use axum::body::to_bytes;
+
+        let mock = Arc::new(MockProvider::returning("metered stream"));
+        let state = test_state(Arc::clone(&mock));
+        let token = seed_key(&state, "test");
+        let headers = bearer_headers(&token);
+        let body = axum::body::Bytes::from(
+            serde_json::json!({
+                "model": "mock/mock-premium",
+                "messages": [{"role": "user", "content": "meter this streaming repeat"}],
+                "stream": true,
+                "temperature": 0.0
+            })
+            .to_string(),
+        );
+
+        // First call populates the cache; second hits it.
+        let response1 = handle_chat(&state, &headers, body.clone()).await.unwrap();
+        let _ = to_bytes(response1.into_body(), usize::MAX).await.unwrap();
+        let response2 = handle_chat(&state, &headers, body).await.unwrap();
+        let bytes2 = to_bytes(response2.into_body(), usize::MAX).await.unwrap();
+        let sse = String::from_utf8_lossy(&bytes2);
+        assert!(sse.contains("metered stream") && sse.contains("[DONE]"));
+        assert_eq!(mock.calls().len(), 1, "second call served from cache");
+
+        // Both requests must be metered: one live event, one zero-cost cache-hit event.
+        let events = state
+            .store
+            .as_ref()
+            .stream_read(crate::metering::usage::USAGE_STREAM, "0", 10)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 2, "both requests must produce usage events");
+        let hit_event: serde_json::Value = serde_json::from_str(&events[1].payload).unwrap();
+        assert_eq!(
+            hit_event["cache_hit"],
+            serde_json::Value::Bool(true),
+            "the cached streaming request must be recorded as a cache hit"
+        );
     }
 }

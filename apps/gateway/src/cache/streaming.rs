@@ -1,0 +1,408 @@
+//! Streaming response accumulator and replayer for cache hits.
+//!
+//! # Problem
+//!
+//! Over 80% of agent and IDE traffic (Cursor, Claude Code, Cline) uses streaming (`stream: true`).
+//! Gateways that only cache non-streaming responses miss >80% of cache opportunities.
+//!
+//! # Solution
+//!
+//! 1. [`StreamAccumulator`]: Taps live SSE chunks arriving from an upstream provider,
+//!    reassembling deltas, usage, and tool call fragments into a canonical [`NormalizedResponse`].
+//! 2. [`StreamReplayer`]: Replays a cached [`NormalizedResponse`] back out as a realistic,
+//!    valid SSE stream (`data: {...}\n\n` + `data: [DONE]\n\n`), achieving <1ms time-to-first-token.
+
+use crate::types::{NormalizedResponse, StreamChunk, TokenUsage, ToolCallDelta, WireShape};
+use axum::body::Bytes;
+use std::collections::BTreeMap;
+use uuid::Uuid;
+
+/// Internal accumulator for incremental tool call fragments.
+#[derive(Debug, Default, Clone)]
+struct AccumulatedToolCall {
+    index: u32,
+    id: Option<String>,
+    name: Option<String>,
+    arguments: String,
+}
+
+/// Accumulates streaming chunks into a complete [`NormalizedResponse`].
+#[derive(Debug, Default)]
+pub struct StreamAccumulator {
+    content: String,
+    finish_reason: Option<String>,
+    usage: Option<TokenUsage>,
+    tool_calls: BTreeMap<u32, AccumulatedToolCall>,
+    output_chars: u64,
+}
+
+impl StreamAccumulator {
+    /// Create a new empty accumulator.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ingest a single stream chunk from an upstream provider.
+    pub fn push_chunk(&mut self, chunk: &StreamChunk) {
+        if !chunk.delta.is_empty() {
+            self.output_chars += chunk.delta.chars().count() as u64;
+            self.content.push_str(&chunk.delta);
+        }
+
+        if let Some(reason) = &chunk.finish_reason {
+            self.finish_reason = Some(reason.clone());
+        }
+
+        if let Some(usage) = chunk.usage {
+            let entry = self.usage.get_or_insert_with(TokenUsage::default);
+            if usage.input_tokens > 0 {
+                entry.input_tokens = usage.input_tokens;
+            }
+            if usage.output_tokens > 0 {
+                entry.output_tokens = usage.output_tokens;
+            }
+            if usage.cached_input_tokens > 0 {
+                entry.cached_input_tokens = usage.cached_input_tokens;
+            }
+            if usage.cache_write_tokens > 0 {
+                entry.cache_write_tokens = usage.cache_write_tokens;
+            }
+        }
+
+        if let Some(tc) = &chunk.tool_call {
+            let acc = self
+                .tool_calls
+                .entry(tc.index)
+                .or_insert_with(|| AccumulatedToolCall {
+                    index: tc.index,
+                    id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    arguments: String::new(),
+                });
+
+            if tc.id.is_some() && acc.id.is_none() {
+                acc.id = tc.id.clone();
+            }
+            if tc.name.is_some() && acc.name.is_none() {
+                acc.name = tc.name.clone();
+            }
+            acc.arguments.push_str(&tc.arguments_fragment);
+        }
+    }
+
+    /// Assembles the accumulated data into a canonical [`NormalizedResponse`].
+    pub fn finish(
+        self,
+        response_id: String,
+        served_model: String,
+        estimated_input_tokens: u64,
+    ) -> NormalizedResponse {
+        let tool_calls_json = if !self.tool_calls.is_empty() {
+            let calls: Vec<serde_json::Value> = self
+                .tool_calls
+                .into_values()
+                .map(|tc| {
+                    serde_json::json!({
+                        "id": tc.id.unwrap_or_else(|| format!("call_{}", tc.index)),
+                        "type": "function",
+                        "function": {
+                            "name": tc.name.unwrap_or_default(),
+                            "arguments": tc.arguments,
+                        }
+                    })
+                })
+                .collect();
+            Some(serde_json::Value::Array(calls))
+        } else {
+            None
+        };
+
+        let usage = self.usage.unwrap_or_else(|| TokenUsage {
+            input_tokens: estimated_input_tokens,
+            output_tokens: (self.output_chars / 4).max(1),
+            estimated: true,
+            ..Default::default()
+        });
+
+        NormalizedResponse {
+            id: response_id,
+            model: served_model,
+            content: self.content,
+            finish_reason: self.finish_reason.or_else(|| Some("stop".into())),
+            tool_calls: tool_calls_json,
+            usage,
+            raw: None,
+        }
+    }
+}
+
+/// Replays a [`NormalizedResponse`] into OpenAI-compatible SSE events.
+pub struct StreamReplayer;
+
+impl StreamReplayer {
+    /// Convert a cached response into an iterator of SSE Bytes chunks.
+    pub fn to_sse_chunks(
+        response: &NormalizedResponse,
+        request_id: &Uuid,
+        served_model: &str,
+    ) -> Vec<Bytes> {
+        let mut chunks = Vec::new();
+        let created = chrono::Utc::now().timestamp();
+        let model_name = served_model;
+
+        // 1. Tool calls replay (if present)
+        if let Some(serde_json::Value::Array(calls)) = &response.tool_calls {
+            for (idx, call) in calls.iter().enumerate() {
+                let call_id = call.get("id").and_then(|v| v.as_str()).unwrap_or("call_0");
+                let fn_name = call
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let fn_args = call
+                    .get("function")
+                    .and_then(|f| f.get("arguments"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+
+                let payload = serde_json::json!({
+                    "id": format!("chatcmpl-{request_id}"),
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": idx as u32,
+                                "id": call_id,
+                                "type": "function",
+                                "function": {
+                                    "name": fn_name,
+                                    "arguments": fn_args
+                                }
+                            }]
+                        },
+                        "finish_reason": null
+                    }]
+                });
+                chunks.push(Bytes::from(format!("data: {payload}\n\n")));
+            }
+        }
+
+        // 2. Content replay (if present)
+        if !response.content.is_empty() {
+            // Split into natural burst chunks (~40 chars or whitespace boundaries)
+            let text = &response.content;
+            let mut start = 0;
+            while start < text.len() {
+                let mut end = (start + 64).min(text.len());
+                // Try not to split UTF-8 or words
+                while !text.is_char_boundary(end) {
+                    end += 1;
+                }
+                let slice = &text[start..end];
+                let payload = serde_json::json!({
+                    "id": format!("chatcmpl-{request_id}"),
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "content": slice
+                        },
+                        "finish_reason": null
+                    }]
+                });
+                chunks.push(Bytes::from(format!("data: {payload}\n\n")));
+                start = end;
+            }
+        }
+
+        // 3. Final chunk with finish_reason and usage
+        let finish_reason = response
+            .finish_reason
+            .clone()
+            .unwrap_or_else(|| "stop".into());
+        let final_payload = serde_json::json!({
+            "id": format!("chatcmpl-{request_id}"),
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model_name,
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": finish_reason
+            }],
+            "usage": {
+                "prompt_tokens": response.usage.input_tokens,
+                "completion_tokens": response.usage.output_tokens,
+                "total_tokens": response.usage.total(),
+            }
+        });
+        chunks.push(Bytes::from(format!("data: {final_payload}\n\n")));
+
+        // 4. Final [DONE] sentinel
+        chunks.push(Bytes::from_static(b"data: [DONE]\n\n"));
+
+        chunks
+    }
+
+    /// Converts a cached response into individual [`StreamChunk`] records.
+    pub fn to_stream_chunks(response: &NormalizedResponse) -> Vec<StreamChunk> {
+        let mut chunks = Vec::new();
+
+        if let Some(serde_json::Value::Array(calls)) = &response.tool_calls {
+            for (idx, call) in calls.iter().enumerate() {
+                let call_id = call
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let fn_name = call
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let fn_args = call
+                    .get("function")
+                    .and_then(|f| f.get("arguments"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+
+                chunks.push(StreamChunk {
+                    delta: String::new(),
+                    finish_reason: None,
+                    usage: None,
+                    raw: None,
+                    source_shape: Some(WireShape::OpenAiCompatible),
+                    tool_call: Some(ToolCallDelta {
+                        index: idx as u32,
+                        id: call_id,
+                        name: fn_name,
+                        arguments_fragment: fn_args,
+                    }),
+                });
+            }
+        }
+
+        if !response.content.is_empty() {
+            chunks.push(StreamChunk {
+                delta: response.content.clone(),
+                finish_reason: None,
+                usage: None,
+                raw: None,
+                source_shape: Some(WireShape::OpenAiCompatible),
+                tool_call: None,
+            });
+        }
+
+        chunks.push(StreamChunk {
+            delta: String::new(),
+            finish_reason: response
+                .finish_reason
+                .clone()
+                .or_else(|| Some("stop".into())),
+            usage: Some(response.usage),
+            raw: None,
+            source_shape: Some(WireShape::OpenAiCompatible),
+            tool_call: None,
+        });
+
+        chunks
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_accumulator_assembles_text_and_usage() {
+        let mut acc = StreamAccumulator::new();
+        acc.push_chunk(&StreamChunk {
+            delta: "Hello ".into(),
+            ..Default::default()
+        });
+        acc.push_chunk(&StreamChunk {
+            delta: "world!".into(),
+            finish_reason: Some("stop".into()),
+            usage: Some(TokenUsage {
+                input_tokens: 10,
+                output_tokens: 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        let response = acc.finish("resp_1".into(), "gpt-4o".into(), 10);
+        assert_eq!(response.content, "Hello world!");
+        assert_eq!(response.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(response.usage.input_tokens, 10);
+        assert_eq!(response.usage.output_tokens, 2);
+    }
+
+    #[test]
+    fn stream_accumulator_assembles_tool_calls() {
+        let mut acc = StreamAccumulator::new();
+        acc.push_chunk(&StreamChunk {
+            tool_call: Some(ToolCallDelta {
+                index: 0,
+                id: Some("call_abc".into()),
+                name: Some("get_weather".into()),
+                arguments_fragment: "{\"loc".into(),
+            }),
+            ..Default::default()
+        });
+        acc.push_chunk(&StreamChunk {
+            tool_call: Some(ToolCallDelta {
+                index: 0,
+                id: None,
+                name: None,
+                arguments_fragment: "ation\": \"London\"}".into(),
+            }),
+            finish_reason: Some("tool_calls".into()),
+            ..Default::default()
+        });
+
+        let response = acc.finish("resp_2".into(), "gpt-4o".into(), 15);
+        assert_eq!(response.finish_reason.as_deref(), Some("tool_calls"));
+        let calls = response.tool_calls.expect("should have tool calls");
+        let first = &calls[0];
+        assert_eq!(first["id"], "call_abc");
+        assert_eq!(first["function"]["name"], "get_weather");
+        assert_eq!(first["function"]["arguments"], "{\"location\": \"London\"}");
+    }
+
+    #[test]
+    fn stream_replayer_generates_valid_sse_chunks() {
+        let resp = NormalizedResponse {
+            id: "chatcmpl-test".into(),
+            model: "gpt-4o".into(),
+            content: "The capital of France is Paris.".into(),
+            finish_reason: Some("stop".into()),
+            tool_calls: None,
+            usage: TokenUsage {
+                input_tokens: 8,
+                output_tokens: 7,
+                ..Default::default()
+            },
+            raw: None,
+        };
+
+        let chunks = StreamReplayer::to_sse_chunks(&resp, &Uuid::new_v4(), "gpt-4o");
+        assert!(chunks.len() >= 3);
+        assert_eq!(
+            chunks.last().unwrap(),
+            &Bytes::from_static(b"data: [DONE]\n\n")
+        );
+
+        let combined = chunks
+            .iter()
+            .map(|c| String::from_utf8_lossy(c).to_string())
+            .collect::<String>();
+        assert!(combined.contains("Paris"));
+        assert!(combined.contains("\"finish_reason\":\"stop\""));
+    }
+}

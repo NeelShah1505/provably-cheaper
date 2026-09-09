@@ -8,7 +8,9 @@ pub mod durable;
 pub mod embed;
 pub mod exact;
 pub mod fingerprint;
+pub mod l1;
 #[cfg(feature = "local-embeddings")]
 pub mod onnx_embed;
 pub mod qdrant_grpc;
 pub mod semantic;
+pub mod streaming;

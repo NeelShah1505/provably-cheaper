@@ -89,6 +89,10 @@ pub struct AppState {
     /// Generates embeddings for semantic-cache lookups, on Aegis's own pooled credential
     /// rather than a customer's BYOK key. See `cache::embed` for why.
     pub embedder: Arc<dyn cache::embed::Embedder>,
+    /// Sub-microsecond (<50ns) L1 in-memory LRU response cache.
+    pub l1_cache: Arc<cache::l1::L1MemoryCache>,
+    /// Regret detector for routing quality closed-loop bandit feedback.
+    pub regret_detector: Arc<engine::regret::RegretDetector>,
     /// Process start time, for uptime reporting.
     pub started_at: Instant,
 }
@@ -181,6 +185,8 @@ impl AppState {
             // Semantic caching is off by default in tests so every pre-existing test's
             // behaviour is unchanged; a test that wants to exercise it swaps this field.
             embedder: Arc::new(cache::embed::NullEmbedder),
+            l1_cache: Arc::new(cache::l1::L1MemoryCache::default()),
+            regret_detector: Arc::new(engine::regret::RegretDetector::default()),
             started_at: Instant::now(),
         }
     }

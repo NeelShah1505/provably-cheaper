@@ -14,6 +14,7 @@
 use aegis_gateway::build_router;
 use aegis_gateway::cache;
 use aegis_gateway::config::Config;
+use aegis_gateway::engine;
 use aegis_gateway::engine::bandit::RoutingBandit;
 use aegis_gateway::engine::fallback::ProviderHealth;
 use aegis_gateway::metering::pricing::{PricingSnapshot, PricingTable};
@@ -273,6 +274,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         http,
         semantic_store,
         embedder,
+        l1_cache: Arc::new(cache::l1::L1MemoryCache::with_limits(
+            config.l1_cache_capacity_per_shard,
+            config.l1_cache_ttl,
+            config.l1_cache_max_entry_bytes,
+        )),
+        regret_detector: Arc::new(engine::regret::RegretDetector::default()),
         started_at: Instant::now(),
     };
 

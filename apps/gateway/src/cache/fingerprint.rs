@@ -99,6 +99,17 @@ pub fn compute(request: &NormalizedRequest, org_id: Uuid) -> Fingerprint {
         hasher.update(b"\0stop\0");
         hasher.update(stop.to_string().as_bytes());
     }
+    if !request.tools.is_empty() {
+        hasher.update(b"\0tools\0");
+        for tool in &request.tools {
+            hasher.update(tool.to_string().as_bytes());
+            hasher.update(b"\x1f");
+        }
+    }
+    if let Some(choice) = &request.tool_choice {
+        hasher.update(b"\0tool_choice\0");
+        hasher.update(choice.to_string().as_bytes());
+    }
 
     // Unmodelled parameters (seed, logit_bias, ...) also change the answer. `extra` is a
     // BTreeMap, so iteration order is deterministic.
@@ -140,13 +151,13 @@ pub enum Cacheability {
 }
 
 impl Cacheability {
-    /// True when the request may be cached.
-    pub fn is_cacheable(self) -> bool {
+    /// True when this request may use the cache.
+    pub fn is_cacheable(&self) -> bool {
         matches!(self, Cacheability::Cacheable)
     }
 
-    /// A short reason, for the request log.
-    pub fn as_str(self) -> &'static str {
+    /// Label for metrics and logs.
+    pub fn as_str(&self) -> &'static str {
         match self {
             Cacheability::Cacheable => "cacheable",
             Cacheability::NonDeterministic => "non_deterministic",
@@ -165,12 +176,6 @@ impl Cacheability {
 pub fn cacheability(request: &NormalizedRequest, zero_retention: bool) -> Cacheability {
     if zero_retention {
         return Cacheability::ZeroRetention;
-    }
-    if request.requires_tools() {
-        return Cacheability::ToolUse;
-    }
-    if request.stream {
-        return Cacheability::Streaming;
     }
     if request
         .temperature
@@ -337,11 +342,16 @@ mod tests {
     }
 
     #[test]
-    fn tool_requests_are_never_cached() {
-        // A cached tool call would skip the side effect the caller wanted.
-        let mut request = NormalizedRequest::simple("gpt-4o", "book a flight");
-        request.tools = vec![serde_json::json!({"type": "function", "function": {"name": "book"}})];
-        assert_eq!(cacheability(&request, false), Cacheability::ToolUse);
+    fn tool_requests_are_cacheable_and_hashed_deterministically() {
+        let mut req_a = NormalizedRequest::simple("gpt-4o", "book a flight");
+        req_a.tools = vec![serde_json::json!({"type": "function", "function": {"name": "book"}})];
+        assert_eq!(cacheability(&req_a, false), Cacheability::Cacheable);
+        assert!(cacheability(&req_a, false).is_cacheable());
+
+        let mut req_b = NormalizedRequest::simple("gpt-4o", "book a flight");
+        req_b.tools = vec![serde_json::json!({"type": "function", "function": {"name": "cancel"}})];
+
+        assert_ne!(compute(&req_a, org()), compute(&req_b, org()));
     }
 
     #[test]
@@ -361,12 +371,13 @@ mod tests {
     }
 
     #[test]
-    fn streaming_requests_are_not_cached() {
+    fn streaming_requests_are_cacheable() {
         let request = NormalizedRequest {
             stream: true,
             ..NormalizedRequest::simple("gpt-4o", "hi")
         };
-        assert_eq!(cacheability(&request, false), Cacheability::Streaming);
+        assert_eq!(cacheability(&request, false), Cacheability::Cacheable);
+        assert!(cacheability(&request, false).is_cacheable());
     }
 
     #[test]

@@ -22,6 +22,8 @@ them and re-introducing the bug it was written to avoid is a record of why.
 | [008](0008-tiered-durable-cache.md) | A durable, encrypted cache tier + wiring the semantic cache | Accepted | **Yes** — Part 5 specs two cache tiers, this adds a third |
 | [009](0009-local-onnx-embeddings.md) | Local ONNX embeddings for the semantic cache | Proposed — not yet verified, see the ADR | **Yes** — new native-binary dependency outside Part 2 |
 | [010](0010-qdrant-grpc-client.md) | Qdrant over gRPC, preferred over REST when configured | Accepted — compiled, linked, full test suite passes; not yet run against a live Qdrant | **Yes** — new gRPC dependency outside Part 2 |
+| [011](0011-l1-streaming-tool-cache.md) | L1 in-process cache tier, streaming-response caching, tool-request caching | Accepted — reviewed and hardened (UTF-8, gating, metering fixes) before commit | **Yes** — supersedes Part 5's "skip cache if tools present" rule |
+| [012](0012-regret-detection.md) | Regret detection: closed-loop bandit penalization on downgrades | Accepted — subject-scoped, zero-retention-excluded | No — new engine capability (session-14 deferral now satisfied) |
 
 ## Writing a new one
 

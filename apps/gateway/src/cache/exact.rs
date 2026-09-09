@@ -265,13 +265,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tool_and_high_temperature_requests_are_not_stored() {
+    async fn tool_requests_are_stored_but_high_temp_are_not() {
         let store = MemoryStore::new();
         let cache = ExactCache::new(&store, Duration::from_secs(60));
 
         let mut tools = NormalizedRequest::simple("gpt-4o", "book a flight");
         tools.tools = vec![serde_json::json!({"type": "function", "function": {"name": "b"}})];
-        assert!(!cache
+        assert!(cache
             .put(&tools, org(), false, &response("booked"), "m")
             .await
             .unwrap());

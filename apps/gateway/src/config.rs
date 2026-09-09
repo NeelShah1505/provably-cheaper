@@ -122,6 +122,12 @@ pub struct Config {
     pub default_rate_limit_per_minute: u32,
     /// Exact-cache TTL.
     pub cache_ttl: Duration,
+    /// L1 in-process response cache: entries per shard (32 shards), TTL, and the
+    /// per-entry byte cap that keeps one large response from being a memory incident.
+    /// See `cache::l1`.
+    pub l1_cache_capacity_per_shard: usize,
+    pub l1_cache_ttl: Duration,
+    pub l1_cache_max_entry_bytes: usize,
     /// How often every BYOK credential is probed for reachability, in hours. See
     /// `workers::provider_health` for why this is a slow cadence rather than a fast one.
     pub provider_health_interval_hours: u64,
@@ -211,6 +217,9 @@ impl Config {
 
             default_rate_limit_per_minute: num("AEGIS_DEFAULT_RATE_LIMIT", 60)?,
             cache_ttl: Duration::from_secs(num("AEGIS_CACHE_TTL_SECS", 86_400)?),
+            l1_cache_capacity_per_shard: num("AEGIS_L1_CACHE_CAPACITY_PER_SHARD", 512)?,
+            l1_cache_ttl: Duration::from_secs(num("AEGIS_L1_CACHE_TTL_SECS", 300)?),
+            l1_cache_max_entry_bytes: num("AEGIS_L1_CACHE_MAX_ENTRY_BYTES", 256 * 1024)?,
             provider_health_interval_hours: num(
                 "AEGIS_PROVIDER_HEALTH_INTERVAL_HOURS",
                 crate::workers::provider_health::DEFAULT_SWEEP_INTERVAL_HOURS,
@@ -260,6 +269,9 @@ impl Config {
             request_deadline: Duration::from_secs(180),
             default_rate_limit_per_minute: 60,
             cache_ttl: Duration::from_secs(86_400),
+            l1_cache_capacity_per_shard: 512,
+            l1_cache_ttl: Duration::from_secs(300),
+            l1_cache_max_entry_bytes: 256 * 1024,
             provider_health_interval_hours: 6,
             semantic_similarity_threshold: 0.95,
             semantic_cache_allow_remote_embedding: false,

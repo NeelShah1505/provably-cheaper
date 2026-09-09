@@ -75,16 +75,9 @@ fn test_compression_use_case_code_fence_preservation() {
 
     let config = CompressorConfig {
         collapse_whitespace: true,
-        dedupe_system: false,
-        truncate_history: false,
-        // Isolate whitespace collapsing: this test asserts on whitespace_chars_removed
-        // and on code-fence indentation surviving, so every other technique stays off.
-        minify_json: false,
-        reference_duplicate_blocks: false,
-        trim_stale_tool_results: false,
         truncate_threshold: 100,
         keep_recent: 50,
-        token_budget: None,
+        ..CompressorConfig::disabled()
     };
 
     let result = compress(&mut request, &config);

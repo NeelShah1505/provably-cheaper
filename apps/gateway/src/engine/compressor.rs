@@ -52,7 +52,20 @@ pub struct CompressionResult {
     pub duplicate_blocks_referenced: usize,
     /// Stale tool results whose middle was elided, keeping head and tail.
     pub stale_tool_results_trimmed: usize,
+    /// Stripped ANSI terminal escape codes from tool results / logs.
+    pub ansi_escapes_removed: usize,
+    /// Compacted terminal progress updates / carriage returns.
+    pub terminal_logs_compacted: usize,
+    /// Minified tool definition schemas.
+    pub tools_minified: usize,
 }
+
+// Note (review): an earlier cut of this change also declared a `preserve_prefix_cache`
+// flag on `CompressorConfig` — never read anywhere — which would have been a knob that
+// did nothing. Removed rather than wired speculatively: rewriting older messages does
+// change the provider's prefix-cache key, but it also compounds token savings on every
+// subsequent turn, and that trade belongs to a deliberate design with evidence, not a
+// dead boolean.
 
 impl CompressionResult {
     /// Tokens saved.
@@ -68,6 +81,9 @@ impl CompressionResult {
             && self.json_blocks_minified == 0
             && self.duplicate_blocks_referenced == 0
             && self.stale_tool_results_trimmed == 0
+            && self.ansi_escapes_removed == 0
+            && self.terminal_logs_compacted == 0
+            && self.tools_minified == 0
     }
 
     /// Proportion of tokens removed.
@@ -88,6 +104,9 @@ pub struct CompressorConfig {
     pub minify_json: bool,
     pub reference_duplicate_blocks: bool,
     pub trim_stale_tool_results: bool,
+    pub strip_ansi: bool,
+    pub compact_terminal_logs: bool,
+    pub minify_tools: bool,
     pub truncate_threshold: usize,
     pub keep_recent: usize,
     /// Maximum target tokens before history truncation triggers, regardless of turn count.
@@ -103,6 +122,9 @@ impl Default for CompressorConfig {
             minify_json: true,
             reference_duplicate_blocks: true,
             trim_stale_tool_results: true,
+            strip_ansi: true,
+            compact_terminal_logs: true,
+            minify_tools: true,
             truncate_threshold: TRUNCATE_THRESHOLD,
             keep_recent: KEEP_RECENT,
             token_budget: Some(32_000),
@@ -121,6 +143,9 @@ impl CompressorConfig {
             minify_json: false,
             reference_duplicate_blocks: false,
             trim_stale_tool_results: false,
+            strip_ansi: false,
+            compact_terminal_logs: false,
+            minify_tools: false,
             truncate_threshold: usize::MAX,
             keep_recent: usize::MAX,
             token_budget: None,
@@ -137,6 +162,21 @@ pub fn compress(request: &mut NormalizedRequest, config: &CompressorConfig) -> C
 
     if config.dedupe_system {
         result.duplicate_system_messages_removed = dedupe_system_messages(&mut request.messages);
+    }
+
+    // Strip ANSI terminal escapes from tool outputs and agent responses
+    if config.strip_ansi {
+        result.ansi_escapes_removed = strip_ansi_escapes(&mut request.messages);
+    }
+
+    // Compact terminal progress bars (carriage returns) in tool results
+    if config.compact_terminal_logs {
+        result.terminal_logs_compacted = compact_terminal_logs(&mut request.messages);
+    }
+
+    // Minify tool schemas (empty descriptions, stripped whitespace)
+    if config.minify_tools && !request.tools.is_empty() {
+        result.tools_minified = minify_tool_schemas(&mut request.tools);
     }
 
     // JSON first: minifying before the duplicate check means two payloads that differ
@@ -202,6 +242,120 @@ fn dedupe_system_messages(messages: &mut Vec<Message>) -> usize {
     });
 
     removed
+}
+
+/// Strip ANSI terminal escape codes (e.g. \x1b[31m, \x1b[0m, cursor movements) from
+/// tool-result messages.
+///
+/// Agent bash tool results and build logs are filled with ANSI coloring and cursor
+/// controls that waste input tokens without providing semantic value to LLMs.
+///
+/// Two deliberate limits, both found reviewing the first cut of this function (which
+/// re-assembled UTF-8 *bytes* as chars and so corrupted any message containing both ANSI
+/// codes and non-ASCII text — "café" became "cafÃ©"):
+///
+/// * This walks `char`s, never bytes, so multi-byte UTF-8 survives intact.
+/// * Only `Tool` messages are touched. A *user* asking a question about ANSI escape
+///   codes must have their prompt delivered exactly as written; stripping there would
+///   silently change the question being asked.
+///
+/// Only CSI sequences (`ESC [` … alphabetic final byte) are stripped. A lone `ESC` or a
+/// two-character escape is preserved as-is.
+fn strip_ansi_escapes(messages: &mut [Message]) -> usize {
+    let mut removed = 0;
+    for message in messages.iter_mut() {
+        if !matches!(message.role, Role::Tool) {
+            continue;
+        }
+        let Some(content) = &message.content else {
+            continue;
+        };
+        let original = content.as_text();
+        if !original.contains('\x1b') {
+            continue;
+        }
+
+        let mut cleaned = String::with_capacity(original.len());
+        let mut sequences = 0usize;
+        let mut chars = original.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' && chars.peek() == Some(&'[') {
+                // Consume the CSI sequence: everything up to and including the first
+                // alphabetic final byte. A malformed sequence that never terminates
+                // consumes the rest of the message — dropping garbage, not meaning.
+                chars.next();
+                for final_byte in chars.by_ref() {
+                    if final_byte.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+                sequences += 1;
+            } else {
+                cleaned.push(c);
+            }
+        }
+
+        if sequences > 0 {
+            message.content = Some(crate::types::Content::Text(cleaned));
+            removed += sequences;
+        }
+    }
+    removed
+}
+
+/// Compact terminal progress lines (carriage returns \r).
+///
+/// When CLI tools run progress bars, they overwrite lines with \r. Keeping every intermediate
+/// update inflates context size needlessly. Only the final state of each \r-separated line is kept.
+fn compact_terminal_logs(messages: &mut [Message]) -> usize {
+    let mut chars_saved = 0;
+    for message in messages.iter_mut() {
+        if !matches!(message.role, Role::Tool) {
+            continue;
+        }
+        let Some(content) = &message.content else {
+            continue;
+        };
+        let original = content.as_text();
+        if !original.contains('\r') {
+            continue;
+        }
+        let mut compacted_lines = Vec::new();
+        for line in original.split('\n') {
+            if line.contains('\r') {
+                let segments: Vec<&str> = line.split('\r').filter(|s| !s.is_empty()).collect();
+                if let Some(last) = segments.last() {
+                    compacted_lines.push(*last);
+                }
+            } else {
+                compacted_lines.push(line);
+            }
+        }
+        let result = compacted_lines.join("\n");
+        if result.len() < original.len() {
+            chars_saved += original.len() - result.len();
+            message.content = Some(crate::types::Content::Text(result));
+        }
+    }
+    chars_saved
+}
+
+/// Minify tool schemas by stripping redundant empty descriptions.
+fn minify_tool_schemas(tools: &mut [serde_json::Value]) -> usize {
+    let mut minified = 0;
+    for tool in tools.iter_mut() {
+        if let Some(function) = tool.get_mut("function") {
+            if let Some(desc) = function.get("description") {
+                if desc.as_str().map(|s| s.trim().is_empty()).unwrap_or(false) {
+                    if let Some(obj) = function.as_object_mut() {
+                        obj.remove("description");
+                        minified += 1;
+                    }
+                }
+            }
+        }
+    }
+    minified
 }
 
 /// Collapse runs of whitespace outside fenced code blocks.
@@ -938,5 +1092,85 @@ mod tests {
             .messages
             .iter()
             .any(|m| m.text_content() == TRUNCATION_MARKER));
+    }
+
+    #[test]
+    fn ansi_escapes_are_stripped_cleanly() {
+        let text_with_ansi = "Running \x1b[32mtests\x1b[0m... \x1b[1;31mFAILED\x1b[0m";
+        let mut request = NormalizedRequest {
+            messages: vec![message(Role::Tool, text_with_ansi)],
+            ..NormalizedRequest::simple("gpt-4o", "")
+        };
+        let result = compress(&mut request, &CompressorConfig::default());
+        assert!(result.ansi_escapes_removed > 0);
+        assert_eq!(
+            request.messages[0].text_content(),
+            "Running tests... FAILED"
+        );
+    }
+
+    #[test]
+    fn ansi_stripping_never_corrupts_utf8() {
+        // Regression: the first cut of strip_ansi_escapes walked bytes and re-assembled
+        // them as chars, turning "café" into "cafÃ©" in any tool result that contained
+        // both ANSI codes and non-ASCII text.
+        let text_with_ansi = "Running \x1b[32mtests\x1b[0m for café naïve 中文 ✓";
+        let mut request = NormalizedRequest {
+            messages: vec![message(Role::Tool, text_with_ansi)],
+            ..NormalizedRequest::simple("gpt-4o", "")
+        };
+        compress(&mut request, &CompressorConfig::default());
+        assert_eq!(
+            request.messages[0].text_content(),
+            "Running tests for café naïve 中文 ✓"
+        );
+    }
+
+    #[test]
+    fn user_messages_with_ansi_are_left_alone() {
+        // A user asking about ANSI codes must have their prompt delivered as written;
+        // stripping here would silently change the question being asked.
+        let question = "How do I print \x1b[31mred\x1b[0m text in C?";
+        let mut request = NormalizedRequest {
+            messages: vec![message(Role::User, question)],
+            ..NormalizedRequest::simple("gpt-4o", "")
+        };
+        let result = compress(&mut request, &CompressorConfig::default());
+        assert_eq!(result.ansi_escapes_removed, 0);
+        assert_eq!(request.messages[0].text_content(), question);
+    }
+
+    #[test]
+    fn terminal_carriage_returns_are_compacted() {
+        let progress = "Downloading: 10%\rDownloading: 50%\rDownloading: 100%\nDone!";
+        let mut request = NormalizedRequest {
+            messages: vec![message(Role::Tool, progress)],
+            ..NormalizedRequest::simple("gpt-4o", "")
+        };
+        let result = compress(&mut request, &CompressorConfig::default());
+        assert!(result.terminal_logs_compacted > 0);
+        assert_eq!(
+            request.messages[0].text_content(),
+            "Downloading: 100%\nDone!"
+        );
+    }
+
+    #[test]
+    fn tool_schemas_empty_descriptions_are_minified() {
+        let tool = serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": "   ",
+                "parameters": {"type": "object"}
+            }
+        });
+        let mut request = NormalizedRequest {
+            tools: vec![tool],
+            ..NormalizedRequest::simple("gpt-4o", "find something")
+        };
+        let result = compress(&mut request, &CompressorConfig::default());
+        assert_eq!(result.tools_minified, 1);
+        assert!(request.tools[0]["function"].get("description").is_none());
     }
 }

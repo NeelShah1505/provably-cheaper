@@ -11,4 +11,5 @@ pub mod compressor;
 pub mod fallback;
 pub mod governance;
 pub mod policy;
+pub mod regret;
 pub mod router;
