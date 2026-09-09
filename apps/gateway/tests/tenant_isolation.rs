@@ -596,3 +596,144 @@ async fn per_person_usage_summaries_only_include_that_persons_own_keys() {
         .execute(&pool)
         .await;
 }
+
+#[tokio::test]
+async fn analytics_series_and_project_rollups_stay_inside_one_organisation() {
+    // The two queries behind the analytics view. Both aggregate across a whole org, which
+    // is exactly the shape that leaks another tenant's figures if `org_id` is ever dropped
+    // from the WHERE clause — so both are proven here against a second org's live data,
+    // not just against an empty database.
+    let Some((_, pool)) = setup().await else {
+        return skip("analytics_series_and_project_rollups_stay_inside_one_organisation");
+    };
+
+    let ours = create_org(&pool, "analytics-ours").await;
+    let theirs = create_org(&pool, "analytics-theirs").await;
+
+    let project = repo::create_team(&pool, ours.org_id, "checkout", None, None)
+        .await
+        .expect("team creation");
+
+    let now = chrono::Utc::now();
+    let record =
+        |org_id: Uuid, team_id: Option<Uuid>, cost_mc: i64, at: chrono::DateTime<chrono::Utc>| {
+            aegis_gateway::metering::usage::UsageEvent {
+                request_id: Uuid::new_v4(),
+                org_id,
+                api_key_id: None,
+                team_id,
+                user_id: None,
+                requested_model: "openai/gpt-4o".into(),
+                served_model: "openai/gpt-4o-mini".into(),
+                provider: "openai".into(),
+                input_tokens: 100,
+                output_tokens: 50,
+                cached_input_tokens: 0,
+                cache_write_tokens: 0,
+                tokens_estimated: false,
+                baseline_cost_mc: cost_mc * 2,
+                actual_cost_mc: cost_mc,
+                input_cost_mc: 0,
+                output_cost_mc: 0,
+                gross_savings_mc: cost_mc,
+                aegis_fee_mc: 0,
+                routing_savings_mc: cost_mc,
+                compression_savings_mc: 0,
+                cache_savings_mc: 0,
+                latency_ms: 100,
+                gateway_overhead_ms: 0.5,
+                cache_hit: false,
+                cache_type: None,
+                routing_reason: "complexity".into(),
+                complexity_score: None,
+                status_code: 200,
+                error_type: None,
+                tokens_saved_by_compression: 0,
+                techniques_fired: None,
+                cache_bust_hits: 0,
+                explanation: Vec::new(),
+                region: None,
+                reserved_mc: 0,
+                reserved_tokens: 0,
+                created_at: at,
+            }
+        };
+
+    // Two requests today on the project, one today with no project, one yesterday.
+    let yesterday = now - chrono::Duration::days(1);
+    for event in [
+        record(ours.org_id, Some(project.id), 1_000, now),
+        record(ours.org_id, Some(project.id), 2_000, now),
+        record(ours.org_id, None, 500, now),
+        record(ours.org_id, Some(project.id), 4_000, yesterday),
+        // The neighbour's traffic, which must never appear in any figure below.
+        record(theirs.org_id, None, 99_000, now),
+    ] {
+        repo::insert_usage_record(&pool, &event)
+            .await
+            .expect("insert");
+    }
+
+    let from = yesterday - chrono::Duration::hours(1);
+    let to = now + chrono::Duration::hours(1);
+
+    // --- Daily series, whole org ---
+    let series = repo::daily_usage_series(&pool, ours.org_id, from, to, None)
+        .await
+        .expect("query");
+    let total: i64 = series.iter().map(|d| d.actual_cost_mc).sum();
+    assert_eq!(
+        total, 7_500,
+        "CROSS-TENANT LEAK or wrong grouping: expected only this org's 1000+2000+500+4000"
+    );
+    assert!(
+        series.windows(2).all(|w| w[0].day <= w[1].day),
+        "the series must come back oldest first — a chart plots it in the order given"
+    );
+
+    // --- Daily series, narrowed to one project ---
+    let project_series = repo::daily_usage_series(&pool, ours.org_id, from, to, Some(project.id))
+        .await
+        .expect("query");
+    let project_total: i64 = project_series.iter().map(|d| d.actual_cost_mc).sum();
+    assert_eq!(
+        project_total, 7_000,
+        "the project filter must exclude the unattributed 500 request"
+    );
+
+    // --- Per-project rollup ---
+    let projects = repo::usage_by_team(&pool, ours.org_id, from, to)
+        .await
+        .expect("query");
+    assert_eq!(
+        projects.len(),
+        2,
+        "one row for the project, one unattributed"
+    );
+
+    let named = projects
+        .iter()
+        .find(|p| p.team_id == Some(project.id))
+        .expect("the project's own row");
+    assert_eq!(named.team_name.as_deref(), Some("checkout"));
+    assert_eq!(named.requests, 3);
+    assert_eq!(named.actual_cost_mc, 7_000);
+
+    let unattributed = projects
+        .iter()
+        .find(|p| p.team_id.is_none())
+        .expect("unattributed spend is reported, not dropped");
+    assert_eq!(unattributed.actual_cost_mc, 500);
+    assert!(
+        unattributed.team_name.is_none(),
+        "unattributed spend has no project name to borrow"
+    );
+
+    assert!(
+        projects[0].actual_cost_mc >= projects[1].actual_cost_mc,
+        "highest spend first, so the table needs no client-side sort"
+    );
+
+    cleanup(&pool, &ours).await;
+    cleanup(&pool, &theirs).await;
+}

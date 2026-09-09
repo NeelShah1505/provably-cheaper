@@ -127,6 +127,12 @@ pub fn build_router(state: AppState) -> Router {
             post(management::compression_preview),
         )
         .route("/api/usage/summary", get(management::usage_summary))
+        // Day-by-day series and the per-project comparison behind the analytics view.
+        .route("/api/analytics/daily", get(management::analytics_daily))
+        .route(
+            "/api/analytics/projects",
+            get(management::analytics_projects),
+        )
         // A member's own attributed spend — every request made with a key issued to them.
         .route("/api/me/usage", get(management::my_usage))
         .route(

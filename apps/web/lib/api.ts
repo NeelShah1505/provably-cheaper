@@ -280,6 +280,49 @@ export interface MyUsageResponse extends UsageSummaryResponse {
   user_id: string;
 }
 
+/**
+ * One day in the analytics series. Days with no traffic are absent rather than zero —
+ * the gateway returns only days that actually have records, so anything plotting this
+ * fills its own gaps.
+ */
+export interface DailyUsageRow {
+  /** `YYYY-MM-DD`. A date, not a timestamp — the gateway groups by calendar day in UTC. */
+  day: string;
+  requests: number;
+  cache_hits: number;
+  input_tokens: number;
+  output_tokens: number;
+  baseline_cost_mc: number;
+  actual_cost_mc: number;
+  gross_savings_mc: number;
+}
+
+/** `GET /api/analytics/daily` */
+export interface DailyUsageResponse {
+  period: { start: string; end: string };
+  team_id: string | null;
+  days: DailyUsageRow[];
+}
+
+/** One project's rollup. `team_id`/`team_name` are null for spend attributed to no project. */
+export interface TeamUsageRow {
+  team_id: string | null;
+  team_name: string | null;
+  requests: number;
+  cache_hits: number;
+  input_tokens: number;
+  output_tokens: number;
+  baseline_cost_mc: number;
+  actual_cost_mc: number;
+  gross_savings_mc: number;
+}
+
+/** `GET /api/analytics/projects` — org-wide, so writer-gated on the gateway. */
+export interface ProjectAnalyticsResponse {
+  period: { start: string; end: string };
+  projects: TeamUsageRow[];
+}
+
 export interface RequestLogRow {
   request_id: string;
   requested_model: string;
@@ -662,6 +705,29 @@ export const api = {
     const query = params.toString();
     return apiRequest<ProjectUsageResponse>(
       `/api/org/teams/${teamId}/usage${query ? `?${query}` : ""}`,
+    );
+  },
+
+  /** Day-by-day usage for charting. `teamId` narrows to one project, access-checked. */
+  analyticsDaily: (teamId?: string, start?: string, end?: string) => {
+    const params = new URLSearchParams();
+    if (teamId) params.set("team_id", teamId);
+    if (start) params.set("start", start);
+    if (end) params.set("end", end);
+    const query = params.toString();
+    return apiRequest<DailyUsageResponse>(
+      `/api/analytics/daily${query ? `?${query}` : ""}`,
+    );
+  },
+
+  /** Every project's usage side by side. Org-wide, so writer-only — a lead gets 403. */
+  analyticsProjects: (start?: string, end?: string) => {
+    const params = new URLSearchParams();
+    if (start) params.set("start", start);
+    if (end) params.set("end", end);
+    const query = params.toString();
+    return apiRequest<ProjectAnalyticsResponse>(
+      `/api/analytics/projects${query ? `?${query}` : ""}`,
     );
   },
 

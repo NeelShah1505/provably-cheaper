@@ -1849,6 +1849,119 @@ pub async fn usage_summary_for_user(
     .map_err(AegisError::Database)
 }
 
+/// One day's usage, for a time series.
+///
+/// Carries the same figures as [`UsageSummary`] plus the day they belong to, so a chart can
+/// plot them. `day` is a `DATE` in Postgres, widened to a timestamp here because the
+/// dashboard's own formatting helpers all take timestamps.
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct DailyUsageRow {
+    pub day: chrono::NaiveDate,
+    pub requests: i64,
+    pub cache_hits: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub baseline_cost_mc: i64,
+    pub actual_cost_mc: i64,
+    pub gross_savings_mc: i64,
+}
+
+/// Daily usage for an organisation, oldest first, optionally narrowed to one project.
+///
+/// Unlike [`daily_spend_history`] — which drops the date because the anomaly detector only
+/// needs the shape of the series — this keeps the day, because a chart cannot plot a bare
+/// list of numbers without knowing which day each belongs to.
+///
+/// Days with no traffic are **absent**, not zero: filling gaps is the caller's job, since
+/// only the caller knows whether the gap should read as "nothing happened" (a chart) or
+/// "no data" (an export).
+pub async fn daily_usage_series(
+    pool: &PgPool,
+    org_id: Uuid,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    team_id: Option<Uuid>,
+) -> Result<Vec<DailyUsageRow>> {
+    sqlx::query_as::<_, DailyUsageRow>(
+        "SELECT
+            DATE(created_at) AS day,
+            COUNT(*)::BIGINT AS requests,
+            COALESCE(SUM(CASE WHEN cache_hit THEN 1 ELSE 0 END), 0)::BIGINT AS cache_hits,
+            COALESCE(SUM(input_tokens), 0)::BIGINT AS input_tokens,
+            COALESCE(SUM(output_tokens), 0)::BIGINT AS output_tokens,
+            COALESCE(SUM(baseline_cost_mc), 0)::BIGINT AS baseline_cost_mc,
+            COALESCE(SUM(actual_cost_mc), 0)::BIGINT AS actual_cost_mc,
+            COALESCE(SUM(gross_savings_mc), 0)::BIGINT AS gross_savings_mc
+         FROM usage_records
+         WHERE org_id = $1 AND created_at >= $2 AND created_at < $3
+           AND ($4::uuid IS NULL OR team_id = $4)
+         GROUP BY DATE(created_at)
+         ORDER BY DATE(created_at)",
+    )
+    .bind(org_id)
+    .bind(from)
+    .bind(to)
+    .bind(team_id)
+    .fetch_all(pool)
+    .await
+    .map_err(AegisError::Database)
+}
+
+/// One project's usage rollup, for the per-project comparison table.
+///
+/// `team_id`/`team_name` are `None` for spend that was never attributed to a project —
+/// reported as its own row rather than silently spread across the others or dropped, the
+/// same choice [`spend_by_cost_center`] already makes.
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct TeamUsageRow {
+    pub team_id: Option<Uuid>,
+    pub team_name: Option<String>,
+    pub requests: i64,
+    pub cache_hits: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub baseline_cost_mc: i64,
+    pub actual_cost_mc: i64,
+    pub gross_savings_mc: i64,
+}
+
+/// Usage grouped by project, highest spend first.
+///
+/// Distinct from [`spend_by_cost_center`], which keys on the team *name* for a chargeback
+/// export and so cannot tell two identically-named teams apart or link a row back to the
+/// project it came from. This keeps `team_id`, which the dashboard needs to make each row
+/// a link, and adds the token and cache-hit columns a chargeback report has no use for.
+pub async fn usage_by_team(
+    pool: &PgPool,
+    org_id: Uuid,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<Vec<TeamUsageRow>> {
+    sqlx::query_as::<_, TeamUsageRow>(
+        "SELECT
+            u.team_id AS team_id,
+            t.name AS team_name,
+            COUNT(*)::BIGINT AS requests,
+            COALESCE(SUM(CASE WHEN u.cache_hit THEN 1 ELSE 0 END), 0)::BIGINT AS cache_hits,
+            COALESCE(SUM(u.input_tokens), 0)::BIGINT AS input_tokens,
+            COALESCE(SUM(u.output_tokens), 0)::BIGINT AS output_tokens,
+            COALESCE(SUM(u.baseline_cost_mc), 0)::BIGINT AS baseline_cost_mc,
+            COALESCE(SUM(u.actual_cost_mc), 0)::BIGINT AS actual_cost_mc,
+            COALESCE(SUM(u.gross_savings_mc), 0)::BIGINT AS gross_savings_mc
+         FROM usage_records u
+         LEFT JOIN teams t ON t.id = u.team_id AND t.org_id = u.org_id
+         WHERE u.org_id = $1 AND u.created_at >= $2 AND u.created_at < $3
+         GROUP BY u.team_id, t.name
+         ORDER BY COALESCE(SUM(u.actual_cost_mc), 0) DESC",
+    )
+    .bind(org_id)
+    .bind(from)
+    .bind(to)
+    .fetch_all(pool)
+    .await
+    .map_err(AegisError::Database)
+}
+
 /// Paginated request metadata log. Never returns prompt or response content.
 ///
 /// `team_id`, when given, narrows the log to one project — `None` returns the whole org,

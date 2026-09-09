@@ -2680,6 +2680,80 @@ pub async fn my_usage(
     }
 }
 
+/// `GET /api/analytics/daily` — a day-by-day usage series for charting.
+///
+/// `team_id`, when given, narrows to one project and is access-checked exactly as
+/// [`project_usage`] is, so this cannot become a side door into a project the caller has no
+/// standing in. Without it, the caller sees their whole organisation — the same scope
+/// `usage_summary` already grants any reader.
+pub async fn analytics_daily(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(range): Query<RangeQuery>,
+) -> Response {
+    match async {
+        let context = require_reader(&state, &headers).await?;
+        if let Some(team_id) = range.team_id {
+            assert_project_access(&state, &context, team_id).await?;
+        }
+        let (start, end) = range.resolve();
+        let series = repo::daily_usage_series(
+            state.analytics_db()?,
+            context.org_id,
+            start,
+            end,
+            range.team_id,
+        )
+        .await?;
+
+        Ok::<_, AegisError>(respond(
+            StatusCode::OK,
+            serde_json::json!({
+                "period": {"start": start, "end": end},
+                "team_id": range.team_id,
+                "days": series,
+            }),
+        ))
+    }
+    .await
+    {
+        Ok(response) => response,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `GET /api/analytics/projects` — every project's usage side by side, for the comparison
+/// table.
+///
+/// Org-wide by construction, so this is gated on `require_writer` rather than
+/// `require_reader`: a project lead who may only see their own project's figures
+/// (`project_usage`) must not read every other project's spend through this instead.
+pub async fn analytics_projects(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(range): Query<RangeQuery>,
+) -> Response {
+    match async {
+        let context = require_writer(&state, &headers).await?;
+        let (start, end) = range.resolve();
+        let projects =
+            repo::usage_by_team(state.analytics_db()?, context.org_id, start, end).await?;
+
+        Ok::<_, AegisError>(respond(
+            StatusCode::OK,
+            serde_json::json!({
+                "period": {"start": start, "end": end},
+                "projects": projects,
+            }),
+        ))
+    }
+    .await
+    {
+        Ok(response) => response,
+        Err(e) => e.into_response(),
+    }
+}
+
 /// `POST /api/me/onboarding-complete` — marks the calling person's dashboard onboarding
 /// tour as seen, so `GET /api/auth/me`'s `onboarding_completed_at` stops being `null` and
 /// the tour does not auto-show again. Self-scoped only: any authenticated person may mark

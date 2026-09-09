@@ -115,6 +115,8 @@ fn advertised_routes() -> Vec<(&'static str, &'static str)> {
         // Reporting.
         ("GET", "/api/models"),
         ("GET", "/api/usage/summary"),
+        ("GET", "/api/analytics/daily"),
+        ("GET", "/api/analytics/projects"),
         ("GET", "/api/usage/anomalies"),
         ("GET", "/api/usage/chargeback"),
         ("GET", "/api/usage/chargeback.csv"),
@@ -207,6 +209,8 @@ async fn the_management_api_rejects_anonymous_callers_rather_than_serving_them()
         ("GET", "/api/org"),
         ("GET", "/api/models"),
         ("GET", "/api/usage/summary"),
+        ("GET", "/api/analytics/daily"),
+        ("GET", "/api/analytics/projects"),
         ("GET", "/api/usage/chargeback"),
         ("GET", "/api/billing/credits"),
         ("GET", "/api/requests"),
