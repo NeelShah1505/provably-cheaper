@@ -1120,6 +1120,15 @@ pub async fn find_api_key(pool: &PgPool, org_id: Uuid, key_id: Uuid) -> Result<O
 
 /// Update mutable key settings.
 #[allow(clippy::too_many_arguments)]
+/// Update a key's mutable fields.
+///
+/// `clear_allowed_models` bypasses the ordinary `COALESCE`-based partial update for that one
+/// column: when true, `allowed_models` is set to SQL `NULL` (unrestricted) regardless of
+/// what `allowed_models` itself carries. This is deliberately a separate `CASE`, not folded
+/// into the `COALESCE`, because `COALESCE($6, allowed_models)` alone has no way to express
+/// "set this nullable column back to NULL" — a bound SQL `NULL` for `$6` already means
+/// "field omitted, leave the column alone" for every other field on this row, and reusing
+/// that same signal for "clear" would make omission and clearing indistinguishable.
 pub async fn update_api_key(
     pool: &PgPool,
     org_id: Uuid,
@@ -1128,6 +1137,7 @@ pub async fn update_api_key(
     rate_limit_per_minute: Option<i32>,
     monthly_budget_mc: Option<i64>,
     allowed_models: Option<serde_json::Value>,
+    clear_allowed_models: bool,
     default_routing_mode: Option<&str>,
 ) -> Result<Option<ApiKey>> {
     sqlx::query_as::<_, ApiKey>(
@@ -1135,7 +1145,7 @@ pub async fn update_api_key(
             name = COALESCE($3, name),
             rate_limit_per_minute = COALESCE($4, rate_limit_per_minute),
             monthly_budget_mc = COALESCE($5, monthly_budget_mc),
-            allowed_models = COALESCE($6, allowed_models),
+            allowed_models = CASE WHEN $8 THEN NULL ELSE COALESCE($6, allowed_models) END,
             default_routing_mode = COALESCE($7, default_routing_mode)
          WHERE id = $1 AND org_id = $2
          RETURNING id, org_id, team_id, name, key_prefix, key_hash, rate_limit_per_minute,
@@ -1149,6 +1159,7 @@ pub async fn update_api_key(
     .bind(monthly_budget_mc)
     .bind(allowed_models)
     .bind(default_routing_mode)
+    .bind(clear_allowed_models)
     .fetch_optional(pool)
     .await
     .map_err(AegisError::Database)

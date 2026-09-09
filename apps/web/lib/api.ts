@@ -624,6 +624,12 @@ export const api = {
       rate_limit_per_minute?: number;
       monthly_budget_mc?: number;
       allowed_models?: string[];
+      /**
+       * Explicitly return this key to "all configured providers." An empty
+       * `allowed_models: []` does NOT mean this — the gateway treats an empty-but-present
+       * allowlist as a total lockout — so clearing a scope must set this instead.
+       */
+      clear_allowed_models?: boolean;
       default_routing_mode?: RoutingMode;
     },
   ) => apiRequest<ApiKey>(`/api/keys/${id}`, { method: "PATCH", body: input }),

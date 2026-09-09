@@ -876,6 +876,16 @@ pub struct UpdateKeyRequest {
     pub monthly_budget_mc: Option<i64>,
     #[serde(default)]
     pub allowed_models: Option<Vec<String>>,
+    /// Explicitly return this key to "all configured providers."
+    ///
+    /// Distinct from simply omitting `allowed_models`, which leaves whatever scope is
+    /// already set untouched (the same partial-update convention every field on this
+    /// request follows) — and distinct from sending `allowed_models: []`, which cannot
+    /// mean "no restriction" because `engine::router::is_allowed` treats an empty but
+    /// *present* allowlist as "matches nothing," i.e. a total lockout, not an open one.
+    /// If both this and `allowed_models` are sent, clearing wins.
+    #[serde(default)]
+    pub clear_allowed_models: bool,
     /// Mode this key falls back to when the caller sends no `X-Aegis-Routing-Hint` header.
     /// One of `passthrough`/`quality`/`balanced`/`economy`/`auto` — `auto` is also how an
     /// operator clears a previously-set default, since it resolves identically to unset.
@@ -931,6 +941,7 @@ pub async fn update_key(
             request.rate_limit_per_minute,
             request.monthly_budget_mc,
             request.allowed_models.map(|m| serde_json::json!(m)),
+            request.clear_allowed_models,
             default_routing_mode.as_deref(),
         )
         .await?

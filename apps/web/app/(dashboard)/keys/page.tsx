@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import {
   api,
   ApiError,
@@ -33,6 +33,64 @@ const ROUTING_MODE_LABEL: Record<RoutingMode, string> = {
 };
 
 /**
+ * Every provider a key's `allowed_models` scope can name — the same bare-provider-name
+ * convention `engine::router::is_allowed()` already matches (see `providers/page.tsx`'s
+ * identical list). Deliberately not a full model picker: scoping to a provider is the
+ * granularity customers actually ask for ("this key may only spend on Groq"), and a
+ * hundred-model checklist would be a worse UI for that than a handful of provider chips.
+ */
+const SCOPE_PROVIDERS = [
+  "openai",
+  "anthropic",
+  "google",
+  "vertex",
+  "openrouter",
+  "deepseek",
+  "mistral",
+  "groq",
+  "moonshot",
+] as const;
+
+/**
+ * The provider multi-select used both at key creation and when editing an existing key's
+ * scope — a set of toggle chips rather than a `<select multiple>`, which is desktop-only
+ * usable and gives no visual sense of how many are already chosen.
+ */
+function ScopeChips({
+  selected,
+  onToggle,
+  disabled,
+}: {
+  selected: Set<string>;
+  onToggle: (provider: string) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <div className="flex flex-wrap gap-1.5">
+      {SCOPE_PROVIDERS.map((provider) => {
+        const active = selected.has(provider);
+        return (
+          <button
+            key={provider}
+            type="button"
+            disabled={disabled}
+            onClick={() => onToggle(provider)}
+            aria-pressed={active}
+            className={`rounded-full border px-2.5 py-1 text-[11px] font-bold transition-colors disabled:opacity-50 ${
+              active
+                ? "border-[var(--color-accent-dark)] bg-[var(--color-accent)] text-[var(--color-surface)]"
+                : "border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-ink)] hover:border-[var(--color-accent)]"
+            }`}
+          >
+            {provider}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/**
  * API key management.
  *
  * The critical interaction is key creation: the plaintext exists exactly once, in the
@@ -47,10 +105,13 @@ export default function KeysPage() {
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [newKeyName, setNewKeyName] = useState("");
-  const [providerScope, setProviderScope] = useState<string>("all");
+  const [newKeyScope, setNewKeyScope] = useState<Set<string>>(new Set());
   const [created, setCreated] = useState<CreatedKey | null>(null);
   const [copied, setCopied] = useState(false);
   const [savingModeFor, setSavingModeFor] = useState<string | null>(null);
+  const [editingScopeFor, setEditingScopeFor] = useState<string | null>(null);
+  const [draftScope, setDraftScope] = useState<Set<string>>(new Set());
+  const [savingScope, setSavingScope] = useState(false);
 
   async function load() {
     try {
@@ -74,14 +135,13 @@ export default function KeysPage() {
 
     setCreating(true);
     try {
-      const allowed_models = providerScope === "all" ? undefined : [providerScope];
       const response = await api.createKey({
         name: newKeyName.trim(),
-        allowed_models,
+        allowed_models: newKeyScope.size > 0 ? [...newKeyScope] : undefined,
       });
       setCreated(response);
       setNewKeyName("");
-      setProviderScope("all");
+      setNewKeyScope(new Set());
       setCopied(false);
       await load();
     } catch (caught) {
@@ -133,6 +193,42 @@ export default function KeysPage() {
     } finally {
       setSavingModeFor(null);
     }
+  }
+
+  function startEditingScope(key: ApiKey) {
+    setDraftScope(new Set(key.allowed_models ?? []));
+    setEditingScopeFor(key.id);
+  }
+
+  async function saveScope(key: ApiKey) {
+    setSavingScope(true);
+    try {
+      // An empty selection means "all configured providers" — but `allowed_models: []`
+      // does not carry that meaning on the wire (see the type's own doc comment), so
+      // clearing every chip sends `clear_allowed_models: true` instead of an empty array.
+      const updated =
+        draftScope.size === 0
+          ? await api.updateKey(key.id, { clear_allowed_models: true })
+          : await api.updateKey(key.id, { allowed_models: [...draftScope] });
+      setKeys((current) => current.map((k) => (k.id === key.id ? updated : k)));
+      setEditingScopeFor(null);
+    } catch (caught) {
+      setError(caught instanceof ApiError ? caught.message : "Could not update the scope.");
+    } finally {
+      setSavingScope(false);
+    }
+  }
+
+  function toggleDraftScope(provider: string) {
+    setDraftScope((current) => {
+      const next = new Set(current);
+      if (next.has(provider)) {
+        next.delete(provider);
+      } else {
+        next.add(provider);
+      }
+      return next;
+    });
   }
 
   async function copyKey() {
@@ -197,26 +293,29 @@ export default function KeysPage() {
                 hint="A name you will recognise in six months."
               />
             </div>
-            <div className="w-full sm:w-56">
-              <label
-                htmlFor="provider-scope"
-                className="block text-sm font-medium text-[var(--color-muted)] mb-1"
-              >
-                Allowed Scope
+            <div className="w-full">
+              <label className="mb-1 block text-sm font-medium text-[var(--color-muted)]">
+                Allowed scope
               </label>
-              <select
-                id="provider-scope"
-                value={providerScope}
-                onChange={(event) => setProviderScope(event.target.value)}
-                className="w-full rounded-xl border border-[var(--color-ink)] bg-[var(--color-surface2)] px-3 py-2 text-xs font-bold text-[var(--color-ink)]"
-              >
-                <option value="all">All configured providers</option>
-                <option value="google">Google Gemini only</option>
-                <option value="groq">Groq only</option>
-                <option value="openrouter">OpenRouter only</option>
-                <option value="openai">OpenAI only</option>
-                <option value="anthropic">Anthropic only</option>
-              </select>
+              <ScopeChips
+                selected={newKeyScope}
+                onToggle={(provider) =>
+                  setNewKeyScope((current) => {
+                    const next = new Set(current);
+                    if (next.has(provider)) {
+                      next.delete(provider);
+                    } else {
+                      next.add(provider);
+                    }
+                    return next;
+                  })
+                }
+              />
+              <p className="mt-1.5 text-xs text-[var(--color-muted)]">
+                {newKeyScope.size === 0
+                  ? "Nothing selected — the key may spend on any configured provider."
+                  : `Restricted to ${[...newKeyScope].join(", ")}.`}
+              </p>
             </div>
             <Button type="submit" disabled={creating || !newKeyName.trim()}>
               {creating ? "Creating…" : "Create key"}
@@ -259,8 +358,10 @@ export default function KeysPage() {
             <tbody>
               {keys.map((key) => {
                 const revoked = key.revoked_at !== null;
+                const isEditingScope = editingScopeFor === key.id;
                 return (
-                  <tr key={key.id} className={revoked ? "opacity-50" : undefined}>
+                  <Fragment key={key.id}>
+                  <tr className={revoked ? "opacity-50" : undefined}>
                     <Td>
                       <span className="text-[var(--color-ink)] font-bold">{key.name}</span>
                       {revoked && (
@@ -273,19 +374,34 @@ export default function KeysPage() {
                       {key.key_prefix}…
                     </Td>
                     <Td>
-                      {key.allowed_models && key.allowed_models.length > 0 ? (
-                        <div className="flex flex-wrap gap-1">
-                          {key.allowed_models.map((m) => (
-                            <Badge key={m} tone="accent" size="sm">
-                              {m}
-                            </Badge>
-                          ))}
-                        </div>
-                      ) : (
-                        <span className="text-[11px] font-medium text-[var(--color-muted-light)]">
-                          All configured
-                        </span>
-                      )}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {key.allowed_models && key.allowed_models.length > 0 ? (
+                          <div className="flex flex-wrap gap-1">
+                            {key.allowed_models.map((m) => (
+                              <Badge key={m} tone="accent" size="sm">
+                                {m}
+                              </Badge>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="text-[11px] font-medium text-[var(--color-muted-light)]">
+                            All configured
+                          </span>
+                        )}
+                        {!revoked && canManageKeys && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              isEditingScope
+                                ? setEditingScopeFor(null)
+                                : startEditingScope(key)
+                            }
+                            className="text-[11px] font-bold text-[var(--color-accent)] hover:underline"
+                          >
+                            {isEditingScope ? "Cancel" : "Edit"}
+                          </button>
+                        )}
+                      </div>
                     </Td>
                     <Td mono>{key.rate_limit_per_minute}/min</Td>
                     <Td mono>
@@ -333,6 +449,45 @@ export default function KeysPage() {
                       )}
                     </Td>
                   </tr>
+                  {isEditingScope && (
+                    <tr>
+                      <td
+                        colSpan={8}
+                        className="border-b border-[var(--color-line)] bg-[var(--color-surface2)] px-4 py-4"
+                      >
+                        <div className="flex flex-wrap items-end gap-4">
+                          <div className="flex-1">
+                            <p className="mb-1.5 text-xs font-bold text-[var(--color-ink)]">
+                              Allowed scope for &ldquo;{key.name}&rdquo;
+                            </p>
+                            <ScopeChips
+                              selected={draftScope}
+                              onToggle={toggleDraftScope}
+                              disabled={savingScope}
+                            />
+                            <p className="mt-1.5 text-xs text-[var(--color-muted)]">
+                              {draftScope.size === 0
+                                ? "Nothing selected — saving will restore unrestricted access to every configured provider."
+                                : `Restricted to ${[...draftScope].join(", ")}.`}
+                            </p>
+                          </div>
+                          <div className="flex gap-2">
+                            <Button
+                              variant="secondary"
+                              disabled={savingScope}
+                              onClick={() => setEditingScopeFor(null)}
+                            >
+                              Cancel
+                            </Button>
+                            <Button disabled={savingScope} onClick={() => saveScope(key)}>
+                              {savingScope ? "Saving…" : "Save scope"}
+                            </Button>
+                          </div>
+                        </div>
+                      </td>
+                    </tr>
+                  )}
+                  </Fragment>
                 );
               })}
             </tbody>

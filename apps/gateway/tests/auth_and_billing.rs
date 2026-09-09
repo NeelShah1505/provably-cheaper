@@ -1865,3 +1865,109 @@ async fn completing_onboarding_persists_and_is_idempotent() {
 
     cleanup(&pool, &fixture).await;
 }
+
+#[tokio::test]
+async fn clearing_a_keys_scope_returns_it_to_unrestricted_not_a_lockout() {
+    // The bug this test exists to prevent: `allowed_models: []` cannot mean "no
+    // restriction," because `engine::router::is_allowed` treats an empty-but-present
+    // allowlist as "matches nothing" -- a total lockout. `clear_allowed_models` is the
+    // only correct way back to unrestricted once a scope has been set.
+    let Some((_, pool)) = setup().await else {
+        return skip("clearing_a_keys_scope_returns_it_to_unrestricted_not_a_lockout");
+    };
+
+    let fixture = create_org(&pool, "clear-scope").await;
+    let (_, key_id) = create_key(&pool, &fixture, "scoped").await;
+
+    // Scope it to one provider.
+    let scoped = repo::update_api_key(
+        &pool,
+        fixture.org_id,
+        key_id,
+        None,
+        None,
+        None,
+        Some(serde_json::json!(["google"])),
+        false,
+        None,
+    )
+    .await
+    .expect("query")
+    .expect("key exists");
+    assert_eq!(
+        scoped.allowed_model_list(),
+        Some(vec!["google".to_string()])
+    );
+
+    // An ordinary omitted-field update must leave that scope untouched.
+    let untouched = repo::update_api_key(
+        &pool,
+        fixture.org_id,
+        key_id,
+        Some("renamed"),
+        None,
+        None,
+        None,
+        false,
+        None,
+    )
+    .await
+    .expect("query")
+    .expect("key exists");
+    assert_eq!(
+        untouched.allowed_model_list(),
+        Some(vec!["google".to_string()]),
+        "omitting allowed_models must not touch a previously-set scope"
+    );
+
+    // Sending an empty array WITHOUT the clear flag must not silently lock the key out --
+    // today's handler always sets clear_allowed_models from a dedicated field, but this
+    // proves the repo function itself: an empty array with clear=false is still a real,
+    // present (if unusual) allowlist, not a no-op.
+    let emptied = repo::update_api_key(
+        &pool,
+        fixture.org_id,
+        key_id,
+        None,
+        None,
+        None,
+        Some(serde_json::json!([])),
+        false,
+        None,
+    )
+    .await
+    .expect("query")
+    .expect("key exists");
+    assert_eq!(
+        emptied.allowed_model_list(),
+        Some(Vec::<String>::new()),
+        "an explicit empty array is a real (if total-lockout) allowlist, not silently ignored"
+    );
+
+    // The actual fix: clear_allowed_models=true returns the key to unrestricted.
+    let cleared = repo::update_api_key(
+        &pool,
+        fixture.org_id,
+        key_id,
+        None,
+        None,
+        None,
+        None,
+        true,
+        None,
+    )
+    .await
+    .expect("query")
+    .expect("key exists");
+    assert_eq!(
+        cleared.allowed_model_list(),
+        None,
+        "clear_allowed_models must return the key to unrestricted (None), not an empty \
+         allowlist -- engine::router::is_allowed's own unit tests prove `None` is read as \
+         unrestricted; this test proves the DB round-trip actually produces `None`, which \
+         a bug in the CASE/COALESCE SQL above could silently break without touching that \
+         router logic at all"
+    );
+
+    cleanup(&pool, &fixture).await;
+}
