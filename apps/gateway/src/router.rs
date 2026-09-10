@@ -141,6 +141,9 @@ pub fn build_router(state: AppState) -> Router {
             "/api/analytics/projects",
             get(management::analytics_projects),
         )
+        // Per-person usage. Org-wide form is owner/admin only; `?team_id=` narrows to one
+        // project and is open to that project's lead — see `analytics_members`.
+        .route("/api/analytics/members", get(management::analytics_members))
         // A member's own attributed spend — every request made with a key issued to them.
         .route("/api/me/usage", get(management::my_usage))
         .route(

@@ -11,18 +11,28 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { api, ApiError, type RequestLogRow, type UsageSummaryResponse } from "@/lib/api";
+import {
+  api,
+  ApiError,
+  type MemberUsageRow,
+  type RequestLogRow,
+  type UsageSummaryResponse,
+} from "@/lib/api";
 import {
   Card,
   EmptyState,
   ErrorState,
   SectionHeader,
   Stat,
+  TableShell,
+  Td,
+  Th,
   UpgradeRequired,
 } from "@/components/ui";
 import {
   bareModelName,
   formatPercent,
+  formatTokens,
   formatUsd,
   formatUsdCompact,
 } from "@/lib/format";
@@ -51,10 +61,14 @@ function formatChartUsd(value: unknown): string {
  * shows.
  */
 export default function SavingsPage() {
-  const { planFeatures } = useAuth();
+  const { canWrite, planFeatures } = useAuth();
   const hasSavings = planFeatures.savings === true;
   const [usage, setUsage] = useState<UsageSummaryResponse | null>(null);
   const [rows, setRows] = useState<RequestLogRow[]>([]);
+  // Per-person rollup. Owner/admin only — the gateway refuses the org-wide form for
+  // anyone else, so this stays null for a lead or member and the section doesn't render
+  // rather than showing an error for a permission they were never offered.
+  const [members, setMembers] = useState<MemberUsageRow[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -80,10 +94,23 @@ export default function SavingsPage() {
         setLoading(false);
       });
 
+    // Settled separately from the figures above: a non-writer gets a 403 here by design,
+    // and that must not take down the whole page.
+    if (canWrite) {
+      api
+        .analyticsMembers()
+        .then((response) => {
+          if (!cancelled) setMembers(response.members);
+        })
+        .catch(() => {
+          if (!cancelled) setMembers(null);
+        });
+    }
+
     return () => {
       cancelled = true;
     };
-  }, [hasSavings]);
+  }, [hasSavings, canWrite]);
 
   /** Savings grouped by the model that actually served each request. */
   const byModel = useMemo(() => {
@@ -267,6 +294,77 @@ export default function SavingsPage() {
                   </div>
                 );
               })()}
+            </Card>
+          )}
+
+          {members && members.length > 0 && (
+            <Card className="mt-6 p-6">
+              <h3 className="text-sm font-medium text-[var(--color-ink)]">
+                By member
+              </h3>
+              <p className="mt-1 text-xs text-[var(--color-muted-light)]">
+                What each person sent and what it cost, across every project. Rows sum to
+                the organisation totals above — including traffic from shared keys with
+                nobody assigned, which is listed rather than dropped.
+              </p>
+
+              <div className="mt-5">
+                <TableShell>
+                  <thead>
+                    <tr>
+                      <Th>Member</Th>
+                      <Th align="right">Requests</Th>
+                      <Th align="right">Input tokens</Th>
+                      <Th align="right">Output tokens</Th>
+                      <Th align="right">Cost</Th>
+                      <Th align="right">Saved</Th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {members.map((member) => (
+                      <tr key={member.user_id ?? "unattributed"}>
+                        <Td muted={!member.user_id}>
+                          {member.user_id ? (
+                            <>
+                              <div className="font-bold text-[var(--color-ink)]">
+                                {member.user_name ?? member.user_email ?? "Removed user"}
+                              </div>
+                              {member.user_name && member.user_email && (
+                                <div className="text-[11px] text-[var(--color-muted-light)]">
+                                  {member.user_email}
+                                </div>
+                              )}
+                            </>
+                          ) : (
+                            <>
+                              <div>Shared keys</div>
+                              <div className="text-[11px] text-[var(--color-muted-light)]">
+                                no person assigned
+                              </div>
+                            </>
+                          )}
+                        </Td>
+                        <Td align="right">{member.requests.toLocaleString()}</Td>
+                        <Td align="right">
+                          <div>{formatTokens(member.input_tokens)}</div>
+                          {member.cached_input_tokens > 0 && (
+                            <div className="text-[11px] text-[var(--color-muted-light)]">
+                              +{formatTokens(member.cached_input_tokens)} cached
+                            </div>
+                          )}
+                        </Td>
+                        <Td align="right">{formatTokens(member.output_tokens)}</Td>
+                        <Td align="right">{formatUsd(member.actual_cost_mc)}</Td>
+                        <Td align="right">
+                          <span className="font-bold text-[var(--color-positive)]">
+                            {formatUsd(member.gross_savings_mc)}
+                          </span>
+                        </Td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </TableShell>
+              </div>
             </Card>
           )}
 

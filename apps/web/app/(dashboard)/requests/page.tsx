@@ -4,6 +4,7 @@ import { Fragment, useEffect, useState } from "react";
 import {
   api,
   ApiError,
+  type MemberUsageRow,
   type RequestLogRow,
   type Team,
   type TeamMember,
@@ -45,6 +46,10 @@ export default function RequestsPage() {
   // failure (a reader without standing in the project gets a 404) — the filter simply
   // doesn't render rather than the page erroring.
   const [roster, setRoster] = useState<TeamMember[] | null>(null);
+  // Per-member totals for the selected project. Scoped to the project, so a project lead
+  // may read it too — unlike the org-wide form on the Savings page, which is
+  // owner/admin only. Null when no project is selected or the call was refused.
+  const [memberTotals, setMemberTotals] = useState<MemberUsageRow[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -64,6 +69,7 @@ export default function RequestsPage() {
   useEffect(() => {
     setUserId("");
     setRoster(null);
+    setMemberTotals(null);
     if (!teamId) return;
     let cancelled = false;
     api
@@ -73,6 +79,16 @@ export default function RequestsPage() {
       })
       .catch(() => {
         if (!cancelled) setRoster(null);
+      });
+    // Settled independently of the roster: one may be permitted while the other is not,
+    // and neither failing should cost the request log itself.
+    api
+      .analyticsMembers(teamId)
+      .then((response) => {
+        if (!cancelled) setMemberTotals(response.members);
+      })
+      .catch(() => {
+        if (!cancelled) setMemberTotals(null);
       });
     return () => {
       cancelled = true;
@@ -156,6 +172,62 @@ export default function RequestsPage() {
           </div>
         }
       />
+
+      {memberTotals && memberTotals.length > 0 && (
+        <Card className="mb-4 p-5">
+          <h3 className="text-sm font-bold text-[var(--color-ink)]">
+            Who sent what in this project
+          </h3>
+          <p className="mt-1 text-xs font-medium text-[var(--color-muted-light)]">
+            Totals for the period, per person. Click a name to filter the log below to
+            just their requests.
+          </p>
+          <div className="mt-4">
+            <TableShell>
+              <thead>
+                <tr>
+                  <Th>Member</Th>
+                  <Th align="right">Requests</Th>
+                  <Th align="right">Input tokens</Th>
+                  <Th align="right">Output tokens</Th>
+                  <Th align="right">Cost</Th>
+                </tr>
+              </thead>
+              <tbody>
+                {memberTotals.map((member) => {
+                  const selected = member.user_id !== null && member.user_id === userId;
+                  return (
+                    <tr
+                      key={member.user_id ?? "unattributed"}
+                      onClick={() =>
+                        member.user_id &&
+                        setUserId(selected ? "" : member.user_id)
+                      }
+                      className={
+                        member.user_id
+                          ? `cursor-pointer transition-colors hover:bg-[var(--color-surface2)] ${
+                              selected ? "bg-[var(--color-surface2)]" : ""
+                            }`
+                          : ""
+                      }
+                    >
+                      <Td muted={!member.user_id}>
+                        {member.user_id
+                          ? (member.user_name ?? member.user_email ?? "Removed user")
+                          : "Shared keys — no person assigned"}
+                      </Td>
+                      <Td align="right">{member.requests.toLocaleString()}</Td>
+                      <Td align="right">{member.input_tokens.toLocaleString()}</Td>
+                      <Td align="right">{member.output_tokens.toLocaleString()}</Td>
+                      <Td align="right">{formatUsd(member.actual_cost_mc)}</Td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </TableShell>
+          </div>
+        </Card>
+      )}
 
       {error ? (
         <ErrorState message={error} />

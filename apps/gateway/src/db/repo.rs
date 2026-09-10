@@ -2261,6 +2261,75 @@ pub async fn usage_by_team(
     .map_err(AegisError::Database)
 }
 
+/// Usage grouped by the person it is attributed to.
+///
+/// The member-level analogue of [`TeamUsageRow`]. `user_id` is `None` for traffic from a
+/// shared project key with no assignee — that is real spend and must appear in the table
+/// rather than being filtered away, or the rows stop summing to the organisation total
+/// and every figure on the page becomes unreconcilable.
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct MemberUsageRow {
+    pub user_id: Option<Uuid>,
+    pub user_name: Option<String>,
+    pub user_email: Option<String>,
+    pub requests: i64,
+    pub cache_hits: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    /// Provider-side cache reads. Billed at a discount but still input the model saw, so
+    /// a member's "what did you actually send" figure is `input_tokens + cached`.
+    pub cached_input_tokens: i64,
+    pub baseline_cost_mc: i64,
+    pub actual_cost_mc: i64,
+    pub gross_savings_mc: i64,
+}
+
+/// Usage grouped by member, highest spend first, optionally narrowed to one project.
+///
+/// `team_id = Some(..)` answers "who spent what *inside this project*" — the question a
+/// project lead is entitled to ask about their own project — using the same
+/// `$n::uuid IS NULL OR ...` single-statement shape as [`list_requests`].
+///
+/// The name comes from a LEFT JOIN for the same reason the request log's does:
+/// `usage_records.user_id` carries no foreign key, so a departed user's spend stays in the
+/// totals (unnamed) instead of vanishing from a month that has already been invoiced.
+pub async fn usage_by_member(
+    pool: &PgPool,
+    org_id: Uuid,
+    team_id: Option<Uuid>,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<Vec<MemberUsageRow>> {
+    sqlx::query_as::<_, MemberUsageRow>(
+        "SELECT
+            u.user_id AS user_id,
+            usr.name AS user_name,
+            usr.email AS user_email,
+            COUNT(*)::BIGINT AS requests,
+            COALESCE(SUM(CASE WHEN u.cache_hit THEN 1 ELSE 0 END), 0)::BIGINT AS cache_hits,
+            COALESCE(SUM(u.input_tokens), 0)::BIGINT AS input_tokens,
+            COALESCE(SUM(u.output_tokens), 0)::BIGINT AS output_tokens,
+            COALESCE(SUM(u.cached_input_tokens), 0)::BIGINT AS cached_input_tokens,
+            COALESCE(SUM(u.baseline_cost_mc), 0)::BIGINT AS baseline_cost_mc,
+            COALESCE(SUM(u.actual_cost_mc), 0)::BIGINT AS actual_cost_mc,
+            COALESCE(SUM(u.gross_savings_mc), 0)::BIGINT AS gross_savings_mc
+         FROM usage_records u
+         LEFT JOIN users usr ON usr.id = u.user_id
+         WHERE u.org_id = $1
+           AND u.created_at >= $2 AND u.created_at < $3
+           AND ($4::uuid IS NULL OR u.team_id = $4)
+         GROUP BY u.user_id, usr.name, usr.email
+         ORDER BY COALESCE(SUM(u.actual_cost_mc), 0) DESC",
+    )
+    .bind(org_id)
+    .bind(from)
+    .bind(to)
+    .bind(team_id)
+    .fetch_all(pool)
+    .await
+    .map_err(AegisError::Database)
+}
+
 /// Paginated request metadata log. Never returns prompt or response content.
 ///
 /// `team_id`/`user_id`, when given, narrow the log to one project / one person — `None`

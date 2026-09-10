@@ -323,6 +323,33 @@ export interface ProjectAnalyticsResponse {
   projects: TeamUsageRow[];
 }
 
+/**
+ * One person's rollup. `user_id`/`user_name`/`user_email` are null for traffic from a
+ * shared key with no assignee — real spend with nobody attached, reported rather than
+ * dropped so the rows still sum to the organisation total.
+ */
+export interface MemberUsageRow {
+  user_id: string | null;
+  user_name: string | null;
+  user_email: string | null;
+  requests: number;
+  cache_hits: number;
+  input_tokens: number;
+  output_tokens: number;
+  /** Provider-side cache reads: input the model saw, billed at a discount. */
+  cached_input_tokens: number;
+  baseline_cost_mc: number;
+  actual_cost_mc: number;
+  gross_savings_mc: number;
+}
+
+/** `GET /api/analytics/members` */
+export interface MemberAnalyticsResponse {
+  period: { start: string; end: string };
+  team_id: string | null;
+  members: MemberUsageRow[];
+}
+
 /** One provider's credential reachability, from the periodic sweep. */
 export interface ProviderHealthRow {
   provider: string;
@@ -813,6 +840,25 @@ export const api = {
     const query = params.toString();
     return apiRequest<ProjectAnalyticsResponse>(
       `/api/analytics/projects${query ? `?${query}` : ""}`,
+    );
+  },
+
+  /**
+   * Usage per person: requests, input/output tokens, cost, savings.
+   *
+   * Two different access rules on the gateway, by argument: with `teamId` this is
+   * "who spent what in this project" and a project lead may call it; without it, this is
+   * every person in the organisation and only an owner/admin may. A lead calling the
+   * unscoped form gets 403, and a caller with no standing in `teamId` gets 404.
+   */
+  analyticsMembers: (teamId?: string, start?: string, end?: string) => {
+    const params = new URLSearchParams();
+    if (teamId) params.set("team_id", teamId);
+    if (start) params.set("start", start);
+    if (end) params.set("end", end);
+    const query = params.toString();
+    return apiRequest<MemberAnalyticsResponse>(
+      `/api/analytics/members${query ? `?${query}` : ""}`,
     );
   },
 

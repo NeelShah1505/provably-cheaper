@@ -771,3 +771,179 @@ async fn analytics_series_and_project_rollups_stay_inside_one_organisation() {
     cleanup(&pool, &ours).await;
     cleanup(&pool, &theirs).await;
 }
+
+#[tokio::test]
+async fn per_member_usage_attributes_tokens_to_the_right_person_and_project() {
+    // The query behind the "by member" tables on Savings and Requests. Three properties
+    // matter and each has bitten a similar query in this codebase before: it must not
+    // cross tenants, it must not silently drop the shared-key traffic that has no person
+    // attached (or the rows stop summing to the org total), and the project filter must
+    // actually narrow rather than being ignored.
+    let Some((_, pool)) = setup().await else {
+        return skip("per_member_usage_attributes_tokens_to_the_right_person_and_project");
+    };
+
+    let ours = create_org(&pool, "member-usage-ours").await;
+    let theirs = create_org(&pool, "member-usage-theirs").await;
+
+    // A second person in the same organisation, so "grouped by member" has something to
+    // separate rather than one row that would pass by accident.
+    let colleague = repo::create_user(
+        &pool,
+        &format!("colleague-{}@test.invalid", Uuid::new_v4().simple()),
+        Some("$argon2id$fake"),
+        Some("Colleague"),
+    )
+    .await
+    .expect("colleague creation");
+    repo::add_member(
+        &pool,
+        ours.org_id,
+        colleague.id,
+        "member",
+        Some(ours.user_id),
+    )
+    .await
+    .expect("membership");
+
+    let checkout = repo::create_team(&pool, ours.org_id, "checkout", None, None)
+        .await
+        .expect("team creation");
+    let infra = repo::create_team(&pool, ours.org_id, "infra", None, None)
+        .await
+        .expect("team creation");
+
+    let now = chrono::Utc::now();
+    let record =
+        |org_id: Uuid, team_id: Option<Uuid>, user_id: Option<Uuid>, input: u64, output: u64| {
+            aegis_gateway::metering::usage::UsageEvent {
+                request_id: Uuid::new_v4(),
+                org_id,
+                api_key_id: None,
+                team_id,
+                user_id,
+                requested_model: "openai/gpt-4o".into(),
+                served_model: "openai/gpt-4o-mini".into(),
+                provider: "openai".into(),
+                input_tokens: input,
+                output_tokens: output,
+                cached_input_tokens: 0,
+                cache_write_tokens: 0,
+                tokens_estimated: false,
+                baseline_cost_mc: 2_000,
+                actual_cost_mc: 1_000,
+                input_cost_mc: 0,
+                output_cost_mc: 0,
+                gross_savings_mc: 1_000,
+                aegis_fee_mc: 0,
+                routing_savings_mc: 1_000,
+                compression_savings_mc: 0,
+                cache_savings_mc: 0,
+                latency_ms: 100,
+                gateway_overhead_ms: 0.5,
+                cache_hit: false,
+                cache_type: None,
+                routing_reason: "complexity".into(),
+                complexity_score: None,
+                status_code: 200,
+                error_type: None,
+                tokens_saved_by_compression: 0,
+                techniques_fired: None,
+                cache_bust_hits: 0,
+                explanation: Vec::new(),
+                region: None,
+                reserved_mc: 0,
+                reserved_tokens: 0,
+                created_at: now,
+            }
+        };
+
+    for event in [
+        // The owner: two requests in checkout, one in infra.
+        record(ours.org_id, Some(checkout.id), Some(ours.user_id), 100, 10),
+        record(ours.org_id, Some(checkout.id), Some(ours.user_id), 200, 20),
+        record(ours.org_id, Some(infra.id), Some(ours.user_id), 999, 99),
+        // The colleague: one request in checkout.
+        record(ours.org_id, Some(checkout.id), Some(colleague.id), 50, 5),
+        // A shared project key with nobody attached — real spend, no person.
+        record(ours.org_id, Some(checkout.id), None, 7, 3),
+        // The neighbour, which must never appear in any figure below.
+        record(theirs.org_id, None, Some(theirs.user_id), 500_000, 500_000),
+    ] {
+        repo::insert_usage_record(&pool, &event)
+            .await
+            .expect("insert");
+    }
+
+    let from = now - chrono::Duration::hours(1);
+    let to = now + chrono::Duration::hours(1);
+
+    // --- Whole organisation, every project ---
+    let all = repo::usage_by_member(&pool, ours.org_id, None, from, to)
+        .await
+        .expect("query");
+
+    let owner_row = all
+        .iter()
+        .find(|m| m.user_id == Some(ours.user_id))
+        .expect("the owner's row");
+    assert_eq!(owner_row.requests, 3);
+    assert_eq!(
+        owner_row.input_tokens, 1_299,
+        "input tokens sum across both projects"
+    );
+    assert_eq!(owner_row.output_tokens, 129);
+    assert_eq!(owner_row.user_email.as_deref(), Some(ours.email.as_str()));
+
+    let colleague_row = all
+        .iter()
+        .find(|m| m.user_id == Some(colleague.id))
+        .expect("the colleague's row");
+    assert_eq!(colleague_row.requests, 1);
+    assert_eq!(colleague_row.input_tokens, 50);
+    assert_eq!(colleague_row.output_tokens, 5);
+
+    let unattributed = all
+        .iter()
+        .find(|m| m.user_id.is_none())
+        .expect("shared-key spend is reported, not dropped — the rows must sum to the org");
+    assert_eq!(unattributed.requests, 1);
+    assert!(
+        unattributed.user_email.is_none(),
+        "spend with no person attached has no identity to borrow"
+    );
+
+    let total_requests: i64 = all.iter().map(|m| m.requests).sum();
+    assert_eq!(
+        total_requests, 5,
+        "CROSS-TENANT LEAK or dropped rows: this org made exactly 5 requests"
+    );
+
+    assert!(
+        all.windows(2)
+            .all(|w| w[0].actual_cost_mc >= w[1].actual_cost_mc),
+        "highest spend first, so the table needs no client-side sort"
+    );
+
+    // --- Narrowed to one project ---
+    let in_checkout = repo::usage_by_member(&pool, ours.org_id, Some(checkout.id), from, to)
+        .await
+        .expect("query");
+
+    let owner_in_checkout = in_checkout
+        .iter()
+        .find(|m| m.user_id == Some(ours.user_id))
+        .expect("the owner's checkout row");
+    assert_eq!(
+        owner_in_checkout.requests, 2,
+        "the project filter must exclude the owner's infra request"
+    );
+    assert_eq!(
+        owner_in_checkout.input_tokens, 300,
+        "100 + 200 in checkout; the 999 in infra must not be counted"
+    );
+    assert_eq!(owner_in_checkout.output_tokens, 30);
+
+    cleanup(&pool, &ours).await;
+    cleanup(&pool, &theirs).await;
+}

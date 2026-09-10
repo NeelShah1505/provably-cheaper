@@ -3037,6 +3037,65 @@ pub async fn analytics_projects(
     }
 }
 
+/// `GET /api/analytics/members` — usage per person: requests, input and output tokens,
+/// cost, and savings.
+///
+/// # Why the access rule differs by argument
+///
+/// This endpoint answers "who spent what", which is a different disclosure depending on
+/// how it is scoped, so the guard is chosen per call rather than fixed:
+///
+/// * **`?team_id=` given** — "who spent what inside *this project*". A project lead is
+///   entitled to that about their own project, so this takes `require_reader` plus
+///   [`assert_project_access`], the identical standing that already governs the roster and
+///   the per-project usage endpoint. A caller with no standing gets 404, not 403.
+/// * **No `team_id`** — every person in the organisation, across every project. That is an
+///   organisation-wide disclosure of individual spend, so it takes `require_writer`
+///   (owner/admin), the same reasoning `analytics_projects` documents for itself: a lead
+///   who may only see their own project must not read everyone through the unscoped form.
+///
+/// An ordinary member reads their own figures from `GET /api/me/usage`, which needs no
+/// standing over anyone else.
+pub async fn analytics_members(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(range): Query<RangeQuery>,
+) -> Response {
+    match async {
+        let context = match range.team_id {
+            Some(team_id) => {
+                let context = require_reader(&state, &headers).await?;
+                assert_project_access(&state, &context, team_id).await?;
+                context
+            }
+            None => require_writer(&state, &headers).await?,
+        };
+        let (start, end) = range.resolve();
+        let members = repo::usage_by_member(
+            state.analytics_db()?,
+            context.org_id,
+            range.team_id,
+            start,
+            end,
+        )
+        .await?;
+
+        Ok::<_, AegisError>(respond(
+            StatusCode::OK,
+            serde_json::json!({
+                "period": {"start": start, "end": end},
+                "team_id": range.team_id,
+                "members": members,
+            }),
+        ))
+    }
+    .await
+    {
+        Ok(response) => response,
+        Err(e) => e.into_response(),
+    }
+}
+
 /// `POST /api/me/onboarding-complete` — marks the calling person's dashboard onboarding
 /// tour as seen, so `GET /api/auth/me`'s `onboarding_completed_at` stops being `null` and
 /// the tour does not auto-show again. Self-scoped only: any authenticated person may mark
