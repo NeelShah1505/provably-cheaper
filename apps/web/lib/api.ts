@@ -372,6 +372,11 @@ export interface RequestLogRow {
   created_at: string;
   /** The project this request was attributed to, if the key that made it belongs to one. */
   team_id?: string | null;
+  /** The person this request is attributed to, if the key was issued to them. */
+  user_id?: string | null;
+  /** That person's display name, resolved by the gateway via `LEFT JOIN users` — `null`
+   *  when the request is unattributed or the user has since been deleted. */
+  user_name?: string | null;
   /** The routing decision's own step-by-step explanation of itself, persisted since
    *  migration 0014. `null`/absent on a request that predates it, or on a path that built
    *  no explanation. */
@@ -474,6 +479,22 @@ export interface TeamMember {
   /** `"lead"` may manage this project's keys, budget, and routing default. `"member"` has
    *  read access to the project's own usage only. */
   role: "lead" | "member";
+  /** This person's token allocation inside this project (ADR-013). `null` = no allocation:
+   *  their spend is bounded by the project's own budget and the org ceiling only. */
+  allocation_tokens: number | null;
+  /** The money side of the same allocation. The gateway stores `i64::MAX` ("UNCAPPED_MC")
+   *  for a token-only allocation — a value larger than JS's `MAX_SAFE_INTEGER`, which is
+   *  exactly how the UI tells "no money cap" from a real one without a second boolean. */
+  allocation_mc: number | null;
+  /** Whether exhausting the allocation denies the request (`true`) or only alerts
+   *  (`false`). `null` = no allocation. */
+  hard_limit: boolean | null;
+  /** Month-to-date tokens this person spent inside this project — attribution from
+   *  `usage_records`, not the live enforcement counter, so it can lag the meter's
+   *  denominator by the same margin as every other figure on the page. */
+  used_tokens: number;
+  /** Month-to-date spend by this person inside this project, micro-cents. */
+  used_mc: number;
 }
 
 /**
@@ -650,9 +671,10 @@ export const api = {
     );
   },
 
-  requests: (limit = 100, teamId?: string) => {
+  requests: (limit = 100, teamId?: string, userId?: string) => {
     const params = new URLSearchParams({ limit: String(limit) });
     if (teamId) params.set("team_id", teamId);
+    if (userId) params.set("user_id", userId);
     return apiRequest<{ requests: RequestLogRow[] }>(`/api/requests?${params}`);
   },
 
@@ -736,6 +758,29 @@ export const api = {
     apiRequest<void>(`/api/org/teams/${teamId}/members/${userId}`, {
       method: "DELETE",
     }),
+
+  /** Set or replace one person's allocation inside one project (ADR-013). At least one
+   *  of tokens/money must be given; `hard_limit` decides whether exhaustion denies the
+   *  next request or only alerts. The gateway invalidates its enforcement cache on the
+   *  way out, so the new number is live immediately, not up to a minute later. */
+  setMemberAllocation: (
+    teamId: string,
+    userId: string,
+    input: { limit_tokens?: number | null; limit_mc?: number | null; hard_limit: boolean },
+  ) =>
+    apiRequest<{ allocation: Budget }>(
+      `/api/org/teams/${teamId}/members/${userId}/allocation`,
+      { method: "PUT", body: input },
+    ),
+
+  /** Remove one person's allocation in one project — their spend there falls back to the
+   *  project's own budget and the org ceiling. 404s (honestly, as `ApiError`) when
+   *  nothing was set. */
+  clearMemberAllocation: (teamId: string, userId: string) =>
+    apiRequest<{ cleared: boolean }>(
+      `/api/org/teams/${teamId}/members/${userId}/allocation`,
+      { method: "DELETE" },
+    ),
 
   /** One project's spend — its lead's or an org admin's view. 404s for anyone else, not 403. */
   projectUsage: (teamId: string, start?: string, end?: string) => {

@@ -15,6 +15,7 @@ import {
   Badge,
   Button,
   Card,
+  DisclosureMeter,
   EmptyState,
   ErrorState,
   Field,
@@ -60,13 +61,68 @@ const ROLES = [
 ] as const;
 
 /**
- * People and teams.
+ * Projects and people.
  *
- * Teams exist for two reasons that are easy to conflate: they scope budgets, and they are
- * the cost center on the chargeback report. Both are stated on the page, because an
- * organisation that names its teams after products gets a useful finance export for free
- * and one that names them after squads does not.
+ * A project is the container spend is attributed to — the cost center on the chargeback
+ * report — and the unit budgets are scoped to. Each person inside a project can carry
+ * their own token allocation (ADR-013), enforced at the gateway and shown as a meter
+ * under their roster row.
  */
+
+/** Used/limit as a percentage for an allocation meter. A zero limit is "spend anything
+ *  and you're at the cap", not a division by zero. */
+function meterPct(used: number, limit: number): number {
+  if (limit <= 0) return used > 0 ? 100 : 0;
+  return (used / limit) * 100;
+}
+
+/** The meters under one roster row — or the quiet line that says there is no allocation.
+ *  The token and money sides are independent: a token-only allocation carries the
+ *  UNCAPPED_MC sentinel on the money side, a number larger than MAX_SAFE_INTEGER, which
+ *  is how "no money cap" is told from a real one without a second boolean. Amber at
+ *  90%+ so a near-exhausted allocation reads as a warning, not a coincidence. */
+function AllocationMeters({ member }: { member: TeamMember }) {
+  const tokenPct =
+    member.allocation_tokens === null
+      ? null
+      : meterPct(member.used_tokens, member.allocation_tokens);
+  const moneyCapped =
+    member.allocation_mc !== null && member.allocation_mc < Number.MAX_SAFE_INTEGER;
+  const moneyPct = moneyCapped ? meterPct(member.used_mc, member.allocation_mc ?? 0) : null;
+
+  if (tokenPct === null && moneyPct === null) {
+    return (
+      <p className="text-[11px] font-medium text-[var(--color-muted-light)]">
+        No allocation set — bounded by this project&rsquo;s budget and the organisation
+        ceiling.
+      </p>
+    );
+  }
+
+  const suffix = member.hard_limit ? "" : " · alert only";
+  return (
+    <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-6">
+      {tokenPct !== null && (
+        <div className="min-w-0 flex-1">
+          <DisclosureMeter
+            label={`${member.used_tokens.toLocaleString()} / ${member.allocation_tokens?.toLocaleString()} tokens${suffix}`}
+            committedPct={tokenPct}
+            tone={tokenPct >= 90 ? "pending" : "verdict"}
+          />
+        </div>
+      )}
+      {moneyPct !== null && (
+        <div className="min-w-0 flex-1">
+          <DisclosureMeter
+            label={`${formatUsd(member.used_mc)} / ${formatUsd(member.allocation_mc ?? 0)}${suffix}`}
+            committedPct={moneyPct}
+            tone={moneyPct >= 90 ? "pending" : "verdict"}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
 export default function TeamPage() {
   const { canWrite, planFeatures } = useAuth();
   const hasTeamManagement = planFeatures.team_management === true;
@@ -98,6 +154,9 @@ export default function TeamPage() {
   const [newMemberId, setNewMemberId] = useState("");
   const [newMemberRole, setNewMemberRole] = useState<"lead" | "member">("member");
   const [addingMember, setAddingMember] = useState(false);
+  // Optional token figure handed over with an add — applied as the person's allocation
+  // in this project the moment they're on the roster, so the common flow is one action.
+  const [newMemberAllocation, setNewMemberAllocation] = useState("");
 
   // Set the instant a "Create team" submit succeeds, cleared on "Done" or once the panel
   // is closed. Distinguishes "the panel is open because someone clicked Manage on an
@@ -112,6 +171,14 @@ export default function TeamPage() {
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState("");
   const [renaming, setRenaming] = useState(false);
+
+  // Editing one roster member's token allocation — same inline pattern as `editingName`:
+  // the member's user_id while editing, null when nobody is. Token-only by design; the
+  // money side of an allocation stays on the Budgets page where every other figure of
+  // that kind lives.
+  const [editingAllocationFor, setEditingAllocationFor] = useState<string | null>(null);
+  const [allocationDraft, setAllocationDraft] = useState("");
+  const [savingAllocation, setSavingAllocation] = useState(false);
 
   async function load() {
     try {
@@ -242,7 +309,7 @@ export default function TeamPage() {
       await openManagePanel(response.team, "lead");
     } catch (caught) {
       setError(
-        caught instanceof ApiError ? caught.message : "Could not create the team.",
+        caught instanceof ApiError ? caught.message : "Could not create the project.",
       );
     } finally {
       setCreatingTeam(false);
@@ -262,7 +329,9 @@ export default function TeamPage() {
     setPanelLoading(true);
     setNewMemberId("");
     setNewMemberRole(defaultRole);
+    setNewMemberAllocation("");
     setEditingName(false);
+    setEditingAllocationFor(null);
     try {
       const [membersRes, usageRes] = await Promise.all([
         api.listTeamMembers(team.id),
@@ -295,13 +364,27 @@ export default function TeamPage() {
     event.preventDefault();
     if (!managingTeam || !newMemberId) return;
 
+    const allocationTokens = Number.parseInt(
+      newMemberAllocation.replace(/[,\s]/g, ""),
+      10,
+    );
+
     setAddingMember(true);
     setPanelError(null);
     try {
       await api.addTeamMember(managingTeam.id, newMemberId, newMemberRole);
+      // Handing over a token figure at the same time as the seat: applied immediately
+      // after the roster add, so the new member is capped before they can spend.
+      if (Number.isFinite(allocationTokens) && allocationTokens > 0) {
+        await api.setMemberAllocation(managingTeam.id, newMemberId, {
+          limit_tokens: allocationTokens,
+          hard_limit: true,
+        });
+      }
       const membersRes = await api.listTeamMembers(managingTeam.id);
       setTeamMembers(membersRes.members);
       setNewMemberId("");
+      setNewMemberAllocation("");
       // Once a lead is set, the next add is far more likely to be an ordinary member —
       // the role picker should follow that, not keep defaulting to "lead" for everyone.
       if (newMemberRole === "lead") {
@@ -333,6 +416,58 @@ export default function TeamPage() {
     }
   }
 
+  function startEditingAllocation(member: TeamMember) {
+    setEditingAllocationFor(member.user_id);
+    setAllocationDraft(member.allocation_tokens?.toLocaleString("en-US") ?? "");
+  }
+
+  async function handleSetAllocation(event: React.FormEvent, member: TeamMember) {
+    event.preventDefault();
+    if (!managingTeam) return;
+
+    const tokens = Number.parseInt(allocationDraft.replace(/[,\s]/g, ""), 10);
+    if (!Number.isFinite(tokens) || tokens < 0) {
+      setPanelError("Token allocation must be a non-negative whole number.");
+      return;
+    }
+
+    setSavingAllocation(true);
+    setPanelError(null);
+    try {
+      await api.setMemberAllocation(managingTeam.id, member.user_id, {
+        limit_tokens: tokens,
+        hard_limit: true,
+      });
+      setEditingAllocationFor(null);
+      const membersRes = await api.listTeamMembers(managingTeam.id);
+      setTeamMembers(membersRes.members);
+    } catch (caught) {
+      setPanelError(
+        caught instanceof ApiError ? caught.message : "Could not set that allocation.",
+      );
+    } finally {
+      setSavingAllocation(false);
+    }
+  }
+
+  async function handleClearAllocation(member: TeamMember) {
+    if (!managingTeam) return;
+    const confirmed = window.confirm(
+      `Remove ${member.email}'s allocation in "${managingTeam.name}"? Their spend here goes back to being bounded by this project's budget and the organisation ceiling.`,
+    );
+    if (!confirmed) return;
+
+    try {
+      await api.clearMemberAllocation(managingTeam.id, member.user_id);
+      const membersRes = await api.listTeamMembers(managingTeam.id);
+      setTeamMembers(membersRes.members);
+    } catch (caught) {
+      setPanelError(
+        caught instanceof ApiError ? caught.message : "Could not clear that allocation.",
+      );
+    }
+  }
+
   async function handleRenameTeam(event: React.FormEvent) {
     event.preventDefault();
     if (!managingTeam || !nameDraft.trim() || nameDraft.trim() === managingTeam.name) {
@@ -358,7 +493,7 @@ export default function TeamPage() {
 
   async function handleDeleteTeam(team: Team) {
     const confirmed = window.confirm(
-      `Delete the team "${team.name}"? Keys assigned to it keep working but lose their cost-center attribution.`,
+      `Delete the project "${team.name}"? Keys assigned to it keep working but lose their cost-center attribution.`,
     );
     if (!confirmed) return;
 
@@ -367,7 +502,7 @@ export default function TeamPage() {
       await load();
     } catch (caught) {
       setError(
-        caught instanceof ApiError ? caught.message : "Could not delete the team.",
+        caught instanceof ApiError ? caught.message : "Could not delete the project.",
       );
     }
   }
@@ -377,10 +512,10 @@ export default function TeamPage() {
       <>
         <SectionHeader
           eyebrow="Organisation"
-          title="People and teams"
-          description="Organize the organisation into projects, invite a second person, and see each project's spend on its own."
+          title="Projects & People"
+          description="Organise work into projects, give each person their own token share inside one, and see each project's spend on its own."
         />
-        <UpgradeRequired feature="People & teams" requiredPlan="Team" />
+        <UpgradeRequired feature="Projects & People" requiredPlan="Team" />
       </>
     );
   }
@@ -389,8 +524,8 @@ export default function TeamPage() {
     <>
       <SectionHeader
         eyebrow="Organisation"
-        title="People and teams"
-        description="Members sign in to this dashboard. Teams scope budgets and become the cost centers on the chargeback report, so naming them the way finance names things pays off later."
+        title="Projects & People"
+        description="Every person and every dollar lands in a project. Projects carry the budgets and the cost centers on the chargeback report, and each member inside one can hold their own enforced token share."
       />
 
       {error && (
@@ -559,13 +694,13 @@ export default function TeamPage() {
 
       {canWrite && (
       <Card className="mb-6 p-5">
-        <h3 className="mb-4 text-sm font-bold text-[var(--color-ink)]">Create a team</h3>
+        <h3 className="mb-4 text-sm font-bold text-[var(--color-ink)]">Create a project</h3>
         <form
           onSubmit={handleCreateTeam}
           className="grid gap-4 sm:grid-cols-[1fr_1fr_1fr_auto] sm:items-end"
         >
           <Field
-            label="Team name"
+            label="Project name"
             id="team-name"
             value={teamName}
             onChange={setTeamName}
@@ -579,6 +714,7 @@ export default function TeamPage() {
             value={teamBudget}
             onChange={setTeamBudget}
             placeholder="Optional"
+            hint="Enforced as this project's hard monthly cap."
           />
           <div>
             <label
@@ -602,13 +738,14 @@ export default function TeamPage() {
             </select>
           </div>
           <Button type="submit" disabled={creatingTeam || !teamName.trim()}>
-            {creatingTeam ? "Creating…" : "Create team"}
+            {creatingTeam ? "Creating…" : "Create project"}
           </Button>
         </form>
         <p className="mt-3 text-xs font-medium leading-relaxed text-[var(--color-muted-light)]">
           The mode a key on this project falls back to when it sets no default of its own,
           and the caller sends no <code className="font-mono">X-Aegis-Routing-Hint</code>{" "}
-          header.
+          header. A budget here is enforced from the first request — the project&rsquo;s own
+          cap, under the organisation ceiling.
         </p>
       </Card>
       )}
@@ -616,14 +753,14 @@ export default function TeamPage() {
       {!loading &&
         (teams.length === 0 ? (
           <EmptyState
-            title="No teams yet"
-            description="Without teams, all spend lands in a single unattributed bucket. Create one per cost center to get a chargeback report finance can use directly."
+            title="No projects yet"
+            description="Without projects, all spend lands in a single unattributed bucket. Create one per cost center to get a chargeback report finance can use directly."
           />
         ) : (
           <TableShell>
             <thead>
               <tr>
-                <Th>Team</Th>
+                <Th>Project</Th>
                 <Th>Default mode</Th>
                 <Th align="right">Monthly budget</Th>
                 <Th>Created</Th>
@@ -800,33 +937,84 @@ export default function TeamPage() {
               ) : (
                 <ul className="mb-4 divide-y divide-[var(--color-line)] rounded-xl border border-[var(--color-line)]">
                   {teamMembers.map((member) => (
-                    <li
-                      key={member.user_id}
-                      className="flex items-center justify-between gap-3 px-4 py-2.5"
-                    >
-                      <div className="min-w-0">
-                        <div className="truncate text-xs font-bold text-[var(--color-ink)]">
-                          {member.name ?? member.email}
-                        </div>
-                        {member.name && (
-                          <div className="truncate text-[11px] text-[var(--color-muted-light)]">
-                            {member.email}
+                    <li key={member.user_id} className="flex flex-col gap-2 px-4 py-2.5">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="truncate text-xs font-bold text-[var(--color-ink)]">
+                            {member.name ?? member.email}
                           </div>
-                        )}
+                          {member.name && (
+                            <div className="truncate text-[11px] text-[var(--color-muted-light)]">
+                              {member.email}
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <Badge tone={member.role === "lead" ? "accent" : "neutral"} size="sm">
+                            {member.role}
+                          </Badge>
+                          {canWrite && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => startEditingAllocation(member)}
+                                className="text-[10px] font-bold text-[var(--color-accent)] hover:underline"
+                              >
+                                {member.allocation_tokens !== null ||
+                                member.allocation_mc !== null
+                                  ? "Edit cap"
+                                  : "Set cap"}
+                              </button>
+                              {(member.allocation_tokens !== null ||
+                                member.allocation_mc !== null) && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleClearAllocation(member)}
+                                  className="text-[10px] font-bold text-[var(--color-muted-light)] hover:underline"
+                                >
+                                  Clear
+                                </button>
+                              )}
+                            </>
+                          )}
+                          {canWrite && (
+                            <Button
+                              variant="danger"
+                              onClick={() => handleRemoveTeamMember(member)}
+                            >
+                              Remove
+                            </Button>
+                          )}
+                        </div>
                       </div>
-                      <div className="flex shrink-0 items-center gap-2">
-                        <Badge tone={member.role === "lead" ? "accent" : "neutral"} size="sm">
-                          {member.role}
-                        </Badge>
-                        {canWrite && (
-                          <Button
-                            variant="danger"
-                            onClick={() => handleRemoveTeamMember(member)}
-                          >
-                            Remove
+                      {editingAllocationFor === member.user_id ? (
+                        <form
+                          onSubmit={(event) => handleSetAllocation(event, member)}
+                          className="flex flex-wrap items-end gap-2"
+                        >
+                          <div className="w-44">
+                            <Field
+                              label="Token allocation"
+                              id={`allocation-${member.user_id}`}
+                              value={allocationDraft}
+                              onChange={setAllocationDraft}
+                              placeholder="e.g. 100,000"
+                            />
+                          </div>
+                          <Button type="submit" disabled={savingAllocation}>
+                            {savingAllocation ? "Saving…" : "Save"}
                           </Button>
-                        )}
-                      </div>
+                          <Button
+                            variant="ghost"
+                            type="button"
+                            onClick={() => setEditingAllocationFor(null)}
+                          >
+                            Cancel
+                          </Button>
+                        </form>
+                      ) : (
+                        <AllocationMeters member={member} />
+                      )}
                     </li>
                   ))}
                 </ul>
@@ -835,7 +1023,7 @@ export default function TeamPage() {
               {canWrite && (
               <form
                 onSubmit={handleAddTeamMember}
-                className="grid gap-3 sm:grid-cols-[1fr_auto_auto] sm:items-end"
+                className="grid gap-3 sm:grid-cols-[1fr_1fr_auto_auto] sm:items-end"
               >
                 <div>
                   <label
@@ -863,6 +1051,13 @@ export default function TeamPage() {
                       ))}
                   </select>
                 </div>
+                <Field
+                  label="Token allocation"
+                  id="new-member-allocation"
+                  value={newMemberAllocation}
+                  onChange={setNewMemberAllocation}
+                  placeholder="Optional — e.g. 100,000"
+                />
                 <div>
                   <label
                     htmlFor="new-member-role"
