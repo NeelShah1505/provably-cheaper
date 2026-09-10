@@ -102,7 +102,70 @@ Detail with per-criterion evidence: `docs/PHASES.md`. Machine-readable: `.aegis/
 
 ## Current Focus
 
-**Session 18 (2026-09-10): the user pasted the competitive-analysis doc's path — the
+**Session 18 (2026-09-10), latest — Organisation → Project → Member re-centering:
+membership-scoped budgets, shipped as five commits under [ADR-013](docs/adr/0013-membership-scoped-budgets.md).**
+The operator sentence the product could not express was *"Alice may spend 100k tokens in
+Checkout this month"* — a cap that is neither Alice's (she also works in Infra) nor
+Checkout's (her colleagues spend there too). `budgets_have_one_scope` allowed at most one
+of team/key/user/region per row, so it had nowhere to live.
+
+1. **`e155e89` — the scope itself.** A membership allocation is a `budgets` row scoped to
+   `(team_id, user_id)` *together*, so it inherits the whole proven reserve-then-true-up
+   machinery (`limit_mc` + `limit_tokens`, `hard_limit`, alerts, cache invalidation)
+   rather than growing a second enforcement path. Migration 0015 relaxes the CHECK to
+   admit exactly `{}`/`{team}`/`{key}`/`{user}`/`{region}`/`{team,user}` and adds a
+   partial unique index on `(team_id, user_id)` as the upsert target. Enforcement order
+   is innermost-first: key → **membership** → team → user → region → org, each with its
+   own Redis counters, and a 402 names the membership scope ahead of the team scope so
+   the caller learns *whose* cap fired. `BudgetLimits::from_rows`'s match arms are
+   load-bearing — the old `(Some(t), _, _, _)` team arm would have swallowed a membership
+   row into the team limit; three tests pin that.
+2. **`5e00e5b` — endpoints, plus two live bugs.** `PUT/DELETE
+   /api/org/teams/{id}/members/{user_id}/allocation` (reader → `assert_project_access` →
+   Budgets plan feature → roster membership → validate → upsert → `invalidate_limits` →
+   audit). `create_team` now mirrors its `monthly_budget_mc` into a **real enforced
+   budget row** — that figure previously landed only in `teams.monthly_budget_mc`, a
+   column no enforcement path has ever read, so a cap a customer typed capped nothing.
+   `remove_team_member` also clears the departing member's allocation, so re-adding
+   someone can't silently re-cap them at a number nobody has reviewed. Response-shape
+   fixes: `GET .../members` now answers `{"members": […]}` and `create_team` answers
+   `{"team": …}` — the dashboard already read both envelopes, so against the real gateway
+   these were guaranteed crashes.
+3. **`74f220e` — member dimension on the request log.** `?user_id=` filter plus
+   `user_id`/`user_name` on every row, the name resolved via `LEFT JOIN users` precisely
+   because `usage_records.user_id` carries no FK — a deleted user's historical requests
+   must survive unnamed rather than vanish from the customer's own log.
+4. **`bcecc27` + this commit — Projects & People.** Roster rows render a
+   `DisclosureMeter` of used vs. allocation (amber ≥90%), with a second meter only when
+   the money side is a real cap: `UNCAPPED_MC` (`i64::MAX`, used because `limit_mc` is
+   NOT NULL) is detected as any value above JS `MAX_SAFE_INTEGER`, so a token-only
+   allocation shows one meter rather than a $92-quadrillion one. Inline Set/Edit/Clear
+   mirrors the existing rename pattern; copy goes project-first throughout. The requests
+   page gains a member filter that invalidates itself on project switch (a member id from
+   one project means nothing against another) and fails soft to no filter when a reader
+   lacks standing. **The usage page's chart was quietly wrong and is now fixed**: it
+   aggregated the last 1000 request-log rows in the browser, so its history silently
+   capped no matter how far back the axis claimed to reach — it now reads
+   `/api/analytics/daily`, narrowed per project.
+
+**Known consequence, deliberate, must be in the deploy notes:** migration 0015 backfills
+the dead `teams.monthly_budget_mc` figures into *enforced* rows, so an organisation that
+typed a vanity number there starts getting 402s at deploy against a cap it never saw
+enforced. See the ADR's Consequences section for the full list (roster `used_*` is
+attribution from `usage_records`, not the Redis enforcement counter; reconciliation still
+repairs org counters only).
+
+Verified this round: `cargo fmt --check` and `clippy --all-targets -D warnings` clean,
+`cargo test` **958 lib** + every integration binary green (up from 949); web `npm run
+lint` clean including the design-token guard, `next build` compiles and type-checks with
+all **28/28** static pages generated. Not verified: anything against live infrastructure
+— Docker is still unavailable here, so migration 0015 has never run against a real
+database, and the allocation endpoints have not been exercised in a browser against the
+real gateway.
+
+---
+
+**Session 18 (2026-09-10), earlier: the user pasted the competitive-analysis doc's path — the
 instruction was its "Recommended build order" (§3.9 + §3.1 first).** Found the working
 tree mid-implementation from an interrupted session (semantic.rs/config.rs/
 openai_compat.rs modified, non-compiling: a parse ambiguity in the TTL check, a referenced
@@ -463,13 +526,14 @@ before building it.
 
 ## What Actually Works — Verified
 
-**As of session 17's latest commit (2026-09-09):** `cargo test --lib` → **916 passing, 0
-failing, 0 ignored** (913 at the end of session 16; the analytics/provider-health/key-scope
-work added 3 more pure-logic tests, DB-gated ones live in the integration binaries below).
-Full `cargo test` (lib + every integration binary) → **986 passing**. `clippy --all-targets
--D warnings` clean. `cargo fmt --check` clean. Dashboard: `tsc --noEmit`,
-`eslint . && check-design-tokens.mjs` clean, `next build` produces 27 static routes with no
-errors. (The two paragraphs below are session 6/7's own numbers, left as historical record
+**As of session 18's latest commit (2026-09-10):** `cargo test --lib` → **958 passing, 0
+failing, 0 ignored** (916 at the end of session 17; +33 from the semantic-cache identity
+guards and +9 from membership-scoped budgets, DB-gated ones living in the integration
+binaries below). Full `cargo test` (lib + every integration binary) → **1037 passing**.
+`clippy --all-targets -D warnings` clean. `cargo fmt --check` clean. Dashboard:
+`eslint . && check-design-tokens.mjs` clean, `next build` compiles and type-checks with
+**28/28** static pages generated (the standalone-bundle copy step is separately flaky on
+this machine — see Gotchas; it is a packaging step, not a correctness one). (The two paragraphs below are session 6/7's own numbers, left as historical record
 rather than silently overwritten — see the Session Log for what changed between then and
 now.)
 
@@ -1146,6 +1210,15 @@ Full records in `docs/adr/`. The ones that will surprise you:
 
 Each of these cost real time during the build.
 
+- **A `next build` failure that *moves* between unrelated routes is environmental, not
+  yours** (session 18). Three consecutive builds failed three different ways — `Cannot
+  find module for page: /admin/orgs`, a missing `.next/types/(auth)/join/page.ts`, then
+  `ENOENT copyfile routes-manifest.json → .next/standalone/` — each getting further, all
+  on unmodified tracked pages, with compile and type-check passing every time. Same
+  Windows file-contention class as the `aegis-gateway.exe` lock below. Triage in this
+  order: confirm the named page exists on disk *and* in `git ls-files`; `rm -rf .next`;
+  re-run and watch whether the failure moves. Moves ⇒ environment. Stays ⇒ real. Don't
+  start editing the page it names.
 - **Text color has to be chosen relative to what's actually behind it, not by habit.**
   Repainting `apps/web` to a dark-desk/warm-paper theme (Session 10) meant most page
   background went from light to dark — every section header that has no card wrapper
@@ -1307,6 +1380,30 @@ Full account in Current Focus above. Operational notes for the next agent:
 4. `docs/research/…§3.9/§3.1/§3.10` are now implemented; the doc itself was not edited to
    mark them done — the doc is dated research, MEMORY.md is the tracker.
 
+**Later the same session — ADR-013, membership-scoped budgets** (full account in Current
+Focus). Operational notes:
+
+5. **The ADR file itself was untracked while four commits already referenced `[ADR-013]`.**
+   Caught at push time, committed with the final UI change. Worth a habit: when a commit
+   subject cites an ADR, confirm `git status` doesn't still show that ADR as `??` — the
+   index entry and the record are the two halves of rule 3, and a cited-but-uncommitted
+   ADR is invisible to everyone but the author's local disk.
+6. **MEMORY.md had no record of any of it** until this update — four shipped commits, a
+   schema migration, and a deliberate enforcement change that alters customer billing
+   behaviour at deploy, none of it in the handoff document. Recorded now; flagged because
+   this is exactly the "treat an out-of-date MEMORY.md as a build failure" case CLAUDE.md
+   names, and it nearly went out with the push.
+7. **`next build` is flaky on this machine, in a way that looks like a code failure and
+   is not.** Three consecutive builds failed at three *different* places — `Cannot find
+   module for page: /admin/orgs`, then a missing `.next/types/(auth)/join/page.ts`, then
+   `ENOENT … copyfile routes-manifest.json → .next/standalone/` — each run getting
+   further, on unmodified, tracked pages, with compilation and type-checking passing every
+   time. Same Windows filesystem-contention class as the `aegis-gateway.exe` lock this
+   file already documents (Defender scanning `.next/` mid-write is the leading
+   explanation). Diagnosis order that worked: confirm the named page exists on disk *and*
+   in `git ls-files`, then `rm -rf .next`, then re-run and watch whether the failure
+   *moves*. A failure that moves between unrelated routes is environmental; a failure that
+   stays put is yours.
 
 ### 2026-09-09 — Session 17 — Claude (research only)
 
