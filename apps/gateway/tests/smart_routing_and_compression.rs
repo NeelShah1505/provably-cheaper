@@ -109,7 +109,7 @@ fn test_compression_use_case_history_truncation_long_conversation() {
             } else {
                 Role::Assistant
             },
-            format!("Turn {} message content", i),
+            format!("Turn {i} message content"),
         ));
     }
 

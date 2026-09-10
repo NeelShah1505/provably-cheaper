@@ -192,7 +192,7 @@ impl PipelineOutcome {
             let total_before = self.tokens.input_tokens + self.tokens_saved_by_compression;
             if total_before > 0 {
                 let ratio = (self.tokens_saved_by_compression as f64 / total_before as f64) * 100.0;
-                push("x-aegis-compression-ratio", format!("{:.1}%", ratio));
+                push("x-aegis-compression-ratio", format!("{ratio:.1}%"));
             }
         }
         if !self.explanation.is_empty() {
@@ -274,14 +274,14 @@ impl PipelineOutcome {
 /// Provider time is explicitly excluded: it is not ours, and including it would flatter
 /// the number we publish. The clock is paused for the upstream call and resumed after.
 #[derive(Debug)]
-struct OverheadClock {
+pub(crate) struct OverheadClock {
     started: Instant,
     provider_time: std::time::Duration,
     provider_started: Option<Instant>,
 }
 
 impl OverheadClock {
-    fn start() -> OverheadClock {
+    pub(crate) fn start() -> OverheadClock {
         OverheadClock {
             started: Instant::now(),
             provider_time: std::time::Duration::ZERO,
@@ -300,12 +300,12 @@ impl OverheadClock {
     }
 
     /// Total wall time so far.
-    fn total_ms(&self) -> u32 {
+    pub(crate) fn total_ms(&self) -> u32 {
         self.started.elapsed().as_millis().min(u32::MAX as u128) as u32
     }
 
     /// Our own overhead: total minus time spent waiting on the provider.
-    fn overhead_ms(&self) -> f64 {
+    pub(crate) fn overhead_ms(&self) -> f64 {
         self.started
             .elapsed()
             .saturating_sub(self.provider_time)
@@ -346,7 +346,7 @@ pub(crate) fn conversation_affinity_key(
         hasher.update(user_msg.as_bytes());
     }
     let hash = format!("{:x}", hasher.finalize());
-    Some(format!("aegis:affinity:{}:{}", org_id, hash))
+    Some(format!("aegis:affinity:{org_id}:{hash}"))
 }
 
 /// The token circuit breaker — stage [4b].
@@ -377,7 +377,7 @@ pub(crate) fn clamp_max_tokens(request: &mut NormalizedRequest, ceiling: u32) ->
 /// response that itself used the *provider's* own prompt cache reports the saving the
 /// customer actually avoided rather than an inflated full-rate figure.
 #[allow(clippy::too_many_arguments)]
-fn cache_hit_outcome(
+pub(crate) fn cache_hit_outcome(
     state: &AppState,
     request_id: Uuid,
     requested_model: String,
@@ -631,7 +631,8 @@ pub async fn execute_with_headroom(
             crate::engine::regret::RegretSubject::of(auth.org_id, auth.user_id, auth.api_key_id);
         if let Some((band, penalized_model, penalized_cost)) = state
             .regret_detector
-            .check_and_consume_regret(&subject, &user_msg)
+            .check_and_consume_regret_distributed(Some(state.store.as_ref()), &subject, &user_msg)
+            .await
         {
             state.bandit.record(
                 band,
@@ -925,19 +926,23 @@ pub async fn execute_with_headroom(
                 .complexity_score
                 .map(Complexity::from_score)
                 .unwrap_or(Complexity::Medium);
-            state.regret_detector.record_downgrade(
-                &crate::engine::regret::RegretSubject::of(
-                    auth.org_id,
-                    auth.user_id,
-                    auth.api_key_id,
-                ),
-                auth.zero_retention,
-                &user_msg,
-                &requested_model,
-                &served_model,
-                complexity_band,
-                actual_cost,
-            );
+            state
+                .regret_detector
+                .record_downgrade_distributed(
+                    Some(state.store.as_ref()),
+                    &crate::engine::regret::RegretSubject::of(
+                        auth.org_id,
+                        auth.user_id,
+                        auth.api_key_id,
+                    ),
+                    auth.zero_retention,
+                    &user_msg,
+                    &requested_model,
+                    &served_model,
+                    complexity_band,
+                    actual_cost,
+                )
+                .await;
         }
     }
 
@@ -1864,7 +1869,8 @@ async fn stream_chat(
         );
         if let Some((band, penalized_model, penalized_cost)) = state
             .regret_detector
-            .check_and_consume_regret(&subject, &user_msg)
+            .check_and_consume_regret_distributed(Some(state.store.as_ref()), &subject, &user_msg)
+            .await
         {
             state.bandit.record(
                 band,
@@ -2193,7 +2199,8 @@ async fn stream_chat(
         // Record downgrade in regret detector
         if served_model != requested_model {
             if let Some(user_msg) = request_for_stream.last_user_message() {
-                state_for_stream.regret_detector.record_downgrade(
+                state_for_stream.regret_detector.record_downgrade_distributed(
+                    Some(state_for_stream.store.as_ref()),
                     &crate::engine::regret::RegretSubject::of(
                         auth_for_stream.org_id,
                         auth_for_stream.user_id,
@@ -2205,7 +2212,7 @@ async fn stream_chat(
                     &served_model,
                     decision_complexity_band,
                     actual_cost,
-                );
+                ).await;
             }
         }
 
@@ -2341,7 +2348,7 @@ async fn stream_chat(
         let ratio = compression.savings_percent();
         response_headers.insert(
             HeaderName::from_static("x-aegis-compression-ratio"),
-            HeaderValue::from_str(&format!("{:.1}%", ratio))
+            HeaderValue::from_str(&format!("{ratio:.1}%"))
                 .unwrap_or_else(|_| HeaderValue::from_static("0%")),
         );
     }

@@ -17,7 +17,7 @@ use crate::metering::usage;
 use crate::middleware::auth;
 use crate::middleware::rate_limit;
 use crate::routes::openai_compat::PipelineOutcome;
-use crate::types::{Content, Message, NormalizedRequest, Role, RoutingHint};
+use crate::types::{Complexity, Content, Message, NormalizedRequest, Role, RoutingHint};
 use crate::AppState;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -289,6 +289,34 @@ async fn handle_messages(
         auth_context.default_routing_mode.as_deref(),
     );
 
+    // Check for regret on non-streaming Anthropic requests
+    if let Some(user_msg) = request.last_user_message() {
+        let subject = crate::engine::regret::RegretSubject::of(
+            auth_context.org_id,
+            auth_context.user_id,
+            auth_context.api_key_id,
+        );
+        if let Some((band, penalized_model, penalized_cost)) = state
+            .regret_detector
+            .check_and_consume_regret_distributed(Some(state.store.as_ref()), &subject, &user_msg)
+            .await
+        {
+            state.bandit.record(
+                band,
+                &penalized_model,
+                false,
+                crate::money::MicroCents::ZERO,
+                penalized_cost,
+            );
+            tracing::info!(
+                org_id = %auth_context.org_id,
+                penalized_model = %penalized_model,
+                band = %band.as_str(),
+                "regret detected on Anthropic non-stream: client re-prompted after model downgrade; penalized bandit arm"
+            );
+        }
+    }
+
     if request.stream {
         return stream_messages(state, &auth_context, request, hint, reservation).await;
     }
@@ -541,6 +569,34 @@ async fn stream_messages(
     let request_id = uuid::Uuid::new_v4();
     let requested_model = request.model.clone();
 
+    // Check for regret on Anthropic streaming requests
+    if let Some(user_msg) = request.last_user_message() {
+        let subject = crate::engine::regret::RegretSubject::of(
+            auth_context.org_id,
+            auth_context.user_id,
+            auth_context.api_key_id,
+        );
+        if let Some((band, penalized_model, penalized_cost)) = state
+            .regret_detector
+            .check_and_consume_regret_distributed(Some(state.store.as_ref()), &subject, &user_msg)
+            .await
+        {
+            state.bandit.record(
+                band,
+                &penalized_model,
+                false,
+                MicroCents::ZERO,
+                penalized_cost,
+            );
+            tracing::info!(
+                org_id = %auth_context.org_id,
+                penalized_model = %penalized_model,
+                band = %band.as_str(),
+                "regret detected on Anthropic stream: client re-prompted after model downgrade; penalized bandit arm"
+            );
+        }
+    }
+
     // Context compression: eliminate identical system instructions and whitespace
     let mut request = request;
     let compressor_config = if auth_context.zero_retention {
@@ -549,6 +605,97 @@ async fn stream_messages(
         crate::engine::compressor::CompressorConfig::default()
     };
     let compression = crate::engine::compressor::compress(&mut request, &compressor_config);
+
+    // Exact cache: tiered lookup (L1 in-process → L2 Redis → L3 durable) for streaming
+    let request_fingerprint = crate::cache::fingerprint::compute(&request, auth_context.org_id);
+    let smart_caching_enabled = auth_context.plan != "free";
+
+    if let Some((hit, tier)) = crate::routes::openai_compat::tiered_exact_lookup(
+        state,
+        auth_context,
+        &request,
+        &request_fingerprint,
+    )
+    .await
+    {
+        if smart_caching_enabled && tier != crate::routes::openai_compat::ExactTier::Durable {
+            if let Some(pool) = state.db.as_ref() {
+                let _ = crate::cache::durable::DurableCache::new(
+                    pool,
+                    &state.config.master_key,
+                    state.config.durable_cache_ttl_days,
+                )
+                .promote(
+                    request_fingerprint.as_str(),
+                    auth_context.org_id,
+                    auth_context.zero_retention,
+                    &hit.response,
+                    &hit.served_model,
+                )
+                .await;
+            }
+        }
+
+        let clock = crate::routes::openai_compat::OverheadClock::start();
+        let outcome = crate::routes::openai_compat::cache_hit_outcome(
+            state,
+            request_id,
+            requested_model.clone(),
+            hit.response.clone(),
+            hit.served_model.clone(),
+            auth_context.savings_share_bp,
+            CacheOutcome::Exact,
+            tier.explanation().to_string(),
+            &clock,
+        );
+
+        let mut event = outcome.usage_event(auth_context, 200, &state.config.region);
+        event.reserved_tokens = reservation.reserved_tokens();
+        event.reserved_mc = reservation.commit();
+        match usage::emit(state.store.as_ref(), &event).await {
+            Ok(_) => state.metrics.record_usage_event(),
+            Err(e) => tracing::error!(
+                request_id = %request_id,
+                org_id = %auth_context.org_id,
+                error = %e,
+                "usage event lost: Anthropic streaming cache hit served, but could not be persisted"
+            ),
+        }
+        state.metrics.record_request("/v1/messages", 200);
+        state
+            .metrics
+            .record_overhead_ms(outcome.gateway_overhead_ms);
+        state
+            .metrics
+            .record_latency_ms(outcome.total_latency_ms as f64);
+
+        let sse_chunks = crate::cache::streaming::StreamReplayer::to_anthropic_sse_chunks(
+            &hit.response,
+            &request_id,
+            &hit.served_model,
+        );
+
+        let sse_stream = async_stream::stream! {
+            for chunk in sse_chunks {
+                yield Ok::<_, std::convert::Infallible>(chunk);
+            }
+        };
+
+        let body = axum::body::Body::from_stream(sse_stream);
+        let mut response = (StatusCode::OK, body).into_response();
+        response.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream; charset=utf-8"),
+        );
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-cache"),
+        );
+        for (name, value) in outcome.headers() {
+            response.headers_mut().insert(name, value);
+        }
+        return Ok(response);
+    }
 
     // Conversation affinity: maintain model pinning across multi-turn sessions
     let affinity_key =
@@ -639,6 +786,9 @@ async fn stream_messages(
     let mut stream_error: Option<String> = None;
     let requested_model_header = requested_model.clone();
 
+    let request_for_stream = request.clone();
+    let request_fingerprint_for_stream = request_fingerprint.clone();
+
     let sse = async_stream::stream! {
         // message_start. The input token count is reported here and nowhere else, so a
         // client that misses this event can never learn it.
@@ -659,26 +809,15 @@ async fn stream_messages(
             }),
         )));
 
-        // Anthropic's real stream can carry several content blocks in one response — a
-        // text preamble, then one or more tool_use blocks, each independently numbered
-        // and each with its own start/delta/stop lifecycle. The old version of this loop
-        // hardcoded a single text block at index 0 for the entire response and never
-        // considered any other shape; every tool_use content_block_start/delta this
-        // gateway received from an upstream provider was already being dropped before it
-        // got this far (see providers/anthropic.rs and providers/openai.rs), so nothing
-        // downstream had ever needed to render a tool_use block until now. `BlockTracker`
-        // (above) is the fix — opens a new block whenever what's arriving doesn't match
-        // what's currently open, closes the previous one first, and remembers which
-        // locally-assigned index belongs to which upstream tool call so later fragments
-        // for the same call land on the same block instead of opening a new one each
-        // time. Never assumes there is exactly one block, or that it's text.
         let mut tracker = BlockTracker::default();
+        let mut accumulator = crate::cache::streaming::StreamAccumulator::new();
 
         let mut upstream = upstream;
         while let Some(chunk) = upstream.next().await {
             match chunk {
                 Ok(chunk) => {
                     output_chars += chunk.delta.chars().count() as u64;
+                    accumulator.push_chunk(&chunk);
                     for (event, data) in tracker.events_for(&chunk, &request_id) {
                         yield Ok(axum::body::Bytes::from(sse_event(event, &data)));
                     }
@@ -745,6 +884,31 @@ async fn stream_messages(
             ..Default::default()
         };
 
+        // Cache the assembled streaming response if the stream completed cleanly
+        let cache_outcome = if stream_error.is_none() {
+            if crate::cache::fingerprint::cacheability(&request_for_stream, auth_for_stream.zero_retention)
+                .is_cacheable()
+            {
+                let assembled = accumulator.finish(
+                    message_id.clone(),
+                    served_model.clone(),
+                    estimated_input,
+                );
+                crate::routes::openai_compat::tiered_exact_store(
+                    &state_for_stream,
+                    &auth_for_stream,
+                    &request_for_stream,
+                    &request_fingerprint_for_stream,
+                    &assembled,
+                    &served_model,
+                )
+                .await;
+            }
+            CacheOutcome::Miss
+        } else {
+            CacheOutcome::Skipped
+        };
+
         let actual_cost = state_for_stream
             .pricing()
             .cost_of(&served_model, &tokens)
@@ -759,6 +923,32 @@ async fn stream_messages(
             auth_for_stream.savings_share_bp,
         );
 
+        // Record downgrade in regret detector
+        if served_model != requested_model {
+            if let Some(user_msg) = request_for_stream.last_user_message() {
+                let decision_complexity_band = complexity
+                    .map(Complexity::from_score)
+                    .unwrap_or(Complexity::Medium);
+                state_for_stream
+                    .regret_detector
+                    .record_downgrade_distributed(
+                        Some(state_for_stream.store.as_ref()),
+                        &crate::engine::regret::RegretSubject::of(
+                            auth_for_stream.org_id,
+                            auth_for_stream.user_id,
+                            auth_for_stream.api_key_id,
+                        ),
+                        auth_for_stream.zero_retention,
+                        &user_msg,
+                        &requested_model,
+                        &served_model,
+                        decision_complexity_band,
+                        actual_cost,
+                    )
+                    .await;
+            }
+        }
+
         let mut event = UsageEvent::new(
             request_id,
             auth_for_stream.org_id,
@@ -771,12 +961,9 @@ async fn stream_messages(
             savings,
             started.elapsed().as_millis().min(u32::MAX as u128) as u32,
             overhead_ms,
-            CacheOutcome::Skipped,
+            cache_outcome,
             routing_reason,
             complexity,
-            // SSE cannot change the status mid-stream, and the client genuinely received a
-            // 200. `error_type` below is what records that the stream itself failed part
-            // way, which the status code alone cannot express.
             200,
         );
 
@@ -884,7 +1071,7 @@ async fn stream_messages(
         let ratio = compression.savings_percent();
         headers.insert(
             "x-aegis-compression-ratio",
-            HeaderValue::from_str(&format!("{:.1}%", ratio))
+            HeaderValue::from_str(&format!("{ratio:.1}%"))
                 .unwrap_or_else(|_| HeaderValue::from_static("0%")),
         );
     }

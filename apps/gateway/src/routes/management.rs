@@ -1294,7 +1294,7 @@ pub(crate) async fn add_member_and_send_invite(
         base_url, token.plaintext, encoded_email
     );
 
-    let subject = format!("You've been invited to join {} on Aegis", org_name);
+    let subject = format!("You've been invited to join {org_name} on Aegis");
     let text = format!(
         "You have been invited to join {org_name} on Aegis with the role of {role}.\n\n\
          Click the link below to set your password and access your account:\n\
@@ -1323,10 +1323,7 @@ pub(crate) async fn add_member_and_send_invite(
     <p style="font-size: 12px; color: #475569; margin-top: 12px;">This invitation link will expire in 7 days.</p>
   </div>
 </body>
-</html>"#,
-        org_name = org_name,
-        role = role,
-        invite_url = invite_url
+</html>"#
     );
 
     let email_sent = crate::workers::budget_alerts::send_email_full(
