@@ -249,7 +249,168 @@ impl StreamReplayer {
         chunks
     }
 
-    /// Converts a cached response into individual [`StreamChunk`] records.
+    /// Convert a cached response into Anthropic-compatible SSE Bytes chunks.
+    pub fn to_anthropic_sse_chunks(
+        response: &NormalizedResponse,
+        request_id: &Uuid,
+        served_model: &str,
+    ) -> Vec<Bytes> {
+        let mut chunks = Vec::new();
+        let msg_id = format!("msg_{}", request_id.simple());
+
+        // 1. message_start
+        let msg_start = serde_json::json!({
+            "type": "message_start",
+            "message": {
+                "id": msg_id,
+                "type": "message",
+                "role": "assistant",
+                "model": served_model,
+                "content": [],
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": {
+                    "input_tokens": response.usage.input_tokens,
+                    "output_tokens": 0
+                }
+            }
+        });
+        chunks.push(Bytes::from(format!(
+            "event: message_start\ndata: {msg_start}\n\n"
+        )));
+
+        let mut block_index = 0u32;
+
+        // 2. Tool calls replay (if present)
+        if let Some(serde_json::Value::Array(calls)) = &response.tool_calls {
+            for call in calls {
+                let call_id = call.get("id").and_then(|v| v.as_str()).unwrap_or("toolu_0");
+                let fn_name = call
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let fn_args = call
+                    .get("function")
+                    .and_then(|f| f.get("arguments"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+
+                let block_start = serde_json::json!({
+                    "type": "content_block_start",
+                    "index": block_index,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": call_id,
+                        "name": fn_name,
+                        "input": {}
+                    }
+                });
+                chunks.push(Bytes::from(format!(
+                    "event: content_block_start\ndata: {block_start}\n\n"
+                )));
+
+                if !fn_args.is_empty() {
+                    let delta = serde_json::json!({
+                        "type": "content_block_delta",
+                        "index": block_index,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": fn_args
+                        }
+                    });
+                    chunks.push(Bytes::from(format!(
+                        "event: content_block_delta\ndata: {delta}\n\n"
+                    )));
+                }
+
+                let block_stop = serde_json::json!({
+                    "type": "content_block_stop",
+                    "index": block_index
+                });
+                chunks.push(Bytes::from(format!(
+                    "event: content_block_stop\ndata: {block_stop}\n\n"
+                )));
+                block_index += 1;
+            }
+        }
+
+        // 3. Content replay (if present)
+        if !response.content.is_empty() {
+            let block_start = serde_json::json!({
+                "type": "content_block_start",
+                "index": block_index,
+                "content_block": {
+                    "type": "text",
+                    "text": ""
+                }
+            });
+            chunks.push(Bytes::from(format!(
+                "event: content_block_start\ndata: {block_start}\n\n"
+            )));
+
+            let text = &response.content;
+            let mut start = 0;
+            while start < text.len() {
+                let mut end = (start + 64).min(text.len());
+                while !text.is_char_boundary(end) {
+                    end += 1;
+                }
+                let slice = &text[start..end];
+                let delta = serde_json::json!({
+                    "type": "content_block_delta",
+                    "index": block_index,
+                    "delta": {
+                        "type": "text_delta",
+                        "text": slice
+                    }
+                });
+                chunks.push(Bytes::from(format!(
+                    "event: content_block_delta\ndata: {delta}\n\n"
+                )));
+                start = end;
+            }
+
+            let block_stop = serde_json::json!({
+                "type": "content_block_stop",
+                "index": block_index
+            });
+            chunks.push(Bytes::from(format!(
+                "event: content_block_stop\ndata: {block_stop}\n\n"
+            )));
+        }
+
+        // 4. message_delta
+        let stop_reason = match response.finish_reason.as_deref() {
+            Some("length") | Some("max_tokens") => "max_tokens",
+            Some("tool_calls") | Some("tool_use") => "tool_use",
+            Some("content_filter") => "stop_sequence",
+            _ => "end_turn",
+        };
+        let msg_delta = serde_json::json!({
+            "type": "message_delta",
+            "delta": {
+                "stop_reason": stop_reason,
+                "stop_sequence": null
+            },
+            "usage": {
+                "output_tokens": response.usage.output_tokens
+            }
+        });
+        chunks.push(Bytes::from(format!(
+            "event: message_delta\ndata: {msg_delta}\n\n"
+        )));
+
+        // 5. message_stop
+        let msg_stop = serde_json::json!({
+            "type": "message_stop"
+        });
+        chunks.push(Bytes::from(format!(
+            "event: message_stop\ndata: {msg_stop}\n\n"
+        )));
+
+        chunks
+    }
     pub fn to_stream_chunks(response: &NormalizedResponse) -> Vec<StreamChunk> {
         let mut chunks = Vec::new();
 
@@ -404,5 +565,38 @@ mod tests {
             .collect::<String>();
         assert!(combined.contains("Paris"));
         assert!(combined.contains("\"finish_reason\":\"stop\""));
+    }
+
+    #[test]
+    fn stream_replayer_generates_valid_anthropic_sse_chunks() {
+        let resp = NormalizedResponse {
+            id: "msg_test".into(),
+            model: "claude-3-5-sonnet".into(),
+            content: "Anthropic stream test.".into(),
+            finish_reason: Some("stop".into()),
+            tool_calls: None,
+            usage: TokenUsage {
+                input_tokens: 12,
+                output_tokens: 5,
+                ..Default::default()
+            },
+            raw: None,
+        };
+
+        let chunks =
+            StreamReplayer::to_anthropic_sse_chunks(&resp, &Uuid::new_v4(), "claude-3-5-sonnet");
+        assert!(chunks.len() >= 4);
+
+        let combined = chunks
+            .iter()
+            .map(|c| String::from_utf8_lossy(c).to_string())
+            .collect::<String>();
+        assert!(combined.contains("event: message_start"));
+        assert!(combined.contains("event: content_block_start"));
+        assert!(combined.contains("event: content_block_delta"));
+        assert!(combined.contains("event: content_block_stop"));
+        assert!(combined.contains("event: message_delta"));
+        assert!(combined.contains("event: message_stop"));
+        assert!(combined.contains("Anthropic stream test."));
     }
 }

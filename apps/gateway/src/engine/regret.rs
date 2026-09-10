@@ -153,6 +153,9 @@ impl RegretDetector {
             if normalized.len() > 10 && r.prompt_sample.contains(&normalized) {
                 return true;
             }
+            if token_overlap_similarity(&r.prompt_sample, &normalized) >= 0.70 {
+                return true;
+            }
             false
         });
 
@@ -160,6 +163,127 @@ impl RegretDetector {
             let removed = entries.remove(idx);
             (removed.band, removed.served_model, removed.cost)
         })
+    }
+
+    /// Record a downgrade locally and propagate it to the shared store for cross-replica sync.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_downgrade_distributed(
+        &self,
+        store: Option<&dyn crate::store::KvStore>,
+        subject: &RegretSubject,
+        zero_retention: bool,
+        prompt: &str,
+        requested_model: &str,
+        served_model: &str,
+        band: Complexity,
+        cost: MicroCents,
+    ) {
+        self.record_downgrade(
+            subject,
+            zero_retention,
+            prompt,
+            requested_model,
+            served_model,
+            band,
+            cost,
+        );
+
+        if zero_retention || requested_model == served_model {
+            return;
+        }
+
+        if let Some(store) = store {
+            let sample = truncate_sample(prompt);
+            let payload = serde_json::json!({
+                "prompt_sample": sample,
+                "served_model": served_model,
+                "requested_model": requested_model,
+                "band": band.as_str(),
+                "cost_mc": cost.0,
+            });
+            if let Ok(json) = serde_json::to_string(&payload) {
+                let key = format!("aegis:regret:subject:{}", subject.cache_key());
+                let _ = store.set_ex(&key, &json, REGRET_WINDOW).await;
+            }
+        }
+    }
+
+    /// Check for regret across both local memory and the shared store.
+    pub async fn check_and_consume_regret_distributed(
+        &self,
+        store: Option<&dyn crate::store::KvStore>,
+        subject: &RegretSubject,
+        new_prompt: &str,
+    ) -> Option<(Complexity, String, MicroCents)> {
+        if let Some(res) = self.check_and_consume_regret(subject, new_prompt) {
+            if let Some(store) = store {
+                let key = format!("aegis:regret:subject:{}", subject.cache_key());
+                let _ = store.del(&key).await;
+            }
+            return Some(res);
+        }
+
+        let store = store?;
+        let key = format!("aegis:regret:subject:{}", subject.cache_key());
+        let val = store.get(&key).await.ok().flatten()?;
+        let parsed: serde_json::Value = serde_json::from_str(&val).ok()?;
+
+        let sample = parsed.get("prompt_sample")?.as_str()?.to_string();
+        let served_model = parsed.get("served_model")?.as_str()?.to_string();
+        let band_str = parsed.get("band")?.as_str()?;
+        let band = match band_str {
+            "simple" => Complexity::Simple,
+            "complex" => Complexity::Complex,
+            _ => Complexity::Medium,
+        };
+        let cost_mc = parsed.get("cost_mc")?.as_i64()?;
+
+        let normalized = new_prompt.trim().to_lowercase();
+        if normalized.is_empty() {
+            return None;
+        }
+
+        let is_explicit_complaint = is_dissatisfaction_phrase(&normalized);
+        let matches = is_explicit_complaint
+            || sample == normalized
+            || (sample.len() > 10 && normalized.contains(&sample))
+            || (normalized.len() > 10 && sample.contains(&normalized))
+            || token_overlap_similarity(&sample, &normalized) >= 0.70;
+
+        if matches {
+            let _ = store.del(&key).await;
+            Some((band, served_model, MicroCents(cost_mc)))
+        } else {
+            None
+        }
+    }
+}
+
+impl RegretSubject {
+    /// Distinct key for distributed Redis keying.
+    pub fn cache_key(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.org_id,
+            self.user_id.unwrap_or_default(),
+            self.api_key_id.unwrap_or_default()
+        )
+    }
+}
+
+/// Compute word-level Jaccard token overlap similarity between two strings.
+pub fn token_overlap_similarity(s1: &str, s2: &str) -> f64 {
+    let tokens1: std::collections::HashSet<&str> = s1.split_whitespace().collect();
+    let tokens2: std::collections::HashSet<&str> = s2.split_whitespace().collect();
+    if tokens1.is_empty() || tokens2.is_empty() {
+        return 0.0;
+    }
+    let intersection = tokens1.intersection(&tokens2).count();
+    let union = tokens1.union(&tokens2).count();
+    if union == 0 {
+        0.0
+    } else {
+        intersection as f64 / union as f64
     }
 }
 
@@ -174,9 +298,11 @@ fn truncate_sample(prompt: &str) -> String {
     }
 }
 
-/// Returns true if a prompt starts with an explicit dissatisfaction phrase.
+/// Returns true if a prompt starts with an explicit dissatisfaction phrase in English,
+/// Spanish, French, German, Chinese, Japanese, Hindi, Portuguese, or Russian.
 fn is_dissatisfaction_phrase(text: &str) -> bool {
     const COMPLAINT_PREFIXES: &[&str] = &[
+        // English
         "that's wrong",
         "that is wrong",
         "try again",
@@ -189,6 +315,69 @@ fn is_dissatisfaction_phrase(text: &str) -> bool {
         "no, that's not right",
         "no that is not right",
         "you misunderstood",
+        "not what i asked",
+        "not what i wanted",
+        "you missed",
+        "you forgot",
+        "does not compile",
+        "syntax error",
+        "hallucination",
+        "bad response",
+        "incomplete response",
+        "wrong output",
+        // Spanish
+        "está mal",
+        "esta mal",
+        "intenta de nuevo",
+        "inténtalo de nuevo",
+        "incorrecto",
+        "no funciona",
+        "reescribe esto",
+        "corrige esto",
+        // French
+        "c'est faux",
+        "c'est incorrect",
+        "réessaie",
+        "recommence",
+        "ça ne marche pas",
+        "corrige cette erreur",
+        // German
+        "das ist falsch",
+        "versuch es noch einmal",
+        "nochmal",
+        "nicht korrekt",
+        "das funktioniert nicht",
+        "korrigiere das",
+        // Chinese
+        "不对",
+        "错了",
+        "重新生成",
+        "重试",
+        "回答错误",
+        "写错了",
+        // Japanese
+        "違います",
+        "やり直して",
+        "間違っています",
+        "再生成",
+        "正しくありません",
+        // Hindi
+        "यह गलत है",
+        "फिर से कोशिश करो",
+        "गलत उत्तर",
+        "दोबारा लिखो",
+        // Portuguese
+        "está errado",
+        "tente novamente",
+        "incorreto",
+        "não funciona",
+        "reescreva isso",
+        // Russian
+        "это неправильно",
+        "попробуй снова",
+        "неверно",
+        "перепиши",
+        "исправь ошибку",
     ];
 
     COMPLAINT_PREFIXES
@@ -371,5 +560,76 @@ mod tests {
             .check_and_consume_regret(&subject, "try again")
             .unwrap();
         assert_eq!(model, "claude-haiku");
+    }
+
+    #[test]
+    fn detects_multilingual_dissatisfaction() {
+        let detector = RegretDetector::new();
+        let subject = user_a();
+
+        // Spanish complaint
+        detector.record_downgrade(
+            &subject,
+            false,
+            "escribe una funcion en python",
+            "gpt-4o",
+            "gpt-4o-mini",
+            Complexity::Medium,
+            MicroCents::from_cents(2),
+        );
+        let regret = detector.check_and_consume_regret(&subject, "está mal, corrígelo por favor");
+        assert!(regret.is_some());
+
+        // German complaint
+        detector.record_downgrade(
+            &subject,
+            false,
+            "erklaere quantenphysik",
+            "gpt-4o",
+            "gpt-4o-mini",
+            Complexity::Medium,
+            MicroCents::from_cents(2),
+        );
+        let regret = detector.check_and_consume_regret(&subject, "das ist falsch");
+        assert!(regret.is_some());
+
+        // Hindi complaint
+        detector.record_downgrade(
+            &subject,
+            false,
+            "kavita likho",
+            "gpt-4o",
+            "gpt-4o-mini",
+            Complexity::Medium,
+            MicroCents::from_cents(2),
+        );
+        let regret = detector.check_and_consume_regret(&subject, "यह गलत है");
+        assert!(regret.is_some());
+    }
+
+    #[test]
+    fn detects_fuzzy_token_overlap_reprompt() {
+        let detector = RegretDetector::new();
+        let subject = user_a();
+
+        detector.record_downgrade(
+            &subject,
+            false,
+            "how do I reverse a singly linked list in python",
+            "gpt-4o",
+            "gpt-4o-mini",
+            Complexity::Medium,
+            MicroCents::from_cents(2),
+        );
+
+        // Near-identical prompt with slight refinement (high word overlap)
+        let regret = detector.check_and_consume_regret(
+            &subject,
+            "how do I reverse a singly linked list in python with unit tests",
+        );
+        assert!(regret.is_some());
+        let (band, model, _) = regret.unwrap();
+        assert_eq!(band, Complexity::Medium);
+        assert_eq!(model, "gpt-4o-mini");
     }
 }

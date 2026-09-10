@@ -72,6 +72,14 @@ pub fn compute(request: &NormalizedRequest, org_id: Uuid) -> Fingerprint {
         hasher.update(message.role.as_str().as_bytes());
         hasher.update(b"\x1f");
         hasher.update(message.text_content().as_bytes());
+        if let Some(tool_calls) = &message.tool_calls {
+            hasher.update(b"\x1ftool_calls\x1f");
+            hasher.update(tool_calls.to_string().as_bytes());
+        }
+        if let Some(tool_call_id) = &message.tool_call_id {
+            hasher.update(b"\x1ftool_call_id\x1f");
+            hasher.update(tool_call_id.as_bytes());
+        }
         // A field separator that cannot appear in the content, so ("ab", "c") and
         // ("a", "bc") cannot hash identically.
         hasher.update(b"\x1e");
