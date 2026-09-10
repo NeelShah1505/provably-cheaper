@@ -2159,6 +2159,31 @@ pub async fn create_team(
             default_routing_mode.as_deref(),
         )
         .await?;
+        // The create form's budget figure used to land only in teams.monthly_budget_mc —
+        // a column the enforcement path never read, so the number capped nothing
+        // (migration 0015 backfills existing teams; this is where new ones get their
+        // enforced row). No separate plan gate: Budgets and TeamManagement both floor at
+        // the Team plan, so a caller allowed to create the project is on a plan allowed
+        // to cap it.
+        if let Some(monthly_budget_mc) = request.monthly_budget_mc.filter(|mc| *mc > 0) {
+            repo::create_budget(
+                state.db()?,
+                repo::NewBudget {
+                    org_id: context.org_id,
+                    team_id: Some(team.id),
+                    api_key_id: None,
+                    user_id: None,
+                    region: None,
+                    period: "monthly",
+                    limit_mc: monthly_budget_mc,
+                    limit_tokens: None,
+                    hard_limit: true,
+                },
+            )
+            .await?;
+            crate::middleware::budget::invalidate_limits(state.store.as_ref(), context.org_id)
+                .await;
+        }
         audit(
             &state,
             &context,
@@ -2168,7 +2193,13 @@ pub async fn create_team(
             None,
         )
         .await;
-        Ok::<_, AegisError>(respond(StatusCode::CREATED, team))
+        // Wrapped rather than bare: the dashboard reads `response.team.id` to route
+        // straight into the new project's manage panel, and a bare row leaves no room
+        // to add fields to this response later without another shape break.
+        Ok::<_, AegisError>(respond(
+            StatusCode::CREATED,
+            serde_json::json!({"team": team}),
+        ))
     }
     .await
     {
@@ -2255,8 +2286,12 @@ pub async fn delete_team(
     }
 }
 
-/// `GET /api/org/teams/{id}/members` — a project's roster. Reachable by anyone with
-/// project access (org admin, or the team's own lead) — see [`assert_project_access`].
+/// `GET /api/org/teams/{id}/members` — a project's roster, with each member's allocation
+/// and month-to-date consumption of it (ADR-013). Reachable by anyone with project
+/// access (org admin, or the team's own lead) — see [`assert_project_access`].
+///
+/// Wrapped as `{"members": [...]}`: the dashboard expects an envelope, and a bare array
+/// cannot grow a field later without a second shape break.
 pub async fn list_team_members(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2265,8 +2300,12 @@ pub async fn list_team_members(
     match async {
         let context = require_reader(&state, &headers).await?;
         assert_project_access(&state, &context, team_id).await?;
-        let members = repo::list_team_members(state.db()?, team_id).await?;
-        Ok::<_, AegisError>(respond(StatusCode::OK, members))
+        let members =
+            repo::list_team_members_with_usage(state.db()?, context.org_id, team_id).await?;
+        Ok::<_, AegisError>(respond(
+            StatusCode::OK,
+            serde_json::json!({"members": members}),
+        ))
     }
     .await
     {
@@ -2345,6 +2384,11 @@ pub async fn remove_team_member(
         if !removed {
             return Err(AegisError::NotFound("membership not found".into()));
         }
+        // An allocation must not outlive the membership it belongs to: an orphaned
+        // (team, user) budget row would silently re-cap this person the moment they are
+        // re-added, with a number nobody has looked at since they left.
+        repo::delete_membership_budget(pool, context.org_id, team_id, user_id).await?;
+        crate::middleware::budget::invalidate_limits(state.store.as_ref(), context.org_id).await;
         audit(
             &state,
             &context,
@@ -2374,6 +2418,159 @@ pub struct AddTeamMemberRequest {
     pub role: String,
 }
 
+/// Body for [`set_member_allocation`] — one member's share of one project (ADR-013).
+#[derive(Debug, Deserialize)]
+pub struct SetAllocationRequest {
+    /// This member's monthly token ceiling inside this project.
+    #[serde(default)]
+    pub limit_tokens: Option<i64>,
+    /// Optional money ceiling in micro-cents. When omitted, the row stores
+    /// [`repo::UNCAPPED_MC`] — `limit_mc` is NOT NULL — and the allocation caps tokens
+    /// only.
+    #[serde(default)]
+    pub limit_mc: Option<i64>,
+    #[serde(default = "default_true")]
+    pub hard_limit: bool,
+}
+
+/// `PUT /api/org/teams/{id}/members/{user_id}/allocation` — set or replace one member's
+/// allocation inside one project: a `budgets` row scoped to (team_id, user_id), enforced
+/// by the same reserve-then-true-up machinery as every other budget.
+///
+/// Standing matches the roster read ([`assert_project_access`]: org writers, or this
+/// project's lead) on plans that include budgets. A lead allocating their project's
+/// tokens is the workflow the feature exists for; who *leads* remains an org-level
+/// decision ([`add_team_member`]).
+pub async fn set_member_allocation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((team_id, user_id)): Path<(Uuid, Uuid)>,
+    Json(request): Json<SetAllocationRequest>,
+) -> Response {
+    match async {
+        let context = require_reader(&state, &headers).await?;
+        assert_project_access(&state, &context, team_id).await?;
+        require_plan_feature(
+            &state,
+            context.org_id,
+            crate::billing::features::Feature::Budgets,
+        )
+        .await?;
+        let pool = state.db()?;
+        // An allocation for someone not on this roster would cap nobody, and would be a
+        // surprising row to find in the budgets table later.
+        if repo::role_in_team(pool, team_id, user_id).await?.is_none() {
+            return Err(AegisError::BadRequest(
+                "user_id is not a member of this project".into(),
+            ));
+        }
+        if let Some(tokens) = request.limit_tokens {
+            if tokens < 0 {
+                return Err(AegisError::BadRequest(
+                    "limit_tokens must not be negative".into(),
+                ));
+            }
+        }
+        if let Some(mc) = request.limit_mc {
+            if mc < 0 {
+                return Err(AegisError::BadRequest(
+                    "limit_mc must not be negative".into(),
+                ));
+            }
+        }
+        if request.limit_tokens.is_none() && request.limit_mc.is_none() {
+            return Err(AegisError::BadRequest(
+                "an allocation must set limit_tokens, limit_mc, or both — an allocation \
+                 that caps nothing is a row with no meaning"
+                    .into(),
+            ));
+        }
+        let limit_mc = request.limit_mc.unwrap_or(repo::UNCAPPED_MC);
+        let budget = repo::upsert_membership_budget(
+            pool,
+            context.org_id,
+            team_id,
+            user_id,
+            limit_mc,
+            request.limit_tokens,
+            request.hard_limit,
+        )
+        .await?;
+        // Non-negotiable after any budget write: without this, a raised quota takes up
+        // to a minute to reach the enforcement path — which reads as "it didn't work"
+        // to the operator still watching the page.
+        crate::middleware::budget::invalidate_limits(state.store.as_ref(), context.org_id).await;
+        audit(
+            &state,
+            &context,
+            "team.allocation_set",
+            "team",
+            Some(team_id),
+            Some(serde_json::json!({
+                "user_id": user_id,
+                "limit_tokens": request.limit_tokens,
+                "hard_limit": request.hard_limit,
+            })),
+        )
+        .await;
+        Ok::<_, AegisError>(respond(
+            StatusCode::OK,
+            serde_json::json!({"allocation": budget}),
+        ))
+    }
+    .await
+    {
+        Ok(response) => response,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `DELETE /api/org/teams/{id}/members/{user_id}/allocation` — clear one member's
+/// allocation. Their spend inside the project goes back to being bounded by the
+/// project's own budget and the org ceiling only.
+pub async fn clear_member_allocation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((team_id, user_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    match async {
+        let context = require_reader(&state, &headers).await?;
+        assert_project_access(&state, &context, team_id).await?;
+        require_plan_feature(
+            &state,
+            context.org_id,
+            crate::billing::features::Feature::Budgets,
+        )
+        .await?;
+        let cleared =
+            repo::delete_membership_budget(state.db()?, context.org_id, team_id, user_id).await?;
+        if !cleared {
+            return Err(AegisError::NotFound(
+                "no allocation set for this member".into(),
+            ));
+        }
+        crate::middleware::budget::invalidate_limits(state.store.as_ref(), context.org_id).await;
+        audit(
+            &state,
+            &context,
+            "team.allocation_cleared",
+            "team",
+            Some(team_id),
+            Some(serde_json::json!({"user_id": user_id})),
+        )
+        .await;
+        Ok::<_, AegisError>(respond(
+            StatusCode::OK,
+            serde_json::json!({"cleared": true}),
+        ))
+    }
+    .await
+    {
+        Ok(response) => response,
+        Err(e) => e.into_response(),
+    }
+}
+
 /// `GET /api/budgets`
 pub async fn list_budgets(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match async {
@@ -2399,8 +2596,9 @@ pub struct CreateBudgetRequest {
     #[serde(default)]
     pub api_key_id: Option<Uuid>,
     /// Cap one person's spend, summed across every key issued to them — "how much may this
-    /// employee spend." Mutually exclusive with the other scopes below, same as they are
-    /// with each other.
+    /// employee spend." Alone: org-wide for that person. Together with `team_id`: a
+    /// membership allocation, this person's share of that one project (ADR-013). Combines
+    /// with nothing else.
     #[serde(default)]
     pub user_id: Option<Uuid>,
     /// Cap one region's share of the organisation's spend, e.g. `eu-central`.
@@ -2447,21 +2645,24 @@ pub async fn create_budget(
         if request.limit_mc < 0 {
             return Err(AegisError::BadRequest("limit must not be negative".into()));
         }
-        // One scope per budget. The database enforces this too, but a 400 naming the
-        // problem is a better answer than a constraint violation surfacing as a 500.
-        let scopes = [
-            request.team_id.is_some(),
-            request.api_key_id.is_some(),
-            request.user_id.is_some(),
-            request.region.is_some(),
-        ]
-        .iter()
-        .filter(|set| **set)
-        .count();
-        if scopes > 1 {
+        // The scope rule (ADR-013): team, api_key, and region are mutually exclusive, and
+        // user_id combines only with team_id — "this person's share of this project." The
+        // database CHECK enforces the same shape; a 400 naming the problem is a better
+        // answer than a constraint violation surfacing as a 500.
+        let names_team = request.team_id.is_some();
+        let names_key = request.api_key_id.is_some();
+        let names_region = request.region.is_some();
+        if usize::from(names_team) + usize::from(names_key) + usize::from(names_region) > 1 {
             return Err(AegisError::BadRequest(
-                "a budget caps one scope: set at most one of team_id, api_key_id, user_id, \
-                 or region"
+                "a budget caps one counter: set at most one of team_id, api_key_id, or \
+                 region (user_id may additionally be combined with team_id)"
+                    .into(),
+            ));
+        }
+        if request.user_id.is_some() && (names_key || names_region) {
+            return Err(AegisError::BadRequest(
+                "user_id combines only with team_id — a member's allocation inside a \
+                 project — not with api_key_id or region"
                     .into(),
             ));
         }
@@ -2482,6 +2683,21 @@ pub async fn create_budget(
             {
                 return Err(AegisError::BadRequest(
                     "user_id is not a member of this organisation".into(),
+                ));
+            }
+        }
+        // And a membership allocation must name someone actually on that project's
+        // roster, for the same reason plus one more: an allocation row for a
+        // non-member is exactly what [`remove_team_member`] exists to clean up.
+        if let (Some(team_id), Some(user_id)) = (request.team_id, request.user_id) {
+            if repo::role_in_team(state.db()?, team_id, user_id)
+                .await?
+                .is_none()
+            {
+                return Err(AegisError::BadRequest(
+                    "a membership allocation requires user_id to be a member of the \
+                     team_id project"
+                        .into(),
                 ));
             }
         }

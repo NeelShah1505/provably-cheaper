@@ -370,3 +370,319 @@ async fn the_roster_never_reads_another_organisations_usage() {
     cleanup(&pool, &ours).await;
     cleanup(&pool, &theirs).await;
 }
+
+// ---------------------------------------------------------------------------
+// Handler-level: the allocation endpoints, run against the real handlers with a real
+// database, the same way `tests/auth_and_billing.rs` exercises the guarded surface.
+// ---------------------------------------------------------------------------
+
+/// A session for any user, built directly against the database (see
+/// `auth_and_billing.rs::owner_session_headers` for why the login endpoint is skipped).
+async fn session_headers(pool: &sqlx::PgPool, user_id: Uuid) -> axum::http::HeaderMap {
+    use aegis_gateway::crypto;
+
+    let generated = crypto::generate_session_token();
+    repo::create_session(
+        pool,
+        user_id,
+        &generated.hash,
+        chrono::Utc::now() + chrono::Duration::days(1),
+    )
+    .await
+    .expect("session creation");
+
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::COOKIE,
+        axum::http::HeaderValue::from_str(&format!("aegis_session={}", generated.plaintext))
+            .unwrap(),
+    );
+    headers
+}
+
+async fn response_json(response: axum::response::Response) -> serde_json::Value {
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("body");
+    serde_json::from_slice(&body).expect("json body")
+}
+
+#[tokio::test]
+async fn a_writer_sets_and_clears_an_allocation_through_the_handler() {
+    let Some((state, pool)) = setup().await else {
+        return skip("a_writer_sets_and_clears_an_allocation_through_the_handler");
+    };
+
+    let org = create_org(&pool, "allocation-writer").await;
+    repo::update_org_plan(&pool, org.org_id, "team", 29_900)
+        .await
+        .expect("plan upgrade");
+    let headers = session_headers(&pool, org.user_id).await;
+    let team = repo::create_team(&pool, org.org_id, "gateway", None, None)
+        .await
+        .expect("team creation");
+    repo::add_team_member(&pool, team.id, org.user_id, "member")
+        .await
+        .expect("membership");
+
+    use aegis_gateway::routes::management;
+    use axum::extract::{Json, Path, State};
+
+    let response = management::set_member_allocation(
+        State(state.clone()),
+        headers.clone(),
+        Path((team.id, org.user_id)),
+        Json(management::SetAllocationRequest {
+            limit_tokens: Some(5_000),
+            limit_mc: None,
+            hard_limit: true,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+    let roster = repo::list_team_members_with_usage(&pool, org.org_id, team.id)
+        .await
+        .expect("roster query");
+    let member = roster
+        .iter()
+        .find(|m| m.user_id == org.user_id)
+        .expect("member");
+    assert_eq!(member.allocation_tokens, Some(5_000));
+    assert_eq!(member.allocation_mc, Some(repo::UNCAPPED_MC));
+
+    // The roster endpoint speaks the dashboard's envelope: {"members": [...]}, each row
+    // carrying the allocation fields — not the bare array the page used to crash on.
+    let response =
+        management::list_team_members(State(state.clone()), headers.clone(), Path(team.id)).await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body = response_json(response).await;
+    let members = body
+        .get("members")
+        .and_then(|m| m.as_array())
+        .expect("wrapped members array");
+    let expected = org.user_id.to_string();
+    let row = members
+        .iter()
+        .find(|m| m.get("user_id").and_then(|v| v.as_str()) == Some(expected.as_str()))
+        .expect("member row");
+    assert!(
+        row.get("allocation_tokens").is_some() && row.get("used_tokens").is_some(),
+        "roster rows carry allocation and usage, got {row}"
+    );
+
+    // An allocation for someone not on the roster is refused rather than stored.
+    let stranger = repo::create_user(&pool, "stranger@test.invalid", Some("$argon2id$fake"), None)
+        .await
+        .expect("user creation");
+    repo::add_member(&pool, org.org_id, stranger.id, "member", None)
+        .await
+        .expect("org membership — but no project membership");
+    let response = management::set_member_allocation(
+        State(state.clone()),
+        headers.clone(),
+        Path((team.id, stranger.id)),
+        Json(management::SetAllocationRequest {
+            limit_tokens: Some(1_000),
+            limit_mc: None,
+            hard_limit: true,
+        }),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::BAD_REQUEST,
+        "an allocation must require the person to be on the project's roster"
+    );
+
+    // Clearing works once, then honestly reports nothing was there.
+    let response = management::clear_member_allocation(
+        State(state.clone()),
+        headers.clone(),
+        Path((team.id, org.user_id)),
+    )
+    .await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let response = management::clear_member_allocation(
+        State(state.clone()),
+        headers,
+        Path((team.id, org.user_id)),
+    )
+    .await;
+    assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+
+    cleanup(&pool, &org).await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(stranger.id)
+        .execute(&pool)
+        .await;
+}
+
+#[tokio::test]
+async fn a_lead_of_one_project_cannot_allocate_in_another() {
+    // Project-scoped standing, not org-wide: a lead may allocate inside the project they
+    // lead, and gets 404 — not 403 — for any other, so a project they have no standing
+    // to know about does not even confirm it exists.
+    let Some((state, pool)) = setup().await else {
+        return skip("a_lead_of_one_project_cannot_allocate_in_another");
+    };
+
+    let org = create_org(&pool, "allocation-lead").await;
+    repo::update_org_plan(&pool, org.org_id, "team", 29_900)
+        .await
+        .expect("plan upgrade");
+
+    let lead = repo::create_user(&pool, "lead@test.invalid", Some("$argon2id$fake"), None)
+        .await
+        .expect("user creation");
+    repo::add_member(&pool, org.org_id, lead.id, "member", None)
+        .await
+        .expect("org membership");
+
+    let ours = repo::create_team(&pool, org.org_id, "ours", None, None)
+        .await
+        .expect("team creation");
+    let theirs = repo::create_team(&pool, org.org_id, "theirs", None, None)
+        .await
+        .expect("team creation");
+    repo::add_team_member(&pool, ours.id, lead.id, "lead")
+        .await
+        .expect("lead of ours");
+    repo::add_team_member(&pool, theirs.id, org.user_id, "member")
+        .await
+        .expect("the owner sits on theirs");
+
+    let headers = session_headers(&pool, lead.id).await;
+
+    use aegis_gateway::routes::management;
+    use axum::extract::{Json, Path, State};
+
+    let allocation = || management::SetAllocationRequest {
+        limit_tokens: Some(1_000),
+        limit_mc: None,
+        hard_limit: true,
+    };
+
+    let response = management::set_member_allocation(
+        State(state.clone()),
+        headers.clone(),
+        Path((theirs.id, org.user_id)),
+        Json(allocation()),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::NOT_FOUND,
+        "a lead of one project must not even learn another project exists"
+    );
+
+    // Their own project: allowed, which is the workflow the feature exists for.
+    repo::add_team_member(&pool, ours.id, org.user_id, "member")
+        .await
+        .expect("the owner sits on ours too");
+    let response = management::set_member_allocation(
+        State(state.clone()),
+        headers,
+        Path((ours.id, org.user_id)),
+        Json(allocation()),
+    )
+    .await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+    cleanup(&pool, &org).await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(lead.id)
+        .execute(&pool)
+        .await;
+}
+
+#[tokio::test]
+async fn a_free_plan_org_cannot_set_an_allocation() {
+    // The allocation endpoints are budget features: hiding the control in the dashboard
+    // is not the restriction, the 403 is.
+    let Some((state, pool)) = setup().await else {
+        return skip("a_free_plan_org_cannot_set_an_allocation");
+    };
+
+    let org = create_org(&pool, "allocation-free").await;
+    let headers = session_headers(&pool, org.user_id).await;
+    let team = repo::create_team(&pool, org.org_id, "free project", None, None)
+        .await
+        .expect("team creation");
+    repo::add_team_member(&pool, team.id, org.user_id, "member")
+        .await
+        .expect("membership");
+
+    use aegis_gateway::routes::management;
+    use axum::extract::{Json, Path, State};
+
+    let response = management::set_member_allocation(
+        State(state),
+        headers,
+        Path((team.id, org.user_id)),
+        Json(management::SetAllocationRequest {
+            limit_tokens: Some(1_000),
+            limit_mc: None,
+            hard_limit: true,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+
+    let budgets = repo::list_budgets(&pool, org.org_id).await.expect("query");
+    assert!(
+        budgets
+            .iter()
+            .all(|b| !(b.team_id == Some(team.id) && b.user_id.is_some())),
+        "no allocation row may be written for a plan that does not include budgets"
+    );
+
+    cleanup(&pool, &org).await;
+}
+
+#[tokio::test]
+async fn creating_a_project_with_a_budget_number_gets_an_enforced_budget_row() {
+    // teams.monthly_budget_mc used to be where the create form's figure went to die —
+    // written, never read by enforcement. The handler now mirrors it into a real budget
+    // row, and answers in the {"team": ...} envelope the dashboard reads.
+    let Some((state, pool)) = setup().await else {
+        return skip("creating_a_project_with_a_budget_number_gets_an_enforced_budget_row");
+    };
+
+    let org = create_org(&pool, "budgeted-create").await;
+    repo::update_org_plan(&pool, org.org_id, "team", 29_900)
+        .await
+        .expect("plan upgrade");
+    let headers = session_headers(&pool, org.user_id).await;
+
+    use aegis_gateway::routes::management;
+    use axum::extract::{Json, State};
+
+    let response = management::create_team(
+        State(state),
+        headers,
+        Json(management::CreateTeamRequest {
+            name: "budgeted".into(),
+            monthly_budget_mc: Some(500_000),
+            default_routing_mode: None,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), axum::http::StatusCode::CREATED);
+
+    let body = response_json(response).await;
+    let team_id: Uuid = body["team"]["id"]
+        .as_str()
+        .expect("the response is wrapped as {\"team\": ...}")
+        .parse()
+        .expect("team id parses");
+
+    let budget = repo::find_team_budget(&pool, org.org_id, team_id)
+        .await
+        .expect("query")
+        .expect("the project's budget figure became an enforced budget row");
+    assert_eq!(budget.limit_mc, 500_000);
+    assert!(budget.hard_limit);
+
+    cleanup(&pool, &org).await;
+}

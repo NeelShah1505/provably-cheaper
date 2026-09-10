@@ -83,6 +83,33 @@ fn advertised_routes() -> Vec<(&'static str, &'static str)> {
             "DELETE",
             "/api/org/teams/00000000-0000-0000-0000-000000000000",
         ),
+        // Project rosters and member allocations. The roster routes predate this list
+        // entry; adding them alongside the new allocation routes because a route missing
+        // from this list is one this test can no longer catch being unwired.
+        (
+            "GET",
+            "/api/org/teams/00000000-0000-0000-0000-000000000000/usage",
+        ),
+        (
+            "GET",
+            "/api/org/teams/00000000-0000-0000-0000-000000000000/members",
+        ),
+        (
+            "POST",
+            "/api/org/teams/00000000-0000-0000-0000-000000000000/members",
+        ),
+        (
+            "DELETE",
+            "/api/org/teams/00000000-0000-0000-0000-000000000000/members/00000000-0000-0000-0000-000000000000",
+        ),
+        (
+            "PUT",
+            "/api/org/teams/00000000-0000-0000-0000-000000000000/members/00000000-0000-0000-0000-000000000000/allocation",
+        ),
+        (
+            "DELETE",
+            "/api/org/teams/00000000-0000-0000-0000-000000000000/members/00000000-0000-0000-0000-000000000000/allocation",
+        ),
         // Providers, policies, budgets.
         ("GET", "/api/providers"),
         ("POST", "/api/providers"),

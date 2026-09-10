@@ -91,6 +91,12 @@ pub fn build_router(state: AppState) -> Router {
             "/api/org/teams/{id}/members/{user_id}",
             delete(management::remove_team_member),
         )
+        // A member's token/money share of one project (ADR-013). PUT sets or replaces,
+        // DELETE clears.
+        .route(
+            "/api/org/teams/{id}/members/{user_id}/allocation",
+            put(management::set_member_allocation).delete(management::clear_member_allocation),
+        )
         .route(
             "/api/providers",
             get(management::list_providers).post(management::create_provider),
