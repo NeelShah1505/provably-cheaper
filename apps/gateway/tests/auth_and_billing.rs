@@ -744,19 +744,37 @@ async fn the_request_log_can_be_narrowed_to_one_project() {
     let from = Utc::now() - Duration::hours(1);
     let to = Utc::now() + Duration::hours(1);
 
-    let alpha_only = repo::list_requests(&pool, fixture.org_id, from, to, 100, 0, Some(alpha.id))
-        .await
-        .expect("query");
+    let alpha_only = repo::list_requests(
+        &pool,
+        fixture.org_id,
+        from,
+        to,
+        100,
+        0,
+        Some(alpha.id),
+        None,
+    )
+    .await
+    .expect("query");
     assert_eq!(alpha_only.len(), 1);
     assert_eq!(alpha_only[0].team_id, Some(alpha.id));
 
-    let bravo_only = repo::list_requests(&pool, fixture.org_id, from, to, 100, 0, Some(bravo.id))
-        .await
-        .expect("query");
+    let bravo_only = repo::list_requests(
+        &pool,
+        fixture.org_id,
+        from,
+        to,
+        100,
+        0,
+        Some(bravo.id),
+        None,
+    )
+    .await
+    .expect("query");
     assert_eq!(bravo_only.len(), 1);
     assert_eq!(bravo_only[0].team_id, Some(bravo.id));
 
-    let unfiltered = repo::list_requests(&pool, fixture.org_id, from, to, 100, 0, None)
+    let unfiltered = repo::list_requests(&pool, fixture.org_id, from, to, 100, 0, None, None)
         .await
         .expect("query");
     assert_eq!(

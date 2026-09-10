@@ -2807,6 +2807,11 @@ pub struct RangeQuery {
     /// `limit`/`offset` when it doesn't apply to them.
     #[serde(default)]
     pub team_id: Option<Uuid>,
+    /// Narrow to one member. Read by the same two consumers as `team_id`; no extra
+    /// access check on top of `require_reader`, because readers already see the whole
+    /// org log and narrowing reveals strictly less.
+    #[serde(default)]
+    pub user_id: Option<Uuid>,
 }
 
 impl RangeQuery {
@@ -3075,6 +3080,7 @@ pub async fn list_requests(
             range.limit.unwrap_or(100),
             range.offset.unwrap_or(0),
             range.team_id,
+            range.user_id,
         )
         .await?;
         Ok::<_, AegisError>(respond(
@@ -3128,6 +3134,7 @@ pub async fn savings_report_csv(
             10_000,
             0,
             range.team_id,
+            range.user_id,
         )
         .await?;
 
@@ -4067,6 +4074,7 @@ mod tests {
             limit: None,
             offset: None,
             team_id: None,
+            user_id: None,
         };
         let (start, end) = range.resolve();
         let span = end - start;
@@ -4083,6 +4091,7 @@ mod tests {
             limit: None,
             offset: None,
             team_id: None,
+            user_id: None,
         };
         let (resolved_start, resolved_end) = range.resolve();
         assert_eq!(resolved_start, start);

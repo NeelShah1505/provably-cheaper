@@ -173,7 +173,7 @@ async fn usage_records_are_never_visible_across_tenants() {
         "CROSS-TENANT LEAK: usage from another organisation appeared in the summary"
     );
 
-    let rows = repo::list_requests(&pool, attacker.org_id, from, to, 100, 0, None)
+    let rows = repo::list_requests(&pool, attacker.org_id, from, to, 100, 0, None, None)
         .await
         .expect("query");
     assert!(

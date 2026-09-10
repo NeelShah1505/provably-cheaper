@@ -641,6 +641,93 @@ async fn a_free_plan_org_cannot_set_an_allocation() {
 }
 
 #[tokio::test]
+async fn the_request_log_narrows_to_one_member_and_names_them() {
+    // The member filter on `list_requests` and the LEFT JOIN users that resolves
+    // `usage_records.user_id` to a name — the requests page's Member column and its
+    // roster drill-down both lean on these two behaviours.
+    let Some((_, pool)) = setup().await else {
+        return skip("the_request_log_narrows_to_one_member_and_names_them");
+    };
+
+    let org = create_org(&pool, "log-member").await;
+    let team = repo::create_team(&pool, org.org_id, "checkout", None, None)
+        .await
+        .expect("team creation");
+
+    let colleague = repo::create_user(
+        &pool,
+        "log-mate@test.invalid",
+        Some("$argon2id$fake"),
+        Some("Log Mate"),
+    )
+    .await
+    .expect("user creation");
+
+    repo::add_team_member(&pool, team.id, org.user_id, "lead")
+        .await
+        .expect("membership");
+    repo::add_team_member(&pool, team.id, colleague.id, "member")
+        .await
+        .expect("membership");
+
+    repo::insert_usage_record(
+        &pool,
+        &record_for(org.org_id, team.id, org.user_id, 100, 1_000),
+    )
+    .await
+    .expect("insert");
+    repo::insert_usage_record(
+        &pool,
+        &record_for(org.org_id, team.id, colleague.id, 200, 2_000),
+    )
+    .await
+    .expect("insert");
+
+    let from = chrono::Utc::now() - chrono::Duration::hours(1);
+    let to = chrono::Utc::now() + chrono::Duration::hours(1);
+
+    let mate_only = repo::list_requests(
+        &pool,
+        org.org_id,
+        from,
+        to,
+        100,
+        0,
+        Some(team.id),
+        Some(colleague.id),
+    )
+    .await
+    .expect("query");
+    assert_eq!(
+        mate_only.len(),
+        1,
+        "the member filter narrows within the project"
+    );
+    assert_eq!(mate_only[0].user_id, Some(colleague.id));
+    assert_eq!(
+        mate_only[0].user_name.as_deref(),
+        Some("Log Mate"),
+        "the log resolves usage_records.user_id to a name via LEFT JOIN users"
+    );
+
+    // Unfiltered: both members' records come back, each attributed.
+    let all = repo::list_requests(&pool, org.org_id, from, to, 100, 0, Some(team.id), None)
+        .await
+        .expect("query");
+    assert_eq!(all.len(), 2);
+    assert!(
+        all.iter().all(|r| r.user_id.is_some()),
+        "every attributed record carries its member id"
+    );
+
+    cleanup(&pool, &org).await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(colleague.id)
+        .execute(&pool)
+        .await;
+}
+
+#[tokio::test]
 async fn creating_a_project_with_a_budget_number_gets_an_enforced_budget_row() {
     // teams.monthly_budget_mc used to be where the create form's figure went to die —
     // written, never read by enforcement. The handler now mirrors it into a real budget

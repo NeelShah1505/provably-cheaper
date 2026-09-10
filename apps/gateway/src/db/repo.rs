@@ -275,6 +275,15 @@ pub struct RequestLogRow {
     /// `#[sqlx(default)]` so a database that predates this column still binds.
     #[sqlx(default)]
     pub team_id: Option<Uuid>,
+    /// The person this request is attributed to — the key's assignee. `None` is a shared
+    /// project key: a legitimate case, not missing data.
+    #[sqlx(default)]
+    pub user_id: Option<Uuid>,
+    /// The assignee's display identity, resolved at read time. A LEFT JOIN rather than
+    /// anything enforced: `usage_records.user_id` deliberately carries no FK, so deleting
+    /// a user leaves their historical requests in place with `user_name` NULL.
+    #[sqlx(default)]
+    pub user_name: Option<String>,
     /// The routing decision's own explanation, persisted since migration 0014. `None` on
     /// every request that predates it, or on a path that built no explanation.
     #[sqlx(default)]
@@ -2254,11 +2263,17 @@ pub async fn usage_by_team(
 
 /// Paginated request metadata log. Never returns prompt or response content.
 ///
-/// `team_id`, when given, narrows the log to one project — `None` returns the whole org,
-/// same as before this filter existed. The `$6::uuid IS NULL OR team_id = $6` shape (rather
-/// than building two different query strings) keeps this one prepared statement instead of
-/// two, at the cost of Postgres not being able to use a partial index on the filtered case;
-/// worth it here since this table's `org_id`/`created_at` index already bounds the scan.
+/// `team_id`/`user_id`, when given, narrow the log to one project / one person — `None`
+/// returns the whole org, same as before either filter existed. The `$6::uuid IS NULL OR
+/// team_id = $6` shape (rather than building two different query strings) keeps this one
+/// prepared statement instead of two, at the cost of Postgres not being able to use a
+/// partial index on the filtered case; worth it here since this table's `org_id`/
+/// `created_at` index already bounds the scan.
+///
+/// Joins `users` for the member's name: a LEFT JOIN because `usage_records.user_id`
+/// carries no FK — a deleted user's historical requests must survive, unnamed, rather
+/// than vanish from the customer's own log.
+#[allow(clippy::too_many_arguments)]
 pub async fn list_requests(
     pool: &PgPool,
     org_id: Uuid,
@@ -2267,20 +2282,24 @@ pub async fn list_requests(
     limit: i64,
     offset: i64,
     team_id: Option<Uuid>,
+    user_id: Option<Uuid>,
 ) -> Result<Vec<RequestLogRow>> {
     sqlx::query_as::<_, RequestLogRow>(
-        "SELECT request_id, requested_model, served_model, provider, input_tokens,
-                output_tokens, COALESCE(cached_input_tokens, 0) AS cached_input_tokens,
-                baseline_cost_mc, actual_cost_mc, COALESCE(input_cost_mc, 0) AS input_cost_mc,
-                COALESCE(output_cost_mc, 0) AS output_cost_mc, gross_savings_mc,
-                latency_ms, cache_hit, cache_type, routing_reason,
-                complexity_score_milli,
-                COALESCE(tokens_saved_by_compression, 0) AS tokens_saved_by_compression,
-                status_code, created_at, team_id, explanation
-         FROM usage_records
-         WHERE org_id = $1 AND created_at >= $2 AND created_at < $3
-               AND ($6::uuid IS NULL OR team_id = $6)
-         ORDER BY created_at DESC
+        "SELECT r.request_id, r.requested_model, r.served_model, r.provider, r.input_tokens,
+                r.output_tokens, COALESCE(r.cached_input_tokens, 0) AS cached_input_tokens,
+                r.baseline_cost_mc, r.actual_cost_mc, COALESCE(r.input_cost_mc, 0) AS input_cost_mc,
+                COALESCE(r.output_cost_mc, 0) AS output_cost_mc, r.gross_savings_mc,
+                r.latency_ms, r.cache_hit, r.cache_type, r.routing_reason,
+                r.complexity_score_milli,
+                COALESCE(r.tokens_saved_by_compression, 0) AS tokens_saved_by_compression,
+                r.status_code, r.created_at, r.team_id, r.user_id, u.name AS user_name,
+                r.explanation
+         FROM usage_records r
+         LEFT JOIN users u ON u.id = r.user_id
+         WHERE r.org_id = $1 AND r.created_at >= $2 AND r.created_at < $3
+               AND ($6::uuid IS NULL OR r.team_id = $6)
+               AND ($7::uuid IS NULL OR r.user_id = $7)
+         ORDER BY r.created_at DESC
          LIMIT $4 OFFSET $5",
     )
     .bind(org_id)
@@ -2289,6 +2308,7 @@ pub async fn list_requests(
     .bind(limit.clamp(1, 1_000))
     .bind(offset.max(0))
     .bind(team_id)
+    .bind(user_id)
     .fetch_all(pool)
     .await
     .map_err(AegisError::Database)
@@ -2305,16 +2325,18 @@ pub async fn find_request(
     request_id: Uuid,
 ) -> Result<Option<RequestLogRow>> {
     sqlx::query_as::<_, RequestLogRow>(
-        "SELECT request_id, requested_model, served_model, provider, input_tokens,
-                output_tokens, COALESCE(cached_input_tokens, 0) AS cached_input_tokens,
-                baseline_cost_mc, actual_cost_mc, COALESCE(input_cost_mc, 0) AS input_cost_mc,
-                COALESCE(output_cost_mc, 0) AS output_cost_mc, gross_savings_mc,
-                latency_ms, cache_hit, cache_type, routing_reason,
-                complexity_score_milli,
-                COALESCE(tokens_saved_by_compression, 0) AS tokens_saved_by_compression,
-                status_code, created_at, team_id, explanation
-         FROM usage_records
-         WHERE org_id = $1 AND request_id = $2
+        "SELECT r.request_id, r.requested_model, r.served_model, r.provider, r.input_tokens,
+                r.output_tokens, COALESCE(r.cached_input_tokens, 0) AS cached_input_tokens,
+                r.baseline_cost_mc, r.actual_cost_mc, COALESCE(r.input_cost_mc, 0) AS input_cost_mc,
+                COALESCE(r.output_cost_mc, 0) AS output_cost_mc, r.gross_savings_mc,
+                r.latency_ms, r.cache_hit, r.cache_type, r.routing_reason,
+                r.complexity_score_milli,
+                COALESCE(r.tokens_saved_by_compression, 0) AS tokens_saved_by_compression,
+                r.status_code, r.created_at, r.team_id, r.user_id, u.name AS user_name,
+                r.explanation
+         FROM usage_records r
+         LEFT JOIN users u ON u.id = r.user_id
+         WHERE r.org_id = $1 AND r.request_id = $2
          LIMIT 1",
     )
     .bind(org_id)
