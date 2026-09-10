@@ -9,7 +9,7 @@ const config: NextConfig = {
   // Emit a self-contained server plus only the node_modules actually reached at run
   // time. The self-hosted image copies `.next/standalone` rather than the whole tree,
   // which is roughly a tenth of the size and contains no build tooling.
-  output: "standalone",
+  output: process.env.STANDALONE === "true" ? "standalone" : undefined,
 
   async headers() {
     return [
