@@ -11,7 +11,13 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { api, ApiError, type MyUsageResponse, type RequestLogRow } from "@/lib/api";
+import {
+  api,
+  ApiError,
+  type DailyUsageRow,
+  type MyUsageResponse,
+  type Team,
+} from "@/lib/api";
 import { Card, EmptyState, ErrorState, SectionHeader, Stat } from "@/components/ui";
 import { formatCount, formatPercent, formatUsd, formatUsdCompact } from "@/lib/format";
 
@@ -32,26 +38,44 @@ function formatChartUsd(value: unknown): string {
  * The chart plots what each day *would* have cost against what it actually did. The gap
  * between the two lines is the product, which is why they share an axis rather than being
  * shown as separate charts: the comparison is the point.
+ *
+ * The series comes from the analytics endpoint (`/api/analytics/daily`) — the same one the
+ * Analytics page charts — narrowed to one project when a project is picked, rather than
+ * the request log aggregated in the browser, which capped history at the last 1000
+ * requests no matter how far back the chart claimed to reach.
  */
 export default function UsagePage() {
-  const [rows, setRows] = useState<RequestLogRow[]>([]);
+  const [days, setDays] = useState<DailyUsageRow[]>([]);
+  const [teamId, setTeamId] = useState("");
+  const [teams, setTeams] = useState<Team[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  // Separate from the org-wide log above: what's attributed to the signed-in person
+  // Separate from the org-wide series above: what's attributed to the signed-in person
   // specifically, across every key issued to them. Loaded independently and allowed to
   // fail quietly — a service-account-only session has no "me" to report on, and that must
   // not block the rest of the page.
   const [myUsage, setMyUsage] = useState<MyUsageResponse | null>(null);
 
+  // Fetched once: the project list doesn't change while a filter is being adjusted, and an
+  // org without the team-management feature simply gets an empty list and no filter.
+  useEffect(() => {
+    api
+      .listTeams()
+      .then((response) => setTeams(response.teams))
+      .catch(() => setTeams([]));
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
+    setLoading(true);
 
     api
-      .requests(1000)
+      .analyticsDaily(teamId || undefined)
       .then((response) => {
         if (cancelled) return;
-        setRows(response.requests);
+        setDays(response.days);
+        setError(null);
         setLoading(false);
       })
       .catch((caught: unknown) => {
@@ -74,51 +98,40 @@ export default function UsagePage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [teamId]);
 
-  /** Daily totals, oldest first. */
-  const daily = useMemo(() => {
-    const days = new Map<
-      string,
-      { day: string; baseline: number; actual: number; requests: number }
-    >();
-
-    for (const row of rows) {
-      const day = row.created_at.slice(0, 10);
-      const existing = days.get(day) ?? {
-        day,
-        baseline: 0,
-        actual: 0,
-        requests: 0,
-      };
-      existing.baseline += row.baseline_cost_mc;
-      existing.actual += row.actual_cost_mc;
-      existing.requests += 1;
-      days.set(day, existing);
-    }
-
-    return Array.from(days.values())
-      .sort((a, b) => a.day.localeCompare(b.day))
-      .map((entry) => ({
-        ...entry,
-        label: entry.day.slice(5),
-        baselineUsd: entry.baseline / 1_000_000,
-        actualUsd: entry.actual / 1_000_000,
-      }));
-  }, [rows]);
+  /** Daily points, oldest first, in the shape the chart and table read. */
+  const daily = useMemo(
+    () =>
+      [...days]
+        .sort((a, b) => a.day.localeCompare(b.day))
+        .map((row) => ({
+          day: row.day,
+          label: row.day.slice(5),
+          requests: row.requests,
+          baseline: row.baseline_cost_mc,
+          actual: row.actual_cost_mc,
+          baselineUsd: row.baseline_cost_mc / 1_000_000,
+          actualUsd: row.actual_cost_mc / 1_000_000,
+        })),
+    [days],
+  );
 
   const totals = useMemo(
     () =>
-      rows.reduce(
-        (accumulator, row) => ({
-          requests: accumulator.requests + 1,
-          baseline: accumulator.baseline + row.baseline_cost_mc,
-          actual: accumulator.actual + row.actual_cost_mc,
+      daily.reduce(
+        (accumulator, entry) => ({
+          requests: accumulator.requests + entry.requests,
+          baseline: accumulator.baseline + entry.baseline,
+          actual: accumulator.actual + entry.actual,
         }),
         { requests: 0, baseline: 0, actual: 0 },
       ),
-    [rows],
+    [daily],
   );
+
+  const selectedProjectName =
+    teams.find((team) => team.id === teamId)?.name ?? null;
 
   if (loading) {
     return <p className="text-sm text-[var(--color-muted-on-desk)]">Loading…</p>;
@@ -131,7 +144,33 @@ export default function UsagePage() {
     <>
       <SectionHeader
         title="Usage"
-        description="Daily spend against what the same traffic would have cost unoptimised. The gap is what Aegis removed."
+        description={
+          selectedProjectName
+            ? `Daily spend for ${selectedProjectName} against what the same traffic would have cost unoptimised.`
+            : "Daily spend against what the same traffic would have cost unoptimised, across every project. The gap is what Aegis removed."
+        }
+        action={
+          teams.length > 0 && (
+            <>
+              <label htmlFor="usage-project" className="sr-only">
+                Filter by project
+              </label>
+              <select
+                id="usage-project"
+                value={teamId}
+                onChange={(event) => setTeamId(event.target.value)}
+                className="rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-xs font-bold text-[var(--color-ink)]"
+              >
+                <option value="">All projects</option>
+                {teams.map((team) => (
+                  <option key={team.id} value={team.id}>
+                    {team.name}
+                  </option>
+                ))}
+              </select>
+            </>
+          )
+        }
       />
 
       {myUsage && myUsage.summary.requests > 0 && (
@@ -141,7 +180,7 @@ export default function UsagePage() {
           </h3>
           <p className="mt-1 text-xs text-[var(--color-muted-light)]">
             Attributed to keys issued to you specifically, last 30 days — a subset of the
-            organisation-wide totals below.
+            organisation-wide totals {selectedProjectName ? "on the All projects view" : "below"}.
           </p>
           <div className="mt-4 grid gap-4 sm:grid-cols-3">
             <Stat
@@ -167,7 +206,11 @@ export default function UsagePage() {
         <Card>
           <EmptyState
             title="No usage yet"
-            description="Send a request through the gateway and this chart fills in from the first day."
+            description={
+              selectedProjectName
+                ? `No recorded traffic for ${selectedProjectName} in the last 30 days. Switch to All projects to see everything.`
+                : "Send a request through the gateway and this chart fills in from the first day."
+            }
           />
         </Card>
       ) : (

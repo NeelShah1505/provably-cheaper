@@ -1,7 +1,13 @@
 "use client";
 
 import { Fragment, useEffect, useState } from "react";
-import { api, ApiError, type RequestLogRow, type Team } from "@/lib/api";
+import {
+  api,
+  ApiError,
+  type RequestLogRow,
+  type Team,
+  type TeamMember,
+} from "@/lib/api";
 import {
   AttributionChip,
   Badge,
@@ -34,6 +40,11 @@ export default function RequestsPage() {
   const [rows, setRows] = useState<RequestLogRow[]>([]);
   const [teams, setTeams] = useState<Team[]>([]);
   const [teamId, setTeamId] = useState("");
+  const [userId, setUserId] = useState("");
+  // The selected project's roster, for the member filter. Null until it loads and on any
+  // failure (a reader without standing in the project gets a 404) — the filter simply
+  // doesn't render rather than the page erroring.
+  const [roster, setRoster] = useState<TeamMember[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -48,12 +59,32 @@ export default function RequestsPage() {
       .catch(() => setTeams([]));
   }, []);
 
+  // Switching projects invalidates the member filter: the roster belongs to the project,
+  // and a member id from one project means nothing against another.
+  useEffect(() => {
+    setUserId("");
+    setRoster(null);
+    if (!teamId) return;
+    let cancelled = false;
+    api
+      .listTeamMembers(teamId)
+      .then((response) => {
+        if (!cancelled) setRoster(response.members);
+      })
+      .catch(() => {
+        if (!cancelled) setRoster(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [teamId]);
+
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
 
     api
-      .requests(200, teamId || undefined)
+      .requests(200, teamId || undefined, userId || undefined)
       .then((response) => {
         if (cancelled) return;
         setRows(response.requests);
@@ -70,7 +101,7 @@ export default function RequestsPage() {
     return () => {
       cancelled = true;
     };
-  }, [teamId]);
+  }, [teamId, userId]);
 
   const projectName = (id?: string | null) =>
     id ? (teams.find((t) => t.id === id)?.name ?? "—") : "—";
@@ -81,26 +112,48 @@ export default function RequestsPage() {
         title="Requests"
         description="Metadata for every request. Prompt and response content is never stored, so it is not shown here — that is by design, not an omission."
         action={
-          teams.length > 0 ? (
-            <div>
-              <label htmlFor="requests-project" className="sr-only">
-                Filter by project
-              </label>
-              <select
-                id="requests-project"
-                value={teamId}
-                onChange={(event) => setTeamId(event.target.value)}
-                className="rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-xs font-bold text-[var(--color-ink)]"
-              >
-                <option value="">All projects</option>
-                {teams.map((team) => (
-                  <option key={team.id} value={team.id}>
-                    {team.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-          ) : undefined
+          <div className="flex flex-wrap items-center gap-2">
+            {teams.length > 0 && (
+              <div>
+                <label htmlFor="requests-project" className="sr-only">
+                  Filter by project
+                </label>
+                <select
+                  id="requests-project"
+                  value={teamId}
+                  onChange={(event) => setTeamId(event.target.value)}
+                  className="rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-xs font-bold text-[var(--color-ink)]"
+                >
+                  <option value="">All projects</option>
+                  {teams.map((team) => (
+                    <option key={team.id} value={team.id}>
+                      {team.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+            {teamId && roster && roster.length > 0 && (
+              <div>
+                <label htmlFor="requests-member" className="sr-only">
+                  Filter by member
+                </label>
+                <select
+                  id="requests-member"
+                  value={userId}
+                  onChange={(event) => setUserId(event.target.value)}
+                  className="rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-xs font-bold text-[var(--color-ink)]"
+                >
+                  <option value="">All members</option>
+                  {roster.map((member) => (
+                    <option key={member.user_id} value={member.user_id}>
+                      {member.name ?? member.email}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
         }
       />
 
@@ -116,9 +169,11 @@ export default function RequestsPage() {
             <EmptyState
               title="No requests in this period"
               description={
-                teamId
-                  ? "No requests attributed to this project yet. Try “All projects,” or check back once traffic flows through it."
-                  : "Once traffic flows through the gateway, every request appears here with its routing decision and cost."
+                userId
+                  ? "No requests attributed to this member in this project. Try “All members,” or switch projects above."
+                  : teamId
+                    ? "No requests attributed to this project yet. Try “All projects,” or check back once traffic flows through it."
+                    : "Once traffic flows through the gateway, every request appears here with its routing decision and cost."
               }
             />
           ) : (
@@ -127,6 +182,7 @@ export default function RequestsPage() {
                 <tr>
                   <Th>Time</Th>
                   {teams.length > 0 && <Th>Project</Th>}
+                  <Th>Member</Th>
                   <Th>Requested</Th>
                   <Th>Served</Th>
                   <Th>Routing</Th>
@@ -153,6 +209,7 @@ export default function RequestsPage() {
                     {teams.length > 0 && (
                       <Td muted={!row.team_id}>{projectName(row.team_id)}</Td>
                     )}
+                    <Td muted={!row.user_name}>{row.user_name ?? "—"}</Td>
                     <Td>
                       <AttributionChip actor="you" label={bareModelName(row.requested_model)} />
                     </Td>
@@ -217,8 +274,11 @@ export default function RequestsPage() {
                   </tr>
                   {expandedId === row.request_id && (
                     <tr>
+                      {/* Time + optional Project + Member + Requested + Served + Routing +
+                          Tokens + Cost + Saved + Latency + Status. Counted from the header
+                          above so a column added there can't silently desync this row. */}
                       <td
-                        colSpan={teams.length > 0 ? 10 : 9}
+                        colSpan={teams.length > 0 ? 11 : 10}
                         className="border-b border-[var(--color-line)] bg-[var(--color-surface2)] px-4 py-4"
                       >
                         <DecisionTrace steps={row.explanation ?? []} />

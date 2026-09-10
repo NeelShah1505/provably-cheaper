@@ -24,6 +24,7 @@ them and re-introducing the bug it was written to avoid is a record of why.
 | [010](0010-qdrant-grpc-client.md) | Qdrant over gRPC, preferred over REST when configured | Accepted — compiled, linked, full test suite passes; not yet run against a live Qdrant | **Yes** — new gRPC dependency outside Part 2 |
 | [011](0011-l1-streaming-tool-cache.md) | L1 in-process cache tier, streaming-response caching, tool-request caching | Accepted — reviewed and hardened (UTF-8, gating, metering fixes) before commit | **Yes** — supersedes Part 5's "skip cache if tools present" rule |
 | [012](0012-regret-detection.md) | Regret detection: closed-loop bandit penalization on downgrades | Accepted — subject-scoped, zero-retention-excluded | No — new engine capability (session-14 deferral now satisfied) |
+| [013](0013-membership-scoped-budgets.md) | Membership-scoped budgets — a member's allocation inside a project | Accepted — enforced per-member quotas, backfill deploys enforcement | **Yes** — extends Part 7's one-scope-per-budget-row rule with `{team, user}` |
 
 ## Writing a new one
 

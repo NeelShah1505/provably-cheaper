@@ -8,6 +8,7 @@ import {
   type Budget,
   type Member,
   type Team,
+  type TeamMember,
 } from "@/lib/api";
 import {
   Badge,
@@ -25,7 +26,23 @@ import {
 import { formatTokens, formatUsd } from "@/lib/format";
 import { useAuth } from "@/lib/auth-context";
 
-const PERIODS = ["daily", "weekly", "monthly"] as const;
+// "weekly" is deliberately absent: the gateway only recognises daily and monthly, so
+// offering it here was a form that could only ever fail on submit.
+const PERIODS = ["daily", "monthly"] as const;
+
+/** Used/limit as a percentage for a spend meter. A zero limit is "spend anything and
+ *  you're at the cap", not a division by zero. */
+function meterPct(used: number, limit: number): number {
+  if (limit <= 0) return used > 0 ? 100 : 0;
+  return (used / limit) * 100;
+}
+
+/** A token-only allocation stores the UNCAPPED_MC sentinel (i64::MAX) on the money side —
+ *  a number larger than JS's MAX_SAFE_INTEGER, which is how "no money cap" is told from a
+ *  real one without a second boolean. */
+function moneyLimit(budget: Budget): number | null {
+  return budget.limit_mc < Number.MAX_SAFE_INTEGER ? budget.limit_mc : null;
+}
 
 /**
  * Budgets and spend anomaly detection.
@@ -35,6 +52,10 @@ const PERIODS = ["daily", "weekly", "monthly"] as const;
  * anomaly catches spend that is *within* the line but nothing like normal — the runaway
  * agent loop that burns a month of budget in an afternoon and is invisible until the
  * invoice arrives.
+ *
+ * Budgets themselves are grouped the way they are enforced: the organisation ceiling
+ * first, then each project with its own cap and the per-person allocations inside it
+ * (ADR-013) — the hierarchy a reader needs to answer "who can still spend, and where?"
  */
 export default function BudgetsPage() {
   const { canWrite, planFeatures } = useAuth();
@@ -42,6 +63,13 @@ export default function BudgetsPage() {
   const [budgets, setBudgets] = useState<Budget[]>([]);
   const [teams, setTeams] = useState<Team[]>([]);
   const [members, setMembers] = useState<Member[]>([]);
+  // The org's true month-to-date spend (from GET /api/org, not a 30-day window) for the
+  // ceiling meter; null until it loads, and the meter simply doesn't render.
+  const [monthSpendMc, setMonthSpendMc] = useState<number | null>(null);
+  // Rosters per project, for the per-member meters. Null per project when the call was
+  // refused (a non-writer gets 404s on projects they have no standing in) — the rows
+  // still render, without meters, rather than the page failing.
+  const [rosters, setRosters] = useState<Record<string, TeamMember[] | null>>({});
   const [anomaly, setAnomaly] = useState<AnomalyReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -60,15 +88,34 @@ export default function BudgetsPage() {
       // The anomaly report is advisory: if it fails, the budgets still matter and the
       // page should still render. So it is settled separately rather than rejecting the
       // whole load.
-      const [budgetResponse, teamResponse, memberResponse] = await Promise.all([
+      const [budgetResponse, teamResponse, memberResponse, orgResponse] = await Promise.all([
         api.listBudgets(),
         api.listTeams(),
         api.listMembers(),
+        api.org(),
       ]);
       setBudgets(budgetResponse.budgets);
       setTeams(teamResponse.teams);
       setMembers(memberResponse.members);
+      setMonthSpendMc(orgResponse.usage.month_to_date_spend_mc);
       setError(null);
+
+      // Per-person meters need each project's roster. Fetched only for writers (readers
+      // get 404s on most rosters anyway), one failure per project rather than for the
+      // page — the analytics page's pattern.
+      if (canWrite) {
+        const entries = await Promise.all(
+          teamResponse.teams.map(async (team) => {
+            try {
+              const roster = await api.listTeamMembers(team.id);
+              return [team.id, roster.members] as const;
+            } catch {
+              return [team.id, null] as const;
+            }
+          }),
+        );
+        setRosters(Object.fromEntries(entries));
+      }
 
       try {
         setAnomaly(await api.anomalies());
@@ -90,6 +137,8 @@ export default function BudgetsPage() {
       return;
     }
     void load();
+    // canWrite is read inside load() to decide whether rosters are worth fetching.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasBudgets]);
 
   async function handleCreate(event: React.FormEvent) {
@@ -149,14 +198,129 @@ export default function BudgetsPage() {
   }
 
   function scopeLabel(budget: Budget): string {
+    // Membership first: a row naming both a project and a person is that person's share
+    // of that project, not a person-cap and not a project-cap — checking user_id first
+    // would mislabel it as an org-wide person budget.
+    if (budget.team_id && budget.user_id) {
+      const person = members.find((m) => m.user_id === budget.user_id);
+      const project = teams.find((t) => t.id === budget.team_id);
+      const who = person ? (person.name ?? person.email) : "someone";
+      return `${project?.name ?? "Project"} · ${who}`;
+    }
     if (budget.api_key_id) return "Single API key";
     if (budget.user_id) {
       const person = members.find((m) => m.user_id === budget.user_id);
-      return person ? `Person — ${person.name ?? person.email}` : "Person";
+      return person ? `Person (org-wide) — ${person.name ?? person.email}` : "Person";
     }
     if (budget.region) return `Region — ${budget.region}`;
     if (!budget.team_id) return "Whole organisation";
-    return teams.find((team) => team.id === budget.team_id)?.name ?? "Team";
+    return "Project budget";
+  }
+
+  /** The meter cell for the org ceiling: true month-to-date spend vs the ceiling. */
+  function orgMeter(budget: Budget) {
+    const limit = moneyLimit(budget);
+    if (monthSpendMc === null || limit === null) return null;
+    const pct = meterPct(monthSpendMc, limit);
+    return (
+      <div className="w-44">
+        <DisclosureMeter
+          label={`${formatUsd(monthSpendMc)} / ${formatUsd(limit)} MTD`}
+          committedPct={pct}
+          tone={pct >= 90 ? "pending" : "verdict"}
+        />
+      </div>
+    );
+  }
+
+  /** The meter cell for one person's allocation inside one project, from that project's
+   *  roster. Null when there is no roster for the project or the row caps no tokens and
+   *  no money. */
+  function memberMeter(teamId: string, budget: Budget) {
+    if (budget.user_id === null) return null;
+    const memberRow = rosters[teamId]?.find((m) => m.user_id === budget.user_id);
+    if (!memberRow) return null;
+    const limit = moneyLimit(budget);
+    return (
+      <div className="w-44 space-y-1.5">
+        {budget.limit_tokens !== null && (
+          <DisclosureMeter
+            label={`${memberRow.used_tokens.toLocaleString()} / ${budget.limit_tokens.toLocaleString()} tokens`}
+            committedPct={meterPct(memberRow.used_tokens, budget.limit_tokens)}
+            tone={
+              meterPct(memberRow.used_tokens, budget.limit_tokens) >= 90
+                ? "pending"
+                : "verdict"
+            }
+          />
+        )}
+        {limit !== null && (
+          <DisclosureMeter
+            label={`${formatUsd(memberRow.used_mc)} / ${formatUsd(limit)}`}
+            committedPct={meterPct(memberRow.used_mc, limit)}
+            tone={meterPct(memberRow.used_mc, limit) >= 90 ? "pending" : "verdict"}
+          />
+        )}
+      </div>
+    );
+  }
+
+  function budgetTable(rows: Budget[], meter: (budget: Budget) => React.ReactNode) {
+    return (
+      <TableShell>
+        <thead>
+          <tr>
+            <Th>Applies to</Th>
+            <Th>Period</Th>
+            <Th align="right">Money limit</Th>
+            <Th align="right">Token limit</Th>
+            <Th>This month</Th>
+            <Th>Enforcement</Th>
+            <Th align="right">
+              <span className="sr-only">Actions</span>
+            </Th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((budget) => {
+            const meterCell = meter(budget);
+            return (
+              <tr key={budget.id}>
+                <Td>{scopeLabel(budget)}</Td>
+                <Td muted>
+                  <span className="capitalize">{budget.period}</span>
+                </Td>
+                <Td align="right" mono muted={moneyLimit(budget) === null}>
+                  {moneyLimit(budget) === null ? "—" : formatUsd(budget.limit_mc)}
+                </Td>
+                <Td align="right" mono muted={budget.limit_tokens === null}>
+                  {budget.limit_tokens === null
+                    ? "uncapped"
+                    : formatTokens(budget.limit_tokens)}
+                </Td>
+                <Td>
+                  {meterCell ?? (
+                    <span className="text-[11px] text-[var(--color-muted-light)]">—</span>
+                  )}
+                </Td>
+                <Td>
+                  <Badge tone={budget.hard_limit ? "danger" : "neutral"} size="sm">
+                    {budget.hard_limit ? "hard — rejects" : "soft — records"}
+                  </Badge>
+                </Td>
+                <Td align="right">
+                  {canWrite && (
+                    <Button variant="danger" onClick={() => handleDelete(budget)}>
+                      Remove
+                    </Button>
+                  )}
+                </Td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </TableShell>
+    );
   }
 
   if (!hasBudgets) {
@@ -172,12 +336,25 @@ export default function BudgetsPage() {
     );
   }
 
+  // The grouping mirrors enforcement: the org ceiling bounds everything; each project
+  // carries its own cap plus one row per member allocation inside it; anything else
+  // (a key, a region, an org-wide person cap) is a scope outside that hierarchy.
+  const orgBudgets = budgets.filter(
+    (b) => !b.team_id && !b.user_id && !b.api_key_id && !b.region,
+  );
+  const otherBudgets = budgets.filter(
+    (b) => !b.team_id && (b.user_id !== null || b.api_key_id !== null || b.region !== null),
+  );
+  const projectsWithBudgets = teams.filter((team) =>
+    budgets.some((b) => b.team_id === team.id),
+  );
+
   return (
     <>
       <SectionHeader
         eyebrow="Governance"
         title="Budgets and spend alerts"
-        description="A hard budget rejects requests once the limit is reached. A soft budget lets them through and records the breach. Both are evaluated before the request reaches a provider, so a hard limit costs nothing to enforce."
+        description="The organisation ceiling bounds everything under it. Each project can carry its own cap, and each person inside a project their own token share — all evaluated before a request reaches a provider, so a hard limit costs nothing to enforce."
       />
 
       {error && (
@@ -267,14 +444,14 @@ export default function BudgetsPage() {
                 className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)]"
               >
                 <option value="org">Whole organisation</option>
-                <optgroup label="Team">
+                <optgroup label="Project">
                   {teams.map((team) => (
                     <option key={team.id} value={`team:${team.id}`}>
                       {team.name}
                     </option>
                   ))}
                 </optgroup>
-                <optgroup label="Person">
+                <optgroup label="Person (org-wide)">
                   {members.map((member) => (
                     <option key={member.user_id} value={`person:${member.user_id}`}>
                       {member.name ?? member.email}
@@ -295,7 +472,7 @@ export default function BudgetsPage() {
                 id="period"
                 value={period}
                 onChange={(event) => setPeriod(event.target.value)}
-                className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm capitalize text-[var(--color-ink)]"
+                className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)] capitalize"
               >
                 {PERIODS.map((option) => (
                   <option key={option} value={option}>
@@ -345,7 +522,9 @@ export default function BudgetsPage() {
           <p className="-mt-1 text-[11px] font-medium text-[var(--color-muted-light)]">
             A token ceiling is enforced independently of the dollar limit, on the same
             scope — a promotional rate or a very cheap model can be well under budget in
-            dollars and still unbounded in tokens without one.
+            dollars and still unbounded in tokens without one. To cap one person&rsquo;s
+            share inside one project specifically, set it from that project&rsquo;s roster
+            on Projects &amp; People.
           </p>
 
           <label className="flex items-start gap-2.5">
@@ -382,48 +561,49 @@ export default function BudgetsPage() {
           description="Spend is currently uncapped. A monthly organisation budget is the single cheapest piece of protection you can add — it costs nothing to enforce and turns an unbounded bill into a bounded one."
         />
       ) : (
-        <TableShell>
-          <thead>
-            <tr>
-              <Th>Applies to</Th>
-              <Th>Period</Th>
-              <Th align="right">Money limit</Th>
-              <Th align="right">Token limit</Th>
-              <Th>Enforcement</Th>
-              <Th align="right">
-                  <span className="sr-only">Actions</span>
-                </Th>
-            </tr>
-          </thead>
-          <tbody>
-            {budgets.map((budget) => (
-              <tr key={budget.id}>
-                <Td>{scopeLabel(budget)}</Td>
-                <Td muted>
-                  <span className="capitalize">{budget.period}</span>
-                </Td>
-                <Td align="right" mono>
-                  {formatUsd(budget.limit_mc)}
-                </Td>
-                <Td align="right" mono muted={budget.limit_tokens === null}>
-                  {budget.limit_tokens === null ? "uncapped" : formatTokens(budget.limit_tokens)}
-                </Td>
-                <Td>
-                  <Badge tone={budget.hard_limit ? "danger" : "neutral"} size="sm">
-                    {budget.hard_limit ? "hard — rejects" : "soft — records"}
-                  </Badge>
-                </Td>
-                <Td align="right">
-                  {canWrite && (
-                    <Button variant="danger" onClick={() => handleDelete(budget)}>
-                      Remove
-                    </Button>
-                  )}
-                </Td>
-              </tr>
-            ))}
-          </tbody>
-        </TableShell>
+        <div className="space-y-10">
+          {orgBudgets.length > 0 && (
+            <section>
+              <h3 className="mb-1 text-sm font-bold text-[var(--color-ink)]">
+                Whole organisation
+              </h3>
+              <p className="mb-3 text-xs font-medium text-[var(--color-muted-light)]">
+                The ceiling everything else is counted under. Projects and their members
+                can be capped more tightly below it, never more loosely.
+              </p>
+              {budgetTable(orgBudgets, orgMeter)}
+            </section>
+          )}
+
+          {projectsWithBudgets.map((team) => (
+            <section key={team.id}>
+              <h3 className="mb-1 text-sm font-bold text-[var(--color-ink)]">
+                {team.name}
+              </h3>
+              <p className="mb-3 text-xs font-medium text-[var(--color-muted-light)]">
+                The project&rsquo;s own cap, then each member&rsquo;s share inside it.
+                Meters are month-to-date from attributed usage.
+              </p>
+              {budgetTable(
+                budgets.filter((b) => b.team_id === team.id),
+                (budget) => memberMeter(team.id, budget),
+              )}
+            </section>
+          ))}
+
+          {otherBudgets.length > 0 && (
+            <section>
+              <h3 className="mb-1 text-sm font-bold text-[var(--color-ink)]">
+                Other scopes
+              </h3>
+              <p className="mb-3 text-xs font-medium text-[var(--color-muted-light)]">
+                Caps that sit outside the project hierarchy — a single key, a region, or a
+                person across every project.
+              </p>
+              {budgetTable(otherBudgets, () => null)}
+            </section>
+          )}
+        </div>
       )}
     </>
   );
