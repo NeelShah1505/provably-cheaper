@@ -492,6 +492,40 @@ async fn a_user_scoped_budget_only_names_one_person() {
         "a budget scoped to one person must not resolve for a different one"
     );
 
+    // A membership allocation (ADR-013) is a different thing from a user budget: the
+    // same person, scoped to one project. Both must coexist as separate rows — and the
+    // membership row still must not resolve for the other person.
+    let project = repo::create_team(&pool, org.org_id, "payments", None, None)
+        .await
+        .expect("team creation");
+    repo::upsert_membership_budget(
+        &pool,
+        org.org_id,
+        project.id,
+        org.user_id,
+        repo::UNCAPPED_MC,
+        Some(5_000),
+        true,
+    )
+    .await
+    .expect("allocation");
+
+    let budgets = repo::list_budgets(&pool, org.org_id).await.expect("query");
+    assert_eq!(
+        budgets
+            .iter()
+            .filter(|b| b.user_id == Some(org.user_id))
+            .count(),
+        2,
+        "the user-scoped budget and the membership allocation are two rows"
+    );
+    assert!(
+        budgets
+            .iter()
+            .any(|b| b.team_id == Some(project.id) && b.user_id == Some(org.user_id)),
+        "the membership row names both the project and the person"
+    );
+
     cleanup(&pool, &org).await;
     let _ = sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(other.id)

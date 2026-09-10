@@ -375,15 +375,36 @@ pub async fn sweep(state: &crate::AppState) {
 }
 
 /// Read the counter this rule's budget actually caps.
+///
+/// The arms mirror `BudgetAlertRule::scope` exactly, including the membership arm ahead
+/// of team and user: reading the wrong counter here makes an alert report some other
+/// scope's spend as this budget's, which sends an operator to raise the wrong number.
 async fn current_spend_for(
     state: &crate::AppState,
     rule: &crate::db::repo::BudgetAlertRule,
 ) -> MicroCents {
     use crate::metering::usage;
-    match (rule.team_id, rule.api_key_id, rule.region.as_deref()) {
-        (Some(team), _, _) => usage::current_team_spend(state.store.as_ref(), team).await,
-        (_, Some(key), _) => usage::current_key_spend(state.store.as_ref(), key).await,
-        (_, _, Some(region)) => {
+    match (
+        rule.team_id,
+        rule.api_key_id,
+        rule.user_id,
+        rule.region.as_deref(),
+    ) {
+        (Some(team), None, Some(user), None) => {
+            usage::current_membership_spend(state.store.as_ref(), team, user).await
+        }
+        (Some(team), None, None, None) => {
+            usage::current_team_spend(state.store.as_ref(), team).await
+        }
+        (_, Some(key), None, _) => usage::current_key_spend(state.store.as_ref(), key).await,
+        // A user-scoped rule now reads the person's own counter. It previously fell to
+        // the organisation arm, so one member's threshold alert reported tenant-wide
+        // spend as that member's — an alert that fires at 80% of a number the customer
+        // cannot see or control.
+        (None, None, Some(user), None) => {
+            usage::current_user_spend(state.store.as_ref(), user).await
+        }
+        (_, _, _, Some(region)) => {
             usage::current_region_spend(state.store.as_ref(), rule.org_id, region).await
         }
         _ => usage::current_spend(state.store.as_ref(), rule.org_id).await,

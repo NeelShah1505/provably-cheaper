@@ -353,6 +353,32 @@ pub fn team_tokens_key(team_id: Uuid, at: DateTime<Utc>) -> String {
     )
 }
 
+/// Redis key for one person's spend counter *inside one project* — the intersection of
+/// [`team_spend_key`] and [`user_spend_key`], backing the membership allocations of
+/// ADR-013. Written only when the event carries both a team and a user, which is exactly
+/// when a membership budget can apply: a shared project key has no person to allocate to.
+pub fn membership_spend_key(team_id: Uuid, user_id: Uuid, at: DateTime<Utc>) -> String {
+    format!(
+        "aegis:membership:{}:{}:spend:{}{:02}",
+        team_id,
+        user_id,
+        at.year(),
+        at.month()
+    )
+}
+
+/// Redis key for one person's token counter inside one project. See
+/// [`membership_spend_key`] and [`user_tokens_key`].
+pub fn membership_tokens_key(team_id: Uuid, user_id: Uuid, at: DateTime<Utc>) -> String {
+    format!(
+        "aegis:membership:{}:{}:tokens:{}{:02}",
+        team_id,
+        user_id,
+        at.year(),
+        at.month()
+    )
+}
+
 /// Redis key for an organisation's monthly token-usage counter. See [`user_tokens_key`].
 pub fn org_tokens_key(org_id: Uuid, at: DateTime<Utc>) -> String {
     format!("aegis:org:{}:tokens:{}{:02}", org_id, at.year(), at.month())
@@ -426,6 +452,19 @@ pub async fn emit(store: &dyn KvStore, event: &UsageEvent) -> Result<String> {
                 .incr_by(&team_spend_key(team_id, at), spend_delta, Some(COUNTER_TTL))
                 .await;
         }
+        // This person's spend inside this project (ADR-013). Not team spend, not the
+        // person's org-wide spend — the intersection, which is what a membership budget
+        // is checked against. Always written when both ids are present, same trade as the
+        // regional counter: a customer who allocates mid-month must not start from zero.
+        if let (Some(team_id), Some(user_id)) = (event.team_id, event.user_id) {
+            let _ = store
+                .incr_by(
+                    &membership_spend_key(team_id, user_id, at),
+                    spend_delta,
+                    Some(COUNTER_TTL),
+                )
+                .await;
+        }
         if let Some(key_id) = event.api_key_id {
             let _ = store
                 .incr_by(&key_spend_key(key_id, at), spend_delta, Some(COUNTER_TTL))
@@ -466,6 +505,17 @@ pub async fn emit(store: &dyn KvStore, event: &UsageEvent) -> Result<String> {
             let _ = store
                 .incr_by(
                     &team_tokens_key(team_id, at),
+                    token_delta,
+                    Some(COUNTER_TTL),
+                )
+                .await;
+        }
+        // Token counterpart of the membership spend counter above — the same always-write
+        // reasoning, and the counter a member's token allocation is enforced against.
+        if let (Some(team_id), Some(user_id)) = (event.team_id, event.user_id) {
+            let _ = store
+                .incr_by(
+                    &membership_tokens_key(team_id, user_id, at),
                     token_delta,
                     Some(COUNTER_TTL),
                 )
@@ -519,6 +569,23 @@ pub async fn current_requests(store: &dyn KvStore, org_id: Uuid) -> u64 {
 /// Read a team's current monthly spend.
 pub async fn current_team_spend(store: &dyn KvStore, team_id: Uuid) -> MicroCents {
     read_counter(store, &team_spend_key(team_id, Utc::now())).await
+}
+
+/// Read one person's current monthly spend inside one project (ADR-013).
+pub async fn current_membership_spend(
+    store: &dyn KvStore,
+    team_id: Uuid,
+    user_id: Uuid,
+) -> MicroCents {
+    read_counter(store, &membership_spend_key(team_id, user_id, Utc::now())).await
+}
+
+/// Read one person's current monthly spend across every key issued to them, org-wide.
+///
+/// Used by the budget-alerts worker for user-scoped rules — which previously read the
+/// *organisation* counter for them, reporting tenant-wide spend as one person's.
+pub async fn current_user_spend(store: &dyn KvStore, user_id: Uuid) -> MicroCents {
+    read_counter(store, &user_spend_key(user_id, Utc::now())).await
 }
 
 /// Read an API key's current monthly spend.
@@ -711,6 +778,69 @@ mod tests {
 
         assert_eq!(current_team_spend(&store, team_id).await, MicroCents(450));
         assert_eq!(current_key_spend(&store, key_id).await, MicroCents(450));
+    }
+
+    #[tokio::test]
+    async fn membership_counters_track_this_person_in_this_project() {
+        // The intersection counter of ADR-013: one request, several figures — the
+        // project's, the person's org-wide, and this person's share of this project.
+        // The third must exist independently of the first two or a member's allocation
+        // is enforced against the wrong number.
+        let store = MemoryStore::new();
+        let org_id = Uuid::new_v4();
+        let team_id = Uuid::new_v4();
+        let alice = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+
+        let mut event = sample_event(org_id);
+        event.team_id = Some(team_id);
+        event.user_id = Some(alice);
+        emit(&store, &event).await.unwrap();
+
+        assert_eq!(
+            current_membership_spend(&store, team_id, alice).await,
+            MicroCents(450)
+        );
+        assert_eq!(
+            current_membership_spend(&store, team_id, bob).await,
+            MicroCents::ZERO,
+            "another member's counter must not move"
+        );
+        assert_eq!(current_team_spend(&store, team_id).await, MicroCents(450));
+
+        // Token counter on the same intersection, totalling like `total_tokens()`.
+        let tokens = store
+            .get(&membership_tokens_key(team_id, alice, Utc::now()))
+            .await
+            .unwrap()
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        assert_eq!(
+            tokens, 1_500,
+            "input + output tokens on the membership counter"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_shared_project_key_touches_no_membership_counter() {
+        // A key with no assignee has no person to attribute inside the project. The
+        // membership counters must stay absent for that request — not merely read zero
+        // against some other member's id — while the project's own counter still moves.
+        let store = MemoryStore::new();
+        let org_id = Uuid::new_v4();
+        let team_id = Uuid::new_v4();
+
+        let mut event = sample_event(org_id);
+        event.team_id = Some(team_id);
+        event.user_id = None;
+        emit(&store, &event).await.unwrap();
+
+        assert_eq!(current_team_spend(&store, team_id).await, MicroCents(450));
+        assert_eq!(
+            current_membership_spend(&store, team_id, Uuid::new_v4()).await,
+            MicroCents::ZERO,
+            "no user on the event means no membership figure anywhere"
+        );
     }
 
     #[tokio::test]

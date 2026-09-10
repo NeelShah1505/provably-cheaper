@@ -148,6 +148,11 @@ pub struct BudgetLimits {
     /// spend across every key issued to them," distinct from `key`, which caps one key.
     /// `None` when the key has no assignee: a shared project key has no person to cap.
     pub user: Option<Limit>,
+    /// Ceiling for this person *within this project* — a `budgets` row with both team_id
+    /// and user_id set (ADR-013). Sits between the key and team scopes because it is the
+    /// intersection of the team and user scopes: the most specific limit an operator can
+    /// aim at one caller.
+    pub membership: Option<Limit>,
     /// Token ceiling on the organisation, independent of the money ceiling above. A request
     /// that is well under budget in dollars (a promotional rate, a very cheap model) can
     /// still be unbounded in tokens without one.
@@ -156,6 +161,8 @@ pub struct BudgetLimits {
     pub team_tokens: Option<i64>,
     /// Token ceiling on the person the calling key is assigned to.
     pub user_tokens: Option<i64>,
+    /// Token ceiling on this person's allocation within this project. See [`Self::membership`].
+    pub membership_tokens: Option<i64>,
 }
 
 /// A ceiling and whether breaching it refuses the request.
@@ -182,9 +189,11 @@ impl BudgetLimits {
             && self.key.is_none()
             && self.region.is_none()
             && self.user.is_none()
+            && self.membership.is_none()
             && self.org_tokens.is_none()
             && self.team_tokens.is_none()
             && self.user_tokens.is_none()
+            && self.membership_tokens.is_none()
     }
 
     /// Fold `budgets` rows into the scopes this request could breach.
@@ -226,16 +235,29 @@ impl BudgetLimits {
                         limits.org_tokens = Some(limits.org_tokens.map_or(t, |x| x.min(t)));
                     }
                 }
-                (Some(t), _, _, _) if Some(t) == team_id => {
+                // This caller's allocation inside this project (ADR-013). The arms are
+                // mutually exclusive patterns, but the guards below are load-bearing:
+                // a membership row must not fall through to the team arm (which would
+                // cap the whole project with one member's allocation) or the user arm
+                // (which would cap that person org-wide) — hence those arms now pattern
+                // the columns they require to be NULL rather than wildcarding them.
+                (Some(t), None, Some(u), None) if Some(t) == team_id && Some(u) == user_id => {
+                    limits.membership = Some(tighter(limits.membership, limit));
+                    if let Some(tok) = row.limit_tokens {
+                        limits.membership_tokens =
+                            Some(limits.membership_tokens.map_or(tok, |x| x.min(tok)));
+                    }
+                }
+                (Some(t), None, None, None) if Some(t) == team_id => {
                     limits.team = Some(tighter(limits.team, limit));
                     if let Some(tok) = row.limit_tokens {
                         limits.team_tokens = Some(limits.team_tokens.map_or(tok, |x| x.min(tok)));
                     }
                 }
-                (_, Some(k), _, _) if Some(k) == api_key_id => {
+                (_, Some(k), None, _) if Some(k) == api_key_id => {
                     limits.key = Some(tighter(limits.key, limit))
                 }
-                (_, _, Some(u), _) if Some(u) == user_id => {
+                (None, None, Some(u), None) if Some(u) == user_id => {
                     limits.user = Some(tighter(limits.user, limit));
                     if let Some(tok) = row.limit_tokens {
                         limits.user_tokens = Some(limits.user_tokens.map_or(tok, |x| x.min(tok)));
@@ -686,6 +708,24 @@ fn scopes(auth: &AuthContext, limits: &BudgetLimits, region: Option<&str>) -> Ve
             hard: limit.is_none_or(|l| l.hard),
             token_key: None,
             token_limit: None,
+        });
+    }
+
+    // This person's allocation inside this project — the (team_id, user_id) budget rows
+    // of ADR-013. Innermost after the key itself: the most specific limit an operator
+    // can aim at a caller, so a rejection names it rather than the team or the person
+    // org-wide. Requires both a project key and an assignee; a shared project key has
+    // no person to allocate to.
+    if let (Some(team_id), Some(user_id)) = (auth.team_id, auth.user_id) {
+        scopes.push(Scope {
+            name: "membership",
+            key: usage::membership_spend_key(team_id, user_id, at),
+            limit: limits.membership.map(|l| l.limit_mc),
+            hard: limits.membership.is_none_or(|l| l.hard),
+            token_key: limits
+                .membership_tokens
+                .map(|_| usage::membership_tokens_key(team_id, user_id, at)),
+            token_limit: limits.membership_tokens,
         });
     }
 
@@ -1746,6 +1786,7 @@ mod tests {
             budget_row(None, Some(key), None, 2_000, true),
             budget_row(None, None, Some("eu-central"), 7_000, true),
             budget_row_for_user(user, 4_000, true),
+            budget_row_for_membership(team, user, 1_500, true),
             // Belongs to someone else. Applying it would cap the wrong caller, which is
             // the single most damaging way a budget system can be wrong.
             budget_row(Some(other_team), None, None, 1, true),
@@ -1760,6 +1801,208 @@ mod tests {
         assert_eq!(limits.key.unwrap().limit_mc, 2_000);
         assert_eq!(limits.region.unwrap().limit_mc, 7_000);
         assert_eq!(limits.user.unwrap().limit_mc, 4_000);
+        assert_eq!(limits.membership.unwrap().limit_mc, 1_500);
+    }
+
+    // -------------------------------------------------------------------------
+    // Membership allocations (ADR-013): a `budgets` row scoped to (team_id, user_id)
+    // together, capping one person's spend *inside one project*. The hazards here are
+    // all mis-attribution — the row falling into the wrong scope's limit — so the tests
+    // pin exactly that, from every direction.
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn a_membership_row_caps_the_membership_scope_only() {
+        // The arm-ordering hazard, pinned: before the from_rows arms were tightened, a
+        // (team, user) row fell into the team arm and capped the whole project with one
+        // member's allocation — and silently, since the number looked plausible.
+        let team = Uuid::new_v4();
+        let user = Uuid::new_v4();
+        let rows = vec![budget_row_for_membership(team, user, 5_000, true)];
+        let limits = BudgetLimits::from_rows(&rows, Some(team), None, Some(user), None);
+
+        assert_eq!(limits.membership.unwrap().limit_mc, 5_000);
+        assert!(
+            limits.team.is_none(),
+            "a membership row must not also cap the whole project"
+        );
+        assert!(
+            limits.user.is_none(),
+            "a membership row must not also cap the person org-wide"
+        );
+    }
+
+    #[test]
+    fn another_members_allocation_caps_no_one() {
+        let team = Uuid::new_v4();
+        let caller = Uuid::new_v4();
+        let teammate = Uuid::new_v4();
+        let rows = vec![budget_row_for_membership(team, teammate, 1, true)];
+        let limits = BudgetLimits::from_rows(&rows, Some(team), None, Some(caller), None);
+
+        assert!(limits.membership.is_none());
+        assert!(limits.team.is_none());
+        assert!(limits.user.is_none());
+    }
+
+    #[test]
+    fn a_membership_row_for_another_team_does_not_cap_this_caller() {
+        // The same person in two projects, with a tiny allocation in the other one:
+        // must not cap them here, and must not cap them org-wide either.
+        let caller_team = Uuid::new_v4();
+        let other_team = Uuid::new_v4();
+        let user = Uuid::new_v4();
+        let rows = vec![budget_row_for_membership(other_team, user, 1, true)];
+        let limits = BudgetLimits::from_rows(&rows, Some(caller_team), None, Some(user), None);
+
+        assert!(limits.membership.is_none());
+        assert!(limits.team.is_none());
+        assert!(
+            limits.user.is_none(),
+            "someone's allocation in another project must not cap them org-wide"
+        );
+    }
+
+    #[test]
+    fn a_membership_token_limit_folds_onto_the_membership_scope() {
+        let team = Uuid::new_v4();
+        let user = Uuid::new_v4();
+        let mut row = budget_row_for_membership(team, user, crate::db::repo::UNCAPPED_MC, true);
+        row.limit_tokens = Some(500_000);
+        let limits = BudgetLimits::from_rows(&[row], Some(team), None, Some(user), None);
+
+        assert_eq!(limits.membership_tokens, Some(500_000));
+        assert_eq!(limits.team_tokens, None);
+        assert_eq!(limits.user_tokens, None);
+    }
+
+    #[tokio::test]
+    async fn a_membership_token_allocation_denies_naming_the_membership_scope() {
+        let store = MemoryStore::new();
+        let team = Uuid::new_v4();
+        let user = Uuid::new_v4();
+        let context = AuthContext {
+            team_id: Some(team),
+            user_id: Some(user),
+            ..auth("pro")
+        };
+        let limits = BudgetLimits {
+            membership_tokens: Some(1_000),
+            ..BudgetLimits::default()
+        };
+
+        let outcome = check_and_reserve(&store, &context, &limits, None, 1, 1_500)
+            .await
+            .unwrap();
+        let BudgetOutcome::Denied(breaches) = outcome else {
+            panic!("a member's token allocation must refuse a request that would cross it");
+        };
+        let scopes: Vec<&str> = breaches.iter().map(|b| b.scope).collect();
+        assert!(
+            scopes.contains(&"membership"),
+            "the denial must name the membership scope, got {scopes:?}"
+        );
+        // Refused means nothing stayed held — in either dimension.
+        assert_eq!(
+            usage::current_membership_spend(&store, team, user)
+                .await
+                .as_i64(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn a_breach_names_the_membership_scope_ahead_of_the_team_scope() {
+        // `scopes()` orders innermost first so the 402 names the number the customer
+        // can actually act on: this person's allocation, not the project's ceiling.
+        let store = MemoryStore::new();
+        let team = Uuid::new_v4();
+        let user = Uuid::new_v4();
+        let context = AuthContext {
+            team_id: Some(team),
+            user_id: Some(user),
+            ..auth("pro")
+        };
+        let limits = BudgetLimits {
+            membership: Some(Limit::hard(100)),
+            team: Some(Limit::hard(100)),
+            ..BudgetLimits::default()
+        };
+
+        let outcome = check_and_reserve(&store, &context, &limits, None, 200, 0)
+            .await
+            .unwrap();
+        let BudgetOutcome::Denied(breaches) = outcome else {
+            panic!("both ceilings are breached, so this must be denied");
+        };
+        assert_eq!(breaches[0].scope, "membership");
+        assert_eq!(breaches[1].scope, "team");
+
+        // And the rollback covered both counters, not just the one that tripped first.
+        assert_eq!(
+            usage::current_membership_spend(&store, team, user)
+                .await
+                .as_i64(),
+            0
+        );
+        assert_eq!(
+            usage::current_team_spend(&store, team).await.as_i64(),
+            0,
+            "a refused request must leave the project's counter untouched too"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_membership_money_allocation_reserves_settles_and_tracks_its_own_counter() {
+        // The full reserve-then-true-up cycle on the new scope: project the cost, run
+        // the request, settle at the real figure — the membership counter ends at the
+        // truth, alongside the team counter it must not collide with.
+        let store = MemoryStore::new();
+        let team = Uuid::new_v4();
+        let user = Uuid::new_v4();
+        let context = AuthContext {
+            team_id: Some(team),
+            user_id: Some(user),
+            ..auth("pro")
+        };
+        let limits = BudgetLimits {
+            membership: Some(Limit::hard(1_000_000)),
+            ..BudgetLimits::default()
+        };
+
+        let BudgetOutcome::Allowed(reservation) =
+            check_and_reserve(&store, &context, &limits, None, 300_000, 0)
+                .await
+                .unwrap()
+        else {
+            panic!("well inside the allocation");
+        };
+        assert_eq!(
+            usage::current_membership_spend(&store, team, user)
+                .await
+                .as_i64(),
+            300_000,
+            "the projection is held while the request runs"
+        );
+
+        let reserved = reservation.commit();
+        let mut event = billed_event(&context, 250_000);
+        event.user_id = Some(user);
+        event.reserved_mc = reserved;
+        usage::emit(&store, &event).await.unwrap();
+
+        assert_eq!(
+            usage::current_membership_spend(&store, team, user)
+                .await
+                .as_i64(),
+            250_000,
+            "the counter ends at the real cost, not projection plus cost"
+        );
+        assert_eq!(
+            usage::current_team_spend(&store, team).await.as_i64(),
+            250_000,
+            "the same request still counts once against the project"
+        );
     }
 
     #[test]
@@ -1861,6 +2104,17 @@ mod tests {
         hard_limit: bool,
     ) -> crate::db::repo::Budget {
         let mut row = budget_row(None, None, None, limit_mc, hard_limit);
+        row.user_id = Some(user_id);
+        row
+    }
+
+    fn budget_row_for_membership(
+        team_id: Uuid,
+        user_id: Uuid,
+        limit_mc: i64,
+        hard_limit: bool,
+    ) -> crate::db::repo::Budget {
+        let mut row = budget_row(Some(team_id), None, None, limit_mc, hard_limit);
         row.user_id = Some(user_id);
         row
     }

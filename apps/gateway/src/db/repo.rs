@@ -1550,6 +1550,81 @@ pub async fn list_team_members(pool: &PgPool, team_id: Uuid) -> Result<Vec<TeamM
     .map_err(AegisError::Database)
 }
 
+/// A roster row: who is in the project, what they were allocated, and what they have
+/// used of it this month — everything the allocation meters on the project page render.
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct TeamMemberUsage {
+    pub user_id: Uuid,
+    pub email: String,
+    pub name: Option<String>,
+    pub role: String,
+    /// This member's token allocation in this project, from the (team_id, user_id)
+    /// budgets row. `None` when no allocation has been set.
+    #[sqlx(default)]
+    pub allocation_tokens: Option<i64>,
+    /// This member's money allocation in this project. [`UNCAPPED_MC`] when the
+    /// allocation caps tokens only.
+    #[sqlx(default)]
+    pub allocation_mc: Option<i64>,
+    /// Whether breaching the allocation refuses requests. Nullable because the LEFT
+    /// JOIN finds no row for an unallocated member.
+    #[sqlx(default)]
+    pub hard_limit: Option<bool>,
+    /// Month-to-date tokens this member has spent in this project — input + cached +
+    /// cache-write + output, the same total the enforcement counter tracks.
+    pub used_tokens: i64,
+    /// Month-to-date cost this member has spent in this project.
+    pub used_mc: i64,
+}
+
+/// The project roster with allocations and month-to-date consumption, in one query.
+///
+/// This is what the redesigned People & Teams page renders per project: identity and
+/// role from the membership join, the allocation from the membership's `budgets` row
+/// (ADR-013), and `used_*` from `usage_records` aggregated month-to-date. The usage
+/// aggregate is deliberately the database, not the Redis counters: the roster is a
+/// rendering concern and may lag a request behind, while the counters exist for
+/// enforcement and are corrected by the reconciliation worker rather than guaranteed
+/// exact at read time.
+pub async fn list_team_members_with_usage(
+    pool: &PgPool,
+    org_id: Uuid,
+    team_id: Uuid,
+) -> Result<Vec<TeamMemberUsage>> {
+    sqlx::query_as::<_, TeamMemberUsage>(
+        "SELECT tm.user_id, u.email, u.name, tm.role,
+                b.limit_tokens AS allocation_tokens,
+                b.limit_mc     AS allocation_mc,
+                b.hard_limit,
+                COALESCE(us.used_tokens, 0)::BIGINT AS used_tokens,
+                COALESCE(us.used_mc, 0)::BIGINT     AS used_mc
+         FROM team_memberships tm
+         JOIN users u ON u.id = tm.user_id
+         LEFT JOIN budgets b
+               ON b.team_id = tm.team_id AND b.user_id = tm.user_id
+              AND b.period = 'monthly'
+              AND b.api_key_id IS NULL AND b.region IS NULL
+         LEFT JOIN (
+             SELECT user_id,
+                    SUM(input_tokens + cached_input_tokens
+                        + cache_write_tokens + output_tokens)::BIGINT AS used_tokens,
+                    SUM(actual_cost_mc)::BIGINT AS used_mc
+             FROM usage_records
+             WHERE org_id = $1 AND team_id = $2
+               AND created_at >= DATE_TRUNC('month', NOW())
+               AND user_id IS NOT NULL
+             GROUP BY user_id
+         ) us ON us.user_id = tm.user_id
+         WHERE tm.team_id = $2
+         ORDER BY tm.role, u.email",
+    )
+    .bind(org_id)
+    .bind(team_id)
+    .fetch_all(pool)
+    .await
+    .map_err(AegisError::Database)
+}
+
 /// The active routing policy for an organisation.
 pub async fn find_active_policy(pool: &PgPool, org_id: Uuid) -> Result<Option<StoredPolicy>> {
     sqlx::query_as::<_, StoredPolicy>(
@@ -1677,6 +1752,7 @@ pub struct BudgetAlertRule {
     pub org_name: String,
     pub team_id: Option<Uuid>,
     pub api_key_id: Option<Uuid>,
+    pub user_id: Option<Uuid>,
     pub region: Option<String>,
     pub limit_mc: i64,
     pub hard_limit: bool,
@@ -1689,10 +1765,22 @@ pub struct BudgetAlertRule {
 impl BudgetAlertRule {
     /// Which counter this rule's budget caps. Mirrors `middleware::budget::scopes`.
     pub fn scope(&self) -> &'static str {
-        match (self.team_id, self.api_key_id, self.region.as_deref()) {
-            (Some(_), _, _) => "team",
-            (_, Some(_), _) => "key",
-            (_, _, Some(_)) => "region",
+        match (
+            self.team_id,
+            self.api_key_id,
+            self.user_id,
+            self.region.as_deref(),
+        ) {
+            // A membership allocation (ADR-013) — this person's share of this project.
+            // Matched ahead of the team and user arms for the same reason the arms in
+            // `BudgetLimits::from_rows` are ordered the way they are: reported against
+            // the wrong scope, a threshold alert sends an operator to raise the wrong
+            // number.
+            (Some(_), None, Some(_), None) => "membership",
+            (Some(_), None, None, None) => "team",
+            (_, Some(_), None, _) => "key",
+            (None, None, Some(_), None) => "user",
+            (_, _, _, Some(_)) => "region",
             _ => "organization",
         }
     }
@@ -1705,8 +1793,9 @@ impl BudgetAlertRule {
 /// names the organisation and a second lookup per alert would be wasteful.
 pub async fn list_budget_alert_rules(pool: &PgPool) -> Result<Vec<BudgetAlertRule>> {
     sqlx::query_as::<_, BudgetAlertRule>(concat!(
-        "SELECT a.id, b.org_id, o.name AS org_name, b.team_id, b.api_key_id, b.region, ",
-        "       b.limit_mc, b.hard_limit, a.threshold_pct, a.channel, a.destination, ",
+        "SELECT a.id, b.org_id, o.name AS org_name, b.team_id, b.api_key_id, b.user_id, ",
+        "       b.region, b.limit_mc, b.hard_limit, a.threshold_pct, a.channel, ",
+        "       a.destination, ",
         "       a.last_triggered_at ",
         "FROM budget_alerts a ",
         "JOIN budgets b ON b.id = a.budget_id ",
@@ -1758,6 +1847,121 @@ pub async fn delete_budget(pool: &PgPool, org_id: Uuid, budget_id: Uuid) -> Resu
         .execute(pool)
         .await
         .map_err(AegisError::Database)?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// The value stored in `budgets.limit_mc` for an allocation that caps tokens only.
+///
+/// `limit_mc` is NOT NULL, so a token-only allocation cannot express "no money limit"
+/// as NULL. `i64::MAX` micro-cents is ~9.2 trillion dollars — beyond any real month,
+/// and the arithmetic in `check_and_reserve` cannot overflow it short of a similar
+/// absurdity elsewhere. The dashboard renders it as "—".
+pub const UNCAPPED_MC: i64 = i64::MAX;
+
+/// Set or replace one member's allocation in one project (ADR-013).
+///
+/// An upsert against the partial unique index on (team_id, user_id): setting an
+/// allocation twice must update the existing row, not fail on the index or leave two
+/// rows for `from_rows` to fold. Always monthly, because that is the only period the
+/// enforcement path honours.
+pub async fn upsert_membership_budget(
+    pool: &PgPool,
+    org_id: Uuid,
+    team_id: Uuid,
+    user_id: Uuid,
+    limit_mc: i64,
+    limit_tokens: Option<i64>,
+    hard_limit: bool,
+) -> Result<Budget> {
+    sqlx::query_as::<_, Budget>(concat!(
+        "INSERT INTO budgets ",
+        "(org_id, team_id, user_id, period, limit_mc, limit_tokens, hard_limit) ",
+        "VALUES ($1, $2, $3, 'monthly', $4, $5, $6) ",
+        "ON CONFLICT (team_id, user_id) WHERE team_id IS NOT NULL AND user_id IS NOT NULL ",
+        "DO UPDATE SET period = 'monthly', limit_mc = EXCLUDED.limit_mc, ",
+        "limit_tokens = EXCLUDED.limit_tokens, hard_limit = EXCLUDED.hard_limit ",
+        "RETURNING id, org_id, team_id, api_key_id, user_id, region, period, limit_mc, ",
+        "limit_tokens, hard_limit, created_at",
+    ))
+    .bind(org_id)
+    .bind(team_id)
+    .bind(user_id)
+    .bind(limit_mc)
+    .bind(limit_tokens)
+    .bind(hard_limit)
+    .fetch_one(pool)
+    .await
+    .map_err(AegisError::Database)
+}
+
+/// Clear one member's allocation in one project. Returns false when there was none.
+pub async fn delete_membership_budget(
+    pool: &PgPool,
+    org_id: Uuid,
+    team_id: Uuid,
+    user_id: Uuid,
+) -> Result<bool> {
+    let result =
+        sqlx::query("DELETE FROM budgets WHERE org_id = $1 AND team_id = $2 AND user_id = $3")
+            .bind(org_id)
+            .bind(team_id)
+            .bind(user_id)
+            .execute(pool)
+            .await
+            .map_err(AegisError::Database)?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// The project's own enforced monthly budget — the pure team-scoped row, if any.
+///
+/// For the manage panel and the Budgets page: "what cap does this project run under."
+/// Monthly only, matching what enforcement honours; newest first defensively, since
+/// nothing structurally forbids two monthly team rows having been created before the
+/// allocation work consolidated writes onto this lookup.
+pub async fn find_team_budget(
+    pool: &PgPool,
+    org_id: Uuid,
+    team_id: Uuid,
+) -> Result<Option<Budget>> {
+    sqlx::query_as::<_, Budget>(concat!(
+        "SELECT id, org_id, team_id, api_key_id, user_id, region, period, limit_mc, ",
+        "limit_tokens, hard_limit, created_at FROM budgets ",
+        "WHERE org_id = $1 AND team_id = $2 AND api_key_id IS NULL AND user_id IS NULL ",
+        "AND region IS NULL AND period = 'monthly' ",
+        "ORDER BY limit_mc ASC LIMIT 1",
+    ))
+    .bind(org_id)
+    .bind(team_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(AegisError::Database)
+}
+
+/// Change a budget's limits in place — the edit path for a project's own budget.
+///
+/// Scope columns are deliberately not updatable here: moving a budget between scopes is
+/// a different act from tightening a number, and conflating them is how a team budget
+/// silently becomes an org budget.
+pub async fn update_budget_limits(
+    pool: &PgPool,
+    org_id: Uuid,
+    budget_id: Uuid,
+    limit_mc: i64,
+    limit_tokens: Option<i64>,
+    hard_limit: bool,
+) -> Result<bool> {
+    let result = sqlx::query(concat!(
+        "UPDATE budgets SET limit_mc = $3, limit_tokens = $4, hard_limit = $5 ",
+        "WHERE id = $1 AND org_id = $2",
+    ))
+    .bind(budget_id)
+    .bind(org_id)
+    .bind(limit_mc)
+    .bind(limit_tokens)
+    .bind(hard_limit)
+    .execute(pool)
+    .await
+    .map_err(AegisError::Database)?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -3058,6 +3262,7 @@ mod tests {
             "fn delete_policy",
             "fn list_budgets",
             "fn delete_budget",
+            "fn list_team_members_with_usage",
             "fn usage_summary",
             "fn list_requests",
             "fn list_audit_logs",
