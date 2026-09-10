@@ -102,6 +102,59 @@ Detail with per-criterion evidence: `docs/PHASES.md`. Machine-readable: `.aegis/
 
 ## Current Focus
 
+**Session 19 (2026-09-10): the founder asked to review what had been built, then for three
+things — a project section handling members and lead, RBAC properly implemented *and
+documented as a hierarchy*, and per-member request/input/output tokens on Savings and
+Requests.** Triaged each against the code first: RBAC turned out to be fully implemented
+and only *undocumented*; per-member usage was a genuine gap (`usage_by_team` existed,
+nothing equivalent per person); the project section existed but as an expander buried
+under the org-members table. Shipped three commits, all pushed:
+
+1. **`0edfd36` — per-member usage.** New `repo::usage_by_member` (grouped by user,
+   optionally narrowed to one project, with input/output/cached tokens, cost, savings) and
+   `GET /api/analytics/members`. **Its guard depends on its argument, deliberately:** with
+   `?team_id=` it is "who spent what in this project" and takes
+   `require_reader + assert_project_access` so a *project lead* may call it; without it,
+   it is an org-wide disclosure of individual spend and takes `require_writer`. Without
+   that split either leads lose their own project's figures, or a lead reads the whole org
+   through the unscoped form. Traffic from shared keys with no assignee is returned as its
+   own row rather than filtered out — dropping it would stop the rows summing to the org
+   total. Savings gained a "By member" table (writer-only, settled separately so the 403 a
+   non-writer gets by design can't take down the page); Requests gained a per-project
+   "Who sent what in this project" table with click-a-row-to-filter.
+2. **`98e7085` — [`docs/rbac.md`](docs/rbac.md).** The access model was only discoverable
+   by reading guards across five files. Documents the five layers (authentication,
+   tenancy, org role, project standing, plan features) plus the platform-admin flag, which
+   guard enforces each, why cross-tenant and no-standing denials are **404 not 403**, a
+   worked example table, why per-member usage needs two guards, where each rule is proven
+   by test, and three honest gaps.
+3. **`4d518c9` — a dedicated page per project.** New `/team/[id]`: the lead called out
+   explicitly (including the empty case), the roster with allocation meters *and* each
+   person's requests/input/output tokens inline, add/remove/rename, and a Tokens-by-member
+   table. `/team` drops to the organisation's people plus the project list (1,097 → 587
+   lines); "Manage" became "Open"; creating a project routes straight to its page.
+   `AllocationMeters` extracted to `components/allocation-meters.tsx` so one
+   implementation serves both. **Corrected copy that was wrong about our own RBAC** — it
+   claimed a project member "has read access to the project's own usage only"; they do
+   not, `assert_project_access` is lead-or-org-writer and a project member gets a 404.
+
+Founder decisions this session (via AskUserQuestion, both the recommended option):
+**dedicated project page** rather than restructuring in place, and **keep project standing
+lead-or-nothing** — no read-only "project member" tier, which stays a documented gap in
+`docs/rbac.md` §6 rather than becoming an unplanned RBAC change.
+
+Verified: `cargo fmt`/`clippy --all-targets -D warnings` clean, **958 lib** tests + full
+suite green (route_surface 11 → 12 for the new route), `tsc`/`eslint`/design-tokens clean,
+and **both new surfaces driven in a real browser** against a throwaway mock — the member
+tables render with name-falls-back-to-email and a "Shared keys — no person assigned" row,
+clicking a member issues `?team_id=…&user_id=…` and narrows the log, and the project page
+shows lead, roster, meters at 58%/50%, and per-person token lines. Not verified: anything
+against live infrastructure — Docker is still unavailable, so `usage_by_member`'s SQL has
+never run against a real Postgres (its DB-gated test compiles and skips, as every other
+one here does).
+
+---
+
 **Session 18 (2026-09-10), latest — Organisation → Project → Member re-centering:
 membership-scoped budgets, shipped as five commits under [ADR-013](docs/adr/0013-membership-scoped-budgets.md).**
 The operator sentence the product could not express was *"Alice may spend 100k tokens in
@@ -1358,6 +1411,34 @@ Each of these cost real time during the build.
 ## Session Log
 
 Newest first.
+
+### 2026-09-10 — Session 19 — Claude (per-member usage, RBAC docs, project page)
+
+Full account in Current Focus above. Operational notes for the next agent:
+
+1. **Two of the three asks turned out not to be gaps.** RBAC was already fully enforced —
+   the ask was really "document it", which is what `docs/rbac.md` now does. The project
+   section already existed as an expander; the ask was really "make it a first-class
+   surface". Only per-member usage was missing code. Triaging against the source before
+   building is what kept this from becoming a rewrite of things that already worked.
+2. **The pattern worth reusing from `analytics_members`:** an endpoint whose guard is
+   chosen *per call* by its argument. Project-scoped (`?team_id=`) → reader + project
+   standing; org-wide → writer. Documented at the handler and in `docs/rbac.md` §4,
+   because the next person to add an analytics endpoint will face the same choice and the
+   wrong default (writer-only) silently breaks project leads.
+3. **Shared-key traffic (`user_id IS NULL`) is reported, never filtered.** Both in the SQL
+   and in both UI tables. If a future change drops it "for tidiness", the per-member rows
+   stop summing to the org total and every figure on the page becomes unreconcilable —
+   the test `per_member_usage_attributes_tokens_to_the_right_person_and_project` asserts
+   the total is 5 requests precisely to catch that.
+4. **Found and fixed copy that lied about our own access model** — `/team` told users a
+   project member "has read access to the project's own usage only". They get a 404.
+   Worth a habit: UI copy that describes a permission is a claim about the backend and
+   should be checked against the guard, not written from intuition.
+5. The `next build` flake documented in session 18's Gotchas struck again this session,
+   on a **fourth** distinct route (`/models`), while one run completed all 28 pages
+   cleanly — further confirmation it is environmental. Triage order in Gotchas still
+   holds.
 
 ### 2026-09-10 — Session 18 — Claude (gateway: semantic-cache guards)
 
