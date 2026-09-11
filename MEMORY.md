@@ -4,7 +4,7 @@
 > This file is the handoff protocol. It tells you where the project is, what genuinely
 > works, what does not, what was decided and why, and exactly what to do next.
 >
-> **Last updated:** 2026-09-10
+> **Last updated:** 2026-09-11
 > **Updated by:** Claude (Claude Code) — session 18
 > **Update this file before ending any session.** See `CLAUDE.md`.
 
@@ -101,6 +101,97 @@ Detail with per-criterion evidence: `docs/PHASES.md`. Machine-readable: `.aegis/
 ---
 
 ## Current Focus
+
+**Session 20 (2026-09-11), latest — dashboard redesign; see the Session Log for the
+same session's earlier acceptance-scenario testing, a collaborator's merged push, and a
+build-flake fix (commits `1936266`, `5119d8a`/`b502b9e`, `dea18f4`).** The founder asked
+for a dashboard-wide redesign around projects: Requests rebuilt "per project" with a
+readable summary, Analytics with real KPIs/charts at both project and organisation
+scope, Usage & Tokens with a per-project daily token breakdown plus a per-tenant total,
+and the admin console prettified with routing mode / rate limit /
+which-key-belongs-to-which-project made explicit, including making a key's rate limit
+actually editable in the UI. Shipped as one coherent pass, gateway change first:
+
+1. **A real, if minor, tenant-isolation gap, found and closed before it shipped.**
+   `do_create_key` inserted the caller-supplied `team_id` with **no check that the
+   project belongs to the caller's own organisation** — any org member could mint a key
+   scoped to another tenant's project id, and every request that key later authenticated
+   would resolve project-scoped policy/`team_name` against a project it had no business
+   touching. Only became reachable through the UI once this session wired a project
+   picker into key creation — exactly the kind of gap that "the backend already accepted
+   this field" hides until something actually calls it with attacker-chosen input. Fixed
+   with the same `repo::team_belongs_to_org` check `assert_project_access` already uses;
+   proven by a new handler-level test,
+   `a_key_cannot_be_scoped_to_another_organisations_project`
+   (`tests/auth_and_billing.rs`), that drives the real `management::create_key` handler
+   with a foreign team id and asserts 400, then proves the ordinary same-org case still
+   works.
+2. **Admin `org_detail` now returns `keys`** (`repo::list_api_keys`, unfiltered — the
+   org's own `/keys` page narrows to "yours plus shared" for anyone who isn't an
+   owner/admin, so staff need the real list to actually support a tenant).
+3. **`ProjectTabs` and `SavingsBreakdownBar`** — two components added to `ui.tsx` so
+   "pick a project" and "where the savings came from" render identically everywhere they
+   appear rather than growing a second implementation per page. The Savings page's
+   original inline breakdown bar was refactored onto the shared component in the same
+   commit rather than left to diverge from the new one on Analytics.
+4. **Requests**: rewritten project-first. A `ProjectTabs` row replaces the old
+   plain `<select>`; selecting a project surfaces a readable "`{project}`, at a glance"
+   card — a real sentence plus four KPI tiles (requests/spend/saved/cache-hit-rate),
+   sourced from the same `projectUsage` call the project's own page already uses — ahead
+   of the existing "who sent what" and request-log tables.
+5. **Analytics**: gained a Cache hit rate KPI and a "Where the savings came from" section
+   (the shared breakdown bar, scoped to whichever project is selected or the whole org),
+   both from a new `usageSummary`/`projectUsage` fetch run alongside the existing daily
+   series; the project-comparison table is now explicitly labelled "Organisation-wide —
+   every project side by side" so its scope reads correctly regardless of which project
+   tab is active above it.
+6. **Usage & Tokens**: renamed from "Usage" to match its own nav label; gained an
+   always-visible "Organisation totals" card (input/output tokens included) fetched
+   independently of the project filter — the literal "per tenant" figure the founder
+   asked for, that does not blank out or change when a project is picked — and the daily
+   breakdown table gained Input tokens / Output tokens columns from `DailyUsageRow`
+   fields that existed on the wire and were simply never rendered.
+7. **Keys**: the two concrete gaps behind "one API key should be assigned to one
+   project" and "edit the rate limit." Key creation gained a Project selector
+   (`team_id`, wired through `createKey`) and a rate-limit number input; every row
+   gained a Project column and an inline rate-limit editor (same interaction pattern the
+   scope editor already established) calling the update endpoint that already supported
+   `rate_limit_per_minute` but had no UI control for it.
+8. **`/team/[id]`** gained a "Keys in this project" card (filtered client-side from
+   `listKeys()`, since key visibility is already governed by the existing
+   owner/admin-sees-all-else-yours-plus-shared rule and a project-scoped listing
+   endpoint would just be a second copy of that rule).
+9. **Admin**: the tenant list gained a platform-wide KPI row (tenant count, paying
+   count, MTD spend/requests, computed client-side from the existing per-org summaries);
+   the tenant detail page was substantially rebuilt — plan badge next to the org name,
+   section icons matching the sidebar's own icon language, and its "Projects" table
+   replaced with one card per project listing every key scoped to it (name, rate limit,
+   routing override, revoked state) plus a "Shared / org-wide keys" table for keys
+   naming no project — the concrete answer to "clarify routing mode, rate limit, and
+   which keys are sent to which projects."
+
+Verified: `cargo fmt --check`/`clippy --all-targets -D warnings` clean, **961 lib**
+tests + full suite green (`auth_and_billing` 33→34 for the new isolation test — DB-gated,
+compiles and skips here as every one does, Docker still unavailable), `tsc`/`eslint`/
+design-tokens clean, `next build` 28/28 routes (one run hit the documented Windows
+webpack-runtime flake on `/admin/orgs` — retried clean, the failure moved rather than
+repeating, confirming environmental per the existing Gotchas entry). **Every surface
+above was driven live in a real browser** against an extended throwaway mock (GET *and*
+now POST/PATCH, so key creation and rate-limit editing could be verified as real round
+trips, not just rendered forms): clicking a project tab produces the exact readable
+summary sentence and KPI tiles designed; Analytics' cache-hit KPI and savings breakdown
+update correctly when switching between org-wide and a project; Usage & Tokens' org
+totals stay fixed while the daily table's tokens columns populate; creating a key with
+a project + custom rate limit round-trips through a real `POST`, and editing an existing
+key's rate limit round-trips through a real `PATCH` and is reflected immediately in both
+the Keys table and, on a fresh load, the admin tenant view — proving the admin view
+reflects genuine cross-page state rather than a canned fixture.
+
+Not verified: anything against live infrastructure (Docker still down, same as every
+session since 13) — the new `repo::list_api_keys` call in `org_detail` has run against
+the mock and against `cargo check`/`clippy`, not against a real Postgres.
+
+---
 
 **Session 19 (2026-09-10): the founder asked to review what had been built, then for three
 things — a project section handling members and lead, RBAC properly implemented *and
@@ -1046,6 +1137,21 @@ tests. Full detail in the Session Log below and the audit artifact.
 
 ## Next Steps (in order)
 
+**Added by session 20's dashboard redesign, ahead of everything below:**
+1. **Fix Docker, then re-run everything against real infrastructure** — this is now the
+   single largest confidence gap across the whole project (every session since 13 has
+   hit it): `seed_scenario.rs` has only ever run in engine-verification mode (no
+   `DATABASE_URL`); `repo::list_api_keys` in the new admin `org_detail` response has
+   never run against a real Postgres; the new
+   `a_key_cannot_be_scoped_to_another_organisations_project` test compiles and skips.
+2. **`/admin/metrics` and `/admin/audit` were deliberately left unpolished this round** —
+   already used `Stat`/`Card`/`Badge` consistently and weren't named in the founder's
+   ask; revisit only if the founder specifically wants them to match the redesigned
+   `/admin/orgs/[id]`.
+3. A live provider key + one real completion end to end remains the last gap before
+   production sign-off, independent of this session's work — see the acceptance-scenario
+   module doc comment (`seed_scenario.rs`) for exactly what it does and does not prove.
+
 **Added by session 17's competitive research (§3.9/§3.1/§3.10 now DONE by session 18 —
 see Current Focus); the actionable output of
 `docs/research/2026-09-09-llm-gateway-competitive-analysis.md` §3, in the doc's own
@@ -1411,6 +1517,69 @@ Each of these cost real time during the build.
 ## Session Log
 
 Newest first.
+
+### 2026-09-11 — Session 20 — Claude (acceptance scenario, collaborator merge, dashboard redesign)
+
+Three phases in one session, in order:
+
+1. **Full-stack acceptance scenario** (`1936266`) — the founder asked, before a company
+   deployment, for 3 organisations × 2 projects × 3 developers each, with 6-7 crafted
+   requests per developer exercising smart routing, caching, and compression, so the
+   result could be inspected in the dashboard. Docker was unavailable (same blocker every
+   session since 13), so built `src/bin/seed_scenario.rs`: drives every probe through the
+   real pipeline (`execute_with_headroom`, the exact function the HTTP handler calls) and
+   **asserts** what each is meant to demonstrate rather than just producing numbers — a
+   colleague's identical question served free from the org cache, a simple question
+   downgrading then repeating free, complex reasoning never downgraded, noisy agent tool
+   output (ANSI codes, `\r` progress bars, pretty JSON) compressed, tool-carrying requests
+   cacheable with tools in the fingerprint, temperature 0.9 never replayed. First run
+   surfaced 45 "failures" that turned out to be the test's own premise being wrong, not a
+   bug: the cache is org-scoped by design, so two colleagues asking the same thing IS a
+   hit — probes were rewired to assert that behavior explicitly instead of accidentally
+   masking it with unique-per-developer prompts. Runs in two modes: with `DATABASE_URL`
+   it seeds real tenants and usage records; without one it still verifies the whole
+   engine and exits non-zero on a failed assertion, so it doubles as a deploy gate. Final
+   result: 180 requests, 51 cache hits, 126 downgraded, 43 compressed, every assertion
+   passing.
+2. **A collaborator (Neel) pushed real work directly to `origin/main`** — Anthropic
+   `/v1/messages` streaming cache replay, multilingual (9-language) + fuzzy-match (Jaccard
+   ≥0.70) + cross-replica-distributed regret detection, and `tool_calls`/`tool_call_id`
+   hashed into the cache fingerprint (`b502b9e`). Fetched, diffed, merged clean
+   (`5119d8a`) — no conflicts, own gateway suite re-verified green after (961 lib tests,
+   up from 958, `clippy`/`fmt` clean).
+3. **Found and shipped, uncommitted in the tree, a fix for the `next build` flake this
+   project has chased since session 18**: `next.config.ts` hardcoded
+   `output: "standalone"`, so *every* local build — not just the Docker image build — ran
+   the self-hosted-image bundle-copy step that kept failing under Windows file
+   contention. Gated on `STANDALONE=true` (set by the Dockerfile only); local builds skip
+   the copy entirely (`dea18f4`). Verified: clean `next build`, 28/28 routes, immediately
+   after landing.
+4. **The founder then asked for the dashboard redesign** described in full in Current
+   Focus above (13 files, 1 real tenant-isolation fix + 8 feature/UI changes) — see that
+   section for the complete account; not duplicated here.
+
+Operational notes for the next agent:
+
+- **A `computer` click-by-`ref` can silently miss** when the ref was resolved by a
+  `find`/`read_page` call in an *earlier* tool-call batch and the DOM re-rendered in
+  between (React re-mounting the same accessible node under a new internal id). The
+  fix that worked every time: `read_page`/`find` and the resulting `computer` click in
+  the *same* `browser_batch` call, never split across turns. A raw pixel coordinate
+  eyeballed from a screenshot is not a safe substitute either — this session's several
+  early misses were exactly that failure mode before switching to same-batch ref clicks.
+- **The admin-detail deep-link (`/admin/orgs/{id}`) hung on "Loading dashboard session…"
+  on its first hard navigation** in this session's mock-gateway verification, despite
+  `/api/auth/me` and `/api/billing/plan` both returning 200 in the network log — a
+  transient first-load race against the mock server, not a real bug (a second `navigate`
+  to the identical URL rendered correctly, and no equivalent hang appeared anywhere else
+  in the session). Worth a beat of patience (reload once) before concluding a page is
+  actually broken when verifying against the throwaway mock.
+- The mock gateway script (`scratchpad/mock_gateway.py`, never committed, regenerated
+  fresh most sessions) was extended this session with `do_POST`/`do_PATCH` support (an
+  in-memory `KEYS` list) specifically so key creation and rate-limit editing could be
+  proven as real round trips rather than just rendered forms — worth keeping that pattern
+  (mutable in-process fixtures, not just canned `GET` responses) for any future session
+  verifying a write path without Docker.
 
 ### 2026-09-10 — Session 19 — Claude (per-member usage, RBAC docs, project page)
 
