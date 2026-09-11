@@ -798,6 +798,21 @@ async fn do_create_key(
         }
     };
 
+    // A key naming a project must name one of *this* organisation's projects. Without
+    // this, `team_id` was inserted verbatim with no ownership check — any org member
+    // could mint a key carrying another tenant's project id, and every request that key
+    // later authenticated would resolve `team_name`/project-scoped policy against a
+    // project it has no business touching. Found while wiring the dashboard's "create a
+    // key for this project" flow, which is what made this reachable through the UI
+    // rather than only by hand-crafting the request body.
+    if let Some(team_id) = request.team_id {
+        if !repo::team_belongs_to_org(pool, team_id, context.org_id).await? {
+            return Err(AegisError::BadRequest(
+                "that project does not belong to your organisation".into(),
+            ));
+        }
+    }
+
     let generated = crypto::generate_api_key();
     let key = repo::create_api_key(
         pool,

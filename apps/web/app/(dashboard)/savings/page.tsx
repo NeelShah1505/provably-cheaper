@@ -22,6 +22,7 @@ import {
   Card,
   EmptyState,
   ErrorState,
+  SavingsBreakdownBar,
   SectionHeader,
   Stat,
   TableShell,
@@ -244,56 +245,12 @@ export default function SavingsPage() {
                 />
               </div>
 
-              {(() => {
-                const total = summary.gross_savings_mc || 1;
-                const segments = [
-                  {
-                    label: "Routing",
-                    mc: derived.savings_breakdown_mc.routing,
-                    color: "var(--color-accent)",
-                  },
-                  {
-                    label: "Compression",
-                    mc: derived.savings_breakdown_mc.compression,
-                    color: "var(--color-ochre)",
-                  },
-                  {
-                    label: "Caching",
-                    mc: derived.savings_breakdown_mc.cache,
-                    color: "var(--color-positive)",
-                  },
-                ];
-                return (
-                  <div className="mt-5">
-                    <div className="flex h-2.5 w-full overflow-hidden rounded-full border border-[var(--color-ink)]">
-                      {segments.map((segment) => (
-                        <div
-                          key={segment.label}
-                          style={{
-                            width: `${Math.max(0, (segment.mc / total) * 100)}%`,
-                            backgroundColor: segment.color,
-                          }}
-                          title={`${segment.label}: ${formatUsd(segment.mc)}`}
-                        />
-                      ))}
-                    </div>
-                    <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1">
-                      {segments.map((segment) => (
-                        <span
-                          key={segment.label}
-                          className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--color-muted)]"
-                        >
-                          <span
-                            className="h-2 w-2 rounded-full"
-                            style={{ backgroundColor: segment.color }}
-                          />
-                          {segment.label} — {formatPercent((segment.mc / total) * 100)}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                );
-              })()}
+              <div className="mt-5">
+                <SavingsBreakdownBar
+                  breakdown={derived.savings_breakdown_mc}
+                  total={summary.gross_savings_mc}
+                />
+              </div>
             </Card>
           )}
 

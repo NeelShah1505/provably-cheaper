@@ -8,6 +8,7 @@ import {
   type ApiKey,
   type CreatedKey,
   type RoutingMode,
+  type Team,
 } from "@/lib/api";
 import {
   Badge,
@@ -93,18 +94,26 @@ function ScopeChips({
 /**
  * API key management.
  *
- * The critical interaction is key creation: the plaintext exists exactly once, in the
- * response, and is never recoverable. The UI has to make that unmissable — a user who
- * dismisses the dialog without copying has to create a new key, and if the message was
- * ambiguous that is our fault rather than theirs.
+ * Two things this page has to make unmissable. First, key creation: the plaintext exists
+ * exactly once, in the response, and is never recoverable — a user who dismisses the
+ * dialog without copying has to create a new key. Second, a key's **project** — every key
+ * belongs to at most one project, chosen at creation and fixed for the key's life (the
+ * gateway has no endpoint to move one afterward, deliberately: a key's project is its
+ * cost-center and routing-default source, and letting that shift silently under an
+ * already-deployed credential would be a worse surprise than asking for a new key). A key
+ * with no project is a genuine, supported state — a shared org-wide credential — not an
+ * oversight, so it is labelled as a real choice rather than left blank.
  */
 export default function KeysPage() {
   const { canManageKeys } = useAuth();
   const [keys, setKeys] = useState<ApiKey[]>([]);
+  const [teams, setTeams] = useState<Team[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [newKeyName, setNewKeyName] = useState("");
+  const [newKeyTeam, setNewKeyTeam] = useState("");
+  const [newKeyRateLimit, setNewKeyRateLimit] = useState("");
   const [newKeyScope, setNewKeyScope] = useState<Set<string>>(new Set());
   const [created, setCreated] = useState<CreatedKey | null>(null);
   const [copied, setCopied] = useState(false);
@@ -112,11 +121,21 @@ export default function KeysPage() {
   const [editingScopeFor, setEditingScopeFor] = useState<string | null>(null);
   const [draftScope, setDraftScope] = useState<Set<string>>(new Set());
   const [savingScope, setSavingScope] = useState(false);
+  const [editingRateFor, setEditingRateFor] = useState<string | null>(null);
+  const [rateDraft, setRateDraft] = useState("");
+  const [savingRate, setSavingRate] = useState(false);
 
   async function load() {
     try {
-      const response = await api.listKeys();
-      setKeys(response.keys);
+      const [keysResponse, teamsResponse] = await Promise.all([
+        api.listKeys(),
+        // Best-effort: an org with no team-management feature simply gets no project
+        // picker at creation and every key reads as "Shared / org-wide" — a correct
+        // rendering of that plan, not an error.
+        api.listTeams().catch(() => ({ teams: [] as Team[] })),
+      ]);
+      setKeys(keysResponse.keys);
+      setTeams(teamsResponse.teams);
       setError(null);
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : "Could not load keys.");
@@ -129,18 +148,30 @@ export default function KeysPage() {
     void load();
   }, []);
 
+  const projectName = (teamId: string | null) =>
+    teamId ? (teams.find((t) => t.id === teamId)?.name ?? "Unknown project") : null;
+
   async function handleCreate(event: React.FormEvent) {
     event.preventDefault();
     if (!newKeyName.trim()) return;
+
+    const rateLimit = Number.parseInt(newKeyRateLimit, 10);
 
     setCreating(true);
     try {
       const response = await api.createKey({
         name: newKeyName.trim(),
+        team_id: newKeyTeam || undefined,
+        rate_limit_per_minute:
+          newKeyRateLimit.trim() && Number.isFinite(rateLimit) && rateLimit > 0
+            ? rateLimit
+            : undefined,
         allowed_models: newKeyScope.size > 0 ? [...newKeyScope] : undefined,
       });
       setCreated(response);
       setNewKeyName("");
+      setNewKeyTeam("");
+      setNewKeyRateLimit("");
       setNewKeyScope(new Set());
       setCopied(false);
       await load();
@@ -198,6 +229,7 @@ export default function KeysPage() {
   function startEditingScope(key: ApiKey) {
     setDraftScope(new Set(key.allowed_models ?? []));
     setEditingScopeFor(key.id);
+    setEditingRateFor(null);
   }
 
   async function saveScope(key: ApiKey) {
@@ -231,6 +263,33 @@ export default function KeysPage() {
     });
   }
 
+  function startEditingRate(key: ApiKey) {
+    setRateDraft(String(key.rate_limit_per_minute));
+    setEditingRateFor(key.id);
+    setEditingScopeFor(null);
+  }
+
+  async function saveRate(key: ApiKey) {
+    const parsed = Number.parseInt(rateDraft, 10);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      setError("Rate limit must be a positive number of requests per minute.");
+      return;
+    }
+    setSavingRate(true);
+    try {
+      const updated = await api.updateKey(key.id, { rate_limit_per_minute: parsed });
+      setKeys((current) => current.map((k) => (k.id === key.id ? updated : k)));
+      setEditingRateFor(null);
+      setError(null);
+    } catch (caught) {
+      setError(
+        caught instanceof ApiError ? caught.message : "Could not update the rate limit.",
+      );
+    } finally {
+      setSavingRate(false);
+    }
+  }
+
   async function copyKey() {
     if (!created) return;
     try {
@@ -247,7 +306,7 @@ export default function KeysPage() {
     <>
       <SectionHeader
         title="API keys"
-        description="Use these in place of your provider key. The base URL change is the only other thing your application needs."
+        description="Use these in place of your provider key. The base URL change is the only other thing your application needs. Every key belongs to one project, chosen when it's created — or none, for a shared credential."
       />
 
       {error && (
@@ -282,18 +341,76 @@ export default function KeysPage() {
 
       {canManageKeys ? (
         <Card className="mb-6 p-5">
-          <form onSubmit={handleCreate} className="flex flex-wrap items-end gap-3">
-            <div className="min-w-[220px] flex-1">
-              <Field
-                label="Create a new key"
-                id="key-name"
-                value={newKeyName}
-                onChange={setNewKeyName}
-                placeholder="production-api"
-                hint="A name you will recognise in six months."
-              />
+          <form onSubmit={handleCreate} className="grid gap-4 sm:grid-cols-2">
+            <Field
+              label="Create a new key"
+              id="key-name"
+              value={newKeyName}
+              onChange={setNewKeyName}
+              placeholder="production-api"
+              hint="A name you will recognise in six months."
+            />
+            <div>
+              <label
+                htmlFor="key-team"
+                className="block text-sm font-medium text-[var(--color-muted)]"
+              >
+                Project
+              </label>
+              <select
+                id="key-team"
+                value={newKeyTeam}
+                onChange={(event) => setNewKeyTeam(event.target.value)}
+                className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)]"
+              >
+                <option value="">Shared / org-wide (no project)</option>
+                {teams.map((team) => (
+                  <option key={team.id} value={team.id}>
+                    {team.name}
+                  </option>
+                ))}
+              </select>
+              <p className="mt-1.5 text-xs text-[var(--color-muted)]">
+                {teams.length === 0
+                  ? "You have no projects yet — this key will be a shared, org-wide credential."
+                  : "Fixed for the life of this key. Its spend attributes to this project's budget and chargeback line."}
+              </p>
             </div>
-            <div className="w-full">
+            <div>
+              <label
+                htmlFor="key-rate-limit"
+                className="block text-sm font-medium text-[var(--color-muted)]"
+              >
+                Rate limit
+              </label>
+              <div className="relative mt-1.5">
+                <input
+                  id="key-rate-limit"
+                  type="number"
+                  min={1}
+                  value={newKeyRateLimit}
+                  onChange={(event) => setNewKeyRateLimit(event.target.value)}
+                  placeholder="Organisation default"
+                  className="w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 pr-16 text-sm text-[var(--color-ink)] placeholder:text-[var(--color-muted-light)]"
+                />
+                <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs font-bold text-[var(--color-muted-light)]">
+                  req/min
+                </span>
+              </div>
+              <p className="mt-1.5 text-xs text-[var(--color-muted)]">
+                Editable later, from the table below.
+              </p>
+            </div>
+            <div className="flex items-end">
+              <Button
+                type="submit"
+                disabled={creating || !newKeyName.trim()}
+                className="w-full sm:w-auto"
+              >
+                {creating ? "Creating…" : "Create key"}
+              </Button>
+            </div>
+            <div className="sm:col-span-2">
               <label className="mb-1 block text-sm font-medium text-[var(--color-muted)]">
                 Allowed scope
               </label>
@@ -317,9 +434,6 @@ export default function KeysPage() {
                   : `Restricted to ${[...newKeyScope].join(", ")}.`}
               </p>
             </div>
-            <Button type="submit" disabled={creating || !newKeyName.trim()}>
-              {creating ? "Creating…" : "Create key"}
-            </Button>
           </form>
         </Card>
       ) : (
@@ -347,6 +461,7 @@ export default function KeysPage() {
               <tr>
                 <Th>Name</Th>
                 <Th>Key</Th>
+                <Th>Project</Th>
                 <Th>Allowed Scope</Th>
                 <Th>Rate limit</Th>
                 <Th>Budget</Th>
@@ -359,6 +474,8 @@ export default function KeysPage() {
               {keys.map((key) => {
                 const revoked = key.revoked_at !== null;
                 const isEditingScope = editingScopeFor === key.id;
+                const isEditingRate = editingRateFor === key.id;
+                const project = projectName(key.team_id);
                 return (
                   <Fragment key={key.id}>
                   <tr className={revoked ? "opacity-50" : undefined}>
@@ -372,6 +489,17 @@ export default function KeysPage() {
                     </Td>
                     <Td mono muted>
                       {key.key_prefix}…
+                    </Td>
+                    <Td>
+                      {project ? (
+                        <Badge tone="accent" size="sm">
+                          {project}
+                        </Badge>
+                      ) : (
+                        <span className="text-[11px] font-medium text-[var(--color-muted-light)]">
+                          Shared / org-wide
+                        </span>
+                      )}
                     </Td>
                     <Td>
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -403,7 +531,24 @@ export default function KeysPage() {
                         )}
                       </div>
                     </Td>
-                    <Td mono>{key.rate_limit_per_minute}/min</Td>
+                    <Td>
+                      <div className="flex items-center gap-1.5">
+                        <span className="tabular font-mono">
+                          {key.rate_limit_per_minute}/min
+                        </span>
+                        {!revoked && canManageKeys && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              isEditingRate ? setEditingRateFor(null) : startEditingRate(key)
+                            }
+                            className="text-[11px] font-bold text-[var(--color-accent)] hover:underline"
+                          >
+                            {isEditingRate ? "Cancel" : "Edit"}
+                          </button>
+                        )}
+                      </div>
+                    </Td>
                     <Td mono>
                       {key.monthly_budget_mc === null
                         ? "—"
@@ -449,10 +594,53 @@ export default function KeysPage() {
                       )}
                     </Td>
                   </tr>
+                  {isEditingRate && (
+                    <tr>
+                      <td
+                        colSpan={9}
+                        className="border-b border-[var(--color-line)] bg-[var(--color-surface2)] px-4 py-4"
+                      >
+                        <div className="flex flex-wrap items-end gap-3">
+                          <div>
+                            <label
+                              htmlFor={`rate-${key.id}`}
+                              className="mb-1 block text-xs font-bold text-[var(--color-ink)]"
+                            >
+                              Rate limit for &ldquo;{key.name}&rdquo;
+                            </label>
+                            <div className="relative">
+                              <input
+                                id={`rate-${key.id}`}
+                                type="number"
+                                min={1}
+                                value={rateDraft}
+                                onChange={(event) => setRateDraft(event.target.value)}
+                                disabled={savingRate}
+                                className="w-40 rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface)] px-3 py-2 pr-16 text-sm text-[var(--color-ink)]"
+                              />
+                              <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs font-bold text-[var(--color-muted-light)]">
+                                req/min
+                              </span>
+                            </div>
+                          </div>
+                          <Button
+                            variant="secondary"
+                            disabled={savingRate}
+                            onClick={() => setEditingRateFor(null)}
+                          >
+                            Cancel
+                          </Button>
+                          <Button disabled={savingRate} onClick={() => saveRate(key)}>
+                            {savingRate ? "Saving…" : "Save rate limit"}
+                          </Button>
+                        </div>
+                      </td>
+                    </tr>
+                  )}
                   {isEditingScope && (
                     <tr>
                       <td
-                        colSpan={8}
+                        colSpan={9}
                         className="border-b border-[var(--color-line)] bg-[var(--color-surface2)] px-4 py-4"
                       >
                         <div className="flex flex-wrap items-end gap-4">

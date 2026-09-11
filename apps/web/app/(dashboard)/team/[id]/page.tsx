@@ -6,6 +6,7 @@ import { useParams } from "next/navigation";
 import {
   api,
   ApiError,
+  type ApiKey,
   type MemberUsageRow,
   type Member,
   type ProjectUsageResponse,
@@ -26,7 +27,7 @@ import {
   Th,
 } from "@/components/ui";
 import { AllocationMeters } from "@/components/allocation-meters";
-import { formatTokens, formatUsd } from "@/lib/format";
+import { formatRelative, formatTokens, formatUsd } from "@/lib/format";
 import { useAuth } from "@/lib/auth-context";
 
 /**
@@ -52,6 +53,11 @@ export default function ProjectPage() {
   // Per-person input/output tokens for this project. Same standing as the roster, so a
   // lead sees it too; settled separately so a refusal costs this table and not the page.
   const [tokensByMember, setTokensByMember] = useState<MemberUsageRow[] | null>(null);
+  // Keys scoped to this project. `GET /api/keys` narrows itself by the caller's own
+  // standing (an owner/admin sees every key; anyone else sees only their own plus
+  // shared ones) — filtered here by team_id rather than needing a project-scoped
+  // endpoint of its own, since the visibility rule already lives in one place.
+  const [projectKeys, setProjectKeys] = useState<ApiKey[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notFound, setNotFound] = useState(false);
@@ -131,6 +137,16 @@ export default function ProjectPage() {
       })
       .catch(() => {
         if (!cancelled) setTokensByMember(null);
+      });
+    api
+      .listKeys()
+      .then((response) => {
+        if (!cancelled) {
+          setProjectKeys(response.keys.filter((key) => key.team_id === teamId));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setProjectKeys(null);
       });
     return () => {
       cancelled = true;
@@ -582,6 +598,65 @@ export default function ProjectPage() {
               page needs org admin or lead standing.
             </p>
           </Card>
+
+          {projectKeys && (
+            <Card className="mb-6 p-5">
+              <div className="mb-1 flex items-center justify-between gap-3">
+                <h3 className="text-sm font-bold text-[var(--color-ink)]">
+                  Keys in this project
+                </h3>
+                <Link
+                  href="/keys"
+                  className="text-xs font-bold text-[var(--color-accent)] hover:underline"
+                >
+                  Manage keys →
+                </Link>
+              </div>
+              <p className="mb-4 text-xs font-medium text-[var(--color-muted-light)]">
+                Every key here is fixed to this project — its rate limit and routing
+                default apply only to the traffic it sends. Create or edit one from the
+                API Keys page.
+              </p>
+              {projectKeys.length === 0 ? (
+                <p className="text-xs font-medium text-[var(--color-muted-light)]">
+                  No keys are scoped to this project yet.
+                </p>
+              ) : (
+                <ul className="divide-y divide-[var(--color-line)] rounded-xl border border-[var(--color-line)]">
+                  {projectKeys.map((key) => (
+                    <li
+                      key={key.id}
+                      className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5"
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate text-xs font-bold text-[var(--color-ink)]">
+                          {key.name}
+                        </div>
+                        <div className="text-[11px] font-mono text-[var(--color-muted-light)]">
+                          {key.key_prefix}… · last used {formatRelative(key.last_used_at)}
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {key.revoked_at && (
+                          <Badge tone="danger" size="sm">
+                            revoked
+                          </Badge>
+                        )}
+                        <Badge tone="neutral" size="sm">
+                          {key.rate_limit_per_minute}/min
+                        </Badge>
+                        {key.default_routing_mode && (
+                          <Badge tone="accent" size="sm">
+                            {key.default_routing_mode}
+                          </Badge>
+                        )}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </Card>
+          )}
 
           {tokensByMember && tokensByMember.length > 0 && (
             <Card className="p-5">

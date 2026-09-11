@@ -18,8 +18,14 @@ import {
   type MyUsageResponse,
   type Team,
 } from "@/lib/api";
-import { Card, EmptyState, ErrorState, SectionHeader, Stat } from "@/components/ui";
-import { formatCount, formatPercent, formatUsd, formatUsdCompact } from "@/lib/format";
+import { Card, EmptyState, ErrorState, ProjectTabs, SectionHeader, Stat } from "@/components/ui";
+import {
+  formatCount,
+  formatPercent,
+  formatTokens,
+  formatUsd,
+  formatUsdCompact,
+} from "@/lib/format";
 
 /**
  * Tooltip value formatter.
@@ -51,6 +57,12 @@ export default function UsagePage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  // The whole tenant's daily series, independent of the project filter below — "per
+  // tenant" usage and tokens, always visible regardless of which project's breakdown is
+  // being read. Fetched once, separately, so switching projects never has to re-fetch
+  // (or momentarily blank) this row.
+  const [orgDays, setOrgDays] = useState<DailyUsageRow[]>([]);
+
   // Separate from the org-wide series above: what's attributed to the signed-in person
   // specifically, across every key issued to them. Loaded independently and allowed to
   // fail quietly — a service-account-only session has no "me" to report on, and that must
@@ -64,6 +76,13 @@ export default function UsagePage() {
       .listTeams()
       .then((response) => setTeams(response.teams))
       .catch(() => setTeams([]));
+  }, []);
+
+  useEffect(() => {
+    api
+      .analyticsDaily()
+      .then((response) => setOrgDays(response.days))
+      .catch(() => setOrgDays([]));
   }, []);
 
   useEffect(() => {
@@ -113,6 +132,8 @@ export default function UsagePage() {
           actual: row.actual_cost_mc,
           baselineUsd: row.baseline_cost_mc / 1_000_000,
           actualUsd: row.actual_cost_mc / 1_000_000,
+          inputTokens: row.input_tokens,
+          outputTokens: row.output_tokens,
         })),
     [days],
   );
@@ -124,10 +145,29 @@ export default function UsagePage() {
           requests: accumulator.requests + entry.requests,
           baseline: accumulator.baseline + entry.baseline,
           actual: accumulator.actual + entry.actual,
+          inputTokens: accumulator.inputTokens + entry.inputTokens,
+          outputTokens: accumulator.outputTokens + entry.outputTokens,
         }),
-        { requests: 0, baseline: 0, actual: 0 },
+        { requests: 0, baseline: 0, actual: 0, inputTokens: 0, outputTokens: 0 },
       ),
     [daily],
+  );
+
+  // The always-visible "per tenant" row — the whole organisation, independent of
+  // whichever project's breakdown is selected below.
+  const orgTotals = useMemo(
+    () =>
+      orgDays.reduce(
+        (accumulator, entry) => ({
+          requests: accumulator.requests + entry.requests,
+          baseline: accumulator.baseline + entry.baseline_cost_mc,
+          actual: accumulator.actual + entry.actual_cost_mc,
+          inputTokens: accumulator.inputTokens + entry.input_tokens,
+          outputTokens: accumulator.outputTokens + entry.output_tokens,
+        }),
+        { requests: 0, baseline: 0, actual: 0, inputTokens: 0, outputTokens: 0 },
+      ),
+    [orgDays],
   );
 
   const selectedProjectName =
@@ -143,35 +183,42 @@ export default function UsagePage() {
   return (
     <>
       <SectionHeader
-        title="Usage"
-        description={
-          selectedProjectName
-            ? `Daily spend for ${selectedProjectName} against what the same traffic would have cost unoptimised.`
-            : "Daily spend against what the same traffic would have cost unoptimised, across every project. The gap is what Aegis removed."
-        }
-        action={
-          teams.length > 0 && (
-            <>
-              <label htmlFor="usage-project" className="sr-only">
-                Filter by project
-              </label>
-              <select
-                id="usage-project"
-                value={teamId}
-                onChange={(event) => setTeamId(event.target.value)}
-                className="rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-xs font-bold text-[var(--color-ink)]"
-              >
-                <option value="">All projects</option>
-                {teams.map((team) => (
-                  <option key={team.id} value={team.id}>
-                    {team.name}
-                  </option>
-                ))}
-              </select>
-            </>
-          )
-        }
+        title="Usage & Tokens"
+        description="What the organisation sent and received, and what it cost — the tenant total below, then a daily, per-project breakdown."
       />
+
+      <Card className="mb-6 p-6">
+        <h3 className="text-sm font-medium text-[var(--color-ink)]">
+          Organisation totals
+        </h3>
+        <p className="mt-1 text-xs text-[var(--color-muted-light)]">
+          The whole tenant, last 30 days — independent of the project selected below.
+        </p>
+        <div className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
+          <Stat label="Requests" value={formatCount(orgTotals.requests)} />
+          <Stat label="Spend" value={formatUsdCompact(orgTotals.actual)} />
+          <Stat
+            label="Saved"
+            value={formatUsdCompact(orgTotals.baseline - orgTotals.actual)}
+            sublabel={
+              orgTotals.baseline > 0
+                ? formatPercent(
+                    ((orgTotals.baseline - orgTotals.actual) / orgTotals.baseline) * 100,
+                  )
+                : undefined
+            }
+            accent
+          />
+          <Stat label="Input tokens" value={formatTokens(orgTotals.inputTokens)} />
+          <Stat label="Output tokens" value={formatTokens(orgTotals.outputTokens)} />
+        </div>
+      </Card>
+
+      {teams.length > 0 && (
+        <div className="mb-6">
+          <ProjectTabs teams={teams} value={teamId} onChange={setTeamId} />
+        </div>
+      )}
 
       {myUsage && myUsage.summary.requests > 0 && (
         <Card className="mb-6 p-6">
@@ -215,6 +262,11 @@ export default function UsagePage() {
         </Card>
       ) : (
         <>
+          <h3 className="mb-3 text-sm font-bold text-[var(--color-ink)]">
+            {selectedProjectName
+              ? `Daily breakdown — ${selectedProjectName}`
+              : "Daily breakdown — every project"}
+          </h3>
           <Card className="p-6">
             <div className="flex flex-wrap items-baseline justify-between gap-4">
               <h3 className="text-sm font-medium text-[var(--color-ink)]">
@@ -323,8 +375,12 @@ export default function UsagePage() {
 
           <Card className="mt-6 p-6">
             <h3 className="text-sm font-medium text-[var(--color-ink)]">Daily breakdown</h3>
+            <p className="mt-1 text-xs text-[var(--color-muted-light)]">
+              {formatTokens(totals.inputTokens)} input and{" "}
+              {formatTokens(totals.outputTokens)} output tokens over this period.
+            </p>
             <div className="mt-4 overflow-x-auto">
-              <table className="w-full min-w-[420px] text-sm">
+              <table className="w-full min-w-[560px] text-sm">
                 <thead>
                   <tr>
                     <th className="hairline px-3 py-2 text-left text-xs font-medium uppercase tracking-wide text-[var(--color-muted-light)]">
@@ -332,6 +388,12 @@ export default function UsagePage() {
                     </th>
                     <th className="hairline px-3 py-2 text-right text-xs font-medium uppercase tracking-wide text-[var(--color-muted-light)]">
                       Requests
+                    </th>
+                    <th className="hairline px-3 py-2 text-right text-xs font-medium uppercase tracking-wide text-[var(--color-muted-light)]">
+                      Input tokens
+                    </th>
+                    <th className="hairline px-3 py-2 text-right text-xs font-medium uppercase tracking-wide text-[var(--color-muted-light)]">
+                      Output tokens
                     </th>
                     <th className="hairline px-3 py-2 text-right text-xs font-medium uppercase tracking-wide text-[var(--color-muted-light)]">
                       Baseline
@@ -352,6 +414,12 @@ export default function UsagePage() {
                       </td>
                       <td className="tabular hairline px-3 py-2 text-right text-[var(--color-muted)]">
                         {formatCount(entry.requests)}
+                      </td>
+                      <td className="tabular hairline px-3 py-2 text-right text-[var(--color-muted-light)]">
+                        {formatTokens(entry.inputTokens)}
+                      </td>
+                      <td className="tabular hairline px-3 py-2 text-right text-[var(--color-muted-light)]">
+                        {formatTokens(entry.outputTokens)}
                       </td>
                       <td className="tabular hairline px-3 py-2 text-right text-[var(--color-muted-light)]">
                         {formatUsd(entry.baseline)}

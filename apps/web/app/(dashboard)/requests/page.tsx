@@ -5,6 +5,7 @@ import {
   api,
   ApiError,
   type MemberUsageRow,
+  type ProjectUsageResponse,
   type RequestLogRow,
   type Team,
   type TeamMember,
@@ -15,8 +16,10 @@ import {
   Card,
   EmptyState,
   ErrorState,
+  ProjectTabs,
   SectionHeader,
   Stamp,
+  Stat,
   TableShell,
   Td,
   Th,
@@ -24,7 +27,9 @@ import {
 } from "@/components/ui";
 import {
   bareModelName,
+  formatCount,
   formatLatency,
+  formatPercent,
   formatTimestamp,
   formatUsd,
 } from "@/lib/format";
@@ -50,6 +55,9 @@ export default function RequestsPage() {
   // may read it too — unlike the org-wide form on the Savings page, which is
   // owner/admin only. Null when no project is selected or the call was refused.
   const [memberTotals, setMemberTotals] = useState<MemberUsageRow[] | null>(null);
+  // The readable project summary — same call the project's own page makes, reused here
+  // so "pick a project" answers "what has it actually been doing" without a page switch.
+  const [projectUsage, setProjectUsage] = useState<ProjectUsageResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -70,6 +78,7 @@ export default function RequestsPage() {
     setUserId("");
     setRoster(null);
     setMemberTotals(null);
+    setProjectUsage(null);
     if (!teamId) return;
     let cancelled = false;
     api
@@ -80,8 +89,9 @@ export default function RequestsPage() {
       .catch(() => {
         if (!cancelled) setRoster(null);
       });
-    // Settled independently of the roster: one may be permitted while the other is not,
-    // and neither failing should cost the request log itself.
+    // Settled independently of the roster and of each other: any one of these three may
+    // be permitted while another is refused, and none failing should cost the others or
+    // the request log itself.
     api
       .analyticsMembers(teamId)
       .then((response) => {
@@ -89,6 +99,14 @@ export default function RequestsPage() {
       })
       .catch(() => {
         if (!cancelled) setMemberTotals(null);
+      });
+    api
+      .projectUsage(teamId)
+      .then((response) => {
+        if (!cancelled) setProjectUsage(response);
+      })
+      .catch(() => {
+        if (!cancelled) setProjectUsage(null);
       });
     return () => {
       cancelled = true;
@@ -122,56 +140,88 @@ export default function RequestsPage() {
   const projectName = (id?: string | null) =>
     id ? (teams.find((t) => t.id === id)?.name ?? "—") : "—";
 
+  const selectedProjectName = teams.find((team) => team.id === teamId)?.name ?? null;
+
   return (
     <>
       <SectionHeader
         title="Requests"
-        description="Metadata for every request. Prompt and response content is never stored, so it is not shown here — that is by design, not an omission."
+        description={
+          selectedProjectName
+            ? `Metadata for every request ${selectedProjectName} sent. Prompt and response content is never stored, so it is not shown here — that is by design, not an omission.`
+            : "Metadata for every request, organised by project. Prompt and response content is never stored, so it is not shown here — that is by design, not an omission."
+        }
         action={
-          <div className="flex flex-wrap items-center gap-2">
-            {teams.length > 0 && (
-              <div>
-                <label htmlFor="requests-project" className="sr-only">
-                  Filter by project
-                </label>
-                <select
-                  id="requests-project"
-                  value={teamId}
-                  onChange={(event) => setTeamId(event.target.value)}
-                  className="rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-xs font-bold text-[var(--color-ink)]"
-                >
-                  <option value="">All projects</option>
-                  {teams.map((team) => (
-                    <option key={team.id} value={team.id}>
-                      {team.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
-            {teamId && roster && roster.length > 0 && (
-              <div>
-                <label htmlFor="requests-member" className="sr-only">
-                  Filter by member
-                </label>
-                <select
-                  id="requests-member"
-                  value={userId}
-                  onChange={(event) => setUserId(event.target.value)}
-                  className="rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-xs font-bold text-[var(--color-ink)]"
-                >
-                  <option value="">All members</option>
-                  {roster.map((member) => (
-                    <option key={member.user_id} value={member.user_id}>
-                      {member.name ?? member.email}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
-          </div>
+          teamId && roster && roster.length > 0 ? (
+            <div>
+              <label htmlFor="requests-member" className="sr-only">
+                Filter by member
+              </label>
+              <select
+                id="requests-member"
+                value={userId}
+                onChange={(event) => setUserId(event.target.value)}
+                className="rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-xs font-bold text-[var(--color-ink)]"
+              >
+                <option value="">All members</option>
+                {roster.map((member) => (
+                  <option key={member.user_id} value={member.user_id}>
+                    {member.name ?? member.email}
+                  </option>
+                ))}
+              </select>
+            </div>
+          ) : undefined
         }
       />
+
+      {teams.length > 0 && (
+        <div className="mb-6">
+          <ProjectTabs teams={teams} value={teamId} onChange={setTeamId} />
+        </div>
+      )}
+
+      {teamId && projectUsage && (
+        <Card className="mb-6 p-6">
+          <div className="flex flex-col gap-1">
+            <h3 className="font-serif text-lg font-semibold text-[var(--color-ink)]">
+              {selectedProjectName}, at a glance
+            </h3>
+            <p className="max-w-2xl text-sm leading-relaxed text-[var(--color-muted)]">
+              {selectedProjectName} made{" "}
+              <span className="font-bold text-[var(--color-ink)]">
+                {formatCount(projectUsage.summary.requests)}
+              </span>{" "}
+              requests in the last 30 days, spending{" "}
+              <span className="font-bold text-[var(--color-ink)]">
+                {formatUsd(projectUsage.summary.actual_cost_mc)}
+              </span>{" "}
+              and saving{" "}
+              <span className="font-bold text-[var(--color-positive)]">
+                {formatUsd(projectUsage.summary.gross_savings_mc)}
+              </span>{" "}
+              ({formatPercent(projectUsage.derived.savings_percent)} of what the models
+              originally requested would have cost) —{" "}
+              {formatPercent(projectUsage.derived.cache_hit_rate)} of requests were
+              answered from cache at zero cost.
+            </p>
+          </div>
+          <div className="mt-5 grid gap-3 sm:grid-cols-4">
+            <Stat label="Requests" value={formatCount(projectUsage.summary.requests)} />
+            <Stat label="Spend" value={formatUsd(projectUsage.summary.actual_cost_mc)} />
+            <Stat
+              label="Saved"
+              value={formatUsd(projectUsage.summary.gross_savings_mc)}
+              sublabel={formatPercent(projectUsage.derived.savings_percent)}
+              accent
+            />
+            <Stat
+              label="Cache hit rate"
+              value={formatPercent(projectUsage.derived.cache_hit_rate)}
+            />
+          </div>
+        </Card>
+      )}
 
       {memberTotals && memberTotals.length > 0 && (
         <Card className="mb-4 p-5">

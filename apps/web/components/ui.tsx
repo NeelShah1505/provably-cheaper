@@ -170,6 +170,111 @@ export function SectionHeader({
   );
 }
 
+/**
+ * The project switcher used on every page that reports "per project" — Requests,
+ * Analytics, Usage & Tokens. One implementation so picking a project reads and behaves
+ * identically everywhere, and so the shift from a plain `<select>` doesn't have to be
+ * made three times.
+ *
+ * "All projects" is always the first, unmissable option — organisation-wide is the
+ * default view — followed by each project as its own pill. A horizontally scrolling row
+ * of real buttons rather than a `<select multiple>`-style dropdown: every project is
+ * visible at a glance instead of hidden behind a click, which is the whole point of
+ * making projects the primary axis rather than a filter bolted onto an org-wide table.
+ */
+export function ProjectTabs({
+  teams,
+  value,
+  onChange,
+  allLabel = "All projects",
+}: {
+  teams: { id: string; name: string }[];
+  value: string;
+  onChange: (teamId: string) => void;
+  allLabel?: string;
+}) {
+  if (teams.length === 0) return null;
+
+  const tabs = [{ id: "", name: allLabel }, ...teams];
+
+  return (
+    <div
+      role="tablist"
+      aria-label="Project"
+      className="flex flex-wrap gap-1.5 sm:flex-nowrap sm:overflow-x-auto sm:pb-1"
+    >
+      {tabs.map((tab) => {
+        const active = tab.id === value;
+        return (
+          <button
+            key={tab.id || "all"}
+            type="button"
+            role="tab"
+            aria-selected={active}
+            onClick={() => onChange(tab.id)}
+            className={`shrink-0 whitespace-nowrap rounded-full border-[1.5px] px-3.5 py-1.5 text-xs font-bold transition-all ${
+              active
+                ? "border-[var(--color-ink)] bg-[var(--color-ink)] text-[var(--color-surface)] shadow-[2px_2px_0_var(--shadow-color)]"
+                : "border-[var(--color-line)] bg-[var(--color-surface)] text-[var(--color-muted)] hover:border-[var(--color-accent)] hover:text-[var(--color-ink)]"
+            }`}
+          >
+            {tab.name}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/**
+ * The three-lever savings proportion bar — first built for the Savings page, reused
+ * wherever a savings breakdown appears (Analytics) so the same figures render the same
+ * way rather than growing a second implementation. Compression and caching are each
+ * priced directly; routing absorbs whatever of the total those two don't explain, so the
+ * three segments always sum to `total` exactly.
+ */
+export function SavingsBreakdownBar({
+  breakdown,
+  total,
+}: {
+  breakdown: { routing: number; compression: number; cache: number };
+  total: number;
+}) {
+  const denominator = total || 1;
+  const segments = [
+    { label: "Routing", mc: breakdown.routing, color: "var(--color-accent)" },
+    { label: "Compression", mc: breakdown.compression, color: "var(--color-ochre)" },
+    { label: "Caching", mc: breakdown.cache, color: "var(--color-positive)" },
+  ];
+  return (
+    <div>
+      <div className="flex h-2.5 w-full overflow-hidden rounded-full border border-[var(--color-ink)]">
+        {segments.map((segment) => (
+          <div
+            key={segment.label}
+            style={{
+              width: `${Math.max(0, (segment.mc / denominator) * 100)}%`,
+              backgroundColor: segment.color,
+            }}
+            title={`${segment.label}: ${((segment.mc / denominator) * 100).toFixed(1)}%`}
+          />
+        ))}
+      </div>
+      <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1">
+        {segments.map((segment) => (
+          <span
+            key={segment.label}
+            className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--color-muted)]"
+          >
+            <span className="h-2 w-2 rounded-full" style={{ backgroundColor: segment.color }} />
+            {segment.label} — {((segment.mc / denominator) * 100).toFixed(1)}%
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Data Display
 // ---------------------------------------------------------------------------

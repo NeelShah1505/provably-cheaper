@@ -19,11 +19,14 @@ import {
   type DailyUsageRow,
   type TeamUsageRow,
   type Team,
+  type UsageSummaryResponse,
 } from "@/lib/api";
 import {
   Card,
   EmptyState,
   ErrorState,
+  ProjectTabs,
+  SavingsBreakdownBar,
   SectionHeader,
   Stat,
   TableShell,
@@ -69,6 +72,12 @@ export default function AnalyticsPage() {
 
   const [series, setSeries] = useState<DailyUsageRow[]>([]);
   const [projects, setProjects] = useState<TeamUsageRow[] | null>(null);
+  // Cache hit rate and the savings-by-lever split — neither is derivable from the daily
+  // series alone (a day's row has no cache or lever breakdown), so this is a second,
+  // small call: the org-wide summary when no project is picked, that project's own
+  // summary otherwise. Both shapes are `UsageSummaryResponse`, so one piece of state
+  // serves either scope.
+  const [summary, setSummary] = useState<UsageSummaryResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -97,11 +106,16 @@ export default function AnalyticsPage() {
       canWrite
         ? api.analyticsProjects(startIso, endIso).catch(() => null)
         : Promise.resolve(null),
+      (teamId
+        ? api.projectUsage(teamId, startIso, endIso)
+        : api.usageSummary(startIso, endIso)
+      ).catch(() => null),
     ])
-      .then(([daily, byProject]) => {
+      .then(([daily, byProject, summaryResponse]) => {
         if (cancelled) return;
         setSeries(daily.days);
         setProjects(byProject?.projects ?? null);
+        setSummary(summaryResponse);
         setError(null);
         setLoading(false);
       })
@@ -198,48 +212,30 @@ export default function AnalyticsPage() {
         description={
           selectedProjectName
             ? `Daily spend, savings and traffic for ${selectedProjectName}.`
-            : "Daily spend, savings and traffic — and how each project compares."
+            : "Complete insight across the organisation — daily spend, savings, cache performance, and how each project compares."
         }
         action={
-          <div className="flex flex-wrap items-center gap-2">
-            {teams.length > 0 && (
-              <>
-                <label htmlFor="analytics-project" className="sr-only">
-                  Filter by project
-                </label>
-                <select
-                  id="analytics-project"
-                  value={teamId}
-                  onChange={(event) => setTeamId(event.target.value)}
-                  className="rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-xs font-bold text-[var(--color-ink)]"
-                >
-                  <option value="">All projects</option>
-                  {teams.map((team) => (
-                    <option key={team.id} value={team.id}>
-                      {team.name}
-                    </option>
-                  ))}
-                </select>
-              </>
-            )}
-            <label htmlFor="analytics-range" className="sr-only">
-              Time range
-            </label>
-            <select
-              id="analytics-range"
-              value={days}
-              onChange={(event) => setDays(Number(event.target.value))}
-              className="rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-xs font-bold text-[var(--color-ink)]"
-            >
-              {RANGES.map((range) => (
-                <option key={range.days} value={range.days}>
-                  Last {range.label}
-                </option>
-              ))}
-            </select>
-          </div>
+          <select
+            id="analytics-range"
+            value={days}
+            onChange={(event) => setDays(Number(event.target.value))}
+            className="rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-xs font-bold text-[var(--color-ink)]"
+            aria-label="Time range"
+          >
+            {RANGES.map((range) => (
+              <option key={range.days} value={range.days}>
+                Last {range.label}
+              </option>
+            ))}
+          </select>
         }
       />
+
+      {teams.length > 0 && (
+        <div className="mb-6">
+          <ProjectTabs teams={teams} value={teamId} onChange={setTeamId} />
+        </div>
+      )}
 
       {error ? (
         <ErrorState message={error} />
@@ -262,7 +258,7 @@ export default function AnalyticsPage() {
         </Card>
       ) : (
         <>
-          <div className="mb-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="mb-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
             <Stat label="Spend" value={formatUsd(totals.spend)} />
             <Stat
               label="Saved"
@@ -271,11 +267,39 @@ export default function AnalyticsPage() {
             />
             <Stat label="Requests" value={formatCount(totals.requests)} />
             <Stat
+              label="Cache hit rate"
+              value={
+                summary
+                  ? formatPercent(summary.derived.cache_hit_rate)
+                  : "—"
+              }
+              sublabel="served free, no provider call"
+            />
+            <Stat
               label="Daily average"
               value={formatUsd(totals.dailyAverage)}
               sublabel={`${formatTokens(totals.tokens)} tokens total`}
             />
           </div>
+
+          {summary && summary.summary.gross_savings_mc > 0 && (
+            <Card className="mb-6 p-6">
+              <h3 className="text-sm font-medium text-[var(--color-ink)]">
+                Where the savings came from
+              </h3>
+              <p className="mt-1 text-xs text-[var(--color-muted-light)]">
+                {selectedProjectName ?? "The organisation"}&rsquo;s gross savings split by
+                lever, for this period. Compression and caching are each priced directly;
+                routing absorbs whatever of the total those two don&rsquo;t explain.
+              </p>
+              <div className="mt-5">
+                <SavingsBreakdownBar
+                  breakdown={summary.derived.savings_breakdown_mc}
+                  total={summary.summary.gross_savings_mc}
+                />
+              </div>
+            </Card>
+          )}
 
           <Card className="p-6">
             <h3 className="text-sm font-medium text-[var(--color-ink)]">
@@ -399,14 +423,18 @@ export default function AnalyticsPage() {
           </Card>
 
           <div className="mt-6">
-            <h3 className="mb-3 text-sm font-bold text-[var(--color-ink)]">
-              By project
+            <h3 className="mb-1 text-sm font-bold text-[var(--color-ink)]">
+              Organisation-wide — every project side by side
             </h3>
+            <p className="mb-3 text-xs font-medium text-[var(--color-muted-light)]">
+              How spend is distributed across every project, for this period — regardless
+              of which project is selected above.
+            </p>
             {!canWrite || projects === null ? (
               <Card>
                 <p className="px-6 py-8 text-center text-sm text-[var(--color-muted-light)]">
                   Comparing every project&rsquo;s spend is an owner and admin view. Your own
-                  project&rsquo;s figures are in the chart above — pick it from the filter.
+                  project&rsquo;s figures are in the chart above — pick it from the tabs.
                 </p>
               </Card>
             ) : projectRows.length === 0 ? (

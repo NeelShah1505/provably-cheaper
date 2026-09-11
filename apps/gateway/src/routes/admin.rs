@@ -520,6 +520,11 @@ pub async fn org_detail(
         let policies = repo::list_policies(pool, org_id).await?;
         let teams = repo::list_teams(pool, org_id).await?;
         let members = repo::list_members(pool, org_id).await?;
+        // Every key in the tenant, including its `team_id`/`rate_limit_per_minute`/
+        // `default_routing_mode` — the fields staff actually need to answer "which
+        // project is this key scoped to, and what's its limit," which the org's own
+        // `/keys` page narrows away for anyone who isn't an owner or admin.
+        let keys = repo::list_api_keys(pool, org_id).await?;
 
         Ok::<_, AegisError>(
             Json(serde_json::json!({
@@ -528,6 +533,7 @@ pub async fn org_detail(
                 "policies": policies,
                 "teams": teams,
                 "members": members,
+                "keys": keys,
             }))
             .into_response(),
         )

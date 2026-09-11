@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { api, ApiError, type AdminOrgSummary } from "@/lib/api";
 import {
   Badge,
@@ -11,11 +11,12 @@ import {
   ErrorState,
   Field,
   SectionHeader,
+  Stat,
   TableShell,
   Td,
   Th,
 } from "@/components/ui";
-import { formatRelative, formatUsd } from "@/lib/format";
+import { formatCount, formatRelative, formatUsd } from "@/lib/format";
 
 const PLANS = ["free", "pro", "team", "enterprise"] as const;
 
@@ -55,6 +56,19 @@ export default function AdminOrgsPage() {
     void load();
   }, []);
 
+  const platformTotals = useMemo(
+    () =>
+      orgs.reduce(
+        (accumulator, org) => ({
+          spend: accumulator.spend + org.month_to_date_spend_mc,
+          requests: accumulator.requests + org.month_to_date_requests,
+          paying: accumulator.paying + (org.plan === "free" ? 0 : 1),
+        }),
+        { spend: 0, requests: 0, paying: 0 },
+      ),
+    [orgs],
+  );
+
   async function handleCreate(event: React.FormEvent) {
     event.preventDefault();
     if (!name.trim()) return;
@@ -93,6 +107,23 @@ export default function AdminOrgsPage() {
       {error && (
         <div className="mb-6">
           <ErrorState message={error} />
+        </div>
+      )}
+
+      {!loading && orgs.length > 0 && (
+        <div className="mb-8 grid gap-4 sm:grid-cols-3">
+          <Stat label="Tenants" value={formatCount(orgs.length)} />
+          <Stat
+            label="On a paid plan"
+            value={formatCount(platformTotals.paying)}
+            sublabel={`of ${formatCount(orgs.length)} total`}
+          />
+          <Stat
+            label="MTD spend, platform-wide"
+            value={formatUsd(platformTotals.spend)}
+            sublabel={`${formatCount(platformTotals.requests)} requests`}
+            accent
+          />
         </div>
       )}
 

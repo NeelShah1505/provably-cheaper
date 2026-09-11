@@ -179,6 +179,9 @@ export interface AdminOrgDetail {
   policies: Policy[];
   teams: Team[];
   members: Member[];
+  /** Every key in the tenant — the org's own `/keys` page narrows this to "yours plus
+   *  shared" for anyone who isn't an owner or admin; staff see all of it here. */
+  keys: ApiKey[];
 }
 
 /** One row of `GET /api/admin/audit` / `GET /api/audit-log.jsonl`. */
@@ -654,6 +657,14 @@ export const api = {
 
   createKey: (input: {
     name: string;
+    /**
+     * The project this key belongs to. A key's project is set once, at creation, and
+     * cannot be moved afterward — the gateway also verifies the project actually
+     * belongs to the caller's own organisation, so an id from elsewhere is refused
+     * with a 400 rather than silently scoping the key to a project it has no business
+     * touching. Omit for a shared, org-wide key.
+     */
+    team_id?: string;
     rate_limit_per_minute?: number;
     monthly_budget_mc?: number;
     allowed_models?: string[];

@@ -70,6 +70,78 @@ async fn the_full_key_lifecycle_works() {
 }
 
 #[tokio::test]
+async fn a_key_cannot_be_scoped_to_another_organisations_project() {
+    // do_create_key inserted the caller-supplied team_id verbatim with no ownership
+    // check — any org member could mint a key carrying another tenant's project id, and
+    // every request that key later authenticated would resolve team_name/project-scoped
+    // policy against a project it has no business touching. Found wiring the dashboard's
+    // "create a key for this project" flow, which is what made this reachable through
+    // the UI rather than only by hand-crafting the request body.
+    let Some((state, pool)) = setup().await else {
+        return skip("a_key_cannot_be_scoped_to_another_organisations_project");
+    };
+    use aegis_gateway::routes::management;
+    use axum::extract::{Json, State};
+    use axum::http::StatusCode;
+
+    let fixture = create_org(&pool, "key-scope-home").await;
+    let other_org = create_org(&pool, "key-scope-foreign").await;
+    let foreign_team = repo::create_team(&pool, other_org.org_id, "not-yours", None, None)
+        .await
+        .expect("foreign team creation");
+
+    let headers = owner_session_headers(&pool, &fixture).await;
+
+    // A key scoped to another organisation's project is refused outright.
+    let refused = management::create_key(
+        State(state.clone()),
+        headers.clone(),
+        Json(management::CreateKeyRequest {
+            name: "cross-tenant".to_string(),
+            team_id: Some(foreign_team.id),
+            rate_limit_per_minute: None,
+            monthly_budget_mc: None,
+            allowed_models: None,
+            expires_at: None,
+            assigned_to_user_id: None,
+        }),
+    )
+    .await;
+    assert_eq!(
+        refused.status(),
+        StatusCode::BAD_REQUEST,
+        "CROSS-TENANT LEAK: a key was created scoped to another organisation's project"
+    );
+
+    // The unremarkable case — a key scoped to a project that actually belongs to the
+    // caller's own org — must still work; this is a tenant-ownership check, not a ban on
+    // project-scoped keys.
+    let own_team = repo::create_team(&pool, fixture.org_id, "checkout", None, None)
+        .await
+        .expect("own team creation");
+    let accepted = management::create_key(
+        State(state.clone()),
+        headers,
+        Json(management::CreateKeyRequest {
+            name: "in-tenant".to_string(),
+            team_id: Some(own_team.id),
+            rate_limit_per_minute: None,
+            monthly_budget_mc: None,
+            allowed_models: None,
+            expires_at: None,
+            assigned_to_user_id: None,
+        }),
+    )
+    .await;
+    assert_eq!(accepted.status(), StatusCode::CREATED);
+    let body = body_json(accepted).await;
+    assert_eq!(body["metadata"]["team_id"], own_team.id.to_string());
+
+    cleanup(&pool, &fixture).await;
+    cleanup(&pool, &other_org).await;
+}
+
+#[tokio::test]
 async fn usage_records_are_written_idempotently() {
     // Phase 2: the usage worker redelivers on restart, so a repeated insert must not
     // double-bill. This is the property that makes at-least-once delivery safe.
