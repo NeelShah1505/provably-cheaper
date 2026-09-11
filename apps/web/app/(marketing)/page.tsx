@@ -1,6 +1,5 @@
 import Link from "next/link";
 import { SavingsCalculator } from "@/components/savings-calculator";
-import { RoutingSimulator } from "@/components/routing-simulator";
 import { AegisLogo } from "@/components/ui";
 
 /**
@@ -73,21 +72,48 @@ export default function HomePage() {
         </div>
       </section>
 
-      {/* --- LIVE INTERACTIVE SIMULATOR --- */}
-      <section className="space-y-4">
-        <div className="text-center">
-          <div className="font-mono text-[11px] uppercase tracking-[0.16em] text-[var(--color-muted-on-desk)] font-bold">
-            Interactive Testbed
+      {/* --- LIVE EXPERIENCE TEASER --- */}
+      <section className="rounded-3xl border-[1.5px] border-[var(--color-accent)] bg-[var(--color-surface)] px-6 py-10 text-[var(--color-ink)] sm:px-10 shadow-[4px_4px_0_var(--shadow-color)] relative overflow-hidden">
+        <div
+          className="pointer-events-none absolute inset-0"
+          style={{
+            background:
+              "radial-gradient(500px 250px at 90% 0%, rgba(168,52,30,.15), transparent 60%)",
+          }}
+        />
+        <div className="relative mx-auto max-w-3xl text-center">
+          <div className="font-mono text-[11px] font-bold uppercase tracking-[0.2em] text-[var(--color-accent)]">
+            ✦ New — Interactive Experience
           </div>
-          <h2 className="mx-auto mt-2 max-w-2xl text-2xl sm:text-3xl font-bold tracking-tight text-[var(--color-paper-on-desk)]">
-            Real-time sub-millisecond routing simulator
+          <h2 className="mt-3 text-2xl sm:text-3xl font-bold tracking-tight text-[var(--color-ink)]">
+            Watch every request get classified, routed, and saved — live
           </h2>
-          <p className="mx-auto mt-1 max-w-xl text-xs sm:text-sm text-[var(--color-muted-on-desk)] font-semibold">
-            See how prompt classification, exact-match cache hits, and downscaled models reduce costs down to the micro-cent.
+          <p className="mx-auto mt-3 max-w-xl text-xs sm:text-sm text-[var(--color-muted)] font-semibold">
+            Three interactive stations: a pipeline visualizer, a cost battle arena, and an X-Ray audit trail.
+            All running in your browser with Aegis&apos;s actual pricing logic.
           </p>
-        </div>
-        <div className="mt-4">
-          <RoutingSimulator />
+          <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+            <Link
+              href="/experience"
+              className="rounded-lg bg-[var(--color-accent)] px-7 py-3 font-bold text-[var(--color-surface)] shadow-[3px_3px_0_var(--shadow-color)] transition-all hover:bg-[var(--color-accent-dark)] active:scale-95 border border-[var(--color-accent-dark)]"
+            >
+              See it live →
+            </Link>
+          </div>
+          <div className="mt-6 grid grid-cols-3 gap-3">
+            <div className="rounded-xl border border-[var(--color-ink)] bg-[var(--color-surface2)] p-3 text-center">
+              <div className="text-lg font-bold text-[var(--color-ink)]">①</div>
+              <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--color-muted-light)] mt-1">Pipeline Journey</div>
+            </div>
+            <div className="rounded-xl border border-[var(--color-ink)] bg-[var(--color-surface2)] p-3 text-center">
+              <div className="text-lg font-bold text-[var(--color-ink)]">②</div>
+              <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--color-muted-light)] mt-1">Cost Arena</div>
+            </div>
+            <div className="rounded-xl border border-[var(--color-ink)] bg-[var(--color-surface2)] p-3 text-center">
+              <div className="text-lg font-bold text-[var(--color-ink)]">③</div>
+              <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--color-muted-light)] mt-1">X-Ray Audit</div>
+            </div>
+          </div>
         </div>
       </section>
 

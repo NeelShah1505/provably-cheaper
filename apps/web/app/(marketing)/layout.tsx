@@ -31,6 +31,12 @@ export default function MarketingLayout({
           <div className="flex items-center gap-x-4 gap-y-2 text-sm sm:gap-x-6">
             <div className="hidden items-center gap-x-6 md:flex font-bold text-xs uppercase tracking-wide">
               <Link
+                className="text-[var(--color-accent)] hover:text-[var(--color-accent-dark)] transition-colors"
+                href="/experience"
+              >
+                Experience ✦
+              </Link>
+              <Link
                 className="text-[var(--color-muted-on-desk)] hover:text-[var(--color-paper-on-desk)] transition-colors"
                 href="/connect"
               >

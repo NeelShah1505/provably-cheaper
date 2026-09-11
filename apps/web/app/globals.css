@@ -275,3 +275,36 @@
 @keyframes scan-sweep {
   100% { transform: translateX(100%); }
 }
+
+/* Header line typewriter reveal for the X-Ray audit */
+@keyframes header-appear {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.header-line-appear {
+  animation: header-appear 0.18s ease-out both;
+}
+
+/* Range slider thumb — cross-browser, matches Deskwork */
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background-color: var(--color-accent);
+  border: 2px solid var(--color-accent-dark);
+  cursor: pointer;
+  box-shadow: 2px 2px 0 var(--shadow-color);
+}
+
+input[type="range"]::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background-color: var(--color-accent);
+  border: 2px solid var(--color-accent-dark);
+  cursor: pointer;
+  box-shadow: 2px 2px 0 var(--shadow-color);
+}
