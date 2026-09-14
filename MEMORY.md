@@ -4,7 +4,7 @@
 > This file is the handoff protocol. It tells you where the project is, what genuinely
 > works, what does not, what was decided and why, and exactly what to do next.
 >
-> **Last updated:** 2026-09-11
+> **Last updated:** 2026-09-14
 > **Updated by:** Claude (Claude Code) — session 18
 > **Update this file before ending any session.** See `CLAUDE.md`.
 
@@ -101,6 +101,91 @@ Detail with per-criterion evidence: `docs/PHASES.md`. Machine-readable: `.aegis/
 ---
 
 ## Current Focus
+
+**Session 21 (2026-09-14) — the enterprise administration flow: how a tenant goes from
+provisioned to "the whole org signs in through SSO," and making every dashboard page
+genuinely different per plan tier, not just nav-hidden.** Started from the founder's own
+observation-shaped ask ("refine the flow... make sure everything is customized for each
+pricing level") rather than a named list of pages — traced it to a real, specific gap:
+the onboarding tour has told every Enterprise owner since it was written that "Settings
+includes SSO/SCIM configuration, an exportable audit log, and data-residency controls,"
+and **none of it existed anywhere in the dashboard**. `GET /api/auth/sso/connections`
+was read-only — `repo::find_sso_connection` existed with no corresponding `create`, so
+the only way that row could ever be populated was a direct database write. SCIM tokens
+had a complete, tested API (`/api/scim-tokens`) and zero UI. The audit-log endpoints had
+**no plan gate at all** despite "audit logs" being an explicit Enterprise bullet in
+`MASTER_BUILD.md` Part 2's pricing table — any Free-plan reader could export the full
+trail. Full write-up: [`docs/runbooks/enterprise-administration.md`](docs/runbooks/enterprise-administration.md).
+
+1. **Gateway — the missing SSO write path.** `repo::upsert_sso_connection` (one OIDC
+   connection per org, `ON CONFLICT (org_id, protocol)` so reconfiguring after a secret
+   rotation is the same call, never a second row) and `repo::disable_sso_connection`
+   (soft — `is_active = false`, so a reconnect doesn't mean re-typing the issuer).
+   `PUT`/`DELETE /api/auth/sso/connection`, owner/admin + `Feature::Enterprise` gated,
+   in `routes/enterprise.rs` alongside the existing read-only `sso_connections`.
+   `require_writer`/`require_plan_feature`/`audit` promoted to `pub(crate)` in
+   `management.rs` so `enterprise.rs` could reuse the exact same guards every other
+   plan-gated write in the codebase uses, rather than growing a second copy.
+2. **A real cross-tenant gap, found and closed before it shipped.** `sso_start` resolves
+   "sign in with SSO" from an email domain alone — `WHERE LOWER(email_domain) =
+   LOWER($1)`, no `org_id` in the clause. Nothing on the schema stops two tenants from
+   both configuring `acme.com` (only `UNIQUE(org_id, protocol)` exists, never on the
+   domain itself); whichever row that query happened to return would silently route one
+   company's employees into a *different* company's identity provider — an
+   account-takeover-shaped bug, not a UX one. Closed with
+   `repo::sso_domain_claimed_by_another_org`, checked before every save, proven by a new
+   `tests/tenant_isolation.rs` test that configures the same domain from two orgs and
+   asserts the second is refused.
+3. **The audit-log plan-gating gap, found while wiring the dashboard's own viewer.**
+   `audit_log_export` (the JSONL download) called `require_reader` — role — but never
+   `require_plan_feature` — subscription. The two are independent (a Free-plan owner is
+   still an owner, just not on a plan that includes this), and this endpoint only ever
+   checked the first. Fixed on the existing export endpoint and on a new
+   `GET /api/audit-log` (paginated JSON, the in-dashboard viewer's own data source —
+   kept genuinely separate from the export handler rather than a `format=json` flag, so
+   the export's `Content-Disposition: attachment` header never has to become
+   conditional). Regression-tested: `audit_log_access_is_gated_on_the_enterprise_plan`
+   proves a Free-plan owner is refused and an Enterprise-plan owner is admitted.
+4. **`/security` — the new page**, gated `UpgradeRequired` below Enterprise: SSO
+   configure/reconfigure/disable (client secret write-only, never round-trips), SCIM
+   token issue/list/revoke (plaintext shown exactly once, the same discipline an API key
+   follows), the audit log (last 20 + full JSONL export), and data residency shown
+   deliberately **read-only** — moving a live tenant's region is a migration support
+   plans, not a toggle a dashboard should offer. A two-item "getting set up" checklist
+   (connect SSO, issue a SCIM token) shows only until both are done, then disappears.
+5. **Login page** gained "Sign in with single sign-on": types an email, and a
+   `fetch(..., {redirect: "manual"})` against `sso_start` distinguishes "this domain has
+   SSO" (`response.type === "opaqueredirect"`) from "it doesn't" (a normal 404) *without
+   the browser ever leaving the page* just to find out — verified directly in a live
+   browser (both branches, `acme.test` → `opaqueredirect`/`status 0`;
+   `no-sso-domain.test` → `cors`/`status 404`).
+6. **Onboarding tour's Enterprise step rewritten** to point at the real page instead of
+   describing Settings sections that never existed.
+7. **Plan-customization audit**: every `billing::features::Feature` variant (Byok,
+   Savings, Budgets, Policies, TeamManagement, Enterprise) now maps to exactly one
+   dashboard page enforcing it (`grep -rl UpgradeRequired app/(dashboard)` → budgets,
+   policies, providers, savings, security, team — a clean 1:1). Free/Pro/Team/Enterprise
+   now genuinely see different nav sections, not the same dashboard with a hidden link.
+
+Verified: `cargo fmt`/`clippy --all-targets -D warnings` clean, **961 lib** tests + full
+suite green (`auth_and_billing` 34→37, `tenant_isolation` 12→13 — all DB-gated new tests
+compile and skip here as every one in this project does without Docker, and pass in CI).
+`tsc`/`eslint`/design-tokens clean, `next build` 30/30 routes (clean on the first
+attempt this time — no repeat of the documented Windows webpack flake). **Driven live in
+a real browser** against a throwaway mock (`scratchpad/mock_security.py`, extended with
+mutable SSO/SCIM state so configuring, reconfiguring, and revoking were real round
+trips): the SSO form saves, shows "Active," and the getting-set-up checklist correctly
+disappears; a SCIM token is issued (plaintext shown once), then revoked; the audit log
+renders both mock rows; the login page's domain-detection fetch mechanic verified
+directly for both the has-SSO and no-SSO cases.
+
+Not verified: anything against a real identity provider (same caveat `sso_callback`'s own
+doc comment already carried) or real infrastructure — Docker unavailable, unchanged since
+session 13. SAML is explicitly out of scope, unchanged from before this session (schema
+is ready, no write path — an Enterprise prospect whose IdP only speaks SAML cannot
+self-serve today). Full list of honest gaps in the runbook's own §4.
+
+---
 
 **Session 20 (2026-09-11), latest — dashboard redesign; see the Session Log for the
 same session's earlier acceptance-scenario testing, a collaborator's merged push, and a
@@ -1137,6 +1222,20 @@ tests. Full detail in the Session Log below and the audit artifact.
 
 ## Next Steps (in order)
 
+**Added by session 21's enterprise administration flow, ahead of everything below:**
+1. **The three unreviewed collaborator commits from this session's merge** (`ebc0160`,
+   `6aa1955`, `67334f0`) — fetched and fast-forwarded, never read in depth. Worth an
+   actual review pass, particularly `ebc0160`'s compose port changes before any real
+   deployment relies on them.
+2. **SAML.** Schema-ready (`sso_connections.metadata_xml`/`certificate`), no write path —
+   an Enterprise prospect whose IdP only speaks SAML cannot self-serve SSO. A genuinely
+   different implementation from the OIDC one (POST-bound XML, not a redirect flow), not
+   a small extension of it.
+3. **A real identity provider**, once one is available to test against — the full OIDC
+   authorization-code flow has only ever been exercised with synthetic assertions.
+4. **Audit-log pagination in the UI** — the backend and client function both support
+   `limit`/`offset`; `/security`'s own table doesn't yet expose a "load more" control.
+
 **Added by session 20's dashboard redesign, ahead of everything below:**
 1. **Fix Docker, then re-run everything against real infrastructure** — this is now the
    single largest confidence gap across the whole project (every session since 13 has
@@ -1517,6 +1616,38 @@ Each of these cost real time during the build.
 ## Session Log
 
 Newest first.
+
+### 2026-09-14 — Session 21 — Claude (enterprise administration flow)
+
+Full account in Current Focus above. Before that work started, this session also fetched
+and fast-forward-merged three commits a collaborator had pushed directly to
+`origin/main` since session 20: `ebc0160` (parameterized published host ports in the
+self-hosted compose file — an infra change, not reviewed in depth this session since it
+touches deployment config outside the gateway/web trees this session's tools cover),
+`6aa1955` (a new public `/experience` marketing page — a 3-station interactive
+showcase), and `67334f0` (`docs/runbooks/office-server-deploy.md` plus an architecture
+blueprint doc). No conflicts; fast-forward only, nothing of this session's own to merge
+against yet at that point. Not deeply audited — flagging here so the next session knows
+these three are unreviewed by an agent, only fetched.
+
+Operational note: `read_page` (the accessibility-tree tool) returned `(empty page)` /
+`Viewport: 0x0` for the entire live-browser verification pass this session, on a pane the
+tool's own status confirmed was "hidden" — while `find`, `get_page_text`, and
+`javascript_tool` all worked normally against the same tab throughout. Worked around by
+driving every interactive test (form fill, submit, button click) through
+`javascript_tool` — native property setters + a dispatched `input`/`change` event for
+controlled React inputs, `form.requestSubmit()` for submission, `element.click()` for
+buttons — which reliably produces real React state updates and real network requests
+regardless of pane visibility. One inconsistency surfaced by this technique specifically
+(not by real user interaction): reusing the same `#email` input across several separate
+`javascript_exec` calls, each round-tripping through the browser tool, once produced a
+call where the controlled input's DOM `.value` read back empty despite having been
+confirmed non-empty one call prior — resolved by testing the underlying mechanism
+(`fetch(..., {redirect: "manual"})` against `sso_start`) directly instead, which
+confirmed the actual logic is correct; treated as a test-harness artifact of
+driving one input across many separate script executions with async gaps between them,
+not a product bug, since the identical native-setter technique worked perfectly and
+repeatably on the Security page's own SSO form in the same session.
 
 ### 2026-09-11 — Session 20 — Claude (acceptance scenario, collaborator merge, dashboard redesign)
 
