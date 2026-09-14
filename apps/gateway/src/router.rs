@@ -162,6 +162,7 @@ pub fn build_router(state: AppState) -> Router {
         // capability nothing in the router actually provided. Found in the enterprise
         // readiness audit.
         .route("/api/audit-log.jsonl", get(management::audit_log_export))
+        .route("/api/audit-log", get(management::list_audit_log))
         .route("/api/billing/plan", get(management::billing_plan))
         .route("/api/billing/credits", get(management::list_credits))
         .route("/api/billing/referral", post(management::claim_referral))
@@ -202,6 +203,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/auth/sso/connections",
             get(enterprise::sso_connections),
+        )
+        // Self-service SSO configuration. sso_connections (above) was always read-only —
+        // there was no way, API or UI, for a customer or Aegis staff to actually create
+        // the row that endpoint reads, only a direct database write. See
+        // upsert_sso_connection's own doc comment.
+        .route(
+            "/api/auth/sso/connection",
+            put(enterprise::upsert_sso_connection).delete(enterprise::disable_sso_connection),
         );
 
     let admin_routes = Router::new()

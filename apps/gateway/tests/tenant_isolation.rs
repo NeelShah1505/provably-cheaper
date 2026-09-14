@@ -947,3 +947,65 @@ async fn per_member_usage_attributes_tokens_to_the_right_person_and_project() {
     cleanup(&pool, &ours).await;
     cleanup(&pool, &theirs).await;
 }
+
+#[tokio::test]
+async fn an_organisation_cannot_claim_another_organisations_sso_email_domain() {
+    // sso_start resolves "sign in with SSO" from an email address alone — it has no
+    // org_id in its WHERE clause, only LOWER(email_domain) = LOWER($1). Without an
+    // application-layer check, nothing on the schema (only UNIQUE(org_id, protocol),
+    // never on email_domain itself) stops two tenants from both configuring the same
+    // domain, at which point whichever row that query happens to return would silently
+    // redirect the *other* tenant's employees into the first tenant's identity provider —
+    // an account-takeover-shaped bug, not merely a UX one.
+    let Some((_, pool)) = setup().await else {
+        return skip("an_organisation_cannot_claim_another_organisations_sso_email_domain");
+    };
+
+    let first = create_org(&pool, "sso-domain-first").await;
+    let second = create_org(&pool, "sso-domain-second").await;
+
+    let secret = b"placeholder-ciphertext";
+    repo::upsert_sso_connection(
+        &pool,
+        first.org_id,
+        "https://idp.example/first",
+        "client-1",
+        secret,
+        "shared-domain-test.example",
+    )
+    .await
+    .expect("first org configures the domain");
+
+    // The second organisation must be refused before ever writing a row.
+    let claimed =
+        repo::sso_domain_claimed_by_another_org(&pool, second.org_id, "shared-domain-test.example")
+            .await
+            .expect("query");
+    assert!(
+        claimed,
+        "CROSS-TENANT LEAK: a second organisation could claim a domain the first org \
+         already owns for SSO"
+    );
+
+    // The first organisation reconfiguring its own domain must not trip its own check —
+    // this is an ownership check, not a domain-is-taken check.
+    let not_claimed_by_self =
+        repo::sso_domain_claimed_by_another_org(&pool, first.org_id, "shared-domain-test.example")
+            .await
+            .expect("query");
+    assert!(
+        !not_claimed_by_self,
+        "an organisation reconfiguring its own already-claimed domain must not be blocked"
+    );
+
+    // And the domain lookup that a real login attempt performs resolves to the org that
+    // actually owns it, never the other one.
+    let resolved = repo::find_sso_connection_by_domain(&pool, "shared-domain-test.example")
+        .await
+        .expect("query")
+        .expect("connection exists");
+    assert_eq!(resolved.org_id, first.org_id);
+
+    cleanup(&pool, &first).await;
+    cleanup(&pool, &second).await;
+}

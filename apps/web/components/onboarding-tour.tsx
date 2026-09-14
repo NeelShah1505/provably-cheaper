@@ -50,9 +50,9 @@ const STEPS: Step[] = [
     feature: "savings",
   },
   {
-    title: "Enterprise controls",
+    title: "Security & Compliance",
     description:
-      "Settings includes SSO/SCIM configuration, an exportable audit log, and data-residency controls — everything a compliance review will ask for.",
+      "Its own page in the sidebar: connect your identity provider for single sign-on, issue a SCIM token so your IdP provisions and deprovisions accounts automatically, and export the audit log — everything a compliance review will ask for.",
     feature: "enterprise",
   },
 ];

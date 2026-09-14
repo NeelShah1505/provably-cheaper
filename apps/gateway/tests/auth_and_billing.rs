@@ -1315,6 +1315,195 @@ async fn scim_tokens_can_be_issued_listed_and_revoked() {
 }
 
 #[tokio::test]
+async fn an_enterprise_owner_can_configure_and_disable_sso() {
+    // sso_connections (GET) was always read-only — repo::find_sso_connection existed with
+    // no corresponding create, so the only way this row could ever be populated was a
+    // direct database write. This is the first proof the write path — the actual
+    // self-service configuration a customer's own admin performs — round-trips.
+    use aegis_gateway::routes::enterprise;
+    use axum::extract::State;
+    use axum::http::StatusCode;
+
+    let Some((state, pool)) = setup().await else {
+        return skip("an_enterprise_owner_can_configure_and_disable_sso");
+    };
+
+    let fixture = create_org(&pool, "sso-enterprise").await;
+    repo::update_org_plan(&pool, fixture.org_id, "enterprise", 1_000)
+        .await
+        .expect("plan upgrade");
+    let headers = owner_session_headers(&pool, &fixture).await;
+
+    let response = enterprise::upsert_sso_connection(
+        State(state.clone()),
+        headers.clone(),
+        axum::extract::Json(enterprise::UpsertSsoConnectionRequest {
+            issuer: "https://login.microsoftonline.com/tenant-id/v2.0".to_string(),
+            client_id: "aegis-client".to_string(),
+            client_secret: "super-secret-value".to_string(),
+            email_domain: "sso-enterprise-test.example".to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(
+        body["connection"]["issuer"],
+        "https://login.microsoftonline.com/tenant-id/v2.0"
+    );
+    assert_eq!(body["connection"]["is_active"], true);
+    assert!(
+        body["connection"].get("client_secret").is_none(),
+        "the client secret must never round-trip in a response, encrypted or not"
+    );
+
+    // What the customer configured is what a real login attempt would resolve.
+    let stored = repo::find_sso_connection(&pool, fixture.org_id)
+        .await
+        .expect("query")
+        .expect("connection exists");
+    assert_eq!(stored.client_id.as_deref(), Some("aegis-client"));
+    assert_ne!(
+        stored.client_secret_encrypted.as_deref(),
+        Some("super-secret-value".as_bytes()),
+        "the secret must be encrypted at rest, not stored as plaintext"
+    );
+
+    // Reconfiguring (a rotated secret) is the same call, not a second connection.
+    let response = enterprise::upsert_sso_connection(
+        State(state.clone()),
+        headers.clone(),
+        axum::extract::Json(enterprise::UpsertSsoConnectionRequest {
+            issuer: "https://login.microsoftonline.com/tenant-id/v2.0".to_string(),
+            client_id: "aegis-client".to_string(),
+            client_secret: "rotated-secret-value".to_string(),
+            email_domain: "sso-enterprise-test.example".to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sso_connections WHERE org_id = $1")
+        .bind(fixture.org_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count query");
+    assert_eq!(
+        count.0, 1,
+        "reconfiguring must update the one row, not insert a second"
+    );
+
+    // Disabling it is a soft disable a real login attempt honours immediately.
+    let response = enterprise::disable_sso_connection(State(state), headers).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let after_disable = repo::find_sso_connection(&pool, fixture.org_id)
+        .await
+        .expect("query");
+    assert!(
+        after_disable.is_none(),
+        "find_sso_connection filters on is_active, so a disabled connection must not resolve"
+    );
+
+    cleanup(&pool, &fixture).await;
+}
+
+#[tokio::test]
+async fn sso_configuration_is_gated_on_the_enterprise_plan() {
+    // The plan-gating check every write in this codebase uses — proven here specifically
+    // because SSO is the one feature a customer would most expect "I'm the owner" to be
+    // sufficient for, and it deliberately is not.
+    use aegis_gateway::routes::enterprise;
+    use axum::extract::State;
+    use axum::http::StatusCode;
+
+    let Some((state, pool)) = setup().await else {
+        return skip("sso_configuration_is_gated_on_the_enterprise_plan");
+    };
+
+    let fixture = create_org(&pool, "sso-team-plan").await;
+    repo::update_org_plan(&pool, fixture.org_id, "team", 1_500)
+        .await
+        .expect("plan set");
+    let headers = owner_session_headers(&pool, &fixture).await;
+
+    let response = enterprise::upsert_sso_connection(
+        State(state),
+        headers,
+        axum::extract::Json(enterprise::UpsertSsoConnectionRequest {
+            issuer: "https://login.microsoftonline.com/tenant-id/v2.0".to_string(),
+            client_id: "aegis-client".to_string(),
+            client_secret: "super-secret-value".to_string(),
+            email_domain: "sso-team-plan-test.example".to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::FORBIDDEN,
+        "an owner on the Team plan must not be able to configure SSO — that is Enterprise \
+         only, being the owner does not override the plan gate"
+    );
+
+    cleanup(&pool, &fixture).await;
+}
+
+#[tokio::test]
+async fn audit_log_access_is_gated_on_the_enterprise_plan() {
+    // Regression test for a real gap found wiring the dashboard's own audit-log viewer:
+    // audit_log_export and list_audit_log both called require_reader (role) but never
+    // require_plan_feature (subscription) — so a Free-plan org could export its full
+    // audit trail, though the pricing table sells "audit logs" as an Enterprise bullet.
+    use aegis_gateway::routes::management;
+    use axum::extract::{Query, State};
+    use axum::http::StatusCode;
+
+    let Some((state, pool)) = setup().await else {
+        return skip("audit_log_access_is_gated_on_the_enterprise_plan");
+    };
+
+    let fixture = create_org(&pool, "audit-free-plan").await;
+    let headers = owner_session_headers(&pool, &fixture).await;
+
+    let response = management::list_audit_log(
+        State(state.clone()),
+        headers.clone(),
+        Query(management::AuditLogQuery {
+            limit: None,
+            offset: None,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let response = management::audit_log_export(
+        State(state.clone()),
+        headers.clone(),
+        Query(management::AuditLogQuery {
+            limit: None,
+            offset: None,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // And access returns once the org is actually on the Enterprise plan.
+    repo::update_org_plan(&pool, fixture.org_id, "enterprise", 1_000)
+        .await
+        .expect("plan upgrade");
+    let response = management::list_audit_log(
+        State(state),
+        headers,
+        Query(management::AuditLogQuery {
+            limit: None,
+            offset: None,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    cleanup(&pool, &fixture).await;
+}
+
+#[tokio::test]
 async fn a_scim_token_is_scoped_to_the_organisation_that_issued_it() {
     use aegis_gateway::routes::management;
     use axum::extract::{Path, State};

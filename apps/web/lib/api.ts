@@ -196,6 +196,39 @@ export interface AuditEntry {
   created_at: string;
 }
 
+/** `GET /api/audit-log` — a page of this organisation's own audit trail. */
+export interface AuditLogResponse {
+  entries: AuditEntry[];
+  limit: number;
+  offset: number;
+}
+
+/**
+ * This organisation's configured OIDC connection, from `GET /api/auth/sso/connections`.
+ * `null` (the field, not the response) when nothing is configured yet — a real, expected
+ * state for an Enterprise org that hasn't set SSO up, not an error.
+ */
+export interface SsoConnection {
+  protocol: "oidc";
+  issuer: string;
+  email_domain: string | null;
+  is_active: boolean;
+}
+
+export interface SsoConnectionsResponse {
+  connection: SsoConnection | null;
+  /** The base SCIM URL a customer's identity provider is pointed at, alongside a token
+   *  from {@link Api.createScimToken} — constant regardless of whether SSO is configured,
+   *  since SCIM provisioning and SSO login are independent capabilities. */
+  scim_endpoint: string;
+}
+
+export interface ScimToken {
+  id: string;
+  created_at: string;
+  revoked_at: string | null;
+}
+
 export interface User {
   id: string;
   email: string;
@@ -753,6 +786,67 @@ export const api = {
   providerHealth: () => apiRequest<ProviderHealthResponse>("/api/providers/health"),
 
   billingPlan: () => apiRequest<BillingPlan>("/api/billing/plan"),
+
+  // ---------------------------------------------------------------------------
+  // Enterprise: SSO, SCIM, audit log
+  // ---------------------------------------------------------------------------
+
+  /** This org's configured SSO connection, if any — owner/admin/member/viewer on any
+   *  plan may read this (it's what a login screen would show), but only the write calls
+   *  below are Enterprise-gated. */
+  ssoConnection: () =>
+    apiRequest<SsoConnectionsResponse>("/api/auth/sso/connections"),
+
+  /** Configure (or reconfigure) this organisation's OIDC connection. `PUT` because the
+   *  connection is a singleton per org — resubmitting after fixing a typo replaces it,
+   *  never adds a second one. Enterprise plan + owner/admin only; a lower plan gets a
+   *  403 `plan_restricted` even from the org's own owner. */
+  setSsoConnection: (input: {
+    issuer: string;
+    client_id: string;
+    client_secret: string;
+    email_domain: string;
+  }) =>
+    apiRequest<{ connection: SsoConnection; scim_endpoint: string }>(
+      "/api/auth/sso/connection",
+      { method: "PUT", body: input },
+    ),
+
+  /** Turn SSO off. A soft disable — the configured issuer/client id survive so
+   *  reconnecting doesn't mean typing them back in — so members provisioned only via
+   *  SSO/SCIM keep their accounts and simply need a password reset to sign in again. */
+  disableSso: () =>
+    apiRequest<{ disabled: boolean }>("/api/auth/sso/connection", {
+      method: "DELETE",
+    }),
+
+  listScimTokens: () =>
+    apiRequest<{ tokens: ScimToken[] }>("/api/scim-tokens"),
+
+  /** Issue a new SCIM provisioning token. The plaintext is in this response only, never
+   *  retrievable again — hand it to the identity provider's SCIM configuration screen
+   *  immediately, the same one-time-display discipline an API key follows. */
+  createScimToken: () =>
+    apiRequest<{ id: string; token: string; created_at: string }>(
+      "/api/scim-tokens",
+      { method: "POST" },
+    ),
+
+  revokeScimToken: (id: string) =>
+    apiRequest<{ revoked: boolean }>(`/api/scim-tokens/${id}`, {
+      method: "DELETE",
+    }),
+
+  /** A page of this org's own audit trail, for the in-dashboard viewer. Enterprise plan
+   *  only — see `list_audit_log`'s own doc comment for why this is gated at all. */
+  auditLog: (limit = 50, offset = 0) =>
+    apiRequest<AuditLogResponse>(
+      `/api/audit-log?limit=${limit}&offset=${offset}`,
+    ),
+
+  /** URL for the full JSONL export — a direct link (with credentials), so the browser
+   *  handles the download rather than the app buffering the whole file in memory. */
+  auditLogExportUrl: () => `${getApiUrl()}/api/audit-log.jsonl`,
 
   /** URL for the CSV export. A direct link, so the browser handles the download. */
 

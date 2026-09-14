@@ -32,7 +32,7 @@ use uuid::Uuid;
 // ---------------------------------------------------------------------------
 
 /// Authenticate and require write authority.
-async fn require_writer(state: &AppState, headers: &HeaderMap) -> Result<AuthContext> {
+pub(crate) async fn require_writer(state: &AppState, headers: &HeaderMap) -> Result<AuthContext> {
     let context = auth::authenticate_management(state, headers).await?;
     if !context.can_write() {
         return Err(AegisError::Forbidden(
@@ -75,7 +75,7 @@ async fn require_reader(state: &AppState, headers: &HeaderMap) -> Result<AuthCon
 /// this existed, nothing on the backend checked plan at all for any of the endpoints that
 /// call this — hiding the page in the UI was the only restriction, which any direct API
 /// call bypassed entirely. See `billing::features` for the plan/feature mapping.
-async fn require_plan_feature(
+pub(crate) async fn require_plan_feature(
     state: &AppState,
     org_id: Uuid,
     feature: crate::billing::features::Feature,
@@ -131,7 +131,7 @@ async fn assert_project_access(
 ///
 /// A failure here is logged but never propagated: an audit write must not undo the action
 /// it describes. A gap in the log is recoverable; a half-applied key rotation is not.
-async fn audit(
+pub(crate) async fn audit(
     state: &AppState,
     context: &AuthContext,
     action: &str,
@@ -3266,6 +3266,14 @@ pub async fn savings_report_csv(
 /// described a capability nothing in the router actually provided. Found in the enterprise
 /// readiness audit, alongside the related finding that the *admin* endpoint was also
 /// scoped to the wrong organisation for its own stated purpose.
+///
+/// Plan-gated on `Feature::Enterprise` as of the enterprise-administration pass: the
+/// pricing table (`MASTER_BUILD.md` Part 2) lists "audit logs" as an Enterprise bullet
+/// alongside SSO/SCIM/data residency, but this handler had no `require_plan_feature` call
+/// at all — every plan, Free included, could export the full audit trail. `require_reader`
+/// alone checks *role* (may this person read anything in the org), never *plan* (does the
+/// org's subscription include this at all); the two are independent, exactly like the
+/// module doc comment on `billing::features` warns.
 pub async fn audit_log_export(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3273,6 +3281,12 @@ pub async fn audit_log_export(
 ) -> Response {
     match async {
         let context = require_reader(&state, &headers).await?;
+        require_plan_feature(
+            &state,
+            context.org_id,
+            crate::billing::features::Feature::Enterprise,
+        )
+        .await?;
         let entries = repo::list_audit_logs(
             state.analytics_db()?,
             context.org_id,
@@ -3318,6 +3332,48 @@ pub async fn audit_log_export(
 pub struct AuditLogQuery {
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+}
+
+/// `GET /api/audit-log` — a customer's own audit trail, paginated JSON.
+///
+/// The in-dashboard counterpart to `audit_log_export`'s JSONL download: same query, same
+/// two-guard gate, same 1,000-row default page — but a normal JSON array a page can render
+/// as a table, rather than a file a browser would just try to save. Kept as a genuinely
+/// separate handler rather than a `format=json` flag on the export route, so the
+/// `Content-Disposition: attachment` header — correct for one, wrong for the other — never
+/// has to become conditional.
+pub async fn list_audit_log(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AuditLogQuery>,
+) -> Response {
+    match async {
+        let context = require_reader(&state, &headers).await?;
+        require_plan_feature(
+            &state,
+            context.org_id,
+            crate::billing::features::Feature::Enterprise,
+        )
+        .await?;
+        let limit = query.limit.unwrap_or(50);
+        let offset = query.offset.unwrap_or(0);
+        let entries =
+            repo::list_audit_logs(state.analytics_db()?, context.org_id, limit, offset).await?;
+
+        Ok::<_, AegisError>(respond(
+            StatusCode::OK,
+            serde_json::json!({
+                "entries": entries,
+                "limit": limit,
+                "offset": offset,
+            }),
+        ))
+    }
+    .await
+    {
+        Ok(response) => response,
+        Err(e) => e.into_response(),
+    }
 }
 
 /// Format micro-cents as a plain decimal for CSV, without a currency symbol.

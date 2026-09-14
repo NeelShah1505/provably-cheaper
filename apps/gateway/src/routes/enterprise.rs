@@ -699,6 +699,172 @@ pub async fn sso_connections(State(state): State<AppState>, headers: HeaderMap) 
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct UpsertSsoConnectionRequest {
+    /// The identity provider's OIDC issuer URL, e.g.
+    /// `https://login.microsoftonline.com/{tenant}/v2.0` or an Okta/Auth0 domain.
+    pub issuer: String,
+    pub client_id: String,
+    /// Only ever accepted here, never returned — [`repo::SsoConnectionRow`] skips it on
+    /// serialization even after encryption, the same convention a provider credential's
+    /// API key follows.
+    pub client_secret: String,
+    /// The email domain that routes a sign-in attempt to this connection — everyone at
+    /// `@acme.com` reaches Acme's identity provider from the email address alone, before
+    /// they have typed a password or identified their organisation any other way.
+    pub email_domain: String,
+}
+
+/// `PUT /api/auth/sso/connection` — configure (or reconfigure) this organisation's OIDC
+/// connection.
+///
+/// Owner/admin only, Enterprise plan only — the same two-guard shape every plan-gated
+/// write in this codebase uses (`require_writer` then `require_plan_feature`). `PUT`
+/// rather than `POST`: this resource is a singleton per organisation
+/// (`UNIQUE (org_id, protocol)`), and re-submitting the same form after fixing a typo is
+/// the same request, not a second connection accumulating alongside the first.
+pub async fn upsert_sso_connection(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<UpsertSsoConnectionRequest>,
+) -> Response {
+    match async {
+        let context = crate::routes::management::require_writer(&state, &headers).await?;
+        crate::routes::management::require_plan_feature(
+            &state,
+            context.org_id,
+            crate::billing::features::Feature::Enterprise,
+        )
+        .await?;
+        let pool = state.db()?;
+
+        let issuer = request.issuer.trim();
+        let client_id = request.client_id.trim();
+        let domain = request.email_domain.trim().to_ascii_lowercase();
+        if issuer.is_empty() || client_id.is_empty() {
+            return Err(AegisError::BadRequest(
+                "issuer and client_id are required".into(),
+            ));
+        }
+        if request.client_secret.trim().is_empty() {
+            return Err(AegisError::BadRequest("client_secret is required".into()));
+        }
+        // A deliberately loose shape check, not a full RFC 1035 validator: this is a
+        // domain to match an email address against (`sso_start`), not a hostname this
+        // process ever connects to, so the bar is "obviously not a domain" rather than
+        // full correctness.
+        if domain.is_empty() || !domain.contains('.') || domain.contains(['@', ' ']) {
+            return Err(AegisError::BadRequest(
+                "email_domain must be a bare domain, e.g. acme.com (no @, no scheme)".into(),
+            ));
+        }
+        if !(issuer.starts_with("https://") || issuer.starts_with("http://")) {
+            return Err(AegisError::BadRequest(
+                "issuer must be a full URL, e.g. https://login.microsoftonline.com/…".into(),
+            ));
+        }
+
+        // The check the schema itself cannot express: two tenants must never be able to
+        // claim the same email domain, or `sso_start`'s domain-only lookup would route
+        // one tenant's employees into another tenant's identity provider. See
+        // `repo::sso_domain_claimed_by_another_org`'s own doc comment.
+        if repo::sso_domain_claimed_by_another_org(pool, context.org_id, &domain).await? {
+            return Err(AegisError::BadRequest(format!(
+                "{domain} is already configured for single sign-on by a different \
+                 organisation. Contact support if you believe this is a mistake."
+            )));
+        }
+
+        let encrypted = crypto::encrypt(
+            &state.config.master_key,
+            request.client_secret.trim().as_bytes(),
+        )?;
+
+        let connection = repo::upsert_sso_connection(
+            pool,
+            context.org_id,
+            issuer,
+            client_id,
+            &encrypted,
+            &domain,
+        )
+        .await?;
+
+        crate::routes::management::audit(
+            &state,
+            &context,
+            "sso_connection.configured",
+            "sso_connection",
+            Some(connection.id),
+            // The issuer and domain are operational metadata, safe to log; the secret
+            // never reaches this call.
+            Some(serde_json::json!({"issuer": issuer, "email_domain": domain})),
+        )
+        .await;
+
+        Ok::<_, AegisError>(
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "connection": {
+                        "protocol": connection.protocol,
+                        "issuer": connection.issuer,
+                        "client_id": connection.client_id,
+                        "email_domain": connection.email_domain,
+                        "is_active": connection.is_active,
+                    },
+                    "scim_endpoint": format!("{}/scim/v2", state.config.base_url),
+                })),
+            )
+                .into_response(),
+        )
+    }
+    .await
+    {
+        Ok(response) => response,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `DELETE /api/auth/sso/connection` — turn off single sign-on for this organisation.
+///
+/// A soft disable (`repo::disable_sso_connection`), not a delete — see that function's
+/// own doc comment for why. Members who were only ever provisioned via SSO/SCIM keep
+/// their accounts; they simply need a password reset (or SCIM re-provisioning) to sign
+/// in again, exactly as disabling SSO at any real identity provider behaves.
+pub async fn disable_sso_connection(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    match async {
+        let context = crate::routes::management::require_writer(&state, &headers).await?;
+        crate::routes::management::require_plan_feature(
+            &state,
+            context.org_id,
+            crate::billing::features::Feature::Enterprise,
+        )
+        .await?;
+        let pool = state.db()?;
+
+        let disabled = repo::disable_sso_connection(pool, context.org_id).await?;
+        if disabled {
+            crate::routes::management::audit(
+                &state,
+                &context,
+                "sso_connection.disabled",
+                "sso_connection",
+                None,
+                None,
+            )
+            .await;
+        }
+
+        Ok::<_, AegisError>(Json(serde_json::json!({"disabled": disabled})).into_response())
+    }
+    .await
+    {
+        Ok(response) => response,
+        Err(e) => e.into_response(),
+    }
+}
+
 /// Small helper so a nested handler call can be returned from the outer `async` block.
 trait PipeOk {
     fn pipe_ok(self) -> Result<Response>;

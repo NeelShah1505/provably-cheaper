@@ -2901,6 +2901,91 @@ pub async fn find_sso_connection_by_domain(
     .map_err(AegisError::Database)
 }
 
+/// Whether an *other* organisation already claims this email domain for SSO.
+///
+/// `find_sso_connection_by_domain` resolves "sign in with SSO" from an email address
+/// alone, with no `org_id` in its `WHERE` clause — so if two tenants both configured
+/// `acme.com`, whichever row that query happens to return would silently redirect the
+/// *other* tenant's employees into the first tenant's identity provider. There is no
+/// database constraint preventing this (only `UNIQUE (org_id, protocol)` exists), so the
+/// write path must enforce it before ever accepting a domain.
+pub async fn sso_domain_claimed_by_another_org(
+    pool: &PgPool,
+    org_id: Uuid,
+    domain: &str,
+) -> Result<bool> {
+    let row: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT org_id FROM sso_connections \
+         WHERE LOWER(email_domain) = LOWER($1) AND is_active AND org_id != $2 \
+         LIMIT 1",
+    )
+    .bind(domain)
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(AegisError::Database)?;
+    Ok(row.is_some())
+}
+
+/// Create or replace an organisation's OIDC connection.
+///
+/// One connection per `(org_id, protocol)` — `ON CONFLICT` on that exact constraint, so
+/// reconfiguring (a new client secret after rotation, a corrected issuer URL) is the same
+/// call as the first setup, not a separate "update" path a caller could forget to use.
+/// SAML is schema-ready (`protocol`, `metadata_xml`, `certificate` all already exist on
+/// the table) but has no write path here — `sso_callback`'s own doc comment already
+/// states SAML is out of scope for this codebase's OIDC implementation, and this would
+/// just be a second, untested way to half-build it.
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_sso_connection(
+    pool: &PgPool,
+    org_id: Uuid,
+    issuer: &str,
+    client_id: &str,
+    client_secret_encrypted: &[u8],
+    email_domain: &str,
+) -> Result<SsoConnectionRow> {
+    sqlx::query_as::<_, SsoConnectionRow>(
+        "INSERT INTO sso_connections
+            (org_id, protocol, issuer, client_id, client_secret_encrypted, email_domain, is_active)
+         VALUES ($1, 'oidc', $2, $3, $4, $5, true)
+         ON CONFLICT (org_id, protocol) DO UPDATE SET
+            issuer = EXCLUDED.issuer,
+            client_id = EXCLUDED.client_id,
+            client_secret_encrypted = EXCLUDED.client_secret_encrypted,
+            email_domain = EXCLUDED.email_domain,
+            is_active = true
+         RETURNING id, org_id, protocol, issuer, client_id, client_secret_encrypted,
+                   email_domain, is_active, created_at",
+    )
+    .bind(org_id)
+    .bind(issuer)
+    .bind(client_id)
+    .bind(client_secret_encrypted)
+    .bind(email_domain)
+    .fetch_one(pool)
+    .await
+    .map_err(AegisError::Database)
+}
+
+/// Disable an organisation's OIDC connection. Deliberately a soft disable
+/// (`is_active = false`), not a delete: `sso_start` and `sso_callback` both gate on
+/// `is_active`, so this immediately stops new logins without destroying the configured
+/// issuer/client id an admin would otherwise have to type back in to reconnect. Returns
+/// `false` when there was nothing active to disable, so the caller can tell "already off"
+/// from "just turned off."
+pub async fn disable_sso_connection(pool: &PgPool, org_id: Uuid) -> Result<bool> {
+    let result = sqlx::query(
+        "UPDATE sso_connections SET is_active = false \
+         WHERE org_id = $1 AND protocol = 'oidc' AND is_active",
+    )
+    .bind(org_id)
+    .execute(pool)
+    .await
+    .map_err(AegisError::Database)?;
+    Ok(result.rows_affected() > 0)
+}
+
 /// Daily spend totals for an organisation, most recent last.
 ///
 /// Feeds the spend anomaly detector, which needs a baseline of the org against itself
