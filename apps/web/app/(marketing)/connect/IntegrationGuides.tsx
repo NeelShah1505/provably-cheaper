@@ -1,29 +1,10 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { CodeBlock } from "@/components/ui";
 
 /**
  * Real, provider-organized integration docs.
- *
- * Previously this section was a flat list where 4 of 5 examples were OpenAI-shaped
- * (curl to /v1/chat/completions, the OpenAI Python/Node SDKs, Cursor's "OpenAI API Key"
- * field) despite the page's own "Works with" badges above advertising Anthropic SDK
- * support — there was no Anthropic SDK guide anywhere, and no Google/Gemini guide at
- * all. Found live: a customer landing here after seeing "Anthropic SDK" in the badge
- * row had nothing to copy.
- *
- * The gateway genuinely has two request surfaces (apps/gateway/src/router.rs):
- * /v1/chat/completions (OpenAI wire shape) and /v1/messages (Anthropic wire shape,
- * accepts x-api-key or Authorization: Bearer — apps/gateway/src/routes/
- * anthropic_compat.rs). Neither restricts which *provider* actually serves the
- * request — the router dispatches on the `model` field regardless of which surface
- * received it, so any model, from any provider, is reachable from either surface. That
- * fact is the actual answer to "why does it only show OpenAI": it never had to be
- * OpenAI-only, the docs just never said so. Google/Gemini has no third native surface
- * (Google's own SDK speaks a different wire protocol neither of these emulates), so
- * Gemini models are called by naming them directly through one of the two surfaces
- * above — shown explicitly in its own tab below rather than left for someone to guess.
  */
 
 type ProviderId = "openai" | "anthropic" | "google" | "modes";
@@ -37,6 +18,17 @@ const PROVIDERS: { id: ProviderId; label: string; sub: string }[] = [
 
 export function IntegrationGuides() {
   const [active, setActive] = useState<ProviderId>("openai");
+  const [baseUrl, setBaseUrl] = useState("http://129.121.135.39:8080/v1");
+  const [rawHost, setRawHost] = useState("http://129.121.135.39:8080");
+
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      const hostname = window.location.hostname;
+      const protocol = window.location.protocol;
+      setBaseUrl(`${protocol}//${hostname}:8080/v1`);
+      setRawHost(`${protocol}//${hostname}:8080`);
+    }
+  }, []);
 
   return (
     <div className="mx-auto max-w-3xl space-y-5">
@@ -68,10 +60,10 @@ export function IntegrationGuides() {
         ))}
       </div>
 
-      {active === "openai" && <OpenAiPanel />}
-      {active === "anthropic" && <AnthropicPanel />}
-      {active === "google" && <GooglePanel />}
-      {active === "modes" && <RoutingModes />}
+      {active === "openai" && <OpenAiPanel baseUrl={baseUrl} />}
+      {active === "anthropic" && <AnthropicPanel rawHost={rawHost} />}
+      {active === "google" && <GooglePanel baseUrl={baseUrl} />}
+      {active === "modes" && <RoutingModes baseUrl={baseUrl} />}
     </div>
   );
 }
@@ -84,7 +76,7 @@ function PanelIntro({ children }: { children: React.ReactNode }) {
   );
 }
 
-function OpenAiPanel() {
+function OpenAiPanel({ baseUrl }: { baseUrl: string }) {
   return (
     <div className="space-y-3">
       <PanelIntro>
@@ -97,7 +89,7 @@ function OpenAiPanel() {
       <GuideItem
         title="Cursor / IDE Integration"
         instruction="Settings → Models → enable OpenAI API Key, paste your aegis_sk_ key, tick Override OpenAI Base URL and set it to the URL below."
-        code={`Base URL:  http://localhost:8080/v1
+        code={`Base URL:  ${baseUrl}
 API Key:   aegis_sk_live_your_key_here`}
         language="text"
       />
@@ -108,7 +100,7 @@ API Key:   aegis_sk_live_your_key_here`}
         code={`from openai import OpenAI
 
 client = OpenAI(
-    base_url="http://localhost:8080/v1",
+    base_url="${baseUrl}",
     api_key="aegis_sk_live_your_key_here",
 )
 
@@ -125,7 +117,7 @@ response = client.chat.completions.create(
         code={`import OpenAI from "openai";
 
 const client = new OpenAI({
-  baseURL: "http://localhost:8080/v1",
+  baseURL: "${baseUrl}",
   apiKey: process.env.AEGIS_API_KEY,
 });
 
@@ -139,7 +131,7 @@ const response = await client.chat.completions.create({
       <GuideItem
         title="Raw HTTP / cURL"
         instruction="Standard HTTP POST to the completions endpoint:"
-        code={`curl http://localhost:8080/v1/chat/completions \\
+        code={`curl ${baseUrl}/chat/completions \\
   -H "Authorization: Bearer aegis_sk_live_your_key_here" \\
   -H "Content-Type: application/json" \\
   -d '{
@@ -151,7 +143,7 @@ const response = await client.chat.completions.create({
   );
 }
 
-function AnthropicPanel() {
+function AnthropicPanel({ rawHost }: { rawHost: string }) {
   return (
     <div className="space-y-3">
       <PanelIntro>
@@ -163,7 +155,7 @@ function AnthropicPanel() {
       <GuideItem
         title="Claude Code CLI & Terminal"
         instruction="Export the following two environment variables before running the claude command:"
-        code={`export ANTHROPIC_BASE_URL="http://localhost:8080"
+        code={`export ANTHROPIC_BASE_URL="${rawHost}"
 export ANTHROPIC_API_KEY="aegis_sk_live_your_key_here"
 
 claude`}
@@ -175,7 +167,7 @@ claude`}
         code={`from anthropic import Anthropic
 
 client = Anthropic(
-    base_url="http://localhost:8080",
+    base_url="${rawHost}",
     api_key="aegis_sk_live_your_key_here",
 )
 
@@ -193,7 +185,7 @@ response = client.messages.create(
         code={`import Anthropic from "@anthropic-ai/sdk";
 
 const client = new Anthropic({
-  baseURL: "http://localhost:8080",
+  baseURL: "${rawHost}",
   apiKey: process.env.AEGIS_API_KEY,
 });
 
@@ -208,7 +200,7 @@ const response = await client.messages.create({
       <GuideItem
         title="Raw HTTP / cURL"
         instruction="The SDK's own auth header works directly — x-api-key or Authorization: Bearer, either is accepted:"
-        code={`curl http://localhost:8080/v1/messages \\
+        code={`curl ${rawHost}/v1/messages \\
   -H "x-api-key: aegis_sk_live_your_key_here" \\
   -H "anthropic-version: 2023-06-01" \\
   -H "Content-Type: application/json" \\
@@ -222,7 +214,7 @@ const response = await client.messages.create({
   );
 }
 
-function GooglePanel() {
+function GooglePanel({ baseUrl }: { baseUrl: string }) {
   return (
     <div className="space-y-3">
       <PanelIntro>
@@ -238,7 +230,7 @@ function GooglePanel() {
         code={`from openai import OpenAI
 
 client = OpenAI(
-    base_url="http://localhost:8080/v1",
+    base_url="${baseUrl}",
     api_key="aegis_sk_live_your_key_here",
 )
 
@@ -252,7 +244,7 @@ response = client.chat.completions.create(
       <GuideItem
         title="Raw HTTP / cURL"
         instruction="Same OpenAI-shaped request, Google model id:"
-        code={`curl http://localhost:8080/v1/chat/completions \\
+        code={`curl ${baseUrl}/chat/completions \\
   -H "Authorization: Bearer aegis_sk_live_your_key_here" \\
   -H "Content-Type: application/json" \\
   -d '{
@@ -278,7 +270,7 @@ response = client.chat.completions.create(
  * Routing modes, documented because they are a real header a customer can send and were
  * previously undocumented anywhere in the product.
  */
-function RoutingModes() {
+function RoutingModes({ baseUrl }: { baseUrl: string }) {
   return (
     <div className="mx-auto max-w-3xl space-y-4">
       <div className="rounded-2xl border border-[var(--color-ink)] bg-[var(--color-surface2)] p-5 shadow-[3px_3px_0_var(--shadow-color)]">
@@ -339,7 +331,7 @@ function RoutingModes() {
       <GuideItem
         title="Set a mode on a single request"
         instruction="Any surface, any SDK — it is just a header:"
-        code={`curl http://localhost:8080/v1/chat/completions \\
+        code={`curl ${baseUrl}/chat/completions \\
   -H "Authorization: Bearer aegis_sk_live_your_key_here" \\
   -H "X-Aegis-Routing-Hint: economy" \\
   -H "Content-Type: application/json" \\
