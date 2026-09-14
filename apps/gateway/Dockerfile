@@ -21,17 +21,19 @@ COPY Cargo.toml Cargo.lock rustfmt.toml ./
 COPY apps/gateway/Cargo.toml apps/gateway/Cargo.toml
 
 # A stub source tree lets `cargo build` compile dependencies without the real code.
-RUN mkdir -p apps/gateway/src/bin \
+RUN mkdir -p apps/gateway/src/bin apps/gateway/benches \
     && echo "fn main() {}" > apps/gateway/src/main.rs \
     && echo "" > apps/gateway/src/lib.rs \
     && echo "fn main() {}" > apps/gateway/src/bin/dump_features.rs \
+    && echo "fn main() {}" > apps/gateway/benches/semantic_embedding.rs \
     && cargo build --release --locked \
-    && rm -rf apps/gateway/src
+    && rm -rf apps/gateway/src apps/gateway/benches
 
 # Now the real source.
 COPY apps/gateway/src apps/gateway/src
 COPY apps/gateway/migrations apps/gateway/migrations
 COPY apps/gateway/fixtures apps/gateway/fixtures
+COPY apps/gateway/benches apps/gateway/benches
 
 # Touch the entrypoints so cargo rebuilds them rather than reusing the stub artifacts.
 RUN touch apps/gateway/src/main.rs apps/gateway/src/lib.rs \
