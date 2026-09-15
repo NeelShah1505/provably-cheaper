@@ -4478,11 +4478,81 @@ pub async fn compression_preview(
     }
 }
 
-/// Body for [`compression_preview`].
+/// Body for [`compression_preview`] and [`compression_preview_public`].
 #[derive(Debug, Deserialize)]
 pub struct CompressionPreviewRequest {
     pub messages: Vec<crate::types::Message>,
     /// Model whose input rate prices the saving. Defaults to `openai/gpt-4o`.
     #[serde(default)]
     pub model: Option<String>,
+}
+
+/// `POST /api/compression/preview` — **public, no authentication required.**
+///
+/// Identical to [`compression_preview`] but callable without an API key or session cookie.
+/// This is the growth-loop entry point: anyone can paste a conversation and see real token
+/// savings before signing up. No provider call is made, nothing is billed, no usage record
+/// is written.
+pub async fn compression_preview_public(
+    State(state): State<AppState>,
+    Json(request): Json<CompressionPreviewRequest>,
+) -> Response {
+    let model = request
+        .model
+        .clone()
+        .unwrap_or_else(|| "openai/gpt-4o".to_string());
+
+    let mut normalized = crate::types::NormalizedRequest {
+        messages: request.messages.clone(),
+        ..crate::types::NormalizedRequest::simple(&model, "")
+    };
+
+    let before_text = normalized.all_text();
+    let cache_bust_report = crate::engine::cache_bust::scan(&normalized.system_text());
+    let result = crate::engine::compressor::compress(
+        &mut normalized,
+        &crate::engine::compressor::CompressorConfig::default(),
+    );
+    let after_text = normalized.all_text();
+
+    let pricing = state.pricing();
+    let (input_rate_mc, cost_saved_mc) = match pricing.get(&model) {
+        Some(m) => (
+            m.input_per_mtok.as_i64(),
+            (m.input_per_mtok.as_i64().saturating_mul(result.tokens_saved() as i64))
+                / 1_000_000,
+        ),
+        None => (0, 0),
+    };
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "model": model,
+            "tokens_before": result.tokens_before,
+            "tokens_after": result.tokens_after,
+            "tokens_saved": result.tokens_saved(),
+            "savings_percent": (result.savings_percent() * 100.0).round() / 100.0,
+            "input_rate_per_mtok_mc": input_rate_mc,
+            "cost_saved_mc": cost_saved_mc,
+            "cost_saved_usd": format!("{:.6}", cost_saved_mc as f64 / 1_000_000.0),
+            "techniques": {
+                "duplicate_system_messages_removed": result.duplicate_system_messages_removed,
+                "json_blocks_minified": result.json_blocks_minified,
+                "duplicate_blocks_referenced": result.duplicate_blocks_referenced,
+                "stale_tool_results_trimmed": result.stale_tool_results_trimmed,
+                "whitespace_chars_removed": result.whitespace_chars_removed,
+                "messages_truncated": result.messages_truncated,
+            },
+            "prompt_before": before_text,
+            "prompt_after": after_text,
+            "messages_after": normalized.messages,
+            "cache_bust": {
+                "detected": cache_bust_report.detected(),
+                "occurrences": cache_bust_report.count(),
+                "kinds": cache_bust_report.hits.iter().map(|h| h.kind).collect::<Vec<_>>(),
+            },
+        })),
+    )
+        .into_response()
 }
