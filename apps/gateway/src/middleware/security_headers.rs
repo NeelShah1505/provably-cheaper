@@ -16,8 +16,10 @@ pub const API_CSP: &str = "default-src 'none'; frame-ancestors 'none'; base-uri 
 /// HSTS: two years, subdomains included, preload-eligible.
 pub const HSTS: &str = "max-age=63072000; includeSubDomains; preload";
 
-/// The header set applied to every response.
-pub fn headers(is_production: bool) -> Vec<(HeaderName, HeaderValue)> {
+/// The header set applied to every response. `requires_tls` gates HSTS only — see
+/// `Environment::requires_tls`'s own doc comment for why a real, non-development
+/// deployment (self-hosted included) does not automatically imply this is true.
+pub fn headers(requires_tls: bool) -> Vec<(HeaderName, HeaderValue)> {
     let mut headers = vec![
         (
             HeaderName::from_static("x-content-type-options"),
@@ -45,10 +47,10 @@ pub fn headers(is_production: bool) -> Vec<(HeaderName, HeaderValue)> {
         ),
     ];
 
-    // HSTS only over TLS. Sending it from a plain-HTTP development server would pin
-    // localhost to https in the developer browser, which is a genuinely annoying thing to
-    // undo.
-    if is_production {
+    // HSTS only over TLS. Sending it from a plain-HTTP server — a local dev server, or a
+    // self-hosted deployment with no TLS termination — would pin that origin to https in
+    // the visitor's browser, which is actively harmful to undo, not merely unnecessary.
+    if requires_tls {
         headers.push((
             HeaderName::from_static("strict-transport-security"),
             HeaderValue::from_static(HSTS),

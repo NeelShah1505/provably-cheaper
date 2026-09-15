@@ -28,7 +28,12 @@ pub async fn connect(config: &Config) -> Result<PgPool> {
         .parse()
         .map_err(|e| AegisError::Config(format!("invalid DATABASE_URL: {e}")))?;
 
-    if config.environment.is_production_like() {
+    // Not `requires_real_secrets` — a self-hosted deployment's bundled Postgres container
+    // carries no server certificate (see `infra/docker-compose.self-hosted.yml`'s own
+    // "No TLS termination" note), so requiring SSL here would refuse to connect at all,
+    // on infrastructure this process cannot see or control. See
+    // `Environment::requires_tls`'s own doc comment.
+    if config.environment.requires_tls() {
         options = options.ssl_mode(PgSslMode::Require);
     }
 
@@ -64,7 +69,7 @@ pub async fn connect_replica(config: &Config) -> Result<Option<PgPool>> {
         .parse()
         .map_err(|e| AegisError::Config(format!("invalid DATABASE_REPLICA_URL: {e}")))?;
 
-    if config.environment.is_production_like() {
+    if config.environment.requires_tls() {
         options = options.ssl_mode(PgSslMode::Require);
     }
 

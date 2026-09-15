@@ -22,7 +22,12 @@ use tower_http::trace::TraceLayer;
 /// Assemble the full router.
 pub fn build_router(state: AppState) -> Router {
     let max_body = state.config.max_body_bytes;
-    let is_production = state.config.environment.is_production_like();
+    // HSTS only, via `security_headers_layer` below — see `Environment::requires_tls`'s
+    // own doc comment for why this is a narrower question than "is this a real
+    // deployment": sending HSTS from a self-hosted instance with no TLS termination
+    // would pin that origin to HTTPS in every visitor's browser, which is actively
+    // harmful, not merely unnecessary.
+    let requires_tls = state.config.environment.requires_tls();
 
     let public = Router::new()
         .route("/health", get(health::health))
@@ -245,7 +250,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(enterprise_routes)
         .merge(admin_routes)
         .layer(axum::middleware::from_fn(move |request, next| {
-            security_headers_layer(request, next, is_production)
+            security_headers_layer(request, next, requires_tls)
         }))
         // An outer deadline on every request.
         //
@@ -278,7 +283,7 @@ pub fn build_router(state: AppState) -> Router {
         // allowed for the session cookie to travel.
         .layer(cors_layer(
             &state.config.app_url,
-            state.config.environment.is_production_like(),
+            state.config.environment.requires_real_secrets(),
         ))
         .with_state(state)
 }
@@ -366,11 +371,11 @@ async fn map_timeout_to_504(
 async fn security_headers_layer(
     request: axum::extract::Request,
     next: axum::middleware::Next,
-    is_production: bool,
+    requires_tls: bool,
 ) -> axum::response::Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
-    for (name, value) in security_headers::headers(is_production) {
+    for (name, value) in security_headers::headers(requires_tls) {
         headers.insert(name, value);
     }
     response
@@ -391,15 +396,21 @@ async fn security_headers_layer(
 /// session cookie attached. The parse-failure branch made it worse by failing *open*, so a
 /// typo in one production environment variable silently removed the boundary.
 ///
-/// Now the allowed set is always explicit. Production permits exactly the configured
-/// dashboard origin. Development additionally permits loopback and private-LAN origins on
-/// any port — which is what makes `getApiUrl()`'s LAN mode work — but never an arbitrary
-/// internet origin, and never as a consequence of misconfiguration.
-fn cors_layer(app_url: &str, production_like: bool) -> CorsLayer {
+/// Now the allowed set is always explicit. A real deployment — self-hosted included —
+/// permits exactly the configured dashboard origin. Development additionally permits
+/// loopback and private-LAN origins on any port — which is what makes `getApiUrl()`'s LAN
+/// mode work — but never an arbitrary internet origin, and never as a consequence of
+/// misconfiguration.
+///
+/// `strict` tracks `Environment::requires_real_secrets`, not `requires_tls` — whether
+/// this deployment has TLS termination has no bearing on which origins should be allowed
+/// to make credentialed requests. A self-hosted instance with no TLS still needs this
+/// locked down exactly as tightly as one with it.
+fn cors_layer(app_url: &str, strict: bool) -> CorsLayer {
     let configured = app_url.parse::<axum::http::HeaderValue>().ok();
     if configured.is_none() {
-        // Not fatal here — `Config::validate` already refuses to start a production-like
-        // process with an unparseable app_url, so reaching this in production is not
+        // Not fatal here — `Config::validate` already refuses to start a real deployment
+        // with an unparseable app_url, so reaching this outside development is not
         // possible. In development it means the dev allowlist below is the only thing
         // granting access, which is the safe direction to fail.
         tracing::warn!(
@@ -413,7 +424,7 @@ fn cors_layer(app_url: &str, production_like: bool) -> CorsLayer {
             if configured.as_ref().is_some_and(|allowed| allowed == origin) {
                 return true;
             }
-            !production_like && is_local_origin(origin)
+            !strict && is_local_origin(origin)
         },
     );
 

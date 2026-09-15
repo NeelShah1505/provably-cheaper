@@ -10,16 +10,54 @@ use std::env;
 use std::time::Duration;
 
 /// Deployment environment. Controls cookie flags, log format, and safety rails.
+///
+/// # `SelfHosted` is not `Prod` and is not `Dev`
+///
+/// It used to be neither — an unrecognised `AEGIS_ENV` string fell through `parse`'s
+/// wildcard arm straight to `Dev`, which is how a real, deployed self-hosted instance
+/// ended up silently running with every `Dev`-level safety rail off: a hardcoded,
+/// publicly-known `AEGIS_MASTER_KEY` fallback, no requirement for `DATABASE_URL` /
+/// `REDIS_URL` to even be set, and a CORS allowlist widened to any LAN-shaped origin —
+/// none of which has anything to do with TLS, which is the one thing a self-hosted
+/// deployment genuinely may not have (see `infra/docker-compose.self-hosted.yml`'s own
+/// "No TLS termination" note: the bundled Postgres container carries no server
+/// certificate, so *requiring* TLS on that connection would refuse to connect at all).
+///
+/// So `SelfHosted` is real secrets, real infrastructure, strict CORS — everything
+/// [`Environment::requires_real_secrets`] gates — with TLS itself optional
+/// ([`Environment::requires_tls`] false), which is the one relaxation this deployment
+/// shape actually needs: no forced `Secure` cookie flag (a browser will not send one
+/// back over plain HTTP at all), no forced database SSL mode, no HSTS header (sending
+/// one from a plain-HTTP origin pins it to HTTPS in the visitor's browser, which is
+/// actively harmful, not just unnecessary), and `AEGIS_BASE_URL` is allowed to be
+/// `http://`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Environment {
     Dev,
+    SelfHosted,
     Staging,
     Prod,
 }
 
 impl Environment {
-    /// True in production-like environments, where we require TLS and real secrets.
-    pub fn is_production_like(self) -> bool {
+    /// True everywhere real secrets and real infrastructure are expected: `DATABASE_URL`
+    /// / `REDIS_URL` must be set, `AEGIS_MASTER_KEY` must be a real generated value (no
+    /// hardcoded fallback), `AEGIS_APP_URL` must parse as a header value, and CORS is
+    /// locked to exactly that configured origin — none of which assumes TLS is present,
+    /// only that this is a real, running deployment rather than a laptop.
+    pub fn requires_real_secrets(self) -> bool {
+        matches!(
+            self,
+            Environment::SelfHosted | Environment::Staging | Environment::Prod
+        )
+    }
+
+    /// True only where TLS is assumed to terminate at (or in front of) this process:
+    /// `AEGIS_BASE_URL` must be `https://`, session cookies get the `Secure` attribute,
+    /// database connections require SSL, and the HSTS header is sent. Deliberately
+    /// narrower than [`Environment::requires_real_secrets`] — a self-hosted deployment
+    /// with no TLS termination still needs everything that gate protects, just not this.
+    pub fn requires_tls(self) -> bool {
         matches!(self, Environment::Staging | Environment::Prod)
     }
 
@@ -27,6 +65,7 @@ impl Environment {
         match raw.to_ascii_lowercase().as_str() {
             "prod" | "production" => Environment::Prod,
             "staging" | "stage" => Environment::Staging,
+            "self-hosted" | "selfhosted" | "self_hosted" => Environment::SelfHosted,
             _ => Environment::Dev,
         }
     }
@@ -319,7 +358,7 @@ impl Config {
                 "AEGIS_MAX_TOKENS_PER_REQUEST must be at least 1".into(),
             ));
         }
-        if self.environment.is_production_like() {
+        if self.environment.requires_real_secrets() {
             if self.database_url.is_none() {
                 return Err(AegisError::Config(
                     "DATABASE_URL is required outside development".into(),
@@ -332,11 +371,6 @@ impl Config {
                     "REDIS_URL is required outside development: the in-process store \
                      cannot enforce limits across replicas"
                         .into(),
-                ));
-            }
-            if !self.base_url.starts_with("https://") {
-                return Err(AegisError::Config(
-                    "AEGIS_BASE_URL must be https outside development".into(),
                 ));
             }
             // CORS grants credentialed access to exactly this origin and nothing else
@@ -353,6 +387,14 @@ impl Config {
                 ));
             }
         }
+        // Separate from the block above: TLS is not assumed just because this is a real
+        // deployment — a self-hosted instance behind no reverse proxy legitimately has
+        // none. See `Environment::requires_tls`'s own doc comment.
+        if self.environment.requires_tls() && !self.base_url.starts_with("https://") {
+            return Err(AegisError::Config(
+                "AEGIS_BASE_URL must be https outside development".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -366,7 +408,7 @@ impl Config {
 
     /// Whether session cookies get the `Secure` attribute.
     pub fn secure_cookies(&self) -> bool {
-        self.environment.is_production_like()
+        self.environment.requires_tls()
     }
 }
 
@@ -386,7 +428,7 @@ fn load_master_key(environment: Environment) -> Result<[u8; 32]> {
                 ))
             })
         }
-        _ if environment.is_production_like() => Err(AegisError::Config(
+        _ if environment.requires_real_secrets() => Err(AegisError::Config(
             "AEGIS_MASTER_KEY is required outside development. Generate one with: \
              openssl rand -base64 32"
                 .into(),
