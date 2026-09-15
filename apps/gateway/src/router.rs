@@ -33,7 +33,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(health::health))
         .route("/ready", get(health::ready))
         .route("/metrics", get(health::metrics))
-        .route("/status", get(health::public_status));
+        .route("/status", get(health::public_status))
+        // No-account compression demo: paste a prompt, see real token savings without signing
+        // up. Growth loop — the saving is credible because it runs the real compressor.
+        .route(
+            "/api/compression/preview",
+            post(management::compression_preview_public),
+        );
 
     // The OpenAI- and Anthropic-compatible surfaces. These are what a customer points
     // their SDK at.
@@ -133,12 +139,6 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/budgets/{id}", delete(management::delete_budget))
         .route("/api/models", get(management::model_catalogue))
-        // Dry-run compression: no provider call, no spend, no usage record. Exists so
-        // the saving can be shown on a real prompt rather than asserted.
-        .route(
-            "/api/compression/preview",
-            post(management::compression_preview),
-        )
         .route("/api/usage/summary", get(management::usage_summary))
         // Day-by-day series and the per-project comparison behind the analytics view.
         .route("/api/analytics/daily", get(management::analytics_daily))

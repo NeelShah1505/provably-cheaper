@@ -174,10 +174,11 @@ reorders — never widens — the permitted set based on recorded outcomes.
 policy. Always available, by design (Part 13 of the blueprint: "the passthrough escape hatch
 must never be compromised").
 
-**Known gap:** `RoutingHint::Cheap` is parsed from the header but the router never branches on
-it — sending `X-Aegis-Routing-Hint: cheap` today is identical to `auto`. A proper 5-mode
-ladder (`passthrough` / `quality` / `balanced` / `economy` / `auto`) with per-key/project/org
-defaults is designed but not yet built.
+**Routing modes (all 5 implemented):** `passthrough` (never substitute) → `quality` (simple→mid
+only) → `balanced`/`auto` (simple→cheap, medium→mid) → `economy` (simple→cheap, medium→cheap).
+`cheap` is accepted as a legacy synonym for `economy`. Complex requests are never downgraded in
+any mode. Per-key/project/org default modes are stored in the database and applied when the
+caller sends no `X-Aegis-Routing-Hint` header.
 
 **Failover:** graded circuit breaker per provider (closed → open after 5 consecutive failures
 → half-open probe after 30s), plus a real cross-provider fallback chain computed live from the
