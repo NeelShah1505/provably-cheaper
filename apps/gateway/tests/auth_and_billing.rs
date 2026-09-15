@@ -1504,6 +1504,115 @@ async fn audit_log_access_is_gated_on_the_enterprise_plan() {
 }
 
 #[tokio::test]
+async fn the_model_catalogue_marks_above_ceiling_models_for_a_free_plan_org() {
+    // Regression test for a real UX bug found live on a fresh Free-plan signup: the
+    // catalogue's `is_reachable` only ever asked "does *some* credential exist for this
+    // provider" (the org's own, or the deployment's pooled shared keys) — on a deployment
+    // with shared keys configured broadly, that made every model, Frontier tier included,
+    // show as plain "Reachable" with nothing distinguishing it from a model the org's plan
+    // could actually be routed to. A real request to one of those models is silently
+    // served by the best model the plan's ceiling allows instead
+    // (`openai_compat::plan_tier_ceiling`, the same ceiling `router.rs` enforces on every
+    // dispatch) — so the catalogue was cosmetically accurate and functionally misleading.
+    use aegis_gateway::routes::management;
+    use axum::extract::State;
+    use axum::http::StatusCode;
+
+    let Some((state, pool)) = setup().await else {
+        return skip("the_model_catalogue_marks_above_ceiling_models_for_a_free_plan_org");
+    };
+
+    let fixture = create_org(&pool, "catalogue-free-plan").await;
+    let headers = owner_session_headers(&pool, &fixture).await;
+
+    let response = management::model_catalogue(State(state.clone()), headers).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+
+    assert_eq!(body["plan"], "free");
+    assert_eq!(body["plan_tier_ceiling"], "cheap");
+
+    let models = body["models"].as_array().expect("models array");
+    assert!(
+        !models.is_empty(),
+        "the seed pricing table must not be empty"
+    );
+
+    let mut saw_within_plan_cheap = false;
+    let mut saw_above_plan_frontier = false;
+    for model in models {
+        let tier = model["tier"].as_str().expect("tier");
+        let within_plan = model["within_plan_tier"]
+            .as_bool()
+            .expect("within_plan_tier must be a bool");
+        match tier {
+            "cheap" => {
+                assert!(
+                    within_plan,
+                    "a cheap-tier model must be within a Free plan's ceiling"
+                );
+                saw_within_plan_cheap = true;
+            }
+            "frontier" => {
+                assert!(
+                    !within_plan,
+                    "CROSS-TIER LEAK: a frontier-tier model was marked within a Free \
+                     plan's ceiling — a Free org would see nothing distinguishing it from \
+                     a model it can actually be routed to"
+                );
+                saw_above_plan_frontier = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_within_plan_cheap,
+        "the seed data must include a cheap-tier model"
+    );
+    assert!(
+        saw_above_plan_frontier,
+        "the seed data must include a frontier-tier model"
+    );
+
+    cleanup(&pool, &fixture).await;
+}
+
+#[tokio::test]
+async fn the_model_catalogue_has_no_ceiling_for_a_paid_plan_org() {
+    use aegis_gateway::routes::management;
+    use axum::extract::State;
+    use axum::http::StatusCode;
+
+    let Some((state, pool)) = setup().await else {
+        return skip("the_model_catalogue_has_no_ceiling_for_a_paid_plan_org");
+    };
+
+    let fixture = create_org(&pool, "catalogue-enterprise-plan").await;
+    repo::update_org_plan(&pool, fixture.org_id, "enterprise", 1_000)
+        .await
+        .expect("plan upgrade");
+    let headers = owner_session_headers(&pool, &fixture).await;
+
+    let response = management::model_catalogue(State(state.clone()), headers).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+
+    assert_eq!(body["plan"], "enterprise");
+    assert!(
+        body["plan_tier_ceiling"].is_null(),
+        "a paid plan must have no ceiling at all"
+    );
+
+    let models = body["models"].as_array().expect("models array");
+    assert!(
+        models.iter().all(|m| m["within_plan_tier"] == true),
+        "every model must be within plan for an org with no ceiling"
+    );
+
+    cleanup(&pool, &fixture).await;
+}
+
+#[tokio::test]
 async fn a_scim_token_is_scoped_to_the_organisation_that_issued_it() {
     use aegis_gateway::routes::management;
     use axum::extract::{Path, State};

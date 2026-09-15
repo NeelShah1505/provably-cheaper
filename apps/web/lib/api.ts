@@ -510,8 +510,16 @@ export interface ModelPrice {
   supports_vision: boolean;
   supports_tools: boolean;
   is_active: boolean;
-  /** Whether the caller's organisation has active provider credentials to reach this model. */
+  /** Whether the caller's organisation has active provider credentials to reach this model.
+   *  Independent of {@link within_plan_tier} — a Free-plan org has shared credentials for
+   *  every provider (so most models are "reachable" in this sense) but is still capped at
+   *  cheap-tier models by its plan; a model can be reachable and still above the plan. */
   is_reachable?: boolean;
+  /** Whether the caller's organisation's plan ceiling permits routing here directly. A
+   *  real request to a model with this `false` is not refused — it is silently served by
+   *  the best model the ceiling allows instead, the same substitution `/api/models`'s own
+   *  "potential saving" framing already describes for tier comparisons generally. */
+  within_plan_tier?: boolean;
   /** Where this price came from. A number nobody can trace is a number nobody should bill against. */
   source: string;
 }
@@ -856,6 +864,9 @@ export const api = {
       count: number;
       active_count: number;
       configured_providers?: string[];
+      plan: string;
+      /** `null` for a paid plan — no ceiling at all. `"cheap"` for Free. */
+      plan_tier_ceiling: "cheap" | "mid" | "premium" | "frontier" | null;
     }>("/api/models"),
 
   listTeams: () => apiRequest<{ teams: Team[] }>("/api/org/teams"),

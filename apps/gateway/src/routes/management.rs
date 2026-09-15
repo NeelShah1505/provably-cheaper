@@ -3447,6 +3447,18 @@ pub async fn model_catalogue(State(state): State<AppState>, headers: HeaderMap) 
         let context = require_reader(&state, &headers).await?;
         let configured_providers =
             crate::routes::openai_compat::get_configured_providers(&state, context.org_id).await;
+        // The same ceiling `openai_compat::dispatch` actually enforces on every real
+        // request — see that function's own doc comment. Without this, "reachable" only
+        // ever asked "does *some* credential exist for this provider" (the org's own, or
+        // our pooled shared keys), which is true for nearly every model on a deployment
+        // that configures shared keys broadly. A Free-plan org would see every frontier
+        // model marked "Reachable" with nothing distinguishing it from a model their plan
+        // can actually be routed to — cosmetically true, functionally misleading, since a
+        // real request to one of those models is silently served by the best model the
+        // ceiling allows instead (`router.rs`'s own "is above your plan's model tier"
+        // explanation). Found live, on a fresh Free-plan signup against a deployment with
+        // shared keys configured for every provider.
+        let plan_ceiling = crate::routes::openai_compat::plan_tier_ceiling(&context.plan);
 
         let pricing = state.pricing();
         let all: Vec<_> = pricing.all().collect();
@@ -3496,6 +3508,12 @@ pub async fn model_catalogue(State(state): State<AppState>, headers: HeaderMap) 
                     }
                     None => true,
                 };
+                // "Some credential can technically reach this provider" (is_reachable)
+                // and "your plan's ceiling permits routing here directly" are independent
+                // — a Free-plan org has shared credentials for every provider but a
+                // Cheap-only ceiling, so a Frontier-tier Anthropic model is reachable and
+                // still above the plan. `None` means no ceiling at all (every paid plan).
+                let within_plan_tier = plan_ceiling.is_none_or(|ceiling| m.tier <= ceiling);
 
                 serde_json::json!({
                     "model_id": m.model_id,
@@ -3511,6 +3529,7 @@ pub async fn model_catalogue(State(state): State<AppState>, headers: HeaderMap) 
                     "supports_tools": m.supports_tools,
                     "is_active": m.is_active,
                     "is_reachable": is_reachable,
+                    "within_plan_tier": within_plan_tier,
                     // Provenance travels with the price. A number nobody can trace is a
                     // number nobody should bill against.
                     "source": m.source,
@@ -3550,6 +3569,8 @@ pub async fn model_catalogue(State(state): State<AppState>, headers: HeaderMap) 
                 "count": models.len(),
                 "active_count": active,
                 "configured_providers": configured_list,
+                "plan": context.plan,
+                "plan_tier_ceiling": plan_ceiling.map(|t| t.as_str()),
             }),
         ))
     }

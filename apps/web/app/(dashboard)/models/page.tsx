@@ -40,6 +40,8 @@ const TIER_LABELS: Record<Tier, string> = {
 export default function ModelsPage() {
   const [models, setModels] = useState<ModelPrice[]>([]);
   const [configuredProviders, setConfiguredProviders] = useState<string[]>([]);
+  const [plan, setPlan] = useState<string>("free");
+  const [planTierCeiling, setPlanTierCeiling] = useState<Tier | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [tier, setTier] = useState<Tier>("all");
@@ -55,6 +57,8 @@ export default function ModelsPage() {
           setModels(response.models);
           const provs = response.configured_providers ?? [];
           setConfiguredProviders(provs);
+          setPlan(response.plan);
+          setPlanTierCeiling(response.plan_tier_ceiling);
           if (provs.length > 0) {
             setReachableOnly(true);
           }
@@ -125,6 +129,21 @@ export default function ModelsPage() {
           <span className="text-xs font-medium text-[var(--color-muted)]">
             Auto-routing strictly stays within these active endpoints.
           </span>
+        </div>
+      )}
+
+      {planTierCeiling && (
+        <div className="mb-6 rounded-2xl border-[1.5px] border-[var(--color-line-dark)] bg-[var(--color-surface2)] p-4">
+          <p className="text-xs font-bold text-[var(--color-ink)]">
+            Your {plan} plan routes at {TIER_LABELS[planTierCeiling]} or below.
+          </p>
+          <p className="mt-1 text-xs font-medium text-[var(--color-muted)]">
+            Every model below is listed for comparison, whether or not your plan can be
+            routed there — a request naming one marked{" "}
+            <span className="font-bold">above your plan</span> is not refused, it is
+            silently served by the best model your plan allows instead. Upgrade to route
+            to it directly.
+          </p>
         </div>
       )}
 
@@ -229,7 +248,11 @@ export default function ModelsPage() {
                 </Td>
                 <Td muted>{model.provider}</Td>
                 <Td>
-                  {model.is_reachable ? (
+                  {model.is_reachable && model.within_plan_tier === false ? (
+                    <Badge tone="warn" size="sm">
+                      Above your plan
+                    </Badge>
+                  ) : model.is_reachable ? (
                     <Badge tone="success" size="sm">
                       Reachable
                     </Badge>
