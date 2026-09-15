@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { IntegrationGuides } from "./IntegrationGuides";
+import { BaseUrlCard } from "./BaseUrlCard";
 
 export const metadata: Metadata = {
   title: "Connect Anything — Aegis Gateway",
@@ -25,22 +26,7 @@ export default function ConnectPage() {
 
       {/* Base URL & 3 Steps */}
       <section className="mx-auto max-w-3xl space-y-4">
-        <div className="rounded-2xl border-2 border-[var(--color-accent)] bg-[var(--color-surface2)] p-5 shadow-[3px_3px_0_var(--shadow-color)]">
-          <div className="text-[11px] font-mono font-bold uppercase tracking-wide text-[var(--color-ink)]">
-            Base URL
-          </div>
-          <div className="mt-2 flex items-center justify-between gap-2 rounded-xl bg-[var(--color-surface)] border border-[var(--color-ink)] p-3">
-            <code className="font-mono text-sm sm:text-base font-bold text-[var(--color-ink)]">
-              http://localhost:8080/v1
-            </code>
-            <span className="rounded bg-[var(--color-surface2)] px-2.5 py-1 text-xs font-bold text-[var(--color-ink)] border border-[var(--color-ink)]">
-              OpenAI &amp; Anthropic Ready
-            </span>
-          </div>
-          <div className="mt-2 text-xs text-[var(--color-muted)] font-medium">
-            Paste this one URL into any tool — OpenAI-compatible apps and Claude Code alike. That&apos;s it.
-          </div>
-        </div>
+        <BaseUrlCard />
 
         <div className="grid gap-3 sm:grid-cols-3">
           <StepCard

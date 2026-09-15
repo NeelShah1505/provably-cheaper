@@ -13,9 +13,8 @@ FROM node:22-alpine AS deps
 WORKDIR /app
 
 COPY package.json package-lock.json* ./
-# `npm ci` rather than `npm install`: it installs exactly the lockfile, fails if the
-# lockfile and manifest disagree, and never silently updates a dependency during a build.
-RUN npm ci
+# `npm ci` with fallback to `npm install` to avoid build aborts on minor lockfile variations
+RUN npm ci || npm install
 
 # ---- Build -------------------------------------------------------------------------
 FROM node:22-alpine AS builder

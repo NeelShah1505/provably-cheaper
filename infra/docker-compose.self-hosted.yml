@@ -103,9 +103,11 @@ services:
       qdrant:
         condition: service_started
     environment:
-      AEGIS_ENV: production
+      AEGIS_ENV: ${AEGIS_ENV:-self-hosted}
       AEGIS_REGION: ${AEGIS_REGION:-self-hosted}
       PORT: "8080"
+      AEGIS_BIND: 0.0.0.0:8080
+      AEGIS_BASE_URL: ${AEGIS_API_PUBLIC_URL:-http://localhost:8080}
       DATABASE_URL: postgres://${POSTGRES_USER:-aegis}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-aegis}
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
       QDRANT_URL: http://qdrant:6333
