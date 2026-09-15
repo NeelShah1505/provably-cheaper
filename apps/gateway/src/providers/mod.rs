@@ -12,19 +12,25 @@
 //! what we get back, with no network and no mocking framework.
 
 pub mod anthropic;
+pub mod bedrock;
 pub mod compat;
 pub mod custom;
 pub mod deepseek;
 pub mod google;
+pub mod grok;
 pub mod groq;
+pub mod minimax;
 pub mod mistral;
 pub mod mock;
 pub mod moonshot;
+pub mod nvidia;
 pub mod openai;
 pub mod openrouter;
 pub mod pool;
+pub mod qwen;
 pub mod sse;
 pub mod vertex;
+pub mod zai;
 
 use crate::error::{AegisError, Result};
 use crate::types::{NormalizedRequest, NormalizedResponse, StreamChunk};
@@ -310,6 +316,12 @@ impl ProviderRegistry {
         registry.register(Arc::new(mistral::MistralProvider));
         registry.register(Arc::new(groq::GroqProvider));
         registry.register(Arc::new(vertex::VertexProvider::new()));
+        registry.register(Arc::new(zai::ZaiProvider));
+        registry.register(Arc::new(nvidia::NvidiaProvider));
+        registry.register(Arc::new(bedrock::BedrockProvider));
+        registry.register(Arc::new(minimax::MiniMaxProvider));
+        registry.register(Arc::new(grok::GrokProvider));
+        registry.register(Arc::new(qwen::QwenProvider));
         registry
     }
 }
@@ -332,13 +344,19 @@ mod tests {
             "mistral",
             "groq",
             "vertex",
+            "zai",
+            "nvidia",
+            "bedrock",
+            "minimax",
+            "grok",
+            "qwen",
         ] {
             assert!(
                 registry.get(expected).is_some(),
                 "missing provider: {expected}"
             );
         }
-        assert_eq!(registry.len(), 10);
+        assert_eq!(registry.len(), 16);
     }
 
     #[test]

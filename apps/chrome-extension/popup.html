@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Aegis Gateway Tester</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="app-container">
+    <!-- Header -->
+    <header class="header">
+      <div class="brand">
+        <div class="logo-shield">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" fill="url(#shield-grad)" stroke="#00f2fe"/>
+            <defs>
+              <linearGradient id="shield-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#00f2fe" stop-opacity="0.3"/>
+                <stop offset="100%" stop-color="#4facfe" stop-opacity="0.1"/>
+              </linearGradient>
+            </defs>
+          </svg>
+        </div>
+        <div>
+          <h1 class="brand-title">AEGIS</h1>
+          <span class="brand-sub">AI GATEWAY TESTER</span>
+        </div>
+      </div>
+      <div class="header-status">
+        <span id="status-indicator" class="status-dot dot-unknown"></span>
+        <span id="status-text" class="status-label">Checking...</span>
+      </div>
+    </header>
+
+    <!-- Navigation Tabs -->
+    <nav class="nav-tabs">
+      <button class="tab-btn active" data-tab="tab-playground">
+        <span class="tab-icon">⚡</span> Playground
+      </button>
+      <button class="tab-btn" data-tab="tab-telemetry">
+        <span class="tab-icon">📊</span> Telemetry
+      </button>
+      <button class="tab-btn" data-tab="tab-history">
+        <span class="tab-icon">🕒</span> History
+      </button>
+      <button class="tab-btn" data-tab="tab-settings">
+        <span class="tab-icon">⚙️</span> Settings
+      </button>
+    </nav>
+
+    <!-- Main Content Area -->
+    <main class="tab-content">
+      
+      <!-- TAB 1: PLAYGROUND -->
+      <section id="tab-playground" class="tab-pane active">
+        <!-- Quick Preset Selection -->
+        <div class="form-group">
+          <label class="section-label">Quick Test Presets</label>
+          <div class="pill-group" id="preset-group">
+            <button class="pill active" data-preset="code">🐍 Python Alg</button>
+            <button class="pill" data-preset="reasoning">🧠 Complex Logic</button>
+            <button class="pill" data-preset="cache-test">⚡ Cache Probe</button>
+            <button class="pill" data-preset="creative">✍️ Copywriting</button>
+          </div>
+        </div>
+
+        <!-- Model Routing Selection -->
+        <div class="form-group">
+          <label class="section-label" for="model-select">Target Model / Smart Routing</label>
+          <select id="model-select" class="custom-select">
+            <optgroup label="Aegis Intelligent Routing">
+              <option value="aegis/smart-routing" selected>⚡ Smart Routing (Cost & Latency Optimized)</option>
+              <option value="aegis/auto-cheap">🟢 Budget Router (Cheap Tier Only)</option>
+              <option value="aegis/auto-quality">🟣 Frontier Router (Max Quality Tier)</option>
+            </optgroup>
+            <optgroup label="OpenAI">
+              <option value="openai/gpt-4o">OpenAI — GPT-4o</option>
+              <option value="openai/gpt-4o-mini">OpenAI — GPT-4o Mini</option>
+              <option value="openai/o1">OpenAI — o1 Reasoning</option>
+            </optgroup>
+            <optgroup label="Anthropic">
+              <option value="anthropic/claude-sonnet-4-5">Anthropic — Claude 3.5 Sonnet</option>
+              <option value="anthropic/claude-3-5-haiku">Anthropic — Claude 3.5 Haiku</option>
+            </optgroup>
+            <optgroup label="Google">
+              <option value="google/gemini-2.5-flash">Google — Gemini 2.5 Flash</option>
+              <option value="google/gemini-2.5-pro">Google — Gemini 2.5 Pro</option>
+            </optgroup>
+            <optgroup label="DeepSeek">
+              <option value="deepseek/deepseek-chat">DeepSeek — V3 Chat</option>
+              <option value="deepseek/deepseek-reasoner">DeepSeek — R1 Reasoner</option>
+            </optgroup>
+            <optgroup label="xAI (Grok)">
+              <option value="grok/grok-2-latest">xAI — Grok 2</option>
+              <option value="grok/grok-beta">xAI — Grok Beta</option>
+            </optgroup>
+            <optgroup label="Alibaba Qwen">
+              <option value="qwen/qwen-plus">Qwen — Qwen Plus</option>
+              <option value="qwen/qwen-turbo">Qwen — Qwen Turbo</option>
+              <option value="qwen/qwen-max">Qwen — Qwen Max</option>
+            </optgroup>
+            <optgroup label="NVIDIA NIM">
+              <option value="nvidia/llama-3.1-70b-instruct">NVIDIA — Llama 3.1 70B</option>
+              <option value="nvidia/llama-3.1-405b-instruct">NVIDIA — Llama 3.1 405B</option>
+            </optgroup>
+            <optgroup label="Zhipu AI (ZAI)">
+              <option value="zai/glm-4-plus">ZAI — GLM-4 Plus</option>
+              <option value="zai/glm-4-flash">ZAI — GLM-4 Flash</option>
+            </optgroup>
+            <optgroup label="MiniMax">
+              <option value="minimax/MiniMax-Text-01">MiniMax — Text-01</option>
+            </optgroup>
+            <optgroup label="AWS Bedrock">
+              <option value="bedrock/claude-3-5-sonnet">Bedrock — Claude 3.5 Sonnet</option>
+              <option value="bedrock/amazon.nova-pro-v1:0">Bedrock — Amazon Nova Pro</option>
+            </optgroup>
+            <optgroup label="Groq">
+              <option value="groq/llama-3.3-70b-versatile">Groq — Llama 3.3 70B (Fast)</option>
+              <option value="groq/llama-3.1-8b-instant">Groq — Llama 3.1 8B Instant</option>
+            </optgroup>
+          </select>
+        </div>
+
+        <!-- Prompt Input -->
+        <div class="form-group">
+          <div class="flex-between">
+            <label class="section-label" for="user-prompt">User Prompt</label>
+            <button id="toggle-system" class="text-link">Toggle System Prompt</button>
+          </div>
+          <div id="system-box" class="collapsible-box hidden">
+            <textarea id="system-prompt" class="custom-textarea system-textarea" placeholder="Optional system instruction (e.g. You are a senior security researcher)..." rows="2"></textarea>
+          </div>
+          <textarea id="user-prompt" class="custom-textarea" placeholder="Enter your prompt here..." rows="4"></textarea>
+        </div>
+
+        <!-- Aegis Optimization Switches -->
+        <div class="switches-grid">
+          <label class="toggle-control">
+            <input type="checkbox" id="opt-semantic-cache" checked>
+            <span class="toggle-track"></span>
+            <span class="toggle-label">⚡ Semantic Cache</span>
+          </label>
+          <label class="toggle-control">
+            <input type="checkbox" id="opt-compression" checked>
+            <span class="toggle-track"></span>
+            <span class="toggle-label">🗜️ Token Compression</span>
+          </label>
+        </div>
+
+        <!-- Action Button -->
+        <div class="action-bar">
+          <button id="btn-send" class="btn-primary">
+            <span class="btn-icon">🚀</span>
+            <span id="btn-send-text">Send via Aegis Gateway</span>
+            <span class="hotkey-badge">Ctrl+↵</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- TAB 2: TELEMETRY & BENCHMARK -->
+      <section id="tab-telemetry" class="tab-pane">
+        <div id="telemetry-empty" class="empty-state">
+          <div class="empty-icon">📈</div>
+          <p class="empty-text">No request executed yet.<br>Send a prompt in the Playground to inspect live routing and savings!</p>
+        </div>
+
+        <div id="telemetry-results" class="telemetry-view hidden">
+          <!-- Top KPI Badges -->
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <span class="kpi-title">Cache Status</span>
+              <span id="kpi-cache" class="badge badge-cache">MISS</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-title">Latency</span>
+              <span id="kpi-latency" class="kpi-value">-- ms</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-title">Tokens</span>
+              <span id="kpi-tokens" class="kpi-value">0 / 0</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-title">Cost Saved</span>
+              <span id="kpi-savings" class="kpi-value text-emerald">$0.00 (0%)</span>
+            </div>
+          </div>
+
+          <!-- Routing Decision Card -->
+          <div class="card decision-card">
+            <div class="card-header">
+              <span class="card-title">Routing Decision</span>
+              <span id="routed-model-badge" class="badge badge-model">model</span>
+            </div>
+            <div class="decision-details">
+              <div class="detail-row">
+                <span class="text-muted">Target Provider:</span>
+                <span id="routed-provider" class="text-bold">--</span>
+              </div>
+              <div class="detail-row">
+                <span class="text-muted">Assigned Tier:</span>
+                <span id="routed-tier" class="text-bold">--</span>
+              </div>
+              <div class="detail-row">
+                <span class="text-muted">Gateway Overhead:</span>
+                <span id="gateway-overhead" class="text-cyan">-- ms</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Response Output Card -->
+          <div class="card response-card">
+            <div class="card-header">
+              <span class="card-title">Model Response</span>
+              <button id="btn-copy-response" class="btn-subtle">📋 Copy</button>
+            </div>
+            <div id="response-text" class="response-body"></div>
+          </div>
+
+          <!-- Raw Header / JSON Toggle -->
+          <details class="json-details">
+            <summary class="json-summary">🔍 Inspect Raw Aegis Headers & Payload</summary>
+            <pre id="raw-headers" class="json-code"></pre>
+          </details>
+        </div>
+      </section>
+
+      <!-- TAB 3: HISTORY -->
+      <section id="tab-history" class="tab-pane">
+        <div class="flex-between history-header">
+          <span class="section-label">Recent Gateway Calls</span>
+          <button id="btn-clear-history" class="text-link danger-link">Clear</button>
+        </div>
+        <div id="history-list" class="history-container">
+          <div class="empty-state">
+            <p class="empty-text">Your request history will appear here.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: SETTINGS -->
+      <section id="tab-settings" class="tab-pane">
+        <div class="form-group">
+          <label class="section-label" for="setting-gateway-url">Gateway Endpoint URL</label>
+          <input type="text" id="setting-gateway-url" class="custom-input" placeholder="http://129.121.135.39:3000">
+          <div class="pill-group mt-1">
+            <button class="pill pill-url" data-url="http://129.121.135.39:3000">🌐 Live VPS (Default)</button>
+            <button class="pill pill-url" data-url="http://localhost:3000">💻 Localhost (3000)</button>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label class="section-label" for="setting-api-key">Aegis API Key</label>
+          <input type="password" id="setting-api-key" class="custom-input" placeholder="aegis_live_...">
+          <p class="input-hint">Your tenant API key from the Aegis dashboard.</p>
+        </div>
+
+        <div class="form-group">
+          <button id="btn-test-connection" class="btn-secondary w-full">
+            <span>📡 Ping Gateway Connection</span>
+          </button>
+          <div id="ping-result" class="ping-feedback hidden"></div>
+        </div>
+
+        <div class="form-group border-top pt-3">
+          <label class="section-label">Request Defaults</label>
+          <div class="flex-row gap-2">
+            <div class="flex-1">
+              <label class="sub-label">Temperature</label>
+              <input type="number" id="setting-temperature" class="custom-input" min="0" max="2" step="0.1" value="0.7">
+            </div>
+            <div class="flex-1">
+              <label class="sub-label">Max Tokens</label>
+              <input type="number" id="setting-max-tokens" class="custom-input" min="1" max="16000" step="128" value="2048">
+            </div>
+          </div>
+        </div>
+
+        <div class="form-group mt-4">
+          <button id="btn-save-settings" class="btn-primary w-full">Save Configuration</button>
+        </div>
+      </section>
+
+    </main>
+
+    <!-- Footer -->
+    <footer class="footer">
+      <span>Aegis Gateway v0.1.0</span>
+      <span class="dot-separator">•</span>
+      <a href="http://129.121.135.39:3000" target="_blank" class="footer-link">Open Dashboard ↗</a>
+    </footer>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

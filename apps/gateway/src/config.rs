@@ -450,6 +450,12 @@ fn load_shared_keys() -> std::collections::HashMap<String, Vec<String>> {
         "deepseek",
         "mistral",
         "groq",
+        "zai",
+        "nvidia",
+        "bedrock",
+        "minimax",
+        "grok",
+        "qwen",
         "custom",
     ];
     providers

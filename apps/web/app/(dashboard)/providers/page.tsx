@@ -25,6 +25,12 @@ const PROVIDERS = [
   "anthropic",
   "google",
   "vertex",
+  "bedrock",
+  "nvidia",
+  "grok",
+  "qwen",
+  "zai",
+  "minimax",
   "openrouter",
   "deepseek",
   "mistral",
@@ -32,6 +38,25 @@ const PROVIDERS = [
   "moonshot",
   "custom",
 ] as const;
+
+const PROVIDER_LABELS: Record<string, string> = {
+  openai: "OpenAI",
+  anthropic: "Anthropic",
+  google: "Google Gemini",
+  vertex: "Google Vertex AI",
+  bedrock: "AWS Bedrock",
+  nvidia: "NVIDIA NIM",
+  grok: "xAI Grok",
+  qwen: "Alibaba Qwen (DashScope)",
+  zai: "Zhipu AI (GLM / Z.ai)",
+  minimax: "MiniMax",
+  openrouter: "OpenRouter",
+  deepseek: "DeepSeek",
+  mistral: "Mistral AI",
+  groq: "Groq",
+  moonshot: "Moonshot (Kimi)",
+  custom: "Custom (OpenAI-compatible)",
+};
 
 /**
  * BYOK credential management.
@@ -189,7 +214,7 @@ export default function ProvidersPage() {
               >
                 {PROVIDERS.map((id) => (
                   <option key={id} value={id}>
-                    {id}
+                    {PROVIDER_LABELS[id] || id}
                   </option>
                 ))}
               </select>

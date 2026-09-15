@@ -150,6 +150,16 @@ INSERT INTO model_pricing (
 ('groq/llama-3.1-8b-instant',    'groq', 'Llama 3.1 8B (Groq)', 'cheap',  50000,   80000, 131072, true, false, true, 'Groq published pricing — verified 2026-09-01'),
 ('moonshot/kimi-k2',             'moonshot', 'Kimi K2',        'mid',   600000, 2500000, 128000, true, false, true, 'Moonshot published pricing — verified 2026-09-01'),
 
+-- ---------------- ZAI / NVIDIA / Bedrock / MiniMax / Grok / Qwen ----------------
+('zai/glm-4-plus',               'zai',     'GLM-4 Plus',      'premium', 1400000, 1400000, 128000, true, true, true, 'ZAI published pricing — verified 2026-09-01'),
+('zai/glm-4-flash',              'zai',     'GLM-4 Flash',     'cheap',     10000,   10000, 128000, true, false, true, 'ZAI published pricing — verified 2026-09-01'),
+('nvidia/llama-3.1-70b-instruct','nvidia',  'Llama 3.1 70B (NVIDIA)', 'mid', 700000, 800000, 131072, true, false, true, 'NVIDIA NIM pricing — verified 2026-09-01'),
+('bedrock/claude-3-5-sonnet',    'bedrock', 'Claude 3.5 Sonnet (Bedrock)', 'premium', 3000000, 15000000, 200000, true, true, true, 'AWS Bedrock pricing — verified 2026-09-01'),
+('minimax/MiniMax-Text-01',      'minimax', 'MiniMax Text 01', 'mid',    200000, 1100000, 1000000, true, false, true, 'MiniMax pricing — verified 2026-09-01'),
+('grok/grok-2-latest',           'grok',    'Grok 2',          'premium', 2000000, 10000000, 131072, true, true, true, 'xAI Grok pricing — verified 2026-09-01'),
+('qwen/qwen-plus',               'qwen',    'Qwen Plus',       'mid',    400000, 1200000, 131072, true, false, true, 'Alibaba DashScope pricing — verified 2026-09-01'),
+('qwen/qwen-turbo',              'qwen',    'Qwen Turbo',      'cheap',  100000,  300000, 131072, true, false, true, 'Alibaba DashScope pricing — verified 2026-09-01'),
+
 -- ---------------- Retired / deprecated: priced but never routed to ----------------
 -- is_active = false keeps a historical usage record priceable while removing the model
 -- from the router candidate set.
