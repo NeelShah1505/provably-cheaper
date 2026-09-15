@@ -4,7 +4,7 @@
 > This file is the handoff protocol. It tells you where the project is, what genuinely
 > works, what does not, what was decided and why, and exactly what to do next.
 >
-> **Last updated:** 2026-09-14
+> **Last updated:** 2026-09-15
 > **Updated by:** Claude (Claude Code) — session 18
 > **Update this file before ending any session.** See `CLAUDE.md`.
 
@@ -101,6 +101,46 @@ Detail with per-criterion evidence: `docs/PHASES.md`. Machine-readable: `.aegis/
 ---
 
 ## Current Focus
+
+**Session 22 (2026-09-15) — a live bug report from the deployed office server, traced and
+fixed same-session: "all 4 tiers are unlocked for all users who sign up."** The founder
+pointed at `http://129.121.135.39:3000/` (the office-server deployment from session 21's
+merged `docs/runbooks/office-server-deploy.md`) and flagged this alongside asking to try
+the `/experience` page. Investigated by first reading the signup/plan-gating code (all
+correct — `create_org_with_owner` inserts `plan = 'free'` unconditionally,
+`billing_plan`/nav/`UpgradeRequired` all derive correctly from it), then proving it
+live: signed up a genuinely fresh account on the real deployed server, confirmed the org
+showed "free plan," confirmed the nav correctly hid every Team/Enterprise item, and
+confirmed every gated page (`/budgets`, `/policies`, `/team`, `/providers`, `/security`)
+correctly refused with `UpgradeRequired` on direct URL navigation — so **billing-plan
+gating itself was never broken**. "4 tiers," reconsidered, matched `types::ModelTier`
+exactly (Cheap/Mid/Premium/Frontier) — and `/models` did show every model, frontier
+tier included, as plain "Reachable" for this Free account. Root cause: `is_reachable`
+only ever asked "does *some* credential exist for this provider" (BYOK, or the
+deployment's pooled shared keys) — never the plan's tier ceiling. The real routing layer
+(`router.rs`) already enforces that ceiling correctly on every actual dispatch
+(Free → Cheap only, silently substituting and explaining "above your plan's model
+tier"); the catalogue page simply never reflected it, so a Free user saw nothing
+distinguishing a model their plan can reach from one it can't — cosmetically accurate,
+functionally misleading, and exactly what "all 4 tiers unlocked" looks like from the
+outside. Fixed: `model_catalogue` now returns `within_plan_tier` per model and
+`plan`/`plan_tier_ceiling` at the top level (same `plan_tier_ceiling()` function the
+router itself calls); the `/models` page shows an explanatory banner and a distinct
+"Above your plan" badge. Two new tests
+(`the_model_catalogue_marks_above_ceiling_models_for_a_free_plan_org`,
+`..._has_no_ceiling_for_a_paid_plan_org`) prove a Free org sees cheap-in/frontier-out and
+a paid org has no ceiling at all. Verified: `cargo fmt`/`clippy -D warnings` clean, 961
+lib + full suite green (39, up from 37), `tsc`/`eslint`/`next build` clean (30/30
+routes), driven live against a mock (banner text, both badge states). **Not yet
+verified against the actual deployed office server** — the fix is committed
+(`7ac0269`) but that box needs a redeploy (new gateway binary + new web build) before a
+real signup there will show it; flagged in Next Steps.
+
+Also tested `/experience` live on the same deployment per the founder's ask — renders
+correctly, no console errors, all three stations (Pipeline/Arena/X-Ray) present and
+interactive.
+
+---
 
 **Session 21 (2026-09-14) — the enterprise administration flow: how a tenant goes from
 provisioned to "the whole org signs in through SSO," and making every dashboard page
@@ -1222,6 +1262,18 @@ tests. Full detail in the Session Log below and the audit artifact.
 
 ## Next Steps (in order)
 
+**Added by session 22's model-catalogue fix, ahead of everything below:**
+1. **Redeploy the office server** (`129.121.135.39`) with commit `7ac0269` or later —
+   the fix is committed and verified locally but the live box is still running the code
+   that has the bug; a real signup there won't show the fix until it's redeployed. This
+   is the single actionable item blocking the founder's original report from actually
+   being resolved in the environment they observed it in.
+2. **The office-server deployment itself has never been reviewed** — this session
+   confirmed it runs real, working code (signup, plan gating, the experience page all
+   function correctly), but nobody has audited `docs/runbooks/office-server-deploy.md`
+   or the `docker-compose.self-hosted.yml` port changes (`ebc0160`) it depends on, per
+   session 21's own flagged-but-undone item below.
+
 **Added by session 21's enterprise administration flow, ahead of everything below:**
 1. **The three unreviewed collaborator commits from this session's merge** (`ebc0160`,
    `6aa1955`, `67334f0`) — fetched and fast-forwarded, never read in depth. Worth an
@@ -1616,6 +1668,22 @@ Each of these cost real time during the build.
 ## Session Log
 
 Newest first.
+
+### 2026-09-15 — Session 22 — Claude (model catalogue plan-ceiling bug, found live on the office server)
+
+Full account in Current Focus above. Notable methodologically: this is the first session
+in this project's history to diagnose a bug by testing directly against the deployed
+office server (`129.121.135.39:3000`) rather than localhost or a mock — the founder's
+report was itself a live-environment observation, so confirming it needed the same
+environment, not a substitute. The investigation deliberately did not trust the founder's
+literal framing ("all 4 tiers unlocked") — reading the actual gating code first, then
+proving the code was right by testing a real fresh signup's nav and every gated page's
+direct-URL access (all correctly refused), only then reconsidering what "4 tiers" could
+mean besides billing plans, which is what led to `ModelTier`'s own four variants and the
+real bug. Worth remembering: a bug report's own wording is a clue, not a spec — "tiers"
+turned out to mean something the founder wasn't necessarily distinguishing from "plan,"
+and the fix that mattered was in a completely different subsystem than the one first
+suspected.
 
 ### 2026-09-14 — Session 21 — Claude (enterprise administration flow)
 
