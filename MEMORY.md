@@ -140,6 +140,42 @@ Also tested `/experience` live on the same deployment per the founder's ask — 
 correctly, no console errors, all three stations (Pipeline/Arena/X-Ray) present and
 interactive.
 
+**Later in the same session**: merged four commits a collaborator (Neel) had pushed
+directly to `origin/main` while this session was in progress — all infra/Dockerfile
+fixes for the self-hosted deployment: `d2a6c1c` (npm ci → npm install fallback +
+synced lockfile), `9dbf590` (stub/copy the `benches/semantic_embedding.rs` the gateway
+Dockerfile's stub-source-tree pattern was missing — verified a real `[[bench]]` target
+by that name exists in `Cargo.toml`, so this fixes a genuine build break, not a
+workaround for a phantom one), `cae9f1c` (`AEGIS_BASE_URL`/`AEGIS_BIND` added to the
+self-hosted compose, `AEGIS_ENV` changed from a hardcoded `production` to
+`${AEGIS_ENV:-self-hosted}`), and `3ea16c2` (a `/connect` page card showing the live
+server's own base URL with one-click copy). Merge was clean (`55b6d11`), 961 lib tests
+still green after.
+
+**A real, live security-relevant regression found while reviewing `cae9f1c`, not yet
+fixed — flagged for the founder rather than silently changed:** `Environment::parse`
+only recognises `"prod"`/`"production"`/`"staging"`/`"stage"`; anything else, including
+the literal string `"self-hosted"` this commit's default now supplies, falls to `Dev`.
+`self-hosted.env.example` never sets `AEGIS_ENV` itself, so **the live office server is
+running as `Dev`, not `Prod`, right now**, unless the founder's own `.env` overrides it.
+`Environment::Dev.is_production_like()` being `false` silently disables, all at once:
+session cookies lose the `Secure` flag; the primary and replica DB connections stop
+forcing TLS (`ssl_mode(PgSslMode::Require)` only applies when production-like);
+`Config::validate` stops strictly requiring `DATABASE_URL`/`REDIS_URL`; and CORS widens
+from strictly the configured `app_url` to also accept any LAN-shaped origin
+(`router.rs`'s `cors_layer`). The cookie relaxation is arguably *necessary* for this
+exact deployment — the office server serves over plain HTTP with no TLS-terminating
+reverse proxy, and a browser will not send a `Secure` cookie back over `http://` at
+all, so the old hardcoded `production` would have broken login outright the moment
+anyone tried it without TLS. But the other three relaxations (DB TLS, config
+strictness, CORS) have no relationship to that problem and are pure hardening lost for
+every self-hosted deployment by default, including ones that do sit behind a real
+TLS-terminating proxy per the deploy guide's own "Caddy / Nginx / Direct" options. This
+reads as a fix that was broader than the bug it was solving. Not fixed this session —
+it is a judgment call about the founder's actual threat model for this box (an internal
+office LAN deployment may simply not need DB-connection TLS or strict CORS at all), so
+it was surfaced as a finding rather than silently patched. See Next Steps.
+
 ---
 
 **Session 21 (2026-09-14) — the enterprise administration flow: how a tenant goes from
@@ -1262,30 +1298,46 @@ tests. Full detail in the Session Log below and the audit artifact.
 
 ## Next Steps (in order)
 
-**Added by session 22's model-catalogue fix, ahead of everything below:**
-1. **Redeploy the office server** (`129.121.135.39`) with commit `7ac0269` or later —
-   the fix is committed and verified locally but the live box is still running the code
-   that has the bug; a real signup there won't show the fix until it's redeployed. This
-   is the single actionable item blocking the founder's original report from actually
-   being resolved in the environment they observed it in.
-2. **The office-server deployment itself has never been reviewed** — this session
-   confirmed it runs real, working code (signup, plan gating, the experience page all
-   function correctly), but nobody has audited `docs/runbooks/office-server-deploy.md`
-   or the `docker-compose.self-hosted.yml` port changes (`ebc0160`) it depends on, per
-   session 21's own flagged-but-undone item below.
+**Added by session 22, ahead of everything below — one decision needed from the founder,
+then a redeploy:**
+1. **Decide how `AEGIS_ENV` should actually be set for the office server**, then fix
+   `infra/docker-compose.self-hosted.yml`/`self-hosted.env` accordingly — see Current
+   Focus's own write-up of the finding. The live box is currently running as `Dev`
+   (no forced DB TLS, no `Secure` cookie flag, loose config validation, widened CORS),
+   silently, because nothing sets `AEGIS_ENV` explicitly and the compose default
+   (`self-hosted`) doesn't parse to a production-like value. The cookie relaxation is
+   probably load-bearing for this exact plain-HTTP deployment; the other three
+   relaxations (DB TLS, config strictness, CORS) are not obviously wanted and were not
+   part of the original bug (`cae9f1c`'s own commit message only mentions
+   `AEGIS_BASE_URL`/self-hosted env, not an intent to relax hardening). Options: (a)
+   accept the current relaxed posture for an internal-LAN-only deployment and document
+   it explicitly rather than leaving it implicit; (b) split `is_production_like()`'s
+   cookie-flag concern from its DB-TLS/CORS/config-strictness concerns so a self-hosted
+   deployment can opt into "no forced Secure cookie" without losing the rest; (c) put a
+   real TLS-terminating reverse proxy in front of the office server (the deploy guide's
+   own "Caddy / Nginx" option) and keep `AEGIS_ENV=production` as it was originally
+   hardcoded. Not decided or fixed this session — a judgment call about the founder's
+   actual threat model for this box, not a code-correctness question.
+2. **Redeploy the office server** (`129.121.135.39`) with the current `main` (includes
+   `7ac0269`, the model-catalogue fix, and the four collaborator commits merged this
+   session) — the live box is still running old code; a real signup there won't show
+   either fix until it's redeployed. Do this after (1) is resolved, since it touches the
+   same compose file.
+3. **This session's own two commits (`7ac0269`, `f22b8ca`) plus the merge (`55b6d11`)
+   have not reached GitHub** — `gh auth status` showed an invalid token
+   (`gh auth login -h github.com` needed) and `git push`/`git fetch` both failed with
+   "Repository not found," the same failure shape as the credential-expiry issue noted
+   in earlier sessions. Push once re-authenticated; nothing here is lost, all three
+   commits exist locally on `main`.
 
 **Added by session 21's enterprise administration flow, ahead of everything below:**
-1. **The three unreviewed collaborator commits from this session's merge** (`ebc0160`,
-   `6aa1955`, `67334f0`) — fetched and fast-forwarded, never read in depth. Worth an
-   actual review pass, particularly `ebc0160`'s compose port changes before any real
-   deployment relies on them.
-2. **SAML.** Schema-ready (`sso_connections.metadata_xml`/`certificate`), no write path —
+1. **SAML.** Schema-ready (`sso_connections.metadata_xml`/`certificate`), no write path —
    an Enterprise prospect whose IdP only speaks SAML cannot self-serve SSO. A genuinely
    different implementation from the OIDC one (POST-bound XML, not a redirect flow), not
    a small extension of it.
-3. **A real identity provider**, once one is available to test against — the full OIDC
+2. **A real identity provider**, once one is available to test against — the full OIDC
    authorization-code flow has only ever been exercised with synthetic assertions.
-4. **Audit-log pagination in the UI** — the backend and client function both support
+3. **Audit-log pagination in the UI** — the backend and client function both support
    `limit`/`offset`; `/security`'s own table doesn't yet expose a "load more" control.
 
 **Added by session 20's dashboard redesign, ahead of everything below:**
@@ -1684,6 +1736,19 @@ real bug. Worth remembering: a bug report's own wording is a clue, not a spec �
 turned out to mean something the founder wasn't necessarily distinguishing from "plan,"
 and the fix that mattered was in a completely different subsystem than the one first
 suspected.
+
+Later the same session: merged four collaborator commits (`d2a6c1c`/`9dbf590`/`cae9f1c`/
+`3ea16c2`, `55b6d11` the merge itself) that had landed on `origin/main` mid-session —
+three legitimate Docker/infra fixes, and one (`cae9f1c`) that turned out to have a real,
+unreported security-posture side effect on the live office server (`AEGIS_ENV` no longer
+resolves to a production-like value there by default — full account and options in
+Current Focus and Next Steps). Reviewed rather than blindly merged: checked the gateway
+source for what `Environment::parse`/`is_production_like()` actually gate before judging
+the commit, the same standard applied to this session's own code. Then discovered `gh
+auth status` reports an invalid token — `git push` and even `git fetch` both fail with
+"Repository not found" — so this session's own two commits plus the merge exist only
+locally; nothing lost, but the founder needs to re-authenticate (`gh auth login -h
+github.com`) before any of this reaches GitHub.
 
 ### 2026-09-14 — Session 21 — Claude (enterprise administration flow)
 
