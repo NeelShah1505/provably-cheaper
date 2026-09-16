@@ -3479,7 +3479,18 @@ pub async fn model_catalogue(State(state): State<AppState>, headers: HeaderMap) 
         // ceiling allows instead (`router.rs`'s own "is above your plan's model tier"
         // explanation). Found live, on a fresh Free-plan signup against a deployment with
         // shared keys configured for every provider.
-        let plan_ceiling = crate::routes::openai_compat::plan_tier_ceiling(&context.plan);
+        let is_self_hosted = state.config.environment == crate::config::Environment::SelfHosted
+            || state.config.environment == crate::config::Environment::Dev;
+        let effective_plan = if is_self_hosted && context.plan == "free" {
+            "enterprise".to_string()
+        } else {
+            context.plan.clone()
+        };
+        let plan_ceiling = if is_self_hosted {
+            None
+        } else {
+            crate::routes::openai_compat::plan_tier_ceiling(&context.plan)
+        };
 
         let pricing = state.pricing();
         let all: Vec<_> = pricing.all().collect();
@@ -3590,7 +3601,7 @@ pub async fn model_catalogue(State(state): State<AppState>, headers: HeaderMap) 
                 "count": models.len(),
                 "active_count": active,
                 "configured_providers": configured_list,
-                "plan": context.plan,
+                "plan": effective_plan,
                 "plan_tier_ceiling": plan_ceiling.map(|t| t.as_str()),
             }),
         ))

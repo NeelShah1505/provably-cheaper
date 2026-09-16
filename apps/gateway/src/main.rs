@@ -17,7 +17,7 @@ use aegis_gateway::config::Config;
 use aegis_gateway::engine;
 use aegis_gateway::engine::bandit::RoutingBandit;
 use aegis_gateway::engine::fallback::ProviderHealth;
-use aegis_gateway::metering::pricing::{PricingSnapshot, PricingTable};
+use aegis_gateway::metering::pricing::{ModelPricing, PricingSnapshot, PricingTable};
 use aegis_gateway::metrics::Metrics;
 use aegis_gateway::middleware::auth::KeyCache;
 use aegis_gateway::providers::pool::SharedKeyPool;
@@ -128,10 +128,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 PricingSnapshot::seed()
             } else {
-                tracing::info!(models = rows.len(), "loaded pricing from database");
-                PricingSnapshot::from_table(PricingTable::from_models(
-                    rows.into_iter().map(Into::into).collect(),
-                ))
+                let seed_table = PricingTable::with_seed_data();
+                let mut models: Vec<ModelPricing> =
+                    rows.into_iter().map(Into::into).collect();
+                let existing_ids: std::collections::HashSet<String> =
+                    models.iter().map(|m| m.model_id.clone()).collect();
+                for seed_model in seed_table.all() {
+                    if !existing_ids.contains(&seed_model.model_id) {
+                        models.push(seed_model.clone());
+                    }
+                }
+                tracing::info!(
+                    db_models = existing_ids.len(),
+                    total_models = models.len(),
+                    "loaded pricing from database (with seed model union)"
+                );
+                PricingSnapshot::from_table(PricingTable::from_models(models))
             };
 
             // Analytics replica, if one is configured. Reported explicitly at startup

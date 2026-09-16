@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import {
   api,
   ApiError,
+  type ModelPrice,
   type ProviderCredential,
   type ProviderHealthResponse,
 } from "@/lib/api";
@@ -58,8 +59,32 @@ const PROVIDER_LABELS: Record<string, string> = {
   custom: "Custom (OpenAI-compatible)",
 };
 
+function tierTone(tier: string): "accent" | "success" | "warn" | "neutral" {
+  switch (tier) {
+    case "frontier":
+      return "accent";
+    case "premium":
+      return "warn";
+    case "mid":
+      return "neutral";
+    default:
+      return "success";
+  }
+}
+
+function formatContext(ctx: number): string {
+  if (ctx >= 1_000_000) return `${(ctx / 1_000_000).toFixed(0)}M`;
+  return `${Math.round(ctx / 1_000)}k`;
+}
+
+function formatMc(mc: number): string {
+  const usd = mc / 100_000_000;
+  if (usd < 0.01) return `$${usd.toFixed(3)}`;
+  return `$${usd.toFixed(2)}`;
+}
+
 /**
- * BYOK credential management.
+ * BYOK credential management and Reachable Models explorer.
  *
  * Stored keys are never shown again — the API returns only a four-character hint, because
  * the ciphertext is marked non-serialisable on the server. The Test button exists because
@@ -70,6 +95,7 @@ export default function ProvidersPage() {
   const { canWrite, planFeatures } = useAuth();
   const hasByok = planFeatures.byok === true;
   const [credentials, setCredentials] = useState<ProviderCredential[]>([]);
+  const [models, setModels] = useState<ModelPrice[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [testing, setTesting] = useState<string | null>(null);
@@ -82,10 +108,29 @@ export default function ProvidersPage() {
   const [label, setLabel] = useState("");
   const [saving, setSaving] = useState(false);
 
+  // Model inspection states
+  const [expandedProvider, setExpandedProvider] = useState<string | null>(null);
+  const [showAddFormModels, setShowAddFormModels] = useState<boolean>(false);
+  const [catalogFilter, setCatalogFilter] = useState<string>("all");
+  const [catalogSearch, setCatalogSearch] = useState<string>("");
+  const [copiedModelId, setCopiedModelId] = useState<string | null>(null);
+
+  function copyToClipboard(text: string) {
+    void navigator.clipboard.writeText(text);
+    setCopiedModelId(text);
+    setTimeout(() => setCopiedModelId(null), 2000);
+  }
+
   async function load() {
     try {
-      const response = await api.listProviders();
+      const [response, modelsRes] = await Promise.all([
+        api.listProviders(),
+        api.models().catch(() => null),
+      ]);
       setCredentials(response.providers);
+      if (modelsRes?.models) {
+        setModels(modelsRes.models);
+      }
       // Best-effort: the health sweep is a nicety on top of the list, so a failure here
       // must not take the page down with it.
       api.providerHealth().then(setHealth).catch(() => setHealth(null));
@@ -229,6 +274,86 @@ export default function ProvidersPage() {
             />
           </div>
 
+          {/* Live Reachable Models Preview for the Selected Provider */}
+          {(() => {
+            const selectedProviderModels = models.filter((m) => m.provider === provider);
+            if (selectedProviderModels.length === 0) return null;
+            return (
+              <div className="rounded-xl border border-[var(--color-line)] bg-[var(--color-surface2)] p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="flex h-2 w-2 rounded-full bg-[var(--color-positive)] animate-pulse" />
+                    <span className="text-xs font-bold text-[var(--color-ink)]">
+                      {selectedProviderModels.length} models will become reachable on {PROVIDER_LABELS[provider] || provider}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowAddFormModels(!showAddFormModels)}
+                    className="font-mono text-xs font-medium text-[var(--color-accent)] hover:underline"
+                  >
+                    {showAddFormModels ? "Hide models ▲" : "Preview models ▼"}
+                  </button>
+                </div>
+
+                <div className="mt-2.5 flex flex-wrap gap-1.5">
+                  {selectedProviderModels.slice(0, showAddFormModels ? undefined : 6).map((m) => (
+                    <span
+                      key={m.model_id}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--color-ink)] shadow-[1px_1px_0_var(--shadow-color)]"
+                    >
+                      <span className="font-bold">{m.model_id.split("/")[1] || m.model_id}</span>
+                      <span className="text-[10px] text-[var(--color-muted)]">
+                        · {formatMc(m.blended_per_mtok_mc)}/M
+                      </span>
+                    </span>
+                  ))}
+                  {!showAddFormModels && selectedProviderModels.length > 6 && (
+                    <span className="inline-flex items-center rounded-md bg-[var(--color-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--color-muted-light)]">
+                      +{selectedProviderModels.length - 6} more
+                    </span>
+                  )}
+                </div>
+
+                {showAddFormModels && (
+                  <div className="mt-3 overflow-x-auto rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)]">
+                    <table className="w-full text-left font-mono text-xs">
+                      <thead className="border-b border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-muted)]">
+                        <tr>
+                          <th className="px-3 py-2 font-medium">Model ID</th>
+                          <th className="px-3 py-2 font-medium">Tier</th>
+                          <th className="px-3 py-2 font-medium">Context</th>
+                          <th className="px-3 py-2 font-medium">Blended Price</th>
+                          <th className="px-3 py-2 font-medium">Capabilities</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[var(--color-line)] text-[var(--color-ink)]">
+                        {selectedProviderModels.map((m) => (
+                          <tr key={m.model_id} className="hover:bg-[var(--color-surface2)]/60">
+                            <td className="px-3 py-2 font-bold">{m.model_id}</td>
+                            <td className="px-3 py-2">
+                              <Badge size="sm" tone={tierTone(m.tier)}>{m.tier}</Badge>
+                            </td>
+                            <td className="px-3 py-2 text-[var(--color-muted)]">
+                              {formatContext(m.context_window)}
+                            </td>
+                            <td className="px-3 py-2">
+                              {formatMc(m.blended_per_mtok_mc)} / Mtok
+                            </td>
+                            <td className="px-3 py-2 text-[10px] text-[var(--color-muted)]">
+                              {m.supports_vision && <span className="mr-1">👁️ Vision</span>}
+                              {m.supports_tools && <span>🛠️ Tools</span>}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
           {provider === "vertex" ? (
             <div>
               <label
@@ -292,7 +417,20 @@ export default function ProvidersPage() {
         </Card>
       )}
 
-      <Card>
+      {/* Configured Keys Card */}
+      <Card className="mb-8">
+        <div className="border-b border-[var(--color-line)] px-5 py-4 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-bold text-[var(--color-ink)]">Active Provider Keys</h3>
+            <p className="text-xs text-[var(--color-muted-light)]">
+              Keys stored in your organisation. Click &ldquo;Reachable Models&rdquo; on any key to inspect all models it unlocks.
+            </p>
+          </div>
+          <span className="font-mono text-xs text-[var(--color-muted)]">
+            {credentials.length} {credentials.length === 1 ? "provider configured" : "providers configured"}
+          </span>
+        </div>
+
         {loading ? (
           <p className="px-6 py-10 text-center text-sm text-[var(--color-muted-light)]">
             Loading…
@@ -304,56 +442,330 @@ export default function ProvidersPage() {
           />
         ) : (
           <ul className="divide-y divide-[var(--color-line)]">
-            {credentials.map((credential) => (
-              <li
-                key={credential.id}
-                className="flex flex-wrap items-center justify-between gap-4 px-5 py-4"
-              >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="text-sm text-[var(--color-ink)]">
-                      {credential.provider}
-                    </span>
-                    {credential.is_default && <Badge tone="accent">default</Badge>}
-                    {/* `success`, not `accent`: accent is the same terracotta family as
-                        `danger`, so "verified" and "failing" read as near-identical chips
-                        at a glance — the exact opposite of what a status badge is for. */}
-                    {credential.last_test_ok === true && <Badge tone="success">verified</Badge>}
-                    {credential.last_test_ok === false && (
-                      <Badge tone="danger">failing</Badge>
-                    )}
+            {credentials.map((credential) => {
+              const credentialModels = models.filter((m) => m.provider === credential.provider);
+              const isExpanded = expandedProvider === credential.provider;
+
+              return (
+                <li key={credential.id} className="p-5">
+                  <div className="flex flex-wrap items-center justify-between gap-4">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-bold text-[var(--color-ink)]">
+                          {PROVIDER_LABELS[credential.provider] || credential.provider}
+                        </span>
+                        <span className="font-mono text-xs text-[var(--color-muted-light)]">
+                          ({credential.provider})
+                        </span>
+                        {credential.is_default && <Badge tone="accent">default</Badge>}
+                        {credential.last_test_ok === true && <Badge tone="success">verified</Badge>}
+                        {credential.last_test_ok === false && (
+                          <Badge tone="danger">failing</Badge>
+                        )}
+                      </div>
+                      <div className="mt-1 text-xs text-[var(--color-muted-light)]">
+                        <span className="tabular font-mono">{credential.key_hint ?? "••••"}</span>
+                        {credential.label && <> · {credential.label}</>}
+                        {credential.base_url && <> · {credential.base_url}</>}
+                        <> · added {formatRelative(credential.created_at)}</>
+                      </div>
+                      {testResult[credential.id] && (
+                        <div className="mt-1.5 text-xs text-[var(--color-muted)]">
+                          {testResult[credential.id]}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedProvider(isExpanded ? null : credential.provider)
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--color-line-dark)] bg-[var(--color-surface2)] px-3 py-1.5 text-xs font-mono font-medium text-[var(--color-ink)] hover:border-[var(--color-ink)] hover:bg-[var(--color-surface)] shadow-[1px_1px_0_var(--shadow-color)] transition-all"
+                      >
+                        <span className="flex h-2 w-2 rounded-full bg-[var(--color-positive)]" />
+                        <span>Reachable Models ({credentialModels.length})</span>
+                        <span className="text-[10px] text-[var(--color-muted-light)]">
+                          {isExpanded ? "▲" : "▼"}
+                        </span>
+                      </button>
+
+                      {canWrite && (
+                        <>
+                          <Button
+                            variant="secondary"
+                            onClick={() => handleTest(credential)}
+                            disabled={testing === credential.id}
+                          >
+                            {testing === credential.id ? "Testing…" : "Test"}
+                          </Button>
+                          <Button variant="danger" onClick={() => handleDelete(credential)}>
+                            Remove
+                          </Button>
+                        </>
+                      )}
+                    </div>
                   </div>
-                  <div className="mt-1 text-xs text-[var(--color-muted-light)]">
-                    <span className="tabular">{credential.key_hint ?? "••••"}</span>
-                    {credential.label && <> · {credential.label}</>}
-                    {credential.base_url && <> · {credential.base_url}</>}
-                    <> · added {formatRelative(credential.created_at)}</>
-                  </div>
-                  {testResult[credential.id] && (
-                    <div className="mt-1.5 text-xs text-[var(--color-muted)]">
-                      {testResult[credential.id]}
+
+                  {/* Collapsible Reachable Models Drawer for this Credential */}
+                  {isExpanded && (
+                    <div className="mt-4 rounded-xl border border-[var(--color-line)] bg-[var(--color-surface2)] p-4 shadow-[1px_1px_0_var(--shadow-color)]">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--color-line)] pb-3 mb-3">
+                        <div>
+                          <h4 className="text-xs font-bold text-[var(--color-ink)]">
+                            Reachable models via {PROVIDER_LABELS[credential.provider] || credential.provider}
+                          </h4>
+                          <p className="text-[11px] text-[var(--color-muted-light)]">
+                            Requests specifying these model IDs route directly through this key without markup.
+                          </p>
+                        </div>
+                        <Badge tone="success">
+                          {credentialModels.length} {credentialModels.length === 1 ? "model ready" : "models ready"}
+                        </Badge>
+                      </div>
+
+                      {credentialModels.length === 0 ? (
+                        <p className="text-xs font-mono text-[var(--color-muted)] py-2">
+                          No predefined model IDs catalogued for {credential.provider}. Custom endpoint models will pass through transparently.
+                        </p>
+                      ) : (
+                        <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                          {credentialModels.map((m) => (
+                            <div
+                              key={m.model_id}
+                              className="flex flex-col justify-between rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] p-3 hover:border-[var(--color-ink)] transition-all shadow-[1px_1px_0_var(--shadow-color)]"
+                            >
+                              <div>
+                                <div className="flex items-start justify-between gap-1">
+                                  <span className="font-mono text-xs font-bold text-[var(--color-ink)] break-all">
+                                    {m.model_id}
+                                  </span>
+                                  <Badge size="sm" tone={tierTone(m.tier)}>{m.tier}</Badge>
+                                </div>
+                                <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] font-mono text-[var(--color-muted)]">
+                                  <span>{formatContext(m.context_window)} ctx</span>
+                                  <span>·</span>
+                                  <span className="font-bold text-[var(--color-ink)]">
+                                    {formatMc(m.blended_per_mtok_mc)} / Mtok
+                                  </span>
+                                </div>
+                                <div className="mt-1.5 flex flex-wrap gap-1 text-[10px] text-[var(--color-muted-light)]">
+                                  {m.supports_vision && (
+                                    <span className="rounded bg-[var(--color-surface2)] px-1.5 py-0.5 border border-[var(--color-line)]">
+                                      👁️ Vision
+                                    </span>
+                                  )}
+                                  {m.supports_tools && (
+                                    <span className="rounded bg-[var(--color-surface2)] px-1.5 py-0.5 border border-[var(--color-line)]">
+                                      🛠️ Tools
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="mt-3 pt-2 border-t border-[var(--color-line)] flex items-center justify-between">
+                                <span className="text-[10px] font-mono text-[var(--color-positive)] flex items-center gap-1">
+                                  <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-positive)]" />
+                                  Reachable
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => copyToClipboard(m.model_id)}
+                                  className="font-mono text-[11px] font-medium text-[var(--color-accent)] hover:underline"
+                                >
+                                  {copiedModelId === m.model_id ? "Copied! ✓" : "Copy ID"}
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )}
-                </div>
-
-                {canWrite && (
-                  <div className="flex shrink-0 gap-2">
-                    <Button
-                      variant="secondary"
-                      onClick={() => handleTest(credential)}
-                      disabled={testing === credential.id}
-                    >
-                      {testing === credential.id ? "Testing…" : "Test"}
-                    </Button>
-                    <Button variant="danger" onClick={() => handleDelete(credential)}>
-                      Remove
-                    </Button>
-                  </div>
-                )}
-              </li>
-            ))}
+                </li>
+              );
+            })}
           </ul>
         )}
+      </Card>
+
+      {/* Provider Catalog & Reachability Explorer */}
+      <Card className="mb-6 p-5">
+        <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-[var(--color-line)] pb-4">
+          <div>
+            <h3 className="text-sm font-bold text-[var(--color-ink)]">Provider Reachability & Model Catalogue</h3>
+            <p className="text-xs text-[var(--color-muted-light)]">
+              Browse models across all supported providers. Green badges indicate models ready to route with your BYOK keys.
+            </p>
+          </div>
+          <div className="w-full sm:w-64">
+            <input
+              type="text"
+              value={catalogSearch}
+              onChange={(e) => setCatalogSearch(e.target.value)}
+              placeholder="Search models (e.g. glm, nemotron, qwen)…"
+              className="w-full rounded-lg border border-[var(--color-line-dark)] bg-[var(--color-surface)] px-3 py-1.5 text-xs text-[var(--color-ink)] placeholder-[var(--color-muted-light)] font-mono focus:outline-none focus:border-[var(--color-ink)]"
+            />
+          </div>
+        </div>
+
+        {/* Provider filter chips */}
+        <div className="mt-4 flex flex-wrap gap-1.5">
+          <button
+            type="button"
+            onClick={() => setCatalogFilter("all")}
+            className={`rounded-full px-3 py-1 font-mono text-[11px] font-bold transition-colors ${
+              catalogFilter === "all"
+                ? "bg-[var(--color-ink)] text-[var(--color-surface)] shadow-[1px_1px_0_var(--shadow-color)]"
+                : "border border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-ink)] hover:bg-[var(--color-surface)]"
+            }`}
+          >
+            All Providers ({models.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setCatalogFilter("configured")}
+            className={`rounded-full px-3 py-1 font-mono text-[11px] font-bold transition-colors ${
+              catalogFilter === "configured"
+                ? "bg-[var(--color-ink)] text-[var(--color-surface)] shadow-[1px_1px_0_var(--shadow-color)]"
+                : "border border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-ink)] hover:bg-[var(--color-surface)]"
+            }`}
+          >
+            Configured Only ({models.filter((m) => credentials.some((c) => c.provider === m.provider)).length})
+          </button>
+          {PROVIDERS.filter((p) => p !== "custom").map((p) => {
+            const count = models.filter((m) => m.provider === p).length;
+            if (count === 0) return null;
+            const isConfigured = credentials.some((c) => c.provider === p);
+            return (
+              <button
+                key={p}
+                type="button"
+                onClick={() => setCatalogFilter(p)}
+                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-mono text-[11px] font-bold transition-colors ${
+                  catalogFilter === p
+                    ? "bg-[var(--color-ink)] text-[var(--color-surface)] shadow-[1px_1px_0_var(--shadow-color)]"
+                    : "border border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-ink)] hover:bg-[var(--color-surface)]"
+                }`}
+              >
+                {isConfigured && <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-positive)]" />}
+                <span>{PROVIDER_LABELS[p] || p}</span>
+                <span className="text-[10px] text-[var(--color-muted-light)]">({count})</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Filtered Models Table */}
+        {(() => {
+          const filteredModels = models.filter((m) => {
+            if (catalogFilter === "configured") {
+              if (!credentials.some((c) => c.provider === m.provider)) return false;
+            } else if (catalogFilter !== "all" && m.provider !== catalogFilter) {
+              return false;
+            }
+            if (catalogSearch.trim()) {
+              const query = catalogSearch.toLowerCase();
+              return (
+                m.model_id.toLowerCase().includes(query) ||
+                m.provider.toLowerCase().includes(query) ||
+                (PROVIDER_LABELS[m.provider] || "").toLowerCase().includes(query)
+              );
+            }
+            return true;
+          });
+
+          if (filteredModels.length === 0) {
+            return (
+              <div className="py-8 text-center text-xs font-mono text-[var(--color-muted)]">
+                No models matched the search query or provider filter.
+              </div>
+            );
+          }
+
+          return (
+            <div className="mt-4 overflow-x-auto rounded-xl border border-[var(--color-line)] bg-[var(--color-surface)]">
+              <table className="w-full text-left font-mono text-xs">
+                <thead className="border-b border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-muted)]">
+                  <tr>
+                    <th className="px-4 py-2.5 font-medium">Model ID</th>
+                    <th className="px-4 py-2.5 font-medium">Provider</th>
+                    <th className="px-4 py-2.5 font-medium">Tier</th>
+                    <th className="px-4 py-2.5 font-medium">Context</th>
+                    <th className="px-4 py-2.5 font-medium">Pricing</th>
+                    <th className="px-4 py-2.5 font-medium">Reachability</th>
+                    <th className="px-4 py-2.5 font-medium text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--color-line)] text-[var(--color-ink)]">
+                  {filteredModels.map((m) => {
+                    const isConfigured = credentials.some((c) => c.provider === m.provider);
+                    return (
+                      <tr key={m.model_id} className="hover:bg-[var(--color-surface2)]/50 transition-colors">
+                        <td className="px-4 py-2.5 font-bold">
+                          <div className="flex items-center gap-1.5">
+                            <span>{m.model_id}</span>
+                            {m.supports_vision && <span title="Supports Vision">👁️</span>}
+                            {m.supports_tools && <span title="Supports Tools">🛠️</span>}
+                          </div>
+                        </td>
+                        <td className="px-4 py-2.5 text-[var(--color-muted)]">
+                          {PROVIDER_LABELS[m.provider] || m.provider}
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <Badge size="sm" tone={tierTone(m.tier)}>{m.tier}</Badge>
+                        </td>
+                        <td className="px-4 py-2.5 text-[var(--color-muted)]">
+                          {formatContext(m.context_window)}
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <span className="font-bold">{formatMc(m.blended_per_mtok_mc)}</span>
+                          <span className="text-[10px] text-[var(--color-muted-light)]"> / Mtok</span>
+                        </td>
+                        <td className="px-4 py-2.5">
+                          {isConfigured ? (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-[var(--color-surface2)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--color-positive)] border border-[var(--color-line)]">
+                              <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-positive)]" />
+                              Reachable (Key Active)
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-[var(--color-surface2)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--color-muted-light)] border border-[var(--color-line)]">
+                              Key Required
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-4 py-2.5 text-right">
+                          <div className="flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => copyToClipboard(m.model_id)}
+                              className="font-mono text-xs font-medium text-[var(--color-accent)] hover:underline"
+                            >
+                              {copiedModelId === m.model_id ? "Copied! ✓" : "Copy"}
+                            </button>
+                            {!isConfigured && canWrite && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setProvider(m.provider);
+                                  window.scrollTo({ top: 0, behavior: "smooth" });
+                                }}
+                                className="font-mono text-xs font-bold text-[var(--color-ink)] hover:underline"
+                              >
+                                + Add Key
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          );
+        })()}
       </Card>
     </>
   );
