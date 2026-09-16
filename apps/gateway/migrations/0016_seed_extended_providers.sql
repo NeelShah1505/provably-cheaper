@@ -52,7 +52,7 @@ VALUES
 -- ---------------- Mistral ----------------
 ('mistral/codestral-latest',              'mistral', 'Codestral',                        'mid',       300000,   900000, 256000, true, false, true, true, 'Mistral published pricing — verified 2026-09-01')
 
-ON CONFLICT (model_id) DO UPDATE SET
+ON CONFLICT (model_id) WHERE effective_to IS NULL DO UPDATE SET
     display_name = EXCLUDED.display_name,
     tier = EXCLUDED.tier,
     input_cost_per_mtok_mc = EXCLUDED.input_cost_per_mtok_mc,
