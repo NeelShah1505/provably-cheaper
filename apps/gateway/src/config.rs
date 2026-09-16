@@ -208,6 +208,9 @@ pub struct Config {
 
     /// Free-tier monthly request allowance.
     pub free_tier_monthly_requests: u64,
+
+    /// Default plan for newly created organisations (e.g. "enterprise" in self-hosted mode).
+    pub default_org_plan: String,
 }
 
 impl Config {
@@ -221,8 +224,17 @@ impl Config {
 
         let master_key = load_master_key(environment)?;
 
+        let default_org_plan = opt("AEGIS_DEFAULT_PLAN").unwrap_or_else(|| {
+            if environment == Environment::SelfHosted || environment == Environment::Dev {
+                "enterprise".to_string()
+            } else {
+                "free".to_string()
+            }
+        });
+
         let config = Config {
             environment,
+            default_org_plan,
             bind_address: opt("AEGIS_BIND").unwrap_or_else(|| "0.0.0.0:8080".to_string()),
             base_url: opt("AEGIS_BASE_URL").unwrap_or_else(|| "http://localhost:8080".to_string()),
             app_url: opt("AEGIS_APP_URL").unwrap_or_else(|| "http://localhost:3000".to_string()),
@@ -328,6 +340,7 @@ impl Config {
             durable_cache_ttl_days: 30,
             max_tokens_per_request: 16_384,
             free_tier_monthly_requests: 10_000,
+            default_org_plan: "enterprise".to_string(),
         }
     }
 

@@ -451,6 +451,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     pool,
                     &format!("{} Ltd", capitalise(org_spec.label)),
                     &format!("{}-{suffix}", org_spec.label),
+                    org_spec.plan,
                     owner.id,
                 )
                 .await?;

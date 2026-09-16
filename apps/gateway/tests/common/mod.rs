@@ -119,6 +119,7 @@ pub async fn create_org(pool: &PgPool, label: &str) -> Fixture {
         pool,
         &format!("{label} org"),
         &format!("{label}-{}", &unique[..12]),
+        "enterprise",
         user.id,
     )
     .await

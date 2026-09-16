@@ -80,6 +80,11 @@ pub(crate) async fn require_plan_feature(
     org_id: Uuid,
     feature: crate::billing::features::Feature,
 ) -> Result<()> {
+    if state.config.environment == crate::config::Environment::SelfHosted
+        || state.config.environment == crate::config::Environment::Dev
+    {
+        return Ok(());
+    }
     let org = repo::find_org(state.db()?, org_id)
         .await?
         .ok_or_else(|| AegisError::NotFound("organisation not found".into()))?;
@@ -290,7 +295,14 @@ async fn do_signup(
             .unwrap_or("Personal")
             .to_string()
     });
-    let org = repo::create_org_with_owner(pool, &org_name, &slug, user.id).await?;
+    let org = repo::create_org_with_owner(
+        pool,
+        &org_name,
+        &slug,
+        &state.config.default_org_plan,
+        user.id,
+    )
+    .await?;
 
     let session = crypto::generate_session_token();
     repo::create_session(
@@ -3392,6 +3404,15 @@ pub async fn billing_plan(State(state): State<AppState>, headers: HeaderMap) -> 
             .await?
             .ok_or_else(|| AegisError::NotFound("organisation not found".into()))?;
 
+        let is_self_hosted = state.config.environment == crate::config::Environment::SelfHosted
+            || state.config.environment == crate::config::Environment::Dev;
+
+        let effective_plan = if is_self_hosted && org.plan == "free" {
+            "enterprise"
+        } else {
+            &org.plan
+        };
+
         // Every dashboard nav item and gated page reads this, not a hardcoded plan string
         // of its own — see `billing::features` for the mapping and the write-endpoint
         // guards (`require_plan_feature`) that enforce the same thing server-side.
@@ -3401,7 +3422,7 @@ pub async fn billing_plan(State(state): State<AppState>, headers: HeaderMap) -> 
                 .map(|f| {
                     (
                         f.as_str(),
-                        crate::billing::features::plan_includes(&org.plan, f),
+                        is_self_hosted || crate::billing::features::plan_includes(&org.plan, f),
                     )
                 })
                 .collect();
@@ -3409,18 +3430,18 @@ pub async fn billing_plan(State(state): State<AppState>, headers: HeaderMap) -> 
         Ok::<_, AegisError>(respond(
             StatusCode::OK,
             serde_json::json!({
-                "plan": org.plan,
+                "plan": effective_plan,
                 "savings_share_bp": org.savings_share_bp,
                 "savings_share_percent": org.savings_share_bp as f64 / 100.0,
-                "subscription_mc": crate::billing::invoice::subscription_price(&org.plan).as_i64(),
+                "subscription_mc": crate::billing::invoice::subscription_price(effective_plan).as_i64(),
                 "limits": {
-                    "requests_per_minute": rate_limit::org_limit_for_plan(&org.plan),
-                    "monthly_request_allowance": if org.plan == "free" {
+                    "requests_per_minute": rate_limit::org_limit_for_plan(effective_plan),
+                    "monthly_request_allowance": if effective_plan == "free" {
                         Some(state.config.free_tier_monthly_requests)
                     } else {
                         None
                     },
-                    "byok": features[crate::billing::features::Feature::Byok.as_str()],
+                    "byok": is_self_hosted || features[crate::billing::features::Feature::Byok.as_str()],
                 },
                 "features": features,
             }),
