@@ -1006,16 +1006,24 @@ export const api = {
 
   listMembers: () => apiRequest<{ members: Member[] }>("/api/org/members"),
 
-  inviteMember: (email: string, role: string) =>
+  inviteMember: (email: string, role: string, name?: string) =>
     apiRequest<{
       invited: string;
       role: string;
+      user_id?: string;
+      name?: string;
       invite_url?: string;
       email_sent?: boolean;
-    }>("/api/org/members/invite", { method: "POST", body: { email, role } }),
+    }>("/api/org/members/invite", { method: "POST", body: { email, role, name } }),
 
   removeMember: (userId: string) =>
     apiRequest<void>(`/api/org/members/${userId}`, { method: "DELETE" }),
+
+  updateMember: (userId: string, data: { role?: string; name?: string }) =>
+    apiRequest<{ updated: boolean; role?: string; name?: string }>(`/api/org/members/${userId}`, {
+      method: "PATCH",
+      body: data,
+    }),
 
   updateMemberRole: (userId: string, role: string) =>
     apiRequest<{ updated: boolean; role: string }>(`/api/org/members/${userId}`, {

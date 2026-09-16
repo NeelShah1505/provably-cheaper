@@ -2004,6 +2004,7 @@ async fn invite_and_accept_lifecycle_works() {
         Json(management::InviteRequest {
             email: invite_email.clone(),
             role: "admin".into(),
+            name: None,
         }),
     )
     .await;

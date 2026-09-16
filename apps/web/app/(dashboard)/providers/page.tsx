@@ -9,6 +9,10 @@ import {
   type ProviderHealthResponse,
 } from "@/lib/api";
 import {
+  getCatalogModelsForProvider,
+  getAllCatalogModels,
+} from "@/lib/models-catalogue";
+import {
   Badge,
   Button,
   Card,
@@ -276,47 +280,83 @@ export default function ProvidersPage() {
 
           {/* Live Reachable Models Preview for the Selected Provider */}
           {(() => {
-            const selectedProviderModels = models.filter((m) => m.provider === provider);
+            const selectedProviderModels = getCatalogModelsForProvider(provider, models);
+            const isProviderConfigured = credentials.some((c) => c.provider === provider);
             if (selectedProviderModels.length === 0) return null;
             return (
-              <div className="rounded-xl border border-[var(--color-line)] bg-[var(--color-surface2)] p-3.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <span className="flex h-2 w-2 rounded-full bg-[var(--color-positive)] animate-pulse" />
-                    <span className="text-xs font-bold text-[var(--color-ink)]">
-                      {selectedProviderModels.length} models will become reachable on {PROVIDER_LABELS[provider] || provider}
-                    </span>
+              <div className="rounded-xl border border-[var(--color-line)] bg-[var(--color-surface2)] p-4 shadow-[1px_1px_0_var(--shadow-color)]">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--color-line)] pb-3">
+                  <div className="flex items-center gap-2.5">
+                    <span
+                      className={`flex h-2.5 w-2.5 rounded-full ${
+                        isProviderConfigured
+                          ? "bg-[var(--color-positive)] animate-pulse"
+                          : "bg-[var(--color-accent)]"
+                      }`}
+                    />
+                    <div>
+                      <span className="text-xs font-bold text-[var(--color-ink)]">
+                        {selectedProviderModels.length} Models Available on {PROVIDER_LABELS[provider] || provider}
+                      </span>
+                      <div className="text-[11px] text-[var(--color-muted)] font-mono">
+                        {isProviderConfigured ? (
+                          <span className="text-[var(--color-positive)] font-semibold">
+                            ✓ Key active — all {selectedProviderModels.length} models are currently reachable
+                          </span>
+                        ) : (
+                          <span>
+                            Enter your key below to make these {selectedProviderModels.length} models reachable
+                          </span>
+                        )}
+                      </div>
+                    </div>
                   </div>
                   <button
                     type="button"
                     onClick={() => setShowAddFormModels(!showAddFormModels)}
-                    className="font-mono text-xs font-medium text-[var(--color-accent)] hover:underline"
+                    className="font-mono text-xs font-bold text-[var(--color-accent)] hover:underline flex items-center gap-1"
                   >
-                    {showAddFormModels ? "Hide models ▲" : "Preview models ▼"}
+                    {showAddFormModels ? "Hide Model Table ▲" : "Inspect All Models ▼"}
                   </button>
                 </div>
 
-                <div className="mt-2.5 flex flex-wrap gap-1.5">
-                  {selectedProviderModels.slice(0, showAddFormModels ? undefined : 6).map((m) => (
-                    <span
-                      key={m.model_id}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--color-ink)] shadow-[1px_1px_0_var(--shadow-color)]"
+                {/* Model ID preview chips with 1-click copy */}
+                <div className="mt-3 flex flex-wrap gap-1.5">
+                  {selectedProviderModels.slice(0, showAddFormModels ? undefined : 8).map((m) => {
+                    const isCopied = copiedModelId === m.model_id;
+                    return (
+                      <button
+                        key={m.model_id}
+                        type="button"
+                        onClick={() => copyToClipboard(m.model_id)}
+                        title="Click to copy model ID"
+                        className="inline-flex items-center gap-1.5 rounded-md border border-[var(--color-line)] bg-[var(--color-surface)] px-2.5 py-1 font-mono text-[11px] text-[var(--color-ink)] shadow-[1px_1px_0_var(--shadow-color)] hover:border-[var(--color-ink)] transition-colors cursor-pointer"
+                      >
+                        <span className="font-bold">{m.model_id}</span>
+                        <span className="text-[10px] text-[var(--color-muted)]">
+                          · {formatMc(m.blended_per_mtok_mc)}/M
+                        </span>
+                        {isCopied ? (
+                          <span className="text-[10px] text-[var(--color-positive)] font-bold">✓</span>
+                        ) : (
+                          <span className="text-[10px] text-[var(--color-muted-light)]">📋</span>
+                        )}
+                      </button>
+                    );
+                  })}
+                  {!showAddFormModels && selectedProviderModels.length > 8 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAddFormModels(true)}
+                      className="inline-flex items-center rounded-md border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-1 font-mono text-[11px] font-bold text-[var(--color-accent)] hover:underline"
                     >
-                      <span className="font-bold">{m.model_id.split("/")[1] || m.model_id}</span>
-                      <span className="text-[10px] text-[var(--color-muted)]">
-                        · {formatMc(m.blended_per_mtok_mc)}/M
-                      </span>
-                    </span>
-                  ))}
-                  {!showAddFormModels && selectedProviderModels.length > 6 && (
-                    <span className="inline-flex items-center rounded-md bg-[var(--color-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--color-muted-light)]">
-                      +{selectedProviderModels.length - 6} more
-                    </span>
+                      +{selectedProviderModels.length - 8} more models…
+                    </button>
                   )}
                 </div>
 
                 {showAddFormModels && (
-                  <div className="mt-3 overflow-x-auto rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)]">
+                  <div className="mt-3.5 overflow-x-auto rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)]">
                     <table className="w-full text-left font-mono text-xs">
                       <thead className="border-b border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-muted)]">
                         <tr>
@@ -325,12 +365,20 @@ export default function ProvidersPage() {
                           <th className="px-3 py-2 font-medium">Context</th>
                           <th className="px-3 py-2 font-medium">Blended Price</th>
                           <th className="px-3 py-2 font-medium">Capabilities</th>
+                          <th className="px-3 py-2 font-medium text-right">Copy</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[var(--color-line)] text-[var(--color-ink)]">
                         {selectedProviderModels.map((m) => (
                           <tr key={m.model_id} className="hover:bg-[var(--color-surface2)]/60">
-                            <td className="px-3 py-2 font-bold">{m.model_id}</td>
+                            <td className="px-3 py-2 font-bold">
+                              <div>{m.model_id}</div>
+                              {m.description && (
+                                <div className="text-[10px] font-normal text-[var(--color-muted)]">
+                                  {m.description}
+                                </div>
+                              )}
+                            </td>
                             <td className="px-3 py-2">
                               <Badge size="sm" tone={tierTone(m.tier)}>{m.tier}</Badge>
                             </td>
@@ -343,6 +391,15 @@ export default function ProvidersPage() {
                             <td className="px-3 py-2 text-[10px] text-[var(--color-muted)]">
                               {m.supports_vision && <span className="mr-1">👁️ Vision</span>}
                               {m.supports_tools && <span>🛠️ Tools</span>}
+                            </td>
+                            <td className="px-3 py-2 text-right">
+                              <button
+                                type="button"
+                                onClick={() => copyToClipboard(m.model_id)}
+                                className="rounded border border-[var(--color-line)] bg-[var(--color-surface2)] px-2 py-0.5 text-[10px] hover:border-[var(--color-ink)] transition-colors"
+                              >
+                                {copiedModelId === m.model_id ? "Copied!" : "Copy"}
+                              </button>
                             </td>
                           </tr>
                         ))}
@@ -443,7 +500,7 @@ export default function ProvidersPage() {
         ) : (
           <ul className="divide-y divide-[var(--color-line)]">
             {credentials.map((credential) => {
-              const credentialModels = models.filter((m) => m.provider === credential.provider);
+              const credentialModels = getCatalogModelsForProvider(credential.provider, models);
               const isExpanded = expandedProvider === credential.provider;
 
               return (
@@ -611,55 +668,65 @@ export default function ProvidersPage() {
         </div>
 
         {/* Provider filter chips */}
-        <div className="mt-4 flex flex-wrap gap-1.5">
-          <button
-            type="button"
-            onClick={() => setCatalogFilter("all")}
-            className={`rounded-full px-3 py-1 font-mono text-[11px] font-bold transition-colors ${
-              catalogFilter === "all"
-                ? "bg-[var(--color-ink)] text-[var(--color-surface)] shadow-[1px_1px_0_var(--shadow-color)]"
-                : "border border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-ink)] hover:bg-[var(--color-surface)]"
-            }`}
-          >
-            All Providers ({models.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setCatalogFilter("configured")}
-            className={`rounded-full px-3 py-1 font-mono text-[11px] font-bold transition-colors ${
-              catalogFilter === "configured"
-                ? "bg-[var(--color-ink)] text-[var(--color-surface)] shadow-[1px_1px_0_var(--shadow-color)]"
-                : "border border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-ink)] hover:bg-[var(--color-surface)]"
-            }`}
-          >
-            Configured Only ({models.filter((m) => credentials.some((c) => c.provider === m.provider)).length})
-          </button>
-          {PROVIDERS.filter((p) => p !== "custom").map((p) => {
-            const count = models.filter((m) => m.provider === p).length;
-            if (count === 0) return null;
-            const isConfigured = credentials.some((c) => c.provider === p);
-            return (
+        {(() => {
+          const allCatalogModels = getAllCatalogModels(models);
+          const configuredModelsCount = allCatalogModels.filter((m) =>
+            credentials.some((c) => c.provider === m.provider),
+          ).length;
+
+          return (
+            <div className="mt-4 flex flex-wrap gap-1.5">
               <button
-                key={p}
                 type="button"
-                onClick={() => setCatalogFilter(p)}
-                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-mono text-[11px] font-bold transition-colors ${
-                  catalogFilter === p
+                onClick={() => setCatalogFilter("all")}
+                className={`rounded-full px-3 py-1 font-mono text-[11px] font-bold transition-colors ${
+                  catalogFilter === "all"
                     ? "bg-[var(--color-ink)] text-[var(--color-surface)] shadow-[1px_1px_0_var(--shadow-color)]"
                     : "border border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-ink)] hover:bg-[var(--color-surface)]"
                 }`}
               >
-                {isConfigured && <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-positive)]" />}
-                <span>{PROVIDER_LABELS[p] || p}</span>
-                <span className="text-[10px] text-[var(--color-muted-light)]">({count})</span>
+                All Providers ({allCatalogModels.length})
               </button>
-            );
-          })}
-        </div>
+              <button
+                type="button"
+                onClick={() => setCatalogFilter("configured")}
+                className={`rounded-full px-3 py-1 font-mono text-[11px] font-bold transition-colors ${
+                  catalogFilter === "configured"
+                    ? "bg-[var(--color-ink)] text-[var(--color-surface)] shadow-[1px_1px_0_var(--shadow-color)]"
+                    : "border border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-ink)] hover:bg-[var(--color-surface)]"
+                }`}
+              >
+                Configured Only ({configuredModelsCount})
+              </button>
+              {PROVIDERS.filter((p) => p !== "custom").map((p) => {
+                const count = allCatalogModels.filter((m) => m.provider === p).length;
+                if (count === 0) return null;
+                const isConfigured = credentials.some((c) => c.provider === p);
+                return (
+                  <button
+                    key={p}
+                    type="button"
+                    onClick={() => setCatalogFilter(p)}
+                    className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-mono text-[11px] font-bold transition-colors ${
+                      catalogFilter === p
+                        ? "bg-[var(--color-ink)] text-[var(--color-surface)] shadow-[1px_1px_0_var(--shadow-color)]"
+                        : "border border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-ink)] hover:bg-[var(--color-surface)]"
+                    }`}
+                  >
+                    {isConfigured && <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-positive)]" />}
+                    <span>{PROVIDER_LABELS[p] || p}</span>
+                    <span className="text-[10px] text-[var(--color-muted-light)]">({count})</span>
+                  </button>
+                );
+              })}
+            </div>
+          );
+        })()}
 
         {/* Filtered Models Table */}
         {(() => {
-          const filteredModels = models.filter((m) => {
+          const allCatalogModels = getAllCatalogModels(models);
+          const filteredModels = allCatalogModels.filter((m) => {
             if (catalogFilter === "configured") {
               if (!credentials.some((c) => c.provider === m.provider)) return false;
             } else if (catalogFilter !== "all" && m.provider !== catalogFilter) {
@@ -669,8 +736,10 @@ export default function ProvidersPage() {
               const query = catalogSearch.toLowerCase();
               return (
                 m.model_id.toLowerCase().includes(query) ||
+                m.display_name.toLowerCase().includes(query) ||
                 m.provider.toLowerCase().includes(query) ||
-                (PROVIDER_LABELS[m.provider] || "").toLowerCase().includes(query)
+                (PROVIDER_LABELS[m.provider] || "").toLowerCase().includes(query) ||
+                (m.description && m.description.toLowerCase().includes(query))
               );
             }
             return true;

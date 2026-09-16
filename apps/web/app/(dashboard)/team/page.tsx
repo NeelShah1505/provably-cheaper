@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -10,6 +10,7 @@ import {
   type Member,
   type RoutingMode,
   type Team,
+  type TeamMember,
 } from "@/lib/api";
 import {
   Badge,
@@ -39,12 +40,12 @@ const ROLES = [
   {
     id: "owner",
     label: "Owner",
-    description: "Full control, including billing and deleting the organisation.",
+    description: "Full control, including billing, members, and organisation deletion.",
   },
   {
     id: "admin",
     label: "Admin",
-    description: "Manage keys, providers, policies and members. No billing changes.",
+    description: "Manage keys, providers, policies, and members. No billing changes.",
   },
   {
     id: "member",
@@ -54,36 +55,51 @@ const ROLES = [
   {
     id: "viewer",
     label: "Viewer",
-    description: "Read-only. Sees usage and savings, changes nothing.",
+    description: "Read-only access. Sees usage and telemetry reports, changes nothing.",
   },
 ] as const;
 
-/**
- * Projects and people.
- *
- * Two things live here and nothing else: the organisation's people with their org roles,
- * and the list of projects. Everything *inside* a project — its lead, its roster, each
- * person's allocation, what it spent — is on that project's own page (`/team/[id]`),
- * because the standing needed to see it is different: an org owner/admin reaches any
- * project, a project lead reaches only theirs, and everyone else gets a 404. See
- * `docs/rbac.md`.
- */
 export default function TeamPage() {
   const router = useRouter();
   const { canWrite, planFeatures } = useAuth();
   const hasTeamManagement = planFeatures.team_management === true;
+
+  // Data state
   const [members, setMembers] = useState<Member[]>([]);
   const [teams, setTeams] = useState<Team[]>([]);
+  const [teamRosters, setTeamRosters] = useState<Record<string, TeamMember[]>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  // Search and filter state
+  const [memberSearch, setMemberSearch] = useState("");
+  const [roleFilter, setRoleFilter] = useState<string>("all");
+
+  // Create member state
+  const [inviteName, setInviteName] = useState("");
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<string>("member");
+  const [inviteProjectId, setInviteProjectId] = useState<string>("");
+  const [inviteProjectRole, setInviteProjectRole] = useState<"lead" | "member">("member");
   const [inviting, setInviting] = useState(false);
   const [lastInviteUrl, setLastInviteUrl] = useState<string | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
 
+  // Edit member modal state
+  const [editingMember, setEditingMember] = useState<Member | null>(null);
+  const [editName, setEditName] = useState("");
+  const [editRole, setEditRole] = useState<string>("member");
+  const [editProjectAssignments, setEditProjectAssignments] = useState<
+    Record<string, { assigned: boolean; role: "lead" | "member" }>
+  >({});
+  const [savingMember, setSavingMember] = useState(false);
+
+  // Remove confirmation modal state
+  const [removingMember, setRemovingMember] = useState<Member | null>(null);
+  const [removing, setRemoving] = useState(false);
+
+  // Create team state
   const [teamName, setTeamName] = useState("");
   const [teamBudget, setTeamBudget] = useState("");
   const [teamMode, setTeamMode] = useState<RoutingMode | "">("");
@@ -97,6 +113,20 @@ export default function TeamPage() {
       ]);
       setMembers(memberResponse.members);
       setTeams(teamResponse.teams);
+
+      // Fetch team rosters in parallel so we know project assignments for each person
+      const rosters: Record<string, TeamMember[]> = {};
+      await Promise.all(
+        teamResponse.teams.map(async (t) => {
+          try {
+            const res = await api.listTeamMembers(t.id);
+            rosters[t.id] = res.members;
+          } catch {
+            rosters[t.id] = [];
+          }
+        }),
+      );
+      setTeamRosters(rosters);
       setError(null);
     } catch (caught) {
       setError(
@@ -117,6 +147,23 @@ export default function TeamPage() {
     void load();
   }, [hasTeamManagement]);
 
+  // Helper: Get all projects a person belongs to
+  function getMemberProjects(userId: string) {
+    return teams
+      .filter((t) => {
+        const roster = teamRosters[t.id] || [];
+        return roster.some((tm) => tm.user_id === userId);
+      })
+      .map((t) => {
+        const tm = teamRosters[t.id]?.find((m) => m.user_id === userId);
+        return {
+          team: t,
+          role: tm?.role ?? "member",
+        };
+      });
+  }
+
+  // CREATE: Invite/Add new member
   async function handleInvite(event: React.FormEvent) {
     event.preventDefault();
     if (!inviteEmail.trim()) return;
@@ -125,7 +172,21 @@ export default function TeamPage() {
     setNotice(null);
     setLastInviteUrl(null);
     try {
-      const res = await api.inviteMember(inviteEmail.trim(), inviteRole);
+      const res = await api.inviteMember(
+        inviteEmail.trim(),
+        inviteRole,
+        inviteName.trim() || undefined,
+      );
+
+      // If user selected an initial project, add them to it
+      if (inviteProjectId && res.user_id) {
+        try {
+          await api.addTeamMember(inviteProjectId, res.user_id, inviteProjectRole);
+        } catch {
+          // Non-fatal: membership was already created
+        }
+      }
+
       if (res && "invite_url" in res && res.invite_url) {
         try {
           const url = new URL(res.invite_url);
@@ -136,51 +197,149 @@ export default function TeamPage() {
           setLastInviteUrl(res.invite_url);
         }
       }
+
       if (res && "email_sent" in res && res.email_sent) {
         setNotice(`Invitation email sent to ${inviteEmail.trim()} via Resend!`);
       } else {
-        setNotice(`Member added. Direct activation link generated for ${inviteEmail.trim()}.`);
+        setNotice(`Member added! Direct activation link generated for ${inviteEmail.trim()}.`);
       }
+
+      setInviteName("");
       setInviteEmail("");
+      setInviteProjectId("");
       await load();
     } catch (caught) {
       setError(
-        caught instanceof ApiError ? caught.message : "Could not send the invitation.",
+        caught instanceof ApiError ? caught.message : "Could not add the member.",
       );
     } finally {
       setInviting(false);
     }
   }
 
-  async function handleRemove(member: Member) {
-    const confirmed = window.confirm(
-      `Remove ${member.email}? Every API key they created is revoked at the same time — leaving those keys live is how a departed employee keeps access.`,
-    );
-    if (!confirmed) return;
-
+  // READ: Quick copy invite link for an existing member
+  async function handleCopyInviteLink(member: Member) {
     try {
-      await api.removeMember(member.user_id);
-      await load();
+      const res = await api.inviteMember(member.email, member.role, member.name ?? undefined);
+      if (res.invite_url) {
+        try {
+          const url = new URL(res.invite_url);
+          url.protocol = window.location.protocol;
+          url.host = window.location.host;
+          await navigator.clipboard.writeText(url.toString());
+        } catch {
+          await navigator.clipboard.writeText(res.invite_url);
+        }
+        setNotice(`Copied fresh activation link for ${member.name ?? member.email}!`);
+      }
     } catch (caught) {
       setError(
-        caught instanceof ApiError ? caught.message : "Could not remove the member.",
+        caught instanceof ApiError
+          ? caught.message
+          : "Could not generate invite link.",
       );
     }
   }
 
-  async function handleRoleChange(member: Member, newRole: string) {
-    if (member.role === newRole) return;
+  // UPDATE: Open Edit Modal
+  function handleOpenEdit(member: Member) {
+    setEditingMember(member);
+    setEditName(member.name ?? "");
+    setEditRole(member.role);
+
+    // Build project assignment state
+    const assignments: Record<string, { assigned: boolean; role: "lead" | "member" }> = {};
+    for (const team of teams) {
+      const roster = teamRosters[team.id] || [];
+      const match = roster.find((tm) => tm.user_id === member.user_id);
+      assignments[team.id] = {
+        assigned: Boolean(match),
+        role: match?.role ?? "member",
+      };
+    }
+    setEditProjectAssignments(assignments);
+  }
+
+  // UPDATE: Save Member changes
+  async function handleSaveEdit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingMember) return;
+
+    // Last owner demotion safeguard
+    const owners = members.filter((m) => m.role === "owner");
+    if (editingMember.role === "owner" && editRole !== "owner" && owners.length <= 1) {
+      setError("Cannot demote the only owner. Promote another member to owner first.");
+      return;
+    }
+
+    setSavingMember(true);
     try {
-      await api.updateMemberRole(member.user_id, newRole);
-      setNotice(`Updated ${member.email}'s role to ${newRole}.`);
+      // 1. Update name and role
+      await api.updateMember(editingMember.user_id, {
+        name: editName.trim(),
+        role: editRole,
+      });
+
+      // 2. Sync project memberships
+      for (const team of teams) {
+        const currentAssignment = editProjectAssignments[team.id];
+        const roster = teamRosters[team.id] || [];
+        const wasInTeam = roster.some((tm) => tm.user_id === editingMember.user_id);
+        const prevRole = roster.find((tm) => tm.user_id === editingMember.user_id)?.role;
+
+        if (currentAssignment?.assigned && !wasInTeam) {
+          // Add to team
+          await api.addTeamMember(team.id, editingMember.user_id, currentAssignment.role);
+        } else if (!currentAssignment?.assigned && wasInTeam) {
+          // Remove from team
+          await api.removeTeamMember(team.id, editingMember.user_id);
+        } else if (currentAssignment?.assigned && wasInTeam && prevRole !== currentAssignment.role) {
+          // Update role in team
+          await api.addTeamMember(team.id, editingMember.user_id, currentAssignment.role);
+        }
+      }
+
+      setNotice(`Saved changes for ${editName.trim() || editingMember.email}.`);
+      setEditingMember(null);
       await load();
     } catch (caught) {
       setError(
-        caught instanceof ApiError ? caught.message : "Could not update member role.",
+        caught instanceof ApiError ? caught.message : "Could not update member.",
       );
+    } finally {
+      setSavingMember(false);
     }
   }
 
+  // DELETE: Remove Member initiation
+  function handleInitiateRemove(member: Member) {
+    const owners = members.filter((m) => m.role === "owner");
+    if (member.role === "owner" && owners.length <= 1) {
+      setError("Cannot remove the last owner of the organisation.");
+      return;
+    }
+    setRemovingMember(member);
+  }
+
+  // DELETE: Confirm Removal
+  async function handleConfirmRemove() {
+    if (!removingMember) return;
+    setRemoving(true);
+    try {
+      await api.removeMember(removingMember.user_id);
+      setNotice(`Removed ${removingMember.name ?? removingMember.email}. All associated API keys have been revoked.`);
+      setRemovingMember(null);
+      await load();
+    } catch (caught) {
+      setError(
+        caught instanceof ApiError ? caught.message : "Could not remove member.",
+      );
+    } finally {
+      setRemoving(false);
+    }
+  }
+
+  // CREATE TEAM
   async function handleCreateTeam(event: React.FormEvent) {
     event.preventDefault();
     if (!teamName.trim()) return;
@@ -202,9 +361,6 @@ export default function TeamPage() {
       setTeamBudget("");
       setTeamMode("");
       await load();
-      // Make → pick a lead → add members, as one sequence: go straight to the new
-      // project's own page instead of leaving the founder to find their way to a
-      // project that has nobody in it yet.
       router.push(`/team/${response.team.id}`);
     } catch (caught) {
       setError(
@@ -231,6 +387,24 @@ export default function TeamPage() {
     }
   }
 
+  // Filtered members list
+  const filteredMembers = useMemo(() => {
+    return members.filter((m) => {
+      if (roleFilter !== "all" && m.role !== roleFilter) {
+        return false;
+      }
+      if (memberSearch.trim()) {
+        const query = memberSearch.toLowerCase();
+        return (
+          (m.name && m.name.toLowerCase().includes(query)) ||
+          m.email.toLowerCase().includes(query) ||
+          m.role.toLowerCase().includes(query)
+        );
+      }
+      return true;
+    });
+  }, [members, memberSearch, roleFilter]);
+
   if (!hasTeamManagement) {
     return (
       <>
@@ -249,7 +423,7 @@ export default function TeamPage() {
       <SectionHeader
         eyebrow="Organisation"
         title="Projects & People"
-        description="Every person and every dollar lands in a project. Projects carry the budgets and the cost centers on the chargeback report, and each member inside one can hold their own enforced token share."
+        description="Full access control and cost attribution. Add colleagues, manage organisation roles, and assign team members to specific projects."
       />
 
       {error && (
@@ -259,20 +433,34 @@ export default function TeamPage() {
       )}
 
       {notice && (
-        <div className="mb-6 rounded-2xl border border-[var(--color-ink)] bg-[var(--color-surface2)] px-4 py-3 text-xs font-bold text-[var(--color-ink)]">
-          {notice}
+        <div className="mb-6 rounded-2xl border border-[var(--color-ink)] bg-[var(--color-surface2)] px-4 py-3 text-xs font-bold text-[var(--color-ink)] shadow-[2px_2px_0_var(--shadow-color)] flex items-center justify-between">
+          <span>{notice}</span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="text-[var(--color-muted)] hover:text-[var(--color-ink)] font-mono text-sm cursor-pointer"
+          >
+            ✕
+          </button>
         </div>
       )}
 
+      {/* Generated Activation Link Banner */}
       {lastInviteUrl && (
-        <div className="mb-6 rounded-2xl border border-[var(--color-accent)] bg-[var(--color-surface)] p-4 shadow-[2px_2px_0_var(--shadow-color)]">
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+        <div className="mb-8 rounded-2xl border-2 border-[var(--color-accent)] bg-[var(--color-surface)] p-5 shadow-[3px_3px_0_var(--shadow-color)]">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="min-w-0 flex-1">
-              <div className="text-xs font-bold text-[var(--color-accent)] uppercase tracking-wider mb-1">
-                Direct Activation Link
+              <div className="flex items-center gap-2 mb-1">
+                <span className="flex h-2.5 w-2.5 rounded-full bg-[var(--color-positive)] animate-pulse" />
+                <span className="text-xs font-bold uppercase tracking-wider text-[var(--color-accent)]">
+                  Direct Activation Link Ready
+                </span>
               </div>
-              <p className="font-mono text-xs text-[var(--color-ink)] truncate select-all bg-[var(--color-surface2)] px-3 py-1.5 rounded-lg border border-[var(--color-desk-line)]">
+              <p className="font-mono text-xs text-[var(--color-ink)] truncate select-all bg-[var(--color-surface2)] px-3 py-2 rounded-xl border border-[var(--color-line)]">
                 {lastInviteUrl}
+              </p>
+              <p className="mt-1.5 text-[11px] text-[var(--color-muted-light)]">
+                Send this link directly to your colleague. It allows them to set their password and sign in immediately.
               </p>
             </div>
             <button
@@ -282,66 +470,139 @@ export default function TeamPage() {
                 setCopiedLink(true);
                 setTimeout(() => setCopiedLink(false), 2000);
               }}
-              className="shrink-0 rounded-xl bg-[var(--color-accent)] px-4 py-2 text-xs font-bold text-[var(--color-surface)] shadow-[2px_2px_0_var(--shadow-color)] hover:bg-[var(--color-accent-dark)]"
+              className="shrink-0 rounded-xl bg-[var(--color-accent)] px-5 py-2.5 text-xs font-bold text-[var(--color-surface)] shadow-[2px_2px_0_var(--shadow-color)] hover:bg-[var(--color-accent-dark)] transition-all cursor-pointer"
             >
-              {copiedLink ? "Copied Link!" : "Copy Link"}
+              {copiedLink ? "✓ Copied Link!" : "📋 Copy Link"}
             </button>
           </div>
         </div>
       )}
 
+      {/* CREATE: Add / Invite Colleague Form */}
       {canWrite ? (
-        <Card className="mb-8 p-5">
-          <h3 className="mb-4 text-sm font-bold text-[var(--color-ink)]">Invite a member</h3>
-          <form
-            onSubmit={handleInvite}
-            className="grid gap-4 sm:grid-cols-[1fr_auto_auto] sm:items-end"
-          >
-            <Field
-              label="Email address"
-              id="invite-email"
-              type="email"
-              value={inviteEmail}
-              onChange={setInviteEmail}
-              required
-              placeholder="colleague@company.com"
-            />
-
+        <Card className="mb-8 p-6 shadow-[2px_2px_0_var(--shadow-color)]">
+          <div className="flex items-center justify-between border-b border-[var(--color-line)] pb-4 mb-5">
             <div>
-              <label
-                htmlFor="invite-role"
-                className="block text-sm font-medium text-[var(--color-muted)]"
-              >
-                Role
-              </label>
-              <select
-                id="invite-role"
-                value={inviteRole}
-                onChange={(event) => setInviteRole(event.target.value)}
-                className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)]"
-              >
-                {ROLES.map((role) => (
-                  <option key={role.id} value={role.id}>
-                    {role.label}
-                  </option>
-                ))}
-              </select>
+              <h3 className="text-sm font-bold text-[var(--color-ink)]">Add a team member</h3>
+              <p className="text-xs text-[var(--color-muted-light)]">
+                Invite a colleague or collaborator. They can sign in, generate scoped keys, or manage resources.
+              </p>
+            </div>
+            <Badge tone="accent" size="sm">
+              CRUD: Add Member
+            </Badge>
+          </div>
+
+          <form onSubmit={handleInvite} className="grid gap-4">
+            <div className="grid gap-4 sm:grid-cols-2 md:grid-cols-4">
+              {/* Full Name */}
+              <Field
+                label="Full Name (optional)"
+                id="invite-name"
+                value={inviteName}
+                onChange={setInviteName}
+                placeholder="e.g. Alex Mercer"
+              />
+
+              {/* Email */}
+              <Field
+                label="Work Email"
+                id="invite-email"
+                type="email"
+                value={inviteEmail}
+                onChange={setInviteEmail}
+                required
+                placeholder="colleague@company.com"
+              />
+
+              {/* Org Role */}
+              <div>
+                <label
+                  htmlFor="invite-role"
+                  className="block text-sm font-medium text-[var(--color-muted)]"
+                >
+                  Organisation Role
+                </label>
+                <select
+                  id="invite-role"
+                  value={inviteRole}
+                  onChange={(event) => setInviteRole(event.target.value)}
+                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-line-dark)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)] focus:outline-none focus:border-[var(--color-accent)] cursor-pointer"
+                >
+                  {ROLES.map((role) => (
+                    <option key={role.id} value={role.id}>
+                      {role.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Optional Project Assignment */}
+              <div>
+                <label
+                  htmlFor="invite-project"
+                  className="block text-sm font-medium text-[var(--color-muted)]"
+                >
+                  Assign to Project
+                </label>
+                <select
+                  id="invite-project"
+                  value={inviteProjectId}
+                  onChange={(e) => setInviteProjectId(e.target.value)}
+                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-line-dark)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)] focus:outline-none focus:border-[var(--color-accent)] cursor-pointer"
+                >
+                  <option value="">None (Org-wide access only)</option>
+                  {teams.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      📁 {t.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
 
-            <Button type="submit" disabled={inviting || !inviteEmail.trim()}>
-              {inviting ? "Sending…" : "Send invite"}
-            </Button>
-          </form>
+            {/* Extra project role selector if project chosen */}
+            {inviteProjectId && (
+              <div className="flex items-center gap-3 rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] px-4 py-2 text-xs">
+                <span className="font-bold text-[var(--color-ink)]">Project standing in selected project:</span>
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="radio"
+                    name="project-role"
+                    value="member"
+                    checked={inviteProjectRole === "member"}
+                    onChange={() => setInviteProjectRole("member")}
+                  />
+                  <span>Member</span>
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="radio"
+                    name="project-role"
+                    value="lead"
+                    checked={inviteProjectRole === "lead"}
+                    onChange={() => setInviteProjectRole("lead")}
+                  />
+                  <span className="font-bold text-[var(--color-accent)]">Project Lead</span>
+                </label>
+              </div>
+            )}
 
-          <p className="mt-3 text-xs font-medium leading-relaxed text-[var(--color-muted-light)]">
-            {ROLES.find((role) => role.id === inviteRole)?.description}
-          </p>
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-2">
+              <p className="text-xs font-medium text-[var(--color-muted-light)]">
+                {ROLES.find((role) => role.id === inviteRole)?.description}
+              </p>
+              <Button type="submit" disabled={inviting || !inviteEmail.trim()} className="shrink-0 min-w-[140px]">
+                {inviting ? "Adding…" : "＋ Add Member"}
+              </Button>
+            </div>
+          </form>
         </Card>
       ) : (
         <Card className="mb-8 p-5">
           <p className="text-xs font-medium text-[var(--color-muted-light)]">
             Only an owner or admin can invite members, create projects, or change anyone
-            else&rsquo;s access. Ask one of them, or see your own usage on the{" "}
+            else&rsquo;s access. See your own usage on the{" "}
             <a href="/usage" className="font-bold text-[var(--color-accent)]">
               Usage
             </a>{" "}
@@ -350,217 +611,524 @@ export default function TeamPage() {
         </Card>
       )}
 
-      <div className="mb-10">
-        <h3 className="mb-3 text-sm font-bold text-[var(--color-ink)]">Members</h3>
+      {/* READ / DIRECTORY: Members Directory with Search & Filter */}
+      <div className="mb-12">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-4">
+          <div>
+            <h3 className="text-sm font-bold text-[var(--color-ink)]">
+              Organisation People ({members.length})
+            </h3>
+            <p className="text-xs text-[var(--color-muted-light)]">
+              Manage member profiles, change roles, assign projects, or revoke access.
+            </p>
+          </div>
+
+          {/* Search bar */}
+          <div className="w-full sm:w-64">
+            <input
+              type="text"
+              value={memberSearch}
+              onChange={(e) => setMemberSearch(e.target.value)}
+              placeholder="Search by name, email, or role…"
+              className="w-full rounded-lg border border-[var(--color-line-dark)] bg-[var(--color-surface)] px-3 py-1.5 font-mono text-xs text-[var(--color-ink)] placeholder-[var(--color-muted-light)] focus:outline-none focus:border-[var(--color-accent)]"
+            />
+          </div>
+        </div>
+
+        {/* Role filter chips */}
+        <div className="flex flex-wrap gap-1.5 mb-4">
+          {["all", "owner", "admin", "member", "viewer"].map((r) => {
+            const count = r === "all" ? members.length : members.filter((m) => m.role === r).length;
+            return (
+              <button
+                key={r}
+                type="button"
+                onClick={() => setRoleFilter(r)}
+                className={`rounded-full px-3 py-1 font-mono text-[11px] font-bold transition-colors ${
+                  roleFilter === r
+                    ? "bg-[var(--color-ink)] text-[var(--color-surface)] shadow-[1px_1px_0_var(--shadow-color)]"
+                    : "border border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-ink)] hover:bg-[var(--color-surface)] cursor-pointer"
+                }`}
+              >
+                {r === "all" ? "All Roles" : r.charAt(0).toUpperCase() + r.slice(1)} ({count})
+              </button>
+            );
+          })}
+        </div>
+
         {loading ? (
           <Card className="p-10 text-center text-xs font-bold text-[var(--color-muted-light)]">
-            Loading members…
+            Loading organisation members…
           </Card>
-        ) : members.length === 0 ? (
+        ) : filteredMembers.length === 0 ? (
           <EmptyState
-            title="No members yet"
-            description="You are the only person on this organisation. Invite a colleague above to give them dashboard access."
+            title={memberSearch ? "No matching members" : "No members found"}
+            description={
+              memberSearch
+                ? "No people matched your search criteria. Try a different query or clear filters."
+                : "Invite a colleague above to collaborate on this organisation."
+            }
           />
         ) : (
           <TableShell>
             <thead>
               <tr>
-                <Th>Member</Th>
-                <Th>Role</Th>
+                <Th>Person</Th>
+                <Th>Organisation Role</Th>
+                <Th>Assigned Projects</Th>
                 <Th>Joined</Th>
-                <Th align="right">
-                  <span className="sr-only">Actions</span>
-                </Th>
+                <Th align="right">Actions</Th>
               </tr>
             </thead>
             <tbody>
-              {members.map((member) => (
-                <tr key={member.user_id}>
-                  <Td>
-                    <div className="font-bold text-[var(--color-ink)]">
-                      {member.name ?? member.email}
-                    </div>
-                    {member.name && (
-                      <div className="text-[11px] text-[var(--color-muted-light)]">{member.email}</div>
-                    )}
-                  </Td>
-                  <Td>
-                    {member.role === "owner" ? (
-                      <Badge tone="accent" size="sm">
-                        owner
+              {filteredMembers.map((member) => {
+                const memberProjects = getMemberProjects(member.user_id);
+                const roleTone =
+                  member.role === "owner"
+                    ? "accent"
+                    : member.role === "admin"
+                      ? "success"
+                      : "neutral";
+
+                return (
+                  <tr key={member.user_id} className="hover:bg-[var(--color-surface2)]/40 transition-colors">
+                    {/* Member Info */}
+                    <Td>
+                      <div className="flex items-center gap-3">
+                        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[var(--color-line-dark)] bg-[var(--color-surface2)] font-mono text-xs font-bold text-[var(--color-ink)] shadow-[1px_1px_0_var(--shadow-color)]">
+                          {(member.name || member.email).charAt(0).toUpperCase()}
+                        </div>
+                        <div>
+                          <div className="font-bold text-[var(--color-ink)]">
+                            {member.name || (
+                              <span className="text-[var(--color-muted)] italic font-normal">
+                                No name set
+                              </span>
+                            )}
+                          </div>
+                          <div className="font-mono text-[11px] text-[var(--color-muted-light)]">
+                            {member.email}
+                          </div>
+                        </div>
+                      </div>
+                    </Td>
+
+                    {/* Role Badge */}
+                    <Td>
+                      <Badge tone={roleTone} size="sm">
+                        {member.role}
                       </Badge>
-                    ) : (
-                      <select
-                        value={member.role}
-                        onChange={(e) => void handleRoleChange(member, e.target.value)}
-                        className="rounded-lg border border-[var(--color-desk-line)] bg-[var(--color-surface2)] px-2.5 py-1 text-xs font-bold text-[var(--color-ink)] hover:border-[var(--color-accent)] focus:outline-none transition-colors cursor-pointer"
-                      >
-                        <option value="admin">admin</option>
-                        <option value="member">member</option>
-                        <option value="viewer">viewer</option>
-                      </select>
-                    )}
-                  </Td>
-                  <Td muted>{formatRelative(member.joined_at)}</Td>
-                  <Td align="right">
-                    {member.role !== "owner" && canWrite && (
-                      <Button variant="danger" onClick={() => handleRemove(member)}>
-                        Remove
-                      </Button>
-                    )}
-                  </Td>
-                </tr>
-              ))}
+                    </Td>
+
+                    {/* Assigned Projects */}
+                    <Td>
+                      <div className="flex flex-wrap gap-1">
+                        {memberProjects.length === 0 ? (
+                          <span className="text-[11px] font-mono text-[var(--color-muted-light)]">
+                            None (Org-wide)
+                          </span>
+                        ) : (
+                          memberProjects.map(({ team, role }) => (
+                            <Link
+                              key={team.id}
+                              href={`/team/${team.id}`}
+                              className="inline-flex items-center gap-1 rounded border border-[var(--color-line)] bg-[var(--color-surface2)] px-2 py-0.5 font-mono text-[10px] text-[var(--color-ink)] hover:border-[var(--color-ink)] transition-colors"
+                            >
+                              <span>📁 {team.name}</span>
+                              {role === "lead" && (
+                                <span className="font-bold text-[var(--color-accent)]">· lead</span>
+                              )}
+                            </Link>
+                          ))
+                        )}
+                      </div>
+                    </Td>
+
+                    {/* Joined Date */}
+                    <Td muted>{formatRelative(member.joined_at)}</Td>
+
+                    {/* Actions: Edit, Invite Link, Remove */}
+                    <Td align="right">
+                      <div className="flex items-center justify-end gap-1.5">
+                        {canWrite && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenEdit(member)}
+                              title="Edit person details and project assignments"
+                              className="rounded-lg border border-[var(--color-line-dark)] bg-[var(--color-surface)] px-2.5 py-1 font-mono text-xs font-bold text-[var(--color-ink)] shadow-[1px_1px_0_var(--shadow-color)] hover:border-[var(--color-accent)] hover:bg-[var(--color-surface2)] transition-colors cursor-pointer"
+                            >
+                              ✎ Edit
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyInviteLink(member)}
+                              title="Generate/Copy active activation link"
+                              className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] px-2 py-1 font-mono text-xs text-[var(--color-muted)] hover:text-[var(--color-ink)] hover:border-[var(--color-ink)] transition-colors cursor-pointer"
+                            >
+                              🔗 Link
+                            </button>
+
+                            <Button
+                              variant="danger"
+                              onClick={() => handleInitiateRemove(member)}
+                            >
+                              Remove
+                            </Button>
+                          </>
+                        )}
+                      </div>
+                    </Td>
+                  </tr>
+                );
+              })}
             </tbody>
           </TableShell>
         )}
       </div>
 
-      {canWrite && (
-      <div className="mb-8 overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-line-dark)] bg-[var(--color-surface)] shadow-[3px_3px_0px_var(--color-line-dark)]">
-        {/* Card Header */}
-        <div className="flex flex-col gap-3 border-b border-[var(--color-line)] bg-[var(--color-surface2)]/60 px-6 py-4 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-[var(--radius)] border border-[var(--color-line-dark)] bg-[var(--color-surface)] text-[var(--color-accent)] shadow-[1px_1px_0px_var(--color-line-dark)]">
-              <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
-                <path strokeLinecap="round" strokeLinejoin="round" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
-              </svg>
+      {/* UPDATE MODAL: Edit Person & Manage Projects */}
+      {editingMember && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-xl rounded-2xl border-2 border-[var(--color-line-dark)] bg-[var(--color-surface)] p-6 shadow-[6px_6px_0_var(--shadow-color)] animate-in fade-in zoom-in-95 duration-150">
+            <div className="flex items-center justify-between border-b border-[var(--color-line)] pb-4 mb-5">
+              <div>
+                <h3 className="text-base font-bold text-[var(--color-ink)]">
+                  Edit Person: {editingMember.name || editingMember.email}
+                </h3>
+                <p className="text-xs text-[var(--color-muted-light)]">
+                  Update profile name, organisation role, and project memberships.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingMember(null)}
+                className="rounded-lg border border-[var(--color-line)] p-1 text-sm text-[var(--color-muted)] hover:text-[var(--color-ink)] cursor-pointer"
+              >
+                ✕
+              </button>
             </div>
-            <div>
-              <h3 className="font-serif text-base font-bold text-[var(--color-ink)]">Create a project</h3>
-              <p className="text-xs text-[var(--color-muted)]">
-                Isolate budgets, routing policies, and API keys per service or AI coding tool.
-              </p>
-            </div>
-          </div>
 
-          {/* Quick Presets */}
-          <div className="flex flex-wrap items-center gap-1.5 text-xs text-[var(--color-muted-light)]">
-            <span className="font-medium text-[var(--color-muted)]">Quick presets:</span>
-            <button
-              type="button"
-              onClick={() => setTeamName("Cursor IDE")}
-              className="rounded-full border border-[var(--color-line-dark)] bg-[var(--color-surface)] px-2.5 py-1 text-xs font-medium text-[var(--color-ink)] shadow-[1px_1px_0px_var(--color-line-dark)] transition hover:bg-[var(--color-surface-warm)]"
-            >
-              🤖 Cursor IDE
-            </button>
-            <button
-              type="button"
-              onClick={() => setTeamName("Claude Code")}
-              className="rounded-full border border-[var(--color-line-dark)] bg-[var(--color-surface)] px-2.5 py-1 text-xs font-medium text-[var(--color-ink)] shadow-[1px_1px_0px_var(--color-line-dark)] transition hover:bg-[var(--color-surface-warm)]"
-            >
-              💻 Claude Code
-            </button>
-            <button
-              type="button"
-              onClick={() => setTeamName("Platform API")}
-              className="rounded-full border border-[var(--color-line-dark)] bg-[var(--color-surface)] px-2.5 py-1 text-xs font-medium text-[var(--color-ink)] shadow-[1px_1px_0px_var(--color-line-dark)] transition hover:bg-[var(--color-surface-warm)]"
-            >
-              ⚡ Platform API
-            </button>
-          </div>
-        </div>
-
-        {/* Card Form Body */}
-        <form onSubmit={handleCreateTeam} className="p-6">
-          <div className="grid gap-5 md:grid-cols-3">
-            {/* Project Name */}
-            <div>
-              <label htmlFor="team-name" className="mb-1.5 block text-xs font-bold uppercase tracking-wider text-[var(--color-muted)]">
-                Project name <span className="text-[var(--color-accent)]">*</span>
-              </label>
-              <input
-                id="team-name"
-                type="text"
-                value={teamName}
-                onChange={(e) => setTeamName(e.target.value)}
-                required
-                placeholder="e.g. Cursor IDE or Platform"
-                className="w-full rounded-[var(--radius)] border border-[var(--color-line-dark)] bg-[var(--color-surface)] px-3 py-2 text-sm text-[var(--color-ink)] shadow-[1px_1px_0px_var(--color-line-dark)] placeholder:text-[var(--color-muted-light)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
+            <form onSubmit={handleSaveEdit} className="space-y-4">
+              {/* Name */}
+              <Field
+                label="Full Name"
+                id="edit-name"
+                value={editName}
+                onChange={setEditName}
+                placeholder="e.g. Jane Smith"
               />
-              <p className="mt-1.5 text-xs text-[var(--color-muted-light)]">
-                Cost center identifier on chargeback & telemetry reports.
-              </p>
-            </div>
 
-            {/* Monthly Budget */}
-            <div>
-              <label htmlFor="team-budget" className="mb-1.5 block text-xs font-bold uppercase tracking-wider text-[var(--color-muted)]">
-                Monthly budget (USD)
-              </label>
-              <div className="relative">
-                <span className="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-3 font-mono text-sm text-[var(--color-muted-light)]">
-                  $
-                </span>
+              {/* Email (Read only) */}
+              <div>
+                <label className="block text-sm font-medium text-[var(--color-muted)] mb-1">
+                  Email Address
+                </label>
                 <input
-                  id="team-budget"
-                  type="number"
-                  min="0"
-                  step="10"
-                  value={teamBudget}
-                  onChange={(e) => setTeamBudget(e.target.value)}
-                  placeholder="500 (Optional)"
-                  className="w-full rounded-[var(--radius)] border border-[var(--color-line-dark)] bg-[var(--color-surface)] py-2 pl-7 pr-3 font-mono text-sm text-[var(--color-ink)] shadow-[1px_1px_0px_var(--color-line-dark)] placeholder:text-[var(--color-muted-light)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
+                  type="text"
+                  disabled
+                  value={editingMember.email}
+                  className="w-full rounded-xl border border-[var(--color-line)] bg-[var(--color-surface2)] px-3 py-2 font-mono text-sm text-[var(--color-muted)] cursor-not-allowed"
                 />
               </div>
-              <p className="mt-1.5 text-xs text-[var(--color-muted-light)]">
-                Hard monthly spend cap enforced across all project keys.
-              </p>
-            </div>
 
-            {/* Default Routing Mode */}
-            <div>
-              <label htmlFor="team-mode" className="mb-1.5 block text-xs font-bold uppercase tracking-wider text-[var(--color-muted)]">
-                Default routing mode
-              </label>
-              <select
-                id="team-mode"
-                value={teamMode}
-                onChange={(event) => setTeamMode(event.target.value as RoutingMode | "")}
-                className="w-full cursor-pointer rounded-[var(--radius)] border border-[var(--color-line-dark)] bg-[var(--color-surface)] px-3 py-2 text-sm text-[var(--color-ink)] shadow-[1px_1px_0px_var(--color-line-dark)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
-              >
-                <option value="">Inherit from organisation</option>
-                {ROUTING_MODES.map((mode) => (
-                  <option key={mode} value={mode}>
-                    {ROUTING_MODE_LABEL[mode]}
-                  </option>
-                ))}
-              </select>
-              <p className="mt-1.5 text-xs text-[var(--color-muted-light)]">
-                Fallback policy when keys omit an explicit routing hint.
-              </p>
-            </div>
-          </div>
-
-          {/* Action & Info Footer */}
-          <div className="mt-6 flex flex-col items-start justify-between gap-4 border-t border-[var(--color-line)] pt-4 sm:flex-row sm:items-center">
-            <div className="flex max-w-xl items-start gap-2.5 text-xs text-[var(--color-muted)]">
-              <div className="mt-0.5 flex-shrink-0 text-[var(--color-accent)]">
-                <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-                </svg>
+              {/* Organisation Role */}
+              <div>
+                <label
+                  htmlFor="edit-role"
+                  className="block text-sm font-medium text-[var(--color-muted)] mb-1"
+                >
+                  Organisation Role
+                </label>
+                <select
+                  id="edit-role"
+                  value={editRole}
+                  onChange={(e) => setEditRole(e.target.value)}
+                  className="w-full rounded-xl border border-[var(--color-line-dark)] bg-[var(--color-surface)] px-3 py-2 text-sm font-bold text-[var(--color-ink)] focus:outline-none focus:border-[var(--color-accent)] cursor-pointer"
+                >
+                  {ROLES.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.label} — {r.description}
+                    </option>
+                  ))}
+                </select>
               </div>
-              <p className="leading-relaxed">
-                Budgets are enforced atomically from request #1 under the organisation ceiling.
-                Callers can dynamically override mode via{" "}
-                <code className="rounded border border-[var(--color-line)] bg-[var(--color-surface2)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--color-ink)]">
-                  X-Aegis-Routing-Hint
-                </code>.
-              </p>
-            </div>
 
-            <Button
-              type="submit"
-              disabled={creatingTeam || !teamName.trim()}
-              className="min-w-[150px] shadow-[2px_2px_0px_var(--color-line-dark)]"
-            >
-              {creatingTeam ? "Creating…" : "＋ Create project"}
-            </Button>
+              {/* Project Memberships Section */}
+              <div className="pt-2">
+                <label className="block text-sm font-bold text-[var(--color-ink)] mb-1.5">
+                  Project Memberships
+                </label>
+                <p className="text-xs text-[var(--color-muted-light)] mb-3">
+                  Check projects this person should belong to, and set their role in each project.
+                </p>
+
+                {teams.length === 0 ? (
+                  <div className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] p-3 text-xs text-[var(--color-muted)]">
+                    No projects created yet. Create a project below to assign team members.
+                  </div>
+                ) : (
+                  <div className="max-h-48 overflow-y-auto divide-y divide-[var(--color-line)] rounded-xl border border-[var(--color-line)] bg-[var(--color-surface2)] p-2">
+                    {teams.map((t) => {
+                      const assignment = editProjectAssignments[t.id] ?? {
+                        assigned: false,
+                        role: "member",
+                      };
+
+                      return (
+                        <div
+                          key={t.id}
+                          className="flex flex-wrap items-center justify-between gap-3 p-2.5 hover:bg-[var(--color-surface)]/60 rounded-lg transition-colors"
+                        >
+                          <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-[var(--color-ink)]">
+                            <input
+                              type="checkbox"
+                              checked={assignment.assigned}
+                              onChange={(e) =>
+                                setEditProjectAssignments((prev) => ({
+                                  ...prev,
+                                  [t.id]: {
+                                    ...assignment,
+                                    assigned: e.target.checked,
+                                  },
+                                }))
+                              }
+                              className="h-4 w-4 rounded border-[var(--color-line)]"
+                            />
+                            <span>📁 {t.name}</span>
+                          </label>
+
+                          {assignment.assigned && (
+                            <div className="flex items-center gap-2">
+                              <span className="text-[11px] text-[var(--color-muted)]">Role:</span>
+                              <select
+                                value={assignment.role}
+                                onChange={(e) =>
+                                  setEditProjectAssignments((prev) => ({
+                                    ...prev,
+                                    [t.id]: {
+                                      ...assignment,
+                                      role: e.target.value as "lead" | "member",
+                                    },
+                                  }))
+                                }
+                                className="rounded-md border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-0.5 font-mono text-xs text-[var(--color-ink)]"
+                              >
+                                <option value="member">Member</option>
+                                <option value="lead">Project Lead</option>
+                              </select>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Modal Footer */}
+              <div className="flex justify-end gap-2.5 pt-4 border-t border-[var(--color-line)]">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  onClick={() => setEditingMember(null)}
+                >
+                  Cancel
+                </Button>
+                <Button type="submit" disabled={savingMember}>
+                  {savingMember ? "Saving Changes…" : "Save Changes"}
+                </Button>
+              </div>
+            </form>
           </div>
-        </form>
-      </div>
+        </div>
       )}
 
+      {/* DELETE CONFIRMATION MODAL */}
+      {removingMember && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-md rounded-2xl border-2 border-[var(--color-danger,red)] bg-[var(--color-surface)] p-6 shadow-[6px_6px_0_var(--shadow-color)] animate-in fade-in zoom-in-95 duration-150">
+            <h3 className="text-base font-bold text-[var(--color-ink)] mb-2">
+              Remove {removingMember.name || removingMember.email}?
+            </h3>
+            <p className="text-xs text-[var(--color-muted)] leading-relaxed mb-4">
+              This action will permanently revoke this user&rsquo;s dashboard access, remove them from all projects, and revoke every API key they created.
+            </p>
+
+            <div className="rounded-xl border border-[var(--color-line)] bg-[var(--color-surface2)] p-3 text-xs mb-5 font-mono">
+              <div><strong>Email:</strong> {removingMember.email}</div>
+              <div><strong>Role:</strong> {removingMember.role}</div>
+            </div>
+
+            <div className="flex justify-end gap-2.5">
+              <Button
+                type="button"
+                variant="secondary"
+                onClick={() => setRemovingMember(null)}
+                disabled={removing}
+              >
+                Cancel
+              </Button>
+              <Button
+                variant="danger"
+                onClick={() => void handleConfirmRemove()}
+                disabled={removing}
+              >
+                {removing ? "Removing…" : "Confirm Removal"}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* CREATE PROJECT SECTION */}
+      {canWrite && (
+        <div className="mb-8 overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-line-dark)] bg-[var(--color-surface)] shadow-[3px_3px_0px_var(--color-line-dark)]">
+          {/* Card Header */}
+          <div className="flex flex-col gap-3 border-b border-[var(--color-line)] bg-[var(--color-surface2)]/60 px-6 py-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-center gap-3">
+              <div className="flex h-9 w-9 items-center justify-center rounded-[var(--radius)] border border-[var(--color-line-dark)] bg-[var(--color-surface)] text-[var(--color-accent)] shadow-[1px_1px_0px_var(--color-line-dark)]">
+                <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
+                </svg>
+              </div>
+              <div>
+                <h3 className="font-serif text-base font-bold text-[var(--color-ink)]">Create a project</h3>
+                <p className="text-xs text-[var(--color-muted)]">
+                  Isolate budgets, routing policies, and API keys per service or AI coding tool.
+                </p>
+              </div>
+            </div>
+
+            {/* Quick Presets */}
+            <div className="flex flex-wrap items-center gap-1.5 text-xs text-[var(--color-muted-light)]">
+              <span className="font-medium text-[var(--color-muted)]">Quick presets:</span>
+              <button
+                type="button"
+                onClick={() => setTeamName("Cursor IDE")}
+                className="rounded-full border border-[var(--color-line-dark)] bg-[var(--color-surface)] px-2.5 py-1 text-xs font-medium text-[var(--color-ink)] shadow-[1px_1px_0px_var(--color-line-dark)] transition hover:bg-[var(--color-surface-warm)] cursor-pointer"
+              >
+                🤖 Cursor IDE
+              </button>
+              <button
+                type="button"
+                onClick={() => setTeamName("Claude Code")}
+                className="rounded-full border border-[var(--color-line-dark)] bg-[var(--color-surface)] px-2.5 py-1 text-xs font-medium text-[var(--color-ink)] shadow-[1px_1px_0px_var(--color-line-dark)] transition hover:bg-[var(--color-surface-warm)] cursor-pointer"
+              >
+                💻 Claude Code
+              </button>
+              <button
+                type="button"
+                onClick={() => setTeamName("Platform API")}
+                className="rounded-full border border-[var(--color-line-dark)] bg-[var(--color-surface)] px-2.5 py-1 text-xs font-medium text-[var(--color-ink)] shadow-[1px_1px_0px_var(--color-line-dark)] transition hover:bg-[var(--color-surface-warm)] cursor-pointer"
+              >
+                ⚡ Platform API
+              </button>
+            </div>
+          </div>
+
+          {/* Card Form Body */}
+          <form onSubmit={handleCreateTeam} className="p-6">
+            <div className="grid gap-5 md:grid-cols-3">
+              {/* Project Name */}
+              <div>
+                <label htmlFor="team-name" className="mb-1.5 block text-xs font-bold uppercase tracking-wider text-[var(--color-muted)]">
+                  Project name <span className="text-[var(--color-accent)]">*</span>
+                </label>
+                <input
+                  id="team-name"
+                  type="text"
+                  value={teamName}
+                  onChange={(e) => setTeamName(e.target.value)}
+                  required
+                  placeholder="e.g. Cursor IDE or Platform"
+                  className="w-full rounded-[var(--radius)] border border-[var(--color-line-dark)] bg-[var(--color-surface)] px-3 py-2 text-sm text-[var(--color-ink)] shadow-[1px_1px_0px_var(--color-line-dark)] placeholder:text-[var(--color-muted-light)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
+                />
+                <p className="mt-1.5 text-xs text-[var(--color-muted-light)]">
+                  Cost center identifier on chargeback & telemetry reports.
+                </p>
+              </div>
+
+              {/* Monthly Budget */}
+              <div>
+                <label htmlFor="team-budget" className="mb-1.5 block text-xs font-bold uppercase tracking-wider text-[var(--color-muted)]">
+                  Monthly budget (USD)
+                </label>
+                <div className="relative">
+                  <span className="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-3 font-mono text-sm text-[var(--color-muted-light)]">
+                    $
+                  </span>
+                  <input
+                    id="team-budget"
+                    type="number"
+                    min="0"
+                    step="10"
+                    value={teamBudget}
+                    onChange={(e) => setTeamBudget(e.target.value)}
+                    placeholder="500 (Optional)"
+                    className="w-full rounded-[var(--radius)] border border-[var(--color-line-dark)] bg-[var(--color-surface)] py-2 pl-7 pr-3 font-mono text-sm text-[var(--color-ink)] shadow-[1px_1px_0px_var(--color-line-dark)] placeholder:text-[var(--color-muted-light)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
+                  />
+                </div>
+                <p className="mt-1.5 text-xs text-[var(--color-muted-light)]">
+                  Hard monthly spend cap enforced across all project keys.
+                </p>
+              </div>
+
+              {/* Default Routing Mode */}
+              <div>
+                <label htmlFor="team-mode" className="mb-1.5 block text-xs font-bold uppercase tracking-wider text-[var(--color-muted)]">
+                  Default routing mode
+                </label>
+                <select
+                  id="team-mode"
+                  value={teamMode}
+                  onChange={(event) => setTeamMode(event.target.value as RoutingMode | "")}
+                  className="w-full cursor-pointer rounded-[var(--radius)] border border-[var(--color-line-dark)] bg-[var(--color-surface)] px-3 py-2 text-sm text-[var(--color-ink)] shadow-[1px_1px_0px_var(--color-line-dark)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
+                >
+                  <option value="">Inherit from organisation</option>
+                  {ROUTING_MODES.map((mode) => (
+                    <option key={mode} value={mode}>
+                      {ROUTING_MODE_LABEL[mode]}
+                    </option>
+                  ))}
+                </select>
+                <p className="mt-1.5 text-xs text-[var(--color-muted-light)]">
+                  Fallback policy when keys omit an explicit routing hint.
+                </p>
+              </div>
+            </div>
+
+            {/* Action & Info Footer */}
+            <div className="mt-6 flex flex-col items-start justify-between gap-4 border-t border-[var(--color-line)] pt-4 sm:flex-row sm:items-center">
+              <div className="flex max-w-xl items-start gap-2.5 text-xs text-[var(--color-muted)]">
+                <div className="mt-0.5 flex-shrink-0 text-[var(--color-accent)]">
+                  <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                  </svg>
+                </div>
+                <p className="leading-relaxed">
+                  Budgets are enforced atomically from request #1 under the organisation ceiling.
+                  Callers can dynamically override mode via{" "}
+                  <code className="rounded border border-[var(--color-line)] bg-[var(--color-surface2)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--color-ink)]">
+                    X-Aegis-Routing-Hint
+                  </code>.
+                </p>
+              </div>
+
+              <Button
+                type="submit"
+                disabled={creatingTeam || !teamName.trim()}
+                className="min-w-[150px] shadow-[2px_2px_0px_var(--color-line-dark)]"
+              >
+                {creatingTeam ? "Creating…" : "＋ Create project"}
+              </Button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* PROJECTS LIST */}
       {!loading &&
         (teams.length === 0 ? (
           <EmptyState
@@ -583,7 +1151,7 @@ export default function TeamPage() {
             <tbody>
               {teams.map((team) => (
                 <tr key={team.id}>
-                  <Td>{team.name}</Td>
+                  <Td><span className="font-bold">{team.name}</span></Td>
                   <Td muted={!team.default_routing_mode}>
                     {team.default_routing_mode
                       ? ROUTING_MODE_LABEL[team.default_routing_mode]

@@ -1202,6 +1202,8 @@ pub struct InviteRequest {
     pub email: String,
     #[serde(default = "default_role")]
     pub role: String,
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 fn default_role() -> String {
@@ -1250,13 +1252,23 @@ pub async fn invite_member(
         )
         .await?;
 
+        if let Some(ref name) = request.name {
+            if !name.trim().is_empty() {
+                let _ = sqlx::query("UPDATE users SET name = $1, updated_at = NOW() WHERE id = $2")
+                    .bind(name.trim())
+                    .bind(user_id)
+                    .execute(pool)
+                    .await;
+            }
+        }
+
         audit(
             &state,
             &context,
             "member.invited",
             "user",
             Some(user_id),
-            Some(serde_json::json!({"role": request.role})),
+            Some(serde_json::json!({"role": request.role, "name": request.name})),
         )
         .await;
 
@@ -1265,6 +1277,8 @@ pub async fn invite_member(
             serde_json::json!({
                 "invited": request.email,
                 "role": request.role,
+                "user_id": user_id,
+                "name": request.name,
                 "invite_url": invite_url,
                 "email_sent": email_sent,
             }),
@@ -1482,10 +1496,11 @@ pub async fn remove_member(
     }
 }
 
-/// Request to update a member's role.
+/// Request to update a member's role or profile.
 #[derive(Debug, Deserialize)]
 pub struct UpdateMemberRoleRequest {
-    pub role: String,
+    pub role: Option<String>,
+    pub name: Option<String>,
 }
 
 /// `PATCH /api/org/members/:userId`
@@ -1499,37 +1514,68 @@ pub async fn update_member_role(
         let context = require_writer(&state, &headers).await?;
         let pool = state.db()?;
 
-        if !matches!(
-            request.role.as_str(),
-            "owner" | "admin" | "member" | "viewer"
-        ) {
+        if request.role.is_none() && request.name.is_none() {
             return Err(AegisError::BadRequest(
-                "role must be one of: owner, admin, member, viewer".into(),
+                "at least one of role or name must be provided".into(),
             ));
         }
 
-        repo::add_member(
-            pool,
-            context.org_id,
-            user_id,
-            &request.role,
-            context.user_id,
-        )
-        .await?;
+        if let Some(ref role) = request.role {
+            if !matches!(
+                role.as_str(),
+                "owner" | "admin" | "member" | "viewer"
+            ) {
+                return Err(AegisError::BadRequest(
+                    "role must be one of: owner, admin, member, viewer".into(),
+                ));
+            }
 
-        audit(
-            &state,
-            &context,
-            "member.role_updated",
-            "user",
-            Some(user_id),
-            Some(serde_json::json!({"role": request.role})),
-        )
-        .await;
+            repo::add_member(
+                pool,
+                context.org_id,
+                user_id,
+                role,
+                context.user_id,
+            )
+            .await?;
+
+            audit(
+                &state,
+                &context,
+                "member.role_updated",
+                "user",
+                Some(user_id),
+                Some(serde_json::json!({"role": role})),
+            )
+            .await;
+        }
+
+        if let Some(ref name) = request.name {
+            sqlx::query("UPDATE users SET name = $1, updated_at = NOW() WHERE id = $2")
+                .bind(name.trim())
+                .bind(user_id)
+                .execute(pool)
+                .await
+                .map_err(AegisError::Database)?;
+
+            audit(
+                &state,
+                &context,
+                "member.name_updated",
+                "user",
+                Some(user_id),
+                Some(serde_json::json!({"name": name.trim()})),
+            )
+            .await;
+        }
 
         Ok::<_, AegisError>(respond(
             StatusCode::OK,
-            serde_json::json!({"updated": true, "role": request.role}),
+            serde_json::json!({
+                "updated": true,
+                "role": request.role,
+                "name": request.name,
+            }),
         ))
     }
     .await
