@@ -116,6 +116,8 @@ services:
       AEGIS_MASTER_KEY: ${AEGIS_MASTER_KEY:?AEGIS_MASTER_KEY must be set (32 bytes, base64)}
       AEGIS_APP_URL: ${AEGIS_APP_URL:?AEGIS_APP_URL must be set, e.g. https://aegis.internal}
       AEGIS_LICENSE_KEY: ${AEGIS_LICENSE_KEY:-}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      AEGIS_EMAIL_FROM: ${AEGIS_EMAIL_FROM:-}
       RUST_LOG: ${RUST_LOG:-info,aegis_gateway=info}
     healthcheck:
       # The binary checks its own dependencies and exits non-zero if any are unreachable,
