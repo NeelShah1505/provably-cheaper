@@ -217,7 +217,7 @@ export default function CompressPage() {
                       Your system prompt contains{" "}
                       {result.cache_bust.occurrences} dynamic value
                       {result.cache_bust.occurrences !== 1 ? "s" : ""}{" "}
-                      (timestamp, UUID, etc.) that invalidate the provider's
+                      (timestamp, UUID, etc.) that invalidate the provider&apos;s
                       prefix cache on every request — costing you cached-token
                       discounts.
                     </p>

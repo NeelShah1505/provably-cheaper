@@ -18,6 +18,46 @@ import { formatTimestamp } from "@/lib/format";
  * the operator view. `GET /api/admin/audit` with no `org_id` is genuinely cross-org; the
  * filter below narrows it, same idea as the Request Logs page's own project filter.
  */
+function renderAuditDetails(entry: AuditEntry) {
+  if (!entry.metadata || Object.keys(entry.metadata).length === 0) {
+    return <span className="text-[var(--color-muted-light)]">—</span>;
+  }
+  const m = entry.metadata;
+  if (entry.action === "team.created" && m.name) {
+    return (
+      <span>
+        Project: <strong className="font-semibold text-[var(--color-ink)]">{String(m.name)}</strong>
+      </span>
+    );
+  }
+  if (entry.action === "member.invited" && m.email) {
+    return (
+      <span>
+        Invited: <strong className="font-semibold text-[var(--color-ink)]">{String(m.email)}</strong>{" "}
+        ({String(m.role || "member")})
+      </span>
+    );
+  }
+  if (entry.action === "api_key.created" && (m.name || m.prefix)) {
+    return (
+      <span>
+        Key: <strong className="font-semibold text-[var(--color-ink)]">{String(m.name || m.prefix)}</strong>
+      </span>
+    );
+  }
+  if (entry.action.startsWith("budget.") && m.scope) {
+    return <span>Scope: {String(m.scope)}</span>;
+  }
+  if (entry.action.startsWith("byok.") && m.provider) {
+    return (
+      <span>
+        Provider: <strong className="font-semibold text-[var(--color-ink)]">{String(m.provider)}</strong>
+      </span>
+    );
+  }
+  return <span className="font-mono text-xs text-[var(--color-muted)]">{JSON.stringify(m)}</span>;
+}
+
 export default function AdminAuditPage() {
   const [entries, setEntries] = useState<AuditEntry[]>([]);
   const [orgs, setOrgs] = useState<AdminOrgSummary[]>([]);
@@ -95,10 +135,12 @@ export default function AdminAuditPage() {
             <TableShell>
               <thead>
                 <tr>
-                  <Th>When</Th>
+                  <Th>When (IST)</Th>
                   <Th>Tenant</Th>
                   <Th>Action</Th>
                   <Th>Resource</Th>
+                  <Th>Details</Th>
+                  <Th>Actor</Th>
                 </tr>
               </thead>
               <tbody>
@@ -111,6 +153,8 @@ export default function AdminAuditPage() {
                       {entry.resource_type}
                       {entry.resource_id ? ` #${entry.resource_id.slice(0, 8)}` : ""}
                     </Td>
+                    <Td>{renderAuditDetails(entry)}</Td>
+                    <Td muted mono>{entry.user_id ? entry.user_id.slice(0, 8) : "System"}</Td>
                   </tr>
                 ))}
               </tbody>
