@@ -65,10 +65,12 @@ export default function ProjectPage() {
   // Roster mutations
   const [newMemberId, setNewMemberId] = useState("");
   const [newMemberRole, setNewMemberRole] = useState<"lead" | "member">("member");
-  const [newMemberAllocation, setNewMemberAllocation] = useState("");
+  const [newMemberDollarAllocation, setNewMemberDollarAllocation] = useState("");
+  const [newMemberTokenAllocation, setNewMemberTokenAllocation] = useState("");
   const [addingMember, setAddingMember] = useState(false);
   const [editingAllocationFor, setEditingAllocationFor] = useState<string | null>(null);
-  const [allocationDraft, setAllocationDraft] = useState("");
+  const [allocationDollarDraft, setAllocationDollarDraft] = useState("");
+  const [allocationTokenDraft, setAllocationTokenDraft] = useState("");
   const [savingAllocation, setSavingAllocation] = useState(false);
 
   // Rename
@@ -169,16 +171,38 @@ export default function ProjectPage() {
     setAddingMember(true);
     try {
       await api.addTeamMember(teamId, newMemberId, newMemberRole);
-      const tokens = Number(newMemberAllocation.replace(/[,_\s]/g, ""));
-      if (newMemberAllocation.trim() && Number.isFinite(tokens) && tokens > 0) {
+
+      const dollarStr = newMemberDollarAllocation.replace(/[$,_\s]/g, "");
+      const tokenStr = newMemberTokenAllocation.replace(/[,_\s]/g, "");
+      const dollarVal = dollarStr ? Number(dollarStr) : null;
+      const tokenVal = tokenStr ? Number(tokenStr) : null;
+
+      if (dollarVal !== null && (!Number.isFinite(dollarVal) || dollarVal <= 0)) {
+        setError("Dollar budget must be a positive number.");
+        setAddingMember(false);
+        return;
+      }
+      if (tokenVal !== null && (!Number.isFinite(tokenVal) || tokenVal <= 0)) {
+        setError("Token allocation must be a positive number.");
+        setAddingMember(false);
+        return;
+      }
+
+      const hasDollar = dollarVal !== null && dollarVal > 0;
+      const hasToken = tokenVal !== null && tokenVal > 0;
+
+      if (hasDollar || hasToken) {
         await api.setMemberAllocation(teamId, newMemberId, {
-          limit_tokens: tokens,
+          limit_mc: hasDollar ? Math.round(dollarVal! * 1_000_000) : null,
+          limit_tokens: hasToken ? Math.round(tokenVal!) : null,
           hard_limit: true,
         });
       }
+
       await refreshRoster();
       setNewMemberId("");
-      setNewMemberAllocation("");
+      setNewMemberDollarAllocation("");
+      setNewMemberTokenAllocation("");
       // Back to "member" once this project has a lead: the first person added usually
       // should be one, everyone after usually should not.
       setNewMemberRole("member");
@@ -213,16 +237,32 @@ export default function ProjectPage() {
     event.preventDefault();
     setSavingAllocation(true);
     try {
-      const tokens = Number(allocationDraft.replace(/[,_\s]/g, ""));
-      if (!Number.isFinite(tokens) || tokens <= 0) {
-        setError("An allocation must be a positive number of tokens.");
+      const dollarStr = allocationDollarDraft.replace(/[$,_\s]/g, "");
+      const tokenStr = allocationTokenDraft.replace(/[,_\s]/g, "");
+      const dollarVal = dollarStr ? Number(dollarStr) : null;
+      const tokenVal = tokenStr ? Number(tokenStr) : null;
+
+      if (dollarVal !== null && (!Number.isFinite(dollarVal) || dollarVal <= 0)) {
+        setError("Dollar budget must be a positive number.");
         setSavingAllocation(false);
         return;
       }
-      await api.setMemberAllocation(teamId, member.user_id, {
-        limit_tokens: tokens,
-        hard_limit: true,
-      });
+      if (tokenVal !== null && (!Number.isFinite(tokenVal) || tokenVal <= 0)) {
+        setError("Token allocation must be a positive number.");
+        setSavingAllocation(false);
+        return;
+      }
+
+      if (dollarVal === null && tokenVal === null) {
+        // Both cleared — clear the allocation row entirely
+        await api.clearMemberAllocation(teamId, member.user_id);
+      } else {
+        await api.setMemberAllocation(teamId, member.user_id, {
+          limit_mc: dollarVal !== null ? Math.round(dollarVal * 1_000_000) : null,
+          limit_tokens: tokenVal !== null ? Math.round(tokenVal) : null,
+          hard_limit: true,
+        });
+      }
       await refreshRoster();
       setEditingAllocationFor(null);
       setError(null);
@@ -430,6 +470,10 @@ export default function ProjectPage() {
               <ul className="mb-4 divide-y divide-[var(--color-line)] rounded-xl border border-[var(--color-line)]">
                 {roster.map((member) => {
                   const tokens = tokensFor(member.user_id);
+                  const isCapped =
+                    member.allocation_tokens !== null ||
+                    (member.allocation_mc !== null &&
+                      member.allocation_mc < Number.MAX_SAFE_INTEGER);
                   return (
                     <li key={member.user_id} className="flex flex-col gap-2 px-4 py-3">
                       <div className="flex items-center justify-between gap-3">
@@ -463,19 +507,23 @@ export default function ProjectPage() {
                                 type="button"
                                 onClick={() => {
                                   setEditingAllocationFor(member.user_id);
-                                  setAllocationDraft(
-                                    member.allocation_tokens?.toString() ?? "",
+                                  const existingDollars =
+                                    member.allocation_mc !== null &&
+                                    member.allocation_mc < Number.MAX_SAFE_INTEGER
+                                      ? (member.allocation_mc / 1_000_000).toString()
+                                      : "";
+                                  setAllocationDollarDraft(existingDollars);
+                                  setAllocationTokenDraft(
+                                    member.allocation_tokens !== null
+                                      ? member.allocation_tokens.toString()
+                                      : "",
                                   );
                                 }}
                                 className="text-[10px] font-bold text-[var(--color-accent)] hover:underline"
                               >
-                                {member.allocation_tokens !== null ||
-                                member.allocation_mc !== null
-                                  ? "Edit cap"
-                                  : "Set cap"}
+                                {isCapped ? "Edit cap" : "Set cap"}
                               </button>
-                              {(member.allocation_tokens !== null ||
-                                member.allocation_mc !== null) && (
+                              {isCapped && (
                                 <button
                                   type="button"
                                   onClick={() => handleClearAllocation(member)}
@@ -497,15 +545,24 @@ export default function ProjectPage() {
                       {editingAllocationFor === member.user_id ? (
                         <form
                           onSubmit={(event) => handleSetAllocation(event, member)}
-                          className="flex flex-wrap items-end gap-2"
+                          className="flex flex-wrap items-end gap-3 pt-1"
                         >
-                          <div className="w-44">
+                          <div className="w-36">
+                            <Field
+                              label="Dollar budget ($)"
+                              id={`allocation-dollar-${member.user_id}`}
+                              value={allocationDollarDraft}
+                              onChange={setAllocationDollarDraft}
+                              placeholder="Optional — e.g. 50.00"
+                            />
+                          </div>
+                          <div className="w-36">
                             <Field
                               label="Token allocation"
-                              id={`allocation-${member.user_id}`}
-                              value={allocationDraft}
-                              onChange={setAllocationDraft}
-                              placeholder="e.g. 100,000"
+                              id={`allocation-token-${member.user_id}`}
+                              value={allocationTokenDraft}
+                              onChange={setAllocationTokenDraft}
+                              placeholder="Optional — e.g. 100,000"
                             />
                           </div>
                           <Button type="submit" disabled={savingAllocation}>
@@ -531,12 +588,12 @@ export default function ProjectPage() {
             {canWrite && (
               <form
                 onSubmit={handleAddMember}
-                className="grid gap-3 sm:grid-cols-[1fr_1fr_auto_auto] sm:items-end"
+                className="grid gap-3 sm:grid-cols-[1.5fr_1fr_1fr_auto_auto] sm:items-end"
               >
                 <div>
                   <label
                     htmlFor="new-member"
-                    className="block text-sm font-medium text-[var(--color-muted)]"
+                    className="block text-xs font-bold text-[var(--color-ink)]"
                   >
                     Add a person
                   </label>
@@ -544,7 +601,7 @@ export default function ProjectPage() {
                     id="new-member"
                     value={newMemberId}
                     onChange={(event) => setNewMemberId(event.target.value)}
-                    className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)]"
+                    className="mt-1.5 w-full rounded-lg border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] px-3.5 py-2.5 text-xs text-[var(--color-ink)] focus:border-[var(--color-accent)] focus:ring-1 focus:ring-[var(--color-accent)] focus:outline-none transition-colors"
                   >
                     <option value="">Choose an organisation member…</option>
                     {orgMembers
@@ -560,16 +617,23 @@ export default function ProjectPage() {
                   </select>
                 </div>
                 <Field
+                  label="Dollar budget ($)"
+                  id="new-member-dollar-allocation"
+                  value={newMemberDollarAllocation}
+                  onChange={setNewMemberDollarAllocation}
+                  placeholder="Optional — e.g. 50.00"
+                />
+                <Field
                   label="Token allocation"
-                  id="new-member-allocation"
-                  value={newMemberAllocation}
-                  onChange={setNewMemberAllocation}
+                  id="new-member-token-allocation"
+                  value={newMemberTokenAllocation}
+                  onChange={setNewMemberTokenAllocation}
                   placeholder="Optional — e.g. 100,000"
                 />
                 <div>
                   <label
                     htmlFor="new-member-role"
-                    className="block text-sm font-medium text-[var(--color-muted)]"
+                    className="block text-xs font-bold text-[var(--color-ink)]"
                   >
                     Role
                   </label>
@@ -579,7 +643,7 @@ export default function ProjectPage() {
                     onChange={(event) =>
                       setNewMemberRole(event.target.value as "lead" | "member")
                     }
-                    className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)]"
+                    className="mt-1.5 w-full rounded-lg border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] px-3.5 py-2.5 text-xs text-[var(--color-ink)] focus:border-[var(--color-accent)] focus:ring-1 focus:ring-[var(--color-accent)] focus:outline-none transition-colors"
                   >
                     <option value="member">Member</option>
                     <option value="lead">Lead</option>
