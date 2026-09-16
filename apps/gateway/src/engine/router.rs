@@ -886,9 +886,9 @@ mod tests {
         // reaches five *consecutive* failures, so its circuit stays closed and it kept
         // winning the price sort indefinitely. Routing could only ask "is it open".
         //
-        // groq/llama-3.1-8b-instant is the cheapest chat-capable seed model (blended
-        // ~$0.0575/Mtok) by a wide margin over the next candidate,
-        // openai/gpt-5-nano (~$0.1375/Mtok) — about 2.4x. A price gap that size is
+        // zai/glm-4-flash is the cheapest chat-capable seed model (blended
+        // ~$0.01/Mtok) by a wide margin over the next candidate,
+        // groq/llama-3.1-8b-instant (~$0.0575/Mtok) — about 5.75x. A price gap that size is
         // deliberately not overturned by a mild penalty; it takes real, sustained
         // degradation, which is exactly what is applied here.
         let pricing = pricing();
@@ -903,28 +903,31 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            baseline.served_model, "groq/llama-3.1-8b-instant",
+            baseline.served_model, "zai/glm-4-flash",
             "this test is calibrated against the seed table's actual cheapest model"
         );
 
-        // 16 failures against 4 successes: a 20% recent success rate, never five losses in
-        // a row (the success in each group of five resets the consecutive counter), so the
+        // 16 failures against 3 successes (19 total, ~15.8% success rate), never five losses in
+        // a row (the success resets the consecutive counter), so the
         // circuit stays closed throughout — this is "degraded", not "dead".
-        for _ in 0..4 {
+        for _ in 0..3 {
             for _ in 0..4 {
-                health.record_failure("groq");
+                health.record_failure("zai");
             }
-            health.record_success("groq");
+            health.record_success("zai");
+        }
+        for _ in 0..4 {
+            health.record_failure("zai");
         }
         assert!(
-            health.is_available("groq"),
+            health.is_available("zai"),
             "the circuit must still be closed — that is the whole point"
         );
-        let score = health.score("groq");
-        assert!(score.is_degraded(), "20% success must read as degraded");
+        let score = health.score("zai");
+        assert!(score.is_degraded(), "15.8% success must read as degraded");
         assert!(
-            score.price_penalty() > 2.4,
-            "the penalty must be large enough to overcome a 2.4x price gap, got {}",
+            score.price_penalty() > 5.75,
+            "the penalty must be large enough to overcome a 5.75x price gap, got {}",
             score.price_penalty()
         );
 
@@ -937,7 +940,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            degraded.served_model, "openai/gpt-5-nano",
+            degraded.served_model, "groq/llama-3.1-8b-instant",
             "a sufficiently degraded provider must lose to the next cheapest healthy one"
         );
     }
@@ -946,13 +949,13 @@ mod tests {
     fn a_mildly_degraded_provider_keeps_a_large_enough_price_lead() {
         // The complement: routing must not be so reactive that any blip reshuffles
         // selection. A provider that is still winning 90% of its requests should keep a
-        // 2.4x price lead over the next candidate.
+        // price lead over the next candidate.
         let pricing = pricing();
         let health = ProviderHealth::new();
         for _ in 0..9 {
-            health.record_success("groq");
+            health.record_success("zai");
         }
-        health.record_failure("groq");
+        health.record_failure("zai");
 
         let decision = Router::new()
             .route(
@@ -962,7 +965,7 @@ mod tests {
                 &RoutingInputs::default(),
             )
             .unwrap();
-        assert_eq!(decision.served_model, "groq/llama-3.1-8b-instant");
+        assert_eq!(decision.served_model, "zai/glm-4-flash");
     }
 
     #[test]
