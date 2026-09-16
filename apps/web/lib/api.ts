@@ -828,8 +828,15 @@ export const api = {
       method: "DELETE",
     }),
 
-  listScimTokens: () =>
-    apiRequest<{ tokens: ScimToken[] }>("/api/scim-tokens"),
+  listScimTokens: async (): Promise<{ tokens: ScimToken[] }> => {
+    const res = await apiRequest<ScimToken[] | { tokens: ScimToken[] }>(
+      "/api/scim-tokens",
+    );
+    if (Array.isArray(res)) {
+      return { tokens: res };
+    }
+    return { tokens: res?.tokens ?? [] };
+  },
 
   /** Issue a new SCIM provisioning token. The plaintext is in this response only, never
    *  retrievable again — hand it to the identity provider's SCIM configuration screen
