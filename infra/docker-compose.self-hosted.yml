@@ -116,8 +116,15 @@ services:
       AEGIS_MASTER_KEY: ${AEGIS_MASTER_KEY:?AEGIS_MASTER_KEY must be set (32 bytes, base64)}
       AEGIS_APP_URL: ${AEGIS_APP_URL:?AEGIS_APP_URL must be set, e.g. https://aegis.internal}
       AEGIS_LICENSE_KEY: ${AEGIS_LICENSE_KEY:-}
+      # Email delivery (SMTP or Resend)
       RESEND_API_KEY: ${RESEND_API_KEY:-}
       AEGIS_EMAIL_FROM: ${AEGIS_EMAIL_FROM:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-}
+      SMTP_USERNAME: ${SMTP_USERNAME:-${SMTP_USER:-}}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-${SMTP_PASS:-}}
+      SMTP_SECURE: ${SMTP_SECURE:-}
+      SMTP_FROM: ${SMTP_FROM:-}
       RUST_LOG: ${RUST_LOG:-info,aegis_gateway=info}
     healthcheck:
       # The binary checks its own dependencies and exits non-zero if any are unreachable,
