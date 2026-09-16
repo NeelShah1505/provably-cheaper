@@ -24,13 +24,6 @@ const EXAMPLE_MESSAGES = [
   },
 ];
 
-function formatMicrocents(mc: number): string {
-  if (mc === 0) return "$0.00";
-  const dollars = mc / 100_000_000;
-  if (dollars < 0.00001) return `$${(dollars * 1_000_000).toFixed(2)}µ`;
-  if (dollars < 0.01) return `$${(dollars * 1000).toFixed(4)}m`;
-  return `$${dollars.toFixed(6)}`;
-}
 
 export default function CompressPage() {
   const [input, setInput] = useState(

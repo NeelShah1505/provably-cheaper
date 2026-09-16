@@ -417,61 +417,148 @@ export default function TeamPage() {
       </div>
 
       {canWrite && (
-      <Card className="mb-6 p-5">
-        <h3 className="mb-4 text-sm font-bold text-[var(--color-ink)]">Create a project</h3>
-        <form
-          onSubmit={handleCreateTeam}
-          className="grid gap-4 sm:grid-cols-[1fr_1fr_1fr_auto] sm:items-end"
-        >
-          <Field
-            label="Project name"
-            id="team-name"
-            value={teamName}
-            onChange={setTeamName}
-            required
-            placeholder="e.g. Platform"
-            hint="This becomes the cost center on chargeback reports."
-          />
-          <Field
-            label="Monthly budget (USD)"
-            id="team-budget"
-            value={teamBudget}
-            onChange={setTeamBudget}
-            placeholder="Optional"
-            hint="Enforced as this project's hard monthly cap."
-          />
-          <div>
-            <label
-              htmlFor="team-mode"
-              className="block text-sm font-medium text-[var(--color-muted)]"
-            >
-              Default routing mode
-            </label>
-            <select
-              id="team-mode"
-              value={teamMode}
-              onChange={(event) => setTeamMode(event.target.value as RoutingMode | "")}
-              className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)]"
-            >
-              <option value="">Inherit from organisation</option>
-              {ROUTING_MODES.map((mode) => (
-                <option key={mode} value={mode}>
-                  {ROUTING_MODE_LABEL[mode]}
-                </option>
-              ))}
-            </select>
+      <div className="mb-8 overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-line-dark)] bg-[var(--color-surface)] shadow-[3px_3px_0px_var(--color-line-dark)]">
+        {/* Card Header */}
+        <div className="flex flex-col gap-3 border-b border-[var(--color-line)] bg-[var(--color-surface2)]/60 px-6 py-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 items-center justify-center rounded-[var(--radius)] border border-[var(--color-line-dark)] bg-[var(--color-surface)] text-[var(--color-accent)] shadow-[1px_1px_0px_var(--color-line-dark)]">
+              <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
+              </svg>
+            </div>
+            <div>
+              <h3 className="font-serif text-base font-bold text-[var(--color-ink)]">Create a project</h3>
+              <p className="text-xs text-[var(--color-muted)]">
+                Isolate budgets, routing policies, and API keys per service or AI coding tool.
+              </p>
+            </div>
           </div>
-          <Button type="submit" disabled={creatingTeam || !teamName.trim()}>
-            {creatingTeam ? "Creating…" : "Create project"}
-          </Button>
+
+          {/* Quick Presets */}
+          <div className="flex flex-wrap items-center gap-1.5 text-xs text-[var(--color-muted-light)]">
+            <span className="font-medium text-[var(--color-muted)]">Quick presets:</span>
+            <button
+              type="button"
+              onClick={() => setTeamName("Cursor IDE")}
+              className="rounded-full border border-[var(--color-line-dark)] bg-[var(--color-surface)] px-2.5 py-1 text-xs font-medium text-[var(--color-ink)] shadow-[1px_1px_0px_var(--color-line-dark)] transition hover:bg-[var(--color-surface-warm)]"
+            >
+              🤖 Cursor IDE
+            </button>
+            <button
+              type="button"
+              onClick={() => setTeamName("Claude Code")}
+              className="rounded-full border border-[var(--color-line-dark)] bg-[var(--color-surface)] px-2.5 py-1 text-xs font-medium text-[var(--color-ink)] shadow-[1px_1px_0px_var(--color-line-dark)] transition hover:bg-[var(--color-surface-warm)]"
+            >
+              💻 Claude Code
+            </button>
+            <button
+              type="button"
+              onClick={() => setTeamName("Platform API")}
+              className="rounded-full border border-[var(--color-line-dark)] bg-[var(--color-surface)] px-2.5 py-1 text-xs font-medium text-[var(--color-ink)] shadow-[1px_1px_0px_var(--color-line-dark)] transition hover:bg-[var(--color-surface-warm)]"
+            >
+              ⚡ Platform API
+            </button>
+          </div>
+        </div>
+
+        {/* Card Form Body */}
+        <form onSubmit={handleCreateTeam} className="p-6">
+          <div className="grid gap-5 md:grid-cols-3">
+            {/* Project Name */}
+            <div>
+              <label htmlFor="team-name" className="mb-1.5 block text-xs font-bold uppercase tracking-wider text-[var(--color-muted)]">
+                Project name <span className="text-[var(--color-accent)]">*</span>
+              </label>
+              <input
+                id="team-name"
+                type="text"
+                value={teamName}
+                onChange={(e) => setTeamName(e.target.value)}
+                required
+                placeholder="e.g. Cursor IDE or Platform"
+                className="w-full rounded-[var(--radius)] border border-[var(--color-line-dark)] bg-[var(--color-surface)] px-3 py-2 text-sm text-[var(--color-ink)] shadow-[1px_1px_0px_var(--color-line-dark)] placeholder:text-[var(--color-muted-light)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
+              />
+              <p className="mt-1.5 text-xs text-[var(--color-muted-light)]">
+                Cost center identifier on chargeback & telemetry reports.
+              </p>
+            </div>
+
+            {/* Monthly Budget */}
+            <div>
+              <label htmlFor="team-budget" className="mb-1.5 block text-xs font-bold uppercase tracking-wider text-[var(--color-muted)]">
+                Monthly budget (USD)
+              </label>
+              <div className="relative">
+                <span className="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-3 font-mono text-sm text-[var(--color-muted-light)]">
+                  $
+                </span>
+                <input
+                  id="team-budget"
+                  type="number"
+                  min="0"
+                  step="10"
+                  value={teamBudget}
+                  onChange={(e) => setTeamBudget(e.target.value)}
+                  placeholder="500 (Optional)"
+                  className="w-full rounded-[var(--radius)] border border-[var(--color-line-dark)] bg-[var(--color-surface)] py-2 pl-7 pr-3 font-mono text-sm text-[var(--color-ink)] shadow-[1px_1px_0px_var(--color-line-dark)] placeholder:text-[var(--color-muted-light)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
+                />
+              </div>
+              <p className="mt-1.5 text-xs text-[var(--color-muted-light)]">
+                Hard monthly spend cap enforced across all project keys.
+              </p>
+            </div>
+
+            {/* Default Routing Mode */}
+            <div>
+              <label htmlFor="team-mode" className="mb-1.5 block text-xs font-bold uppercase tracking-wider text-[var(--color-muted)]">
+                Default routing mode
+              </label>
+              <select
+                id="team-mode"
+                value={teamMode}
+                onChange={(event) => setTeamMode(event.target.value as RoutingMode | "")}
+                className="w-full cursor-pointer rounded-[var(--radius)] border border-[var(--color-line-dark)] bg-[var(--color-surface)] px-3 py-2 text-sm text-[var(--color-ink)] shadow-[1px_1px_0px_var(--color-line-dark)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
+              >
+                <option value="">Inherit from organisation</option>
+                {ROUTING_MODES.map((mode) => (
+                  <option key={mode} value={mode}>
+                    {ROUTING_MODE_LABEL[mode]}
+                  </option>
+                ))}
+              </select>
+              <p className="mt-1.5 text-xs text-[var(--color-muted-light)]">
+                Fallback policy when keys omit an explicit routing hint.
+              </p>
+            </div>
+          </div>
+
+          {/* Action & Info Footer */}
+          <div className="mt-6 flex flex-col items-start justify-between gap-4 border-t border-[var(--color-line)] pt-4 sm:flex-row sm:items-center">
+            <div className="flex max-w-xl items-start gap-2.5 text-xs text-[var(--color-muted)]">
+              <div className="mt-0.5 flex-shrink-0 text-[var(--color-accent)]">
+                <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                </svg>
+              </div>
+              <p className="leading-relaxed">
+                Budgets are enforced atomically from request #1 under the organisation ceiling.
+                Callers can dynamically override mode via{" "}
+                <code className="rounded border border-[var(--color-line)] bg-[var(--color-surface2)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--color-ink)]">
+                  X-Aegis-Routing-Hint
+                </code>.
+              </p>
+            </div>
+
+            <Button
+              type="submit"
+              disabled={creatingTeam || !teamName.trim()}
+              className="min-w-[150px] shadow-[2px_2px_0px_var(--color-line-dark)]"
+            >
+              {creatingTeam ? "Creating…" : "＋ Create project"}
+            </Button>
+          </div>
         </form>
-        <p className="mt-3 text-xs font-medium leading-relaxed text-[var(--color-muted-light)]">
-          The mode a key on this project falls back to when it sets no default of its own,
-          and the caller sends no <code className="font-mono">X-Aegis-Routing-Hint</code>{" "}
-          header. A budget here is enforced from the first request — the project&rsquo;s own
-          cap, under the organisation ceiling.
-        </p>
-      </Card>
+      </div>
       )}
 
       {!loading &&
