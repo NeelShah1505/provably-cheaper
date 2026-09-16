@@ -23,6 +23,7 @@ import {
   Th,
 } from "@/components/ui";
 import { formatRelative, formatUsd } from "@/lib/format";
+import { copyToClipboard } from "@/lib/clipboard";
 import { useAuth } from "@/lib/auth-context";
 
 const ROUTING_MODE_LABEL: Record<RoutingMode, string> = {
@@ -298,14 +299,8 @@ export default function KeysPage() {
 
   async function copyKey() {
     if (!created) return;
-    try {
-      await navigator.clipboard.writeText(created.key);
-      setCopied(true);
-    } catch {
-      // Clipboard access can be denied. The key is visible and selectable regardless,
-      // so this is a convenience failure rather than a blocking one.
-      setCopied(false);
-    }
+    const success = await copyToClipboard(created.key);
+    setCopied(success);
   }
 
   return (

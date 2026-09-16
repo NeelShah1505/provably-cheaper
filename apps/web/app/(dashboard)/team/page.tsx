@@ -27,6 +27,7 @@ import {
 } from "@/components/ui";
 import { formatRelative, formatUsd } from "@/lib/format";
 import { useAuth } from "@/lib/auth-context";
+import { copyToClipboard } from "@/lib/clipboard";
 
 const ROUTING_MODE_LABEL: Record<RoutingMode, string> = {
   auto: "Auto",
@@ -189,21 +190,26 @@ export default function TeamPage() {
       }
 
       if (res && "invite_url" in res && res.invite_url) {
+        let linkToUse = res.invite_url;
         try {
           const url = new URL(res.invite_url);
           url.protocol = window.location.protocol;
           url.host = window.location.host;
-          setLastInviteUrl(url.toString());
+          linkToUse = url.toString();
         } catch {
-          setLastInviteUrl(res.invite_url);
+          linkToUse = res.invite_url;
         }
+        setLastInviteUrl(linkToUse);
+        await copyToClipboard(linkToUse);
+        setCopiedLink(true);
+        setTimeout(() => setCopiedLink(false), 3000);
       }
 
       if (res && "email_sent" in res && res.email_sent) {
         setNotice(`✅ Invitation email sent automatically to ${inviteEmail.trim()} via ${res.email_provider ?? "configured email service"}!`);
       } else {
         const errDetail = res?.email_error ? ` (${res.email_error})` : "";
-        setNotice(`Member added! Direct activation link generated for ${inviteEmail.trim()}.${errDetail ? ` Note: Email was not sent${errDetail}` : ""}`);
+        setNotice(`Member added! Direct activation link generated and copied for ${inviteEmail.trim()}.${errDetail ? ` Note: Email was not sent${errDetail}` : ""}`);
       }
 
       setInviteName("");
@@ -224,15 +230,24 @@ export default function TeamPage() {
     try {
       const res = await api.inviteMember(member.email, member.role, member.name ?? undefined);
       if (res.invite_url) {
+        let linkToUse = res.invite_url;
         try {
           const url = new URL(res.invite_url);
           url.protocol = window.location.protocol;
           url.host = window.location.host;
-          await navigator.clipboard.writeText(url.toString());
+          linkToUse = url.toString();
         } catch {
-          await navigator.clipboard.writeText(res.invite_url);
+          linkToUse = res.invite_url;
         }
-        setNotice(`Copied fresh activation link for ${member.name ?? member.email}!`);
+        setLastInviteUrl(linkToUse);
+        const copied = await copyToClipboard(linkToUse);
+        setCopiedLink(true);
+        setTimeout(() => setCopiedLink(false), 3000);
+        if (copied) {
+          setNotice(`✅ Copied activation link for ${member.name ?? member.email} to your clipboard!`);
+        } else {
+          setNotice(`Activation link ready for ${member.name ?? member.email} (shown in banner above).`);
+        }
       }
     } catch (caught) {
       setError(
@@ -256,14 +271,17 @@ export default function TeamPage() {
         setError(`⚠️ Could not send email automatically${errorDetail}. You can copy and share the activation link directly using the 🔗 Link button.`);
       }
       if (res.invite_url) {
+        let linkToUse = res.invite_url;
         try {
           const url = new URL(res.invite_url);
           url.protocol = window.location.protocol;
           url.host = window.location.host;
-          setLastInviteUrl(url.toString());
+          linkToUse = url.toString();
         } catch {
-          setLastInviteUrl(res.invite_url);
+          linkToUse = res.invite_url;
         }
+        setLastInviteUrl(linkToUse);
+        await copyToClipboard(linkToUse);
       }
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : "Failed to resend invite.");
@@ -482,29 +500,46 @@ export default function TeamPage() {
         <div className="mb-8 rounded-2xl border-2 border-[var(--color-accent)] bg-[var(--color-surface)] p-5 shadow-[3px_3px_0_var(--shadow-color)]">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2 mb-1">
+              <div className="flex items-center gap-2 mb-1.5">
                 <span className="flex h-2.5 w-2.5 rounded-full bg-[var(--color-positive)] animate-pulse" />
                 <span className="text-xs font-bold uppercase tracking-wider text-[var(--color-accent)]">
                   Direct Activation Link Ready
                 </span>
+                {copiedLink && (
+                  <span className="rounded bg-[var(--color-positive)]/20 px-2 py-0.5 text-[10px] font-bold text-[var(--color-positive)]">
+                    ✓ Copied to clipboard!
+                  </span>
+                )}
               </div>
-              <p className="font-mono text-xs text-[var(--color-ink)] truncate select-all bg-[var(--color-surface2)] px-3 py-2 rounded-xl border border-[var(--color-line)]">
+              <div
+                onClick={async () => {
+                  if (lastInviteUrl) {
+                    await copyToClipboard(lastInviteUrl);
+                    setCopiedLink(true);
+                    setTimeout(() => setCopiedLink(false), 3000);
+                  }
+                }}
+                title="Click anywhere to copy"
+                className="font-mono text-xs text-[var(--color-ink)] truncate select-all bg-[var(--color-surface2)] px-3 py-2.5 rounded-xl border border-[var(--color-line)] cursor-pointer hover:border-[var(--color-accent)] transition-colors"
+              >
                 {lastInviteUrl}
-              </p>
+              </div>
               <p className="mt-1.5 text-[11px] text-[var(--color-muted-light)]">
-                Send this link directly to your colleague. It allows them to set their password and sign in immediately.
+                Send this link directly to your colleague. It allows them to set their password and sign in immediately. Click the box or button to copy.
               </p>
             </div>
             <button
               type="button"
-              onClick={() => {
-                void navigator.clipboard.writeText(lastInviteUrl);
-                setCopiedLink(true);
-                setTimeout(() => setCopiedLink(false), 2000);
+              onClick={async () => {
+                if (lastInviteUrl) {
+                  await copyToClipboard(lastInviteUrl);
+                  setCopiedLink(true);
+                  setTimeout(() => setCopiedLink(false), 3000);
+                }
               }}
-              className="shrink-0 rounded-xl bg-[var(--color-accent)] px-5 py-2.5 text-xs font-bold text-[var(--color-surface)] shadow-[2px_2px_0_var(--shadow-color)] hover:bg-[var(--color-accent-dark)] transition-all cursor-pointer"
+              className="shrink-0 rounded-xl bg-[var(--color-accent)] px-5 py-2.5 text-xs font-bold text-[var(--color-surface)] shadow-[2px_2px_0_var(--shadow-color)] hover:bg-[var(--color-accent-dark)] transition-all cursor-pointer flex items-center gap-1.5"
             >
-              {copiedLink ? "✓ Copied Link!" : "📋 Copy Link"}
+              {copiedLink ? "✓ Copied to Clipboard!" : "📋 Copy Link"}
             </button>
           </div>
         </div>

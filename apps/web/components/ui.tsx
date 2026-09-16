@@ -2,6 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useState, type ReactNode } from "react";
+import { copyToClipboard } from "@/lib/clipboard";
 
 // ---------------------------------------------------------------------------
 // Aegis Bespoke Sentinel Prism Logo
@@ -740,7 +741,7 @@ export function CodeBlock({
   const [copied, setCopied] = useState(false);
 
   function handleCopy() {
-    navigator.clipboard.writeText(code);
+    void copyToClipboard(code);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   }

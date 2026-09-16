@@ -23,6 +23,7 @@ import {
   UpgradeRequired,
 } from "@/components/ui";
 import { formatRelative } from "@/lib/format";
+import { copyToClipboard as universalCopy } from "@/lib/clipboard";
 import { useAuth } from "@/lib/auth-context";
 
 const PROVIDERS = [
@@ -120,7 +121,7 @@ export default function ProvidersPage() {
   const [copiedModelId, setCopiedModelId] = useState<string | null>(null);
 
   function copyToClipboard(text: string) {
-    void navigator.clipboard.writeText(text);
+    void universalCopy(text);
     setCopiedModelId(text);
     setTimeout(() => setCopiedModelId(null), 2000);
   }
