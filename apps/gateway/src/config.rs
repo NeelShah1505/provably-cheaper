@@ -119,6 +119,13 @@ pub struct Config {
     pub resend_api_key: Option<String>,
     pub email_from: String,
 
+    /// SMTP configuration for transactional emails (invitations, budget alerts, weekly digests).
+    pub smtp_host: Option<String>,
+    pub smtp_port: u16,
+    pub smtp_username: Option<String>,
+    pub smtp_password: Option<String>,
+    pub smtp_secure: Option<String>,
+
     /// Stripe secret key and webhook signing secret (Phase 4).
     pub stripe_secret_key: Option<String>,
     pub stripe_webhook_secret: Option<String>,
@@ -252,7 +259,18 @@ impl Config {
 
             resend_api_key: opt("RESEND_API_KEY"),
             email_from: opt("AEGIS_EMAIL_FROM")
+                .or_else(|| opt("SMTP_FROM"))
                 .unwrap_or_else(|| "Aegis <onboarding@resend.dev>".into()),
+
+            smtp_host: opt("SMTP_HOST").or_else(|| opt("AEGIS_SMTP_HOST")),
+            smtp_port: num("SMTP_PORT", num("AEGIS_SMTP_PORT", 587)?)?,
+            smtp_username: opt("SMTP_USERNAME")
+                .or_else(|| opt("SMTP_USER"))
+                .or_else(|| opt("AEGIS_SMTP_USER")),
+            smtp_password: opt("SMTP_PASSWORD")
+                .or_else(|| opt("SMTP_PASS"))
+                .or_else(|| opt("AEGIS_SMTP_PASS")),
+            smtp_secure: opt("SMTP_SECURE").or_else(|| opt("AEGIS_SMTP_SECURE")),
 
             stripe_secret_key: opt("STRIPE_SECRET_KEY"),
             stripe_webhook_secret: opt("STRIPE_WEBHOOK_SECRET"),
@@ -317,6 +335,11 @@ impl Config {
             shared_provider_keys: std::collections::HashMap::new(),
             resend_api_key: None,
             email_from: "Aegis <noreply@aegis.dev>".to_string(),
+            smtp_host: None,
+            smtp_port: 587,
+            smtp_username: None,
+            smtp_password: None,
+            smtp_secure: None,
             stripe_secret_key: None,
             stripe_webhook_secret: None,
             stripe_price_pro: None,

@@ -1241,7 +1241,7 @@ pub async fn invite_member(
         let org = repo::find_org(pool, context.org_id).await?;
         let org_name = org.as_ref().map(|o| o.name.as_str()).unwrap_or("Aegis");
 
-        let (user_id, invite_url, email_sent) = add_member_and_send_invite(
+        let (user_id, invite_url, delivery_status) = add_member_and_send_invite(
             &state,
             &headers,
             context.org_id,
@@ -1280,7 +1280,9 @@ pub async fn invite_member(
                 "user_id": user_id,
                 "name": request.name,
                 "invite_url": invite_url,
-                "email_sent": email_sent,
+                "email_sent": delivery_status.sent,
+                "email_provider": delivery_status.provider,
+                "email_error": delivery_status.error,
             }),
         ))
     }
@@ -1310,7 +1312,7 @@ pub(crate) async fn add_member_and_send_invite(
     email: &str,
     role: &str,
     invited_by: Option<Uuid>,
-) -> Result<(Uuid, String, bool)> {
+) -> Result<(Uuid, String, crate::workers::budget_alerts::EmailDeliveryStatus)> {
     let pool = state.db()?;
 
     let user = match repo::find_user_by_email(pool, email).await? {
@@ -1367,7 +1369,7 @@ pub(crate) async fn add_member_and_send_invite(
 </html>"#
     );
 
-    let email_sent = crate::workers::budget_alerts::send_email_full(
+    let delivery_status = crate::workers::budget_alerts::send_email_with_status(
         &state.http,
         &state.config,
         email,
@@ -1376,9 +1378,13 @@ pub(crate) async fn add_member_and_send_invite(
         Some(&html),
     )
     .await
-    .unwrap_or(false);
+    .unwrap_or_else(|e| crate::workers::budget_alerts::EmailDeliveryStatus {
+        sent: false,
+        provider: "unknown".into(),
+        error: Some(format!("Internal email dispatch failure: {e}")),
+    });
 
-    Ok((user.id, invite_url, email_sent))
+    Ok((user.id, invite_url, delivery_status))
 }
 
 /// `POST /api/auth/accept-invite`

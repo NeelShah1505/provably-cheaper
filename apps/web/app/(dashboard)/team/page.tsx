@@ -85,6 +85,7 @@ export default function TeamPage() {
   const [inviting, setInviting] = useState(false);
   const [lastInviteUrl, setLastInviteUrl] = useState<string | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [resendingEmail, setResendingEmail] = useState<string | null>(null);
 
   // Edit member modal state
   const [editingMember, setEditingMember] = useState<Member | null>(null);
@@ -199,9 +200,10 @@ export default function TeamPage() {
       }
 
       if (res && "email_sent" in res && res.email_sent) {
-        setNotice(`Invitation email sent to ${inviteEmail.trim()} via Resend!`);
+        setNotice(`✅ Invitation email sent automatically to ${inviteEmail.trim()} via ${res.email_provider ?? "configured email service"}!`);
       } else {
-        setNotice(`Member added! Direct activation link generated for ${inviteEmail.trim()}.`);
+        const errDetail = res?.email_error ? ` (${res.email_error})` : "";
+        setNotice(`Member added! Direct activation link generated for ${inviteEmail.trim()}.${errDetail ? ` Note: Email was not sent${errDetail}` : ""}`);
       }
 
       setInviteName("");
@@ -238,6 +240,35 @@ export default function TeamPage() {
           ? caught.message
           : "Could not generate invite link.",
       );
+    }
+  }
+
+  // RESEND: Dispatch fresh invite email
+  async function handleResendInvite(member: Member) {
+    setResendingEmail(member.user_id);
+    setError(null);
+    try {
+      const res = await api.inviteMember(member.email, member.role, member.name ?? undefined);
+      if (res.email_sent) {
+        setNotice(`✅ Invitation email sent to ${member.email} via ${res.email_provider ?? "email service"}!`);
+      } else {
+        const errorDetail = res.email_error ? `: ${res.email_error}` : "";
+        setError(`⚠️ Could not send email automatically${errorDetail}. You can copy and share the activation link directly using the 🔗 Link button.`);
+      }
+      if (res.invite_url) {
+        try {
+          const url = new URL(res.invite_url);
+          url.protocol = window.location.protocol;
+          url.host = window.location.host;
+          setLastInviteUrl(url.toString());
+        } catch {
+          setLastInviteUrl(res.invite_url);
+        }
+      }
+    } catch (caught) {
+      setError(caught instanceof ApiError ? caught.message : "Failed to resend invite.");
+    } finally {
+      setResendingEmail(null);
     }
   }
 
@@ -760,6 +791,16 @@ export default function TeamPage() {
                               className="rounded-lg border border-[var(--color-line-dark)] bg-[var(--color-surface)] px-2.5 py-1 font-mono text-xs font-bold text-[var(--color-ink)] shadow-[1px_1px_0_var(--shadow-color)] hover:border-[var(--color-accent)] hover:bg-[var(--color-surface2)] transition-colors cursor-pointer"
                             >
                               ✎ Edit
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => void handleResendInvite(member)}
+                              disabled={resendingEmail === member.user_id}
+                              title="Resend invitation email to this person"
+                              className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] px-2 py-1 font-mono text-xs text-[var(--color-ink)] hover:border-[var(--color-accent)] hover:bg-[var(--color-surface)] transition-colors cursor-pointer disabled:opacity-50"
+                            >
+                              {resendingEmail === member.user_id ? "Sending…" : "✉️ Resend"}
                             </button>
 
                             <button

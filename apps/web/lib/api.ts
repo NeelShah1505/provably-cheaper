@@ -1014,6 +1014,8 @@ export const api = {
       name?: string;
       invite_url?: string;
       email_sent?: boolean;
+      email_provider?: string;
+      email_error?: string | null;
     }>("/api/org/members/invite", { method: "POST", body: { email, role, name } }),
 
   removeMember: (userId: string) =>

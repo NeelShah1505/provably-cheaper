@@ -12,6 +12,9 @@
 
 use crate::error::Result;
 use crate::money::MicroCents;
+use lettre::message::header::ContentType;
+use lettre::transport::smtp::authentication::Credentials;
+use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -156,38 +159,153 @@ pub async fn deliver(
     }
 }
 
-/// Send a transactional email through Resend.
-///
-/// With no API key configured the message is logged rather than sent, so development and
-/// self-hosted instances still show the flow instead of failing silently.
-pub async fn send_email(
-    http: &reqwest::Client,
-    config: &crate::config::Config,
-    to: &str,
-    subject: &str,
-    body: &str,
-) -> Result<bool> {
-    send_email_full(http, config, to, subject, body, None).await
+/// Outcome of an email dispatch attempt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmailDeliveryStatus {
+    pub sent: bool,
+    pub provider: String,
+    pub error: Option<String>,
 }
 
-/// Send an email via Resend with optional HTML support.
-pub async fn send_email_full(
-    http: &reqwest::Client,
+fn parse_mailbox(raw: &str, default_fallback: &str) -> lettre::message::Mailbox {
+    let trimmed = raw.trim();
+    if let Ok(mb) = trimmed.parse::<lettre::message::Mailbox>() {
+        return mb;
+    }
+    if let Ok(addr) = trimmed.parse::<lettre::Address>() {
+        return lettre::message::Mailbox::new(None, addr);
+    }
+    if let (Some(start), Some(end)) = (trimmed.find('<'), trimmed.find('>')) {
+        if end > start {
+            let inside = trimmed[start + 1..end].trim();
+            if let Ok(addr) = inside.parse::<lettre::Address>() {
+                let name = trimmed[..start].trim();
+                let name_opt = if name.is_empty() { None } else { Some(name.to_string()) };
+                return lettre::message::Mailbox::new(name_opt, addr);
+            }
+        }
+    }
+    default_fallback
+        .parse()
+        .unwrap_or_else(|_| lettre::message::Mailbox::new(
+            Some("Aegis".into()),
+            "noreply@aegis.dev".parse().expect("valid static fallback email"),
+        ))
+}
+
+async fn send_email_smtp(
     config: &crate::config::Config,
+    host: &str,
     to: &str,
     subject: &str,
     text: &str,
     html: Option<&str>,
-) -> Result<bool> {
-    let Some(api_key) = &config.resend_api_key else {
-        tracing::info!(
-            to,
-            subject,
-            "email not sent (no provider configured):\n{text}"
-        );
-        return Ok(false);
+) -> Result<EmailDeliveryStatus> {
+    let from_mb = parse_mailbox(&config.email_from, "Aegis <noreply@aegis.dev>");
+    let to_mb: lettre::message::Mailbox = match to.trim().parse() {
+        Ok(m) => m,
+        Err(e) => {
+            let err = format!("Invalid recipient address '{to}': {e}");
+            tracing::warn!("{err}");
+            return Ok(EmailDeliveryStatus {
+                sent: false,
+                provider: "smtp".into(),
+                error: Some(err),
+            });
+        }
     };
 
+    let builder = Message::builder()
+        .from(from_mb)
+        .to(to_mb)
+        .subject(subject);
+
+    let email_msg = if let Some(html_body) = html {
+        builder.multipart(
+            lettre::message::MultiPart::alternative()
+                .singlepart(
+                    lettre::message::SinglePart::builder()
+                        .header(ContentType::TEXT_PLAIN)
+                        .body(text.to_string()),
+                )
+                .singlepart(
+                    lettre::message::SinglePart::builder()
+                        .header(ContentType::TEXT_HTML)
+                        .body(html_body.to_string()),
+                ),
+        )
+    } else {
+        builder
+            .header(ContentType::TEXT_PLAIN)
+            .body(text.to_string())
+    };
+
+    let email_msg = match email_msg {
+        Ok(msg) => msg,
+        Err(e) => {
+            let err = format!("Failed to compose email message: {e}");
+            tracing::warn!("{err}");
+            return Ok(EmailDeliveryStatus {
+                sent: false,
+                provider: "smtp".into(),
+                error: Some(err),
+            });
+        }
+    };
+
+    let transport_result = match config.smtp_port {
+        465 => AsyncSmtpTransport::<Tokio1Executor>::relay(host),
+        _ => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(host),
+    };
+
+    let mut transport_builder = match transport_result {
+        Ok(b) => b.port(config.smtp_port),
+        Err(e) => {
+            let err = format!("Failed to create SMTP relay for host '{host}': {e}");
+            tracing::warn!("{err}");
+            return Ok(EmailDeliveryStatus {
+                sent: false,
+                provider: "smtp".into(),
+                error: Some(err),
+            });
+        }
+    };
+
+    if let (Some(ref user), Some(ref pass)) = (&config.smtp_username, &config.smtp_password) {
+        transport_builder = transport_builder.credentials(Credentials::new(user.clone(), pass.clone()));
+    }
+
+    let transport = transport_builder.build();
+    match transport.send(email_msg).await {
+        Ok(_) => {
+            tracing::info!(to, subject, "email dispatched successfully via SMTP");
+            Ok(EmailDeliveryStatus {
+                sent: true,
+                provider: "smtp".into(),
+                error: None,
+            })
+        }
+        Err(e) => {
+            let err = format!("SMTP delivery failed: {e}");
+            tracing::warn!(to, subject, error = %err, "SMTP email delivery failed");
+            Ok(EmailDeliveryStatus {
+                sent: false,
+                provider: "smtp".into(),
+                error: Some(err),
+            })
+        }
+    }
+}
+
+async fn send_email_resend(
+    http: &reqwest::Client,
+    config: &crate::config::Config,
+    api_key: &str,
+    to: &str,
+    subject: &str,
+    text: &str,
+    html: Option<&str>,
+) -> Result<EmailDeliveryStatus> {
     let mut payload = serde_json::json!({
         "from": config.email_from,
         "to": [to],
@@ -198,24 +316,101 @@ pub async fn send_email_full(
         payload["html"] = serde_json::Value::String(html_content.to_string());
     }
 
-    let response = http
+    let response = match http
         .post("https://api.resend.com/emails")
         .bearer_auth(api_key)
         .json(&payload)
         .timeout(Duration::from_secs(10))
         .send()
         .await
-        .map_err(|e| crate::error::AegisError::Internal(format!("email send failed: {e}")))?;
+    {
+        Ok(resp) => resp,
+        Err(e) => {
+            let err = format!("Resend connection failed: {e}");
+            tracing::warn!(to, subject, error = %err, "Resend HTTP request failed");
+            return Ok(EmailDeliveryStatus {
+                sent: false,
+                provider: "resend".into(),
+                error: Some(err),
+            });
+        }
+    };
 
     let status = response.status();
-    let ok = status.is_success();
-    if !ok {
-        let err = response.text().await.unwrap_or_default();
-        tracing::warn!(%status, error = %err, "email provider rejected the message");
-    } else {
+    if status.is_success() {
         tracing::info!(to, subject, "email dispatched successfully via Resend");
+        Ok(EmailDeliveryStatus {
+            sent: true,
+            provider: "resend".into(),
+            error: None,
+        })
+    } else {
+        let err_body = response.text().await.unwrap_or_default();
+        let err = format!("Resend rejected email (HTTP {status}): {err_body}");
+        tracing::warn!(%status, error = %err, "Resend rejected message");
+        Ok(EmailDeliveryStatus {
+            sent: false,
+            provider: "resend".into(),
+            error: Some(err),
+        })
     }
-    Ok(ok)
+}
+
+/// Send an email via SMTP (if configured) or Resend (if configured), returning full delivery status.
+pub async fn send_email_with_status(
+    http: &reqwest::Client,
+    config: &crate::config::Config,
+    to: &str,
+    subject: &str,
+    text: &str,
+    html: Option<&str>,
+) -> Result<EmailDeliveryStatus> {
+    // 1. SMTP if host is provided
+    if let Some(ref host) = config.smtp_host {
+        return send_email_smtp(config, host, to, subject, text, html).await;
+    }
+
+    // 2. Resend if API key is provided
+    if let Some(ref api_key) = config.resend_api_key {
+        return send_email_resend(http, config, api_key, to, subject, text, html).await;
+    }
+
+    // 3. Fallback: Log and report missing email provider
+    tracing::info!(
+        to,
+        subject,
+        "email not sent (no provider configured):\n{text}"
+    );
+    Ok(EmailDeliveryStatus {
+        sent: false,
+        provider: "none".into(),
+        error: Some("No email service configured. Set SMTP_HOST/SMTP_USER/SMTP_PASS or RESEND_API_KEY in your .env configuration to deliver emails automatically.".into()),
+    })
+}
+
+/// Send a transactional email through the configured email service (SMTP or Resend).
+pub async fn send_email(
+    http: &reqwest::Client,
+    config: &crate::config::Config,
+    to: &str,
+    subject: &str,
+    body: &str,
+) -> Result<bool> {
+    let status = send_email_with_status(http, config, to, subject, body, None).await?;
+    Ok(status.sent)
+}
+
+/// Send an email via SMTP or Resend with optional HTML support.
+pub async fn send_email_full(
+    http: &reqwest::Client,
+    config: &crate::config::Config,
+    to: &str,
+    subject: &str,
+    text: &str,
+    html: Option<&str>,
+) -> Result<bool> {
+    let status = send_email_with_status(http, config, to, subject, text, html).await?;
+    Ok(status.sent)
 }
 
 async fn post_webhook(

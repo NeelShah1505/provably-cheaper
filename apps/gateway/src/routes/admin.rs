@@ -457,7 +457,7 @@ pub async fn create_org(
                     "enter a valid owner email address".into(),
                 ));
             }
-            let (_user_id, url, sent) = management::add_member_and_send_invite(
+            let (_user_id, url, delivery_status) = management::add_member_and_send_invite(
                 &state,
                 &headers,
                 org.id,
@@ -478,7 +478,7 @@ pub async fn create_org(
             )
             .await;
             invite_url = Some(url);
-            email_sent = Some(sent);
+            email_sent = Some(delivery_status.sent);
         }
 
         Ok::<_, AegisError>(
