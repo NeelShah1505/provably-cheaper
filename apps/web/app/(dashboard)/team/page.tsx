@@ -192,6 +192,7 @@ export default function TeamPage() {
         : null;
 
     setCreatingTeam(true);
+    setError(null);
     try {
       const response = await api.createTeam(
         teamName.trim(),
@@ -463,7 +464,12 @@ export default function TeamPage() {
 
         {/* Card Form Body */}
         <form onSubmit={handleCreateTeam} className="p-6">
-          <div className="grid gap-5 md:grid-cols-3">
+          {error && (
+            <div className="mb-4">
+              <ErrorState message={error} />
+            </div>
+          )}
+          <div className="grid gap-4 sm:grid-cols-3">
             {/* Project Name */}
             <div>
               <label htmlFor="team-name" className="mb-1.5 block text-xs font-bold uppercase tracking-wider text-[var(--color-muted)]">
@@ -485,9 +491,41 @@ export default function TeamPage() {
 
             {/* Monthly Budget */}
             <div>
-              <label htmlFor="team-budget" className="mb-1.5 block text-xs font-bold uppercase tracking-wider text-[var(--color-muted)]">
-                Monthly budget (USD)
-              </label>
+              <div className="mb-1.5 flex items-center justify-between">
+                <label htmlFor="team-budget" className="block text-xs font-bold uppercase tracking-wider text-[var(--color-muted)]">
+                  Monthly budget (USD)
+                </label>
+                <div className="flex items-center gap-1 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setTeamBudget("100")}
+                    className="rounded border border-[var(--color-line-dark)] bg-[var(--color-surface2)] px-1.5 py-0.5 font-mono text-[var(--color-muted)] hover:text-[var(--color-ink)]"
+                  >
+                    $100
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTeamBudget("500")}
+                    className="rounded border border-[var(--color-line-dark)] bg-[var(--color-surface2)] px-1.5 py-0.5 font-mono text-[var(--color-muted)] hover:text-[var(--color-ink)]"
+                  >
+                    $500
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTeamBudget("1000")}
+                    className="rounded border border-[var(--color-line-dark)] bg-[var(--color-surface2)] px-1.5 py-0.5 font-mono text-[var(--color-muted)] hover:text-[var(--color-ink)]"
+                  >
+                    $1k
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTeamBudget("")}
+                    className="rounded border border-[var(--color-line-dark)] bg-[var(--color-surface2)] px-1.5 py-0.5 font-mono text-[var(--color-muted)] hover:text-[var(--color-ink)]"
+                  >
+                    None
+                  </button>
+                </div>
+              </div>
               <div className="relative">
                 <span className="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-3 font-mono text-sm text-[var(--color-muted-light)]">
                   $
@@ -496,10 +534,10 @@ export default function TeamPage() {
                   id="team-budget"
                   type="number"
                   min="0"
-                  step="10"
+                  step="any"
                   value={teamBudget}
                   onChange={(e) => setTeamBudget(e.target.value)}
-                  placeholder="500 (Optional)"
+                  placeholder="e.g. 50, 250, 1500 (Optional)"
                   className="w-full rounded-[var(--radius)] border border-[var(--color-line-dark)] bg-[var(--color-surface)] py-2 pl-7 pr-3 font-mono text-sm text-[var(--color-ink)] shadow-[1px_1px_0px_var(--color-line-dark)] placeholder:text-[var(--color-muted-light)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
                 />
               </div>
