@@ -7,6 +7,7 @@ import {
   ROUTING_MODES,
   type ApiKey,
   type CreatedKey,
+  type Member,
   type RoutingMode,
   type Team,
 } from "@/lib/api";
@@ -115,12 +116,15 @@ export default function KeysPage() {
   const { canManageKeys } = useAuth();
   const [keys, setKeys] = useState<ApiKey[]>([]);
   const [teams, setTeams] = useState<Team[]>([]);
+  const [members, setMembers] = useState<Member[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [newKeyName, setNewKeyName] = useState("");
   const [newKeyTeam, setNewKeyTeam] = useState("");
+  const [newKeyAssignee, setNewKeyAssignee] = useState("");
   const [newKeyRateLimit, setNewKeyRateLimit] = useState("");
+  const [newKeyBudget, setNewKeyBudget] = useState("");
   const [newKeyScope, setNewKeyScope] = useState<Set<string>>(new Set());
   const [created, setCreated] = useState<CreatedKey | null>(null);
   const [copied, setCopied] = useState(false);
@@ -134,15 +138,17 @@ export default function KeysPage() {
 
   async function load() {
     try {
-      const [keysResponse, teamsResponse] = await Promise.all([
+      const [keysResponse, teamsResponse, membersResponse] = await Promise.all([
         api.listKeys(),
         // Best-effort: an org with no team-management feature simply gets no project
         // picker at creation and every key reads as "Shared / org-wide" — a correct
         // rendering of that plan, not an error.
         api.listTeams().catch(() => ({ teams: [] as Team[] })),
+        api.listMembers().catch(() => ({ members: [] as Member[] })),
       ]);
       setKeys(keysResponse.keys);
       setTeams(teamsResponse.teams);
+      setMembers(membersResponse.members);
       setError(null);
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : "Could not load keys.");
@@ -158,27 +164,39 @@ export default function KeysPage() {
   const projectName = (teamId: string | null) =>
     teamId ? (teams.find((t) => t.id === teamId)?.name ?? "Unknown project") : null;
 
+  const memberMap = new Map(members.map((m) => [m.user_id, m]));
+
   async function handleCreate(event: React.FormEvent) {
     event.preventDefault();
     if (!newKeyName.trim()) return;
 
     const rateLimit = Number.parseInt(newKeyRateLimit, 10);
+    const budgetClean = newKeyBudget.replace(/[$,_\s]/g, "");
+    const budgetVal = budgetClean ? Number(budgetClean) : null;
+    const monthlyBudgetMc =
+      budgetVal !== null && Number.isFinite(budgetVal) && budgetVal > 0
+        ? Math.round(budgetVal * 1_000_000)
+        : undefined;
 
     setCreating(true);
     try {
       const response = await api.createKey({
         name: newKeyName.trim(),
         team_id: newKeyTeam || undefined,
+        assigned_to_user_id: newKeyAssignee || undefined,
         rate_limit_per_minute:
           newKeyRateLimit.trim() && Number.isFinite(rateLimit) && rateLimit > 0
             ? rateLimit
             : undefined,
+        monthly_budget_mc: monthlyBudgetMc,
         allowed_models: newKeyScope.size > 0 ? [...newKeyScope] : undefined,
       });
       setCreated(response);
       setNewKeyName("");
       setNewKeyTeam("");
+      setNewKeyAssignee("");
       setNewKeyRateLimit("");
+      setNewKeyBudget("");
       setNewKeyScope(new Set());
       setCopied(false);
       await load();
@@ -344,12 +362,13 @@ export default function KeysPage() {
         <Card className="mb-6 p-5">
           <form onSubmit={handleCreate} className="grid gap-4 sm:grid-cols-2">
             <Field
-              label="Create a new key"
+              label="Key name"
               id="key-name"
               value={newKeyName}
               onChange={setNewKeyName}
-              placeholder="production-api"
+              placeholder="e.g. alice-prod-key"
               hint="A name you will recognise in six months."
+              required
             />
             <div>
               <label
@@ -379,37 +398,69 @@ export default function KeysPage() {
             </div>
             <div>
               <label
-                htmlFor="key-rate-limit"
+                htmlFor="key-assignee"
                 className="block text-sm font-medium text-[var(--color-muted)]"
               >
-                Rate limit
+                Assigned to person
               </label>
-              <div className="relative mt-1.5">
-                <input
-                  id="key-rate-limit"
-                  type="number"
-                  min={1}
-                  value={newKeyRateLimit}
-                  onChange={(event) => setNewKeyRateLimit(event.target.value)}
-                  placeholder="Organisation default"
-                  className="w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 pr-16 text-sm text-[var(--color-ink)] placeholder:text-[var(--color-muted-light)]"
-                />
-                <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs font-bold text-[var(--color-muted-light)]">
-                  req/min
-                </span>
-              </div>
+              <select
+                id="key-assignee"
+                value={newKeyAssignee}
+                onChange={(event) => setNewKeyAssignee(event.target.value)}
+                className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)]"
+              >
+                <option value="">Shared / unassigned (service key)</option>
+                {members.map((member) => (
+                  <option key={member.user_id} value={member.user_id}>
+                    {member.name ? `${member.name} (${member.email})` : member.email}
+                  </option>
+                ))}
+              </select>
               <p className="mt-1.5 text-xs text-[var(--color-muted)]">
-                Editable later, from the table below.
+                Issue this key to a specific person. Their individual token/dollar allocation is enforced, and requests are attributed to them.
               </p>
             </div>
-            <div className="flex items-end">
-              <Button
-                type="submit"
-                disabled={creating || !newKeyName.trim()}
-                className="w-full sm:w-auto"
-              >
-                {creating ? "Creating…" : "Create key"}
-              </Button>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label
+                  htmlFor="key-rate-limit"
+                  className="block text-sm font-medium text-[var(--color-muted)]"
+                >
+                  Rate limit
+                </label>
+                <div className="relative mt-1.5">
+                  <input
+                    id="key-rate-limit"
+                    type="number"
+                    min={1}
+                    value={newKeyRateLimit}
+                    onChange={(event) => setNewKeyRateLimit(event.target.value)}
+                    placeholder="Org default"
+                    className="w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 pr-16 text-sm text-[var(--color-ink)] placeholder:text-[var(--color-muted-light)]"
+                  />
+                  <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs font-bold text-[var(--color-muted-light)]">
+                    req/min
+                  </span>
+                </div>
+              </div>
+              <div>
+                <label
+                  htmlFor="key-budget"
+                  className="block text-sm font-medium text-[var(--color-muted)]"
+                >
+                  Key budget ($)
+                </label>
+                <div className="relative mt-1.5">
+                  <input
+                    id="key-budget"
+                    type="text"
+                    value={newKeyBudget}
+                    onChange={(event) => setNewKeyBudget(event.target.value)}
+                    placeholder="Optional (e.g. 50)"
+                    className="w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)] placeholder:text-[var(--color-muted-light)]"
+                  />
+                </div>
+              </div>
             </div>
             <div className="sm:col-span-2">
               <label className="mb-1 block text-sm font-medium text-[var(--color-muted)]">
@@ -435,6 +486,15 @@ export default function KeysPage() {
                   : `Restricted to ${[...newKeyScope].join(", ")}.`}
               </p>
             </div>
+            <div className="sm:col-span-2 flex justify-end">
+              <Button
+                type="submit"
+                disabled={creating || !newKeyName.trim()}
+                className="w-full sm:w-auto"
+              >
+                {creating ? "Creating…" : "Create key"}
+              </Button>
+            </div>
           </form>
         </Card>
       ) : (
@@ -453,8 +513,8 @@ export default function KeysPage() {
           </p>
         ) : keys.length === 0 ? (
           <EmptyState
-            title="No keys yet"
-            description="Create one above to start routing requests through Aegis."
+            title="No API keys yet"
+            description="Create one above to start sending requests through the gateway."
           />
         ) : (
           <TableShell>
@@ -463,6 +523,7 @@ export default function KeysPage() {
                 <Th>Name</Th>
                 <Th>Key</Th>
                 <Th>Project</Th>
+                <Th>Assigned to</Th>
                 <Th>Allowed Scope</Th>
                 <Th>Rate limit</Th>
                 <Th>Budget</Th>
@@ -477,6 +538,9 @@ export default function KeysPage() {
                 const isEditingScope = editingScopeFor === key.id;
                 const isEditingRate = editingRateFor === key.id;
                 const project = projectName(key.team_id);
+                const assignee = key.assigned_to_user_id
+                  ? memberMap.get(key.assigned_to_user_id)
+                  : null;
                 return (
                   <Fragment key={key.id}>
                   <tr className={revoked ? "opacity-50" : undefined}>
@@ -499,6 +563,24 @@ export default function KeysPage() {
                       ) : (
                         <span className="text-[11px] font-medium text-[var(--color-muted-light)]">
                           Shared / org-wide
+                        </span>
+                      )}
+                    </Td>
+                    <Td>
+                      {assignee ? (
+                        <div className="flex flex-col">
+                          <span className="text-xs font-semibold text-[var(--color-ink)]">
+                            {assignee.name ?? assignee.email}
+                          </span>
+                          {assignee.name && (
+                            <span className="text-[10px] font-mono text-[var(--color-muted-light)]">
+                              {assignee.email}
+                            </span>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="text-[11px] font-medium text-[var(--color-muted-light)]">
+                          Shared / service key
                         </span>
                       )}
                     </Td>

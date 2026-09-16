@@ -687,19 +687,34 @@ export default function ProjectPage() {
                 </p>
               ) : (
                 <ul className="divide-y divide-[var(--color-line)] rounded-xl border border-[var(--color-line)]">
-                  {projectKeys.map((key) => (
-                    <li
-                      key={key.id}
-                      className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5"
-                    >
-                      <div className="min-w-0">
-                        <div className="truncate text-xs font-bold text-[var(--color-ink)]">
-                          {key.name}
+                  {projectKeys.map((key) => {
+                    const assignee = key.assigned_to_user_id
+                      ? roster.find((m) => m.user_id === key.assigned_to_user_id)
+                      : null;
+                    return (
+                      <li
+                        key={key.id}
+                        className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="truncate text-xs font-bold text-[var(--color-ink)]">
+                              {key.name}
+                            </span>
+                            {assignee ? (
+                              <Badge tone="neutral" size="sm">
+                                {assignee.name ?? assignee.email}
+                              </Badge>
+                            ) : (
+                              <span className="text-[10px] text-[var(--color-muted-light)]">
+                                shared
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] font-mono text-[var(--color-muted-light)]">
+                            {key.key_prefix}… · last used {formatRelative(key.last_used_at)}
+                          </div>
                         </div>
-                        <div className="text-[11px] font-mono text-[var(--color-muted-light)]">
-                          {key.key_prefix}… · last used {formatRelative(key.last_used_at)}
-                        </div>
-                      </div>
                       <div className="flex shrink-0 items-center gap-1.5">
                         {key.revoked_at && (
                           <Badge tone="danger" size="sm">
@@ -716,7 +731,8 @@ export default function ProjectPage() {
                         )}
                       </div>
                     </li>
-                  ))}
+                    );
+                  })}
                 </ul>
               )}
             </Card>
