@@ -72,8 +72,12 @@ export default function SecurityPage() {
       ]);
       setConnection(ssoResponse.connection);
       setScimEndpoint(ssoResponse.scim_endpoint);
-      setTokens(tokenResponse.tokens);
-      setEntries(auditResponse.entries);
+      setTokens(
+        Array.isArray(tokenResponse)
+          ? tokenResponse
+          : tokenResponse?.tokens ?? [],
+      );
+      setEntries(auditResponse?.entries ?? []);
       setError(null);
     } catch (caught) {
       setError(
@@ -140,7 +144,11 @@ export default function SecurityPage() {
       setJustIssued(response.token);
       setCopied(false);
       const list = await api.listScimTokens();
-      setTokens(list.tokens);
+      setTokens(
+        Array.isArray(list)
+          ? list
+          : list?.tokens ?? [],
+      );
     } catch (caught) {
       setError(
         caught instanceof ApiError ? caught.message : "Could not issue a SCIM token.",
@@ -158,7 +166,11 @@ export default function SecurityPage() {
     try {
       await api.revokeScimToken(token.id);
       const list = await api.listScimTokens();
-      setTokens(list.tokens);
+      setTokens(
+        Array.isArray(list)
+          ? list
+          : list?.tokens ?? [],
+      );
     } catch (caught) {
       setError(
         caught instanceof ApiError ? caught.message : "Could not revoke that token.",
@@ -188,7 +200,7 @@ export default function SecurityPage() {
     );
   }
 
-  const activeTokens = tokens.filter((t) => !t.revoked_at);
+  const activeTokens = (tokens ?? []).filter((t) => !t.revoked_at);
   const setupComplete = {
     sso: connection !== null,
     scim: activeTokens.length > 0,
