@@ -22,7 +22,9 @@ pub fn is_known_region(region: &str) -> bool {
 
 /// Whether data for an organisation may be processed by this instance.
 pub fn may_process(instance_region: &str, org_region: &str) -> bool {
-    instance_region.eq_ignore_ascii_case(org_region)
+    instance_region.eq_ignore_ascii_case("self-hosted")
+        || org_region.eq_ignore_ascii_case("self-hosted")
+        || instance_region.eq_ignore_ascii_case(org_region)
 }
 
 /// Enforce residency, returning a clear error when a request reached the wrong region.
