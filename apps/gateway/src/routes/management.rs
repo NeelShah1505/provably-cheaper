@@ -2209,6 +2209,87 @@ pub async fn delete_provider(
     }
 }
 
+fn infer_model_pricing_row(provider: &str, raw_id: &str) -> repo::PricingRow {
+    let canonical_id = if raw_id.starts_with(&format!("{provider}/")) {
+        raw_id.to_string()
+    } else {
+        format!("{provider}/{raw_id}")
+    };
+    let bare_id = raw_id
+        .strip_prefix(&format!("{provider}/"))
+        .unwrap_or(raw_id);
+    let lowered = bare_id.to_ascii_lowercase();
+
+    let (tier, input_mc, output_mc) = if lowered.contains("flagship")
+        || lowered.contains("frontier")
+        || lowered.contains("o1")
+        || lowered.contains("o3")
+        || lowered.contains("405b")
+    {
+        ("frontier", 2_500_000, 10_000_000)
+    } else if lowered.contains("plus")
+        || lowered.contains("pro")
+        || lowered.contains("max")
+        || lowered.contains("sonnet")
+        || lowered.contains("70b")
+        || lowered.contains("r1")
+    {
+        ("premium", 1_400_000, 1_400_000)
+    } else if lowered.contains("flash")
+        || lowered.contains("mini")
+        || lowered.contains("lite")
+        || lowered.contains("air")
+        || lowered.contains("turbo")
+        || lowered.contains("8b")
+        || lowered.contains("coder")
+        || lowered.contains("small")
+    {
+        ("cheap", 10_000, 10_000)
+    } else {
+        ("mid", 140_000, 140_000)
+    };
+
+    let context_window = if lowered.contains("long")
+        || lowered.contains("1m")
+        || lowered.contains("glm-5.3")
+    {
+        1_000_000
+    } else if lowered.contains("128k")
+        || lowered.contains("glm-4")
+        || lowered.contains("glm-5")
+    {
+        128_000
+    } else {
+        131_072
+    };
+
+    let supports_vision = lowered.contains("vision")
+        || lowered.contains("4v")
+        || lowered.contains("vl")
+        || lowered.contains("omni")
+        || lowered.contains("image");
+
+    repo::PricingRow {
+        model_id: canonical_id,
+        provider: provider.to_string(),
+        display_name: format!("{} ({bare_id})", provider.to_uppercase()),
+        tier: tier.to_string(),
+        input_cost_per_mtok_mc: input_mc,
+        output_cost_per_mtok_mc: output_mc,
+        context_window,
+        supports_tools: true,
+        supports_vision,
+        supports_chat: true,
+        is_active: true,
+        source: format!("Discovered via live {provider} /models endpoint"),
+        cache_read_bp: 10_000,
+        cache_write_bp: 10_000,
+        long_context_threshold_tokens: None,
+        long_context_input_per_mtok_mc: None,
+        long_context_output_per_mtok_mc: None,
+    }
+}
+
 /// `POST /api/providers/:id/test`
 ///
 /// Sends a one-token completion to confirm the stored key actually works. Customers
@@ -2247,15 +2328,43 @@ pub async fn test_provider(
             .as_deref()
             .unwrap_or_else(|| provider.default_base_url());
         let models_url = format!("{}/models", base_url.trim_end_matches('/'));
-        let mut req = state
-            .http
-            .get(&models_url)
-            .timeout(std::time::Duration::from_secs(5));
-        for (k, v) in provider.auth_headers(&live) {
-            req = req.header(k, v);
+        let send_models_query = |target_url: &str| {
+            let mut req = state
+                .http
+                .get(target_url)
+                .timeout(std::time::Duration::from_secs(8));
+            for (k, v) in provider.auth_headers(&live) {
+                req = req.header(k, v);
+            }
+            req
+        };
+
+        let mut models_res = send_models_query(&models_url).send().await.ok();
+        let mut detected_base_url: Option<String> = None;
+
+        // If ZAI key was tested without explicit base_url, test both international and mainland China endpoints
+        if credential.provider == "zai" && credential.base_url.is_none() {
+            if models_res.as_ref().map(|r| r.status().is_success()) == Some(true) {
+                detected_base_url = Some(crate::providers::zai::INTERNATIONAL_BASE_URL.to_string());
+            } else {
+                let mainland_models = format!(
+                    "{}/models",
+                    crate::providers::zai::MAINLAND_BASE_URL.trim_end_matches('/')
+                );
+                if let Ok(m_res) = send_models_query(&mainland_models).send().await {
+                    if m_res.status().is_success() {
+                        models_res = Some(m_res);
+                        detected_base_url = Some(crate::providers::zai::MAINLAND_BASE_URL.to_string());
+                    }
+                }
+            }
         }
 
-        if let Ok(res) = req.send().await {
+        if let Some(w_url) = detected_base_url {
+            let _ = repo::update_credential_base_url(pool, context.org_id, credential_id, &w_url).await;
+        }
+
+        if let Some(res) = models_res {
             if res.status().is_success() {
                 if let Ok(json) = res.json::<serde_json::Value>().await {
                     // Standard OpenAI format: { "data": [ { "id": "..." } ] }
@@ -2292,13 +2401,24 @@ pub async fn test_provider(
             }
         }
 
-        // 2. Fall back to static supported models if /models was not supported
+        // 2. Fall back to static supported models if /models was not supported or returned none
         if candidates.is_empty() {
             for m in provider.supported_models() {
                 if !m.contains("embed") {
                     candidates.push(m.to_string());
                 }
             }
+        }
+
+        // 3. Batch upsert all discovered models into model_pricing so they are immediately
+        // reachable, listed on the dashboard, and returned by /v1/models to clients like Cline
+        if !candidates.is_empty() {
+            let rows: Vec<repo::PricingRow> = candidates
+                .iter()
+                .map(|id| infer_model_pricing_row(&credential.provider, id))
+                .collect();
+            let _ = repo::batch_upsert_discovered_models(pool, &rows).await;
+            let _ = crate::workers::pricing_refresh::refresh_once(&state).await;
         }
 
         let mut ok = false;
@@ -2353,6 +2473,8 @@ pub async fn test_provider(
             serde_json::json!({
                 "ok": ok,
                 "provider": credential.provider,
+                "discovered_models": candidates,
+                "model_count": candidates.len(),
                 "error": last_err.map(|e| e.to_string()),
             }),
         ))

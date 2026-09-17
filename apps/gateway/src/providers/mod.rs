@@ -222,6 +222,32 @@ pub fn with_idempotency_key(
     headers
 }
 
+/// Translate common non-English (notably Chinese from Zhipu/BigModel/Qwen) error messages
+/// into actionable English explanations with the original message attached.
+pub fn translate_provider_message(msg: &str) -> String {
+    if msg.contains("账户欠费") || msg.contains("无可用资源包") {
+        format!("{msg} (Account has insufficient balance or no available resource pack; please top up your provider account)")
+    } else if msg.contains("API Key不存在") || msg.contains("API Key 不存在") || msg.contains("ApiKey不存在") {
+        format!("{msg} (API key does not exist on this endpoint. If using a Z.ai global account, ensure base URL is https://api.z.ai/api/paas/v4)")
+    } else if msg.contains("身份验证失败") {
+        format!("{msg} (Authentication failed: invalid or expired API key for this endpoint)")
+    } else if msg.contains("不支持关闭思考") {
+        format!("{msg} (This model requires Deep Thinking mode and cannot disable thinking)")
+    } else if msg.contains("模型不存在") {
+        format!("{msg} (Model does not exist on this provider account; verify model ID or account permissions)")
+    } else if msg.contains("参数非法") || msg.contains("参数错误") {
+        format!("{msg} (Invalid request parameter for upstream provider)")
+    } else if msg.contains("达到速率限制") || msg.contains("频率过高") {
+        format!("{msg} (Rate limit reached on provider)")
+    } else if msg.contains("模型当前访问量过大") {
+        format!("{msg} (Model is experiencing high upstream traffic; please retry shortly)")
+    } else if msg.contains("系统检测到内容包含不安全或敏感信息") {
+        format!("{msg} (Content flagged by provider safety filters)")
+    } else {
+        msg.to_string()
+    }
+}
+
 /// Pull a human-readable message out of a provider error body.
 ///
 /// Providers disagree on the shape (`error.message`, `message`, `error` as a bare
@@ -238,13 +264,13 @@ pub fn extract_provider_error(body: &str) -> String {
         .flatten()
         {
             if let Some(text) = path.as_str() {
-                return crate::telemetry::redact(text);
+                return crate::telemetry::redact(&translate_provider_message(text));
             }
         }
     }
     // Fall back to a bounded, redacted slice of the raw body.
     let trimmed: String = body.chars().take(500).collect();
-    crate::telemetry::redact(&trimmed)
+    crate::telemetry::redact(&translate_provider_message(&trimmed))
 }
 
 /// Registry of available adapters.

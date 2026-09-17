@@ -175,6 +175,22 @@ pub async fn probe_reachable(
                 // This provider has no listing endpoint. That is a fact about the provider,
                 // not about the credential — unknown, not broken.
                 None
+            } else if credential.provider == "zai" && credential.base_url.is_none() {
+                // If ZAI failed on international URL, try mainland China BigModel endpoint
+                let mainland_models = format!(
+                    "{}/models",
+                    crate::providers::zai::MAINLAND_BASE_URL.trim_end_matches('/')
+                );
+                let mut req2 = state.http.get(&mainland_models).timeout(PROBE_TIMEOUT);
+                for (h, v) in provider.auth_headers(&live) {
+                    req2 = req2.header(h, v);
+                }
+                if let Ok(resp2) = req2.send().await {
+                    if resp2.status().is_success() {
+                        return Some(true);
+                    }
+                }
+                Some(false)
             } else {
                 // 401/403 is the case this whole worker exists to catch: the key is wrong,
                 // revoked, or out of quota. 5xx is the provider being down, which is also
@@ -183,7 +199,24 @@ pub async fn probe_reachable(
             }
         }
         // A transport error is a real unreachability, from this gateway's vantage point.
-        Err(_) => Some(false),
+        Err(_) => {
+            if credential.provider == "zai" && credential.base_url.is_none() {
+                let mainland_models = format!(
+                    "{}/models",
+                    crate::providers::zai::MAINLAND_BASE_URL.trim_end_matches('/')
+                );
+                let mut req2 = state.http.get(&mainland_models).timeout(PROBE_TIMEOUT);
+                for (h, v) in provider.auth_headers(&live) {
+                    req2 = req2.header(h, v);
+                }
+                if let Ok(resp2) = req2.send().await {
+                    if resp2.status().is_success() {
+                        return Some(true);
+                    }
+                }
+            }
+            Some(false)
+        }
     }
 }
 

@@ -7,8 +7,11 @@ import {
   ApiError,
   type OrgResponse,
   type UsageSummaryResponse,
+  type ProviderCredential,
+  type ModelPrice,
 } from "@/lib/api";
 import {
+  Badge,
   Card,
   EmptyState,
   ErrorState,
@@ -22,6 +25,7 @@ import {
   formatUsd,
   formatUsdCompact,
 } from "@/lib/format";
+import { copyToClipboard } from "@/lib/clipboard";
 
 /**
  * The overview.
@@ -34,17 +38,27 @@ import {
 export default function DashboardPage() {
   const [org, setOrg] = useState<OrgResponse | null>(null);
   const [usage, setUsage] = useState<UsageSummaryResponse | null>(null);
+  const [providers, setProviders] = useState<ProviderCredential[]>([]);
+  const [models, setModels] = useState<ModelPrice[]>([]);
+  const [copiedModelId, setCopiedModelId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     let cancelled = false;
 
-    Promise.all([api.org(), api.usageSummary()])
-      .then(([orgResponse, usageResponse]) => {
+    Promise.all([
+      api.org(),
+      api.usageSummary(),
+      api.listProviders().catch(() => ({ providers: [] })),
+      api.models().catch(() => ({ models: [] })),
+    ])
+      .then(([orgResponse, usageResponse, provResponse, modelsResponse]) => {
         if (cancelled) return;
         setOrg(orgResponse);
         setUsage(usageResponse);
+        if (provResponse?.providers) setProviders(provResponse.providers);
+        if (modelsResponse?.models) setModels(modelsResponse.models);
         setLoading(false);
       })
       .catch((caught: unknown) => {
@@ -60,6 +74,12 @@ export default function DashboardPage() {
     };
   }, []);
 
+  async function handleCopy(id: string) {
+    await copyToClipboard(id);
+    setCopiedModelId(id);
+    setTimeout(() => setCopiedModelId(null), 2000);
+  }
+
   if (loading) {
     return <p className="text-sm text-[var(--color-muted-on-desk)]">Loading…</p>;
   }
@@ -71,6 +91,25 @@ export default function DashboardPage() {
   const summary = usage?.summary;
   const derived = usage?.derived;
   const hasTraffic = (summary?.requests ?? 0) > 0;
+  const reachableModels = models.filter((m) => m.is_reachable);
+
+  const providerLabels: Record<string, string> = {
+    openai: "OpenAI",
+    anthropic: "Anthropic",
+    google: "Google Gemini",
+    vertex: "Google Vertex",
+    zai: "Zhipu AI (GLM)",
+    qwen: "Alibaba Qwen",
+    nvidia: "NVIDIA NIM",
+    deepseek: "DeepSeek",
+    groq: "Groq",
+    mistral: "Mistral",
+    bedrock: "AWS Bedrock",
+    minimax: "MiniMax",
+    grok: "xAI Grok",
+    openrouter: "OpenRouter",
+    custom: "Custom Endpoint",
+  };
 
   return (
     <>
@@ -82,6 +121,97 @@ export default function DashboardPage() {
             : undefined
         }
       />
+
+      {/* Active Providers & Available Models Panel */}
+      <Card className="mb-6 p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--color-line)] pb-3.5">
+          <div className="flex items-center gap-2.5">
+            <span className="flex h-3 w-3 rounded-full bg-[var(--color-positive)] animate-pulse" />
+            <div>
+              <h3 className="text-sm font-bold text-[var(--color-ink)] flex items-center gap-2">
+                Active Providers & Available Models
+                <Badge tone="success">{reachableModels.length} Models Reachable</Badge>
+              </h3>
+              <p className="mt-0.5 text-xs text-[var(--color-muted-light)]">
+                Models accessible with your BYOK keys across your organization. Click any model ID to copy for Cline, Cursor, or your SDKs.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <Link
+              href="/providers"
+              className="rounded-lg border border-[var(--color-line-dark)] bg-[var(--color-surface2)] px-3 py-1.5 font-mono text-xs font-semibold text-[var(--color-ink)] hover:border-[var(--color-ink)] hover:bg-[var(--color-surface)] shadow-[1px_1px_0_var(--shadow-color)] transition-all"
+            >
+              Configure Providers ({providers.length}) →
+            </Link>
+          </div>
+        </div>
+
+        {/* Connected Provider Badges */}
+        <div className="mt-3.5 flex flex-wrap items-center gap-2">
+          <span className="text-xs font-mono font-medium text-[var(--color-muted)]">Connected:</span>
+          {providers.length === 0 ? (
+            <span className="text-xs font-mono text-[var(--color-muted-light)]">
+              No BYOK keys connected yet (routing on shared fallbacks). Add a key in <Link href="/providers" className="underline text-[var(--color-accent)]">Providers</Link> to unlock full model access.
+            </span>
+          ) : (
+            providers.map((p) => (
+              <span
+                key={p.id}
+                className="inline-flex items-center gap-1.5 rounded-full border border-[var(--color-line)] bg-[var(--color-surface2)] px-2.5 py-0.5 text-xs font-medium text-[var(--color-ink)] shadow-[1px_1px_0_var(--shadow-color)]"
+              >
+                <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-positive)]" />
+                {providerLabels[p.provider] || p.provider}
+                {p.last_test_ok && <span className="text-[10px] text-[var(--color-positive)] font-bold">✓</span>}
+              </span>
+            ))
+          )}
+        </div>
+
+        {/* Reachable Models Quick Chips */}
+        {reachableModels.length > 0 && (
+          <div className="mt-4">
+            <div className="mb-2 flex items-center justify-between text-xs text-[var(--color-muted-light)]">
+              <span className="font-mono text-[11px]">Ready-to-Route Models (1-Click Copy):</span>
+              <Link href="/models" className="font-mono text-[11px] text-[var(--color-accent)] hover:underline">
+                View pricing ledger for all {reachableModels.length} models →
+              </Link>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {reachableModels.slice(0, 16).map((m) => {
+                const isCopied = copiedModelId === m.model_id;
+                return (
+                  <button
+                    key={m.model_id}
+                    type="button"
+                    onClick={() => handleCopy(m.model_id)}
+                    title={`Click to copy "${m.model_id}" into your client`}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--color-line)] bg-[var(--color-surface)] px-2.5 py-1 font-mono text-[11px] text-[var(--color-ink)] shadow-[1px_1px_0_var(--shadow-color)] hover:border-[var(--color-ink)] transition-colors cursor-pointer"
+                  >
+                    <span className="font-bold">{m.model_id}</span>
+                    <span className="text-[10px] text-[var(--color-muted)]">
+                      · {formatUsd(m.blended_per_mtok_mc)}/M
+                    </span>
+                    {isCopied ? (
+                      <span className="text-[10px] text-[var(--color-positive)] font-bold">✓ copied</span>
+                    ) : (
+                      <span className="text-[10px] text-[var(--color-muted-light)]">📋</span>
+                    )}
+                  </button>
+                );
+              })}
+              {reachableModels.length > 16 && (
+                <Link
+                  href="/providers"
+                  className="inline-flex items-center rounded-md border border-[var(--color-line)] bg-[var(--color-surface2)] px-2 py-1 font-mono text-[11px] font-bold text-[var(--color-accent)] hover:underline"
+                >
+                  +{reachableModels.length - 16} more reachable models…
+                </Link>
+              )}
+            </div>
+          </div>
+        )}
+      </Card>
 
       {!hasTraffic ? (
         <Card>

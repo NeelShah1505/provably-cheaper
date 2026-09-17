@@ -1500,6 +1500,26 @@ pub async fn record_credential_test(
     .map_err(AegisError::Database)
 }
 
+/// If base_url was not explicitly set, update it when a working endpoint is discovered.
+pub async fn update_credential_base_url(
+    pool: &PgPool,
+    org_id: Uuid,
+    credential_id: Uuid,
+    base_url: &str,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE provider_credentials SET base_url = $3
+         WHERE id = $1 AND org_id = $2 AND (base_url IS NULL OR base_url = '')",
+    )
+    .bind(credential_id)
+    .bind(org_id)
+    .bind(base_url)
+    .execute(pool)
+    .await
+    .map(|_| ())
+    .map_err(AegisError::Database)
+}
+
 // ---------------------------------------------------------------------------
 // Teams, policies, budgets
 // ---------------------------------------------------------------------------
@@ -2748,6 +2768,50 @@ pub async fn upsert_pricing(pool: &PgPool, row: &PricingRow) -> Result<()> {
     .map_err(AegisError::Database)?;
 
     tx.commit().await.map_err(AegisError::Database)
+}
+
+/// Batch upsert discovered models into model_pricing, ensuring new models are persisted and active.
+pub async fn batch_upsert_discovered_models(
+    pool: &PgPool,
+    models: &[PricingRow],
+) -> Result<usize> {
+    if models.is_empty() {
+        return Ok(0);
+    }
+    let mut count = 0;
+    for row in models {
+        let res = sqlx::query(
+            "INSERT INTO model_pricing
+                (model_id, provider, display_name, tier, input_cost_per_mtok_mc,
+                 output_cost_per_mtok_mc, context_window, supports_tools, supports_vision,
+                 supports_chat, is_active, source)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+             ON CONFLICT (model_id) WHERE effective_to IS NULL DO UPDATE SET
+                 is_active = true,
+                 supports_chat = EXCLUDED.supports_chat,
+                 supports_tools = EXCLUDED.supports_tools,
+                 supports_vision = EXCLUDED.supports_vision",
+        )
+        .bind(&row.model_id)
+        .bind(&row.provider)
+        .bind(&row.display_name)
+        .bind(&row.tier)
+        .bind(row.input_cost_per_mtok_mc)
+        .bind(row.output_cost_per_mtok_mc)
+        .bind(row.context_window)
+        .bind(row.supports_tools)
+        .bind(row.supports_vision)
+        .bind(row.supports_chat)
+        .bind(row.is_active)
+        .bind(&row.source)
+        .execute(pool)
+        .await;
+
+        if res.is_ok() {
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 /// Replace the entire `openrouter_pricing_reference` snapshot with `rows`.

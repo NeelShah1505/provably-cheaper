@@ -852,10 +852,13 @@ export const api = {
    * behind {@link providerHealth} uses a free reachability probe instead.
    */
   testProvider: (id: string) =>
-    apiRequest<{ ok: boolean; provider: string; error: string | null }>(
-      `/api/providers/${id}/test`,
-      { method: "POST" },
-    ),
+    apiRequest<{
+      ok: boolean;
+      provider: string;
+      discovered_models?: string[];
+      model_count?: number;
+      error: string | null;
+    }>(`/api/providers/${id}/test`, { method: "POST" }),
 
   /** Reachability of every configured credential, as of the last background sweep. */
   providerHealth: () => apiRequest<ProviderHealthResponse>("/api/providers/health"),

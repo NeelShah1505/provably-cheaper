@@ -829,6 +829,20 @@ fn infer_provider(model: &str) -> String {
         "anthropic".to_string()
     } else if lowered.starts_with("gemini") {
         "google".to_string()
+    } else if lowered.starts_with("glm") || lowered.starts_with("codegeex") || lowered.starts_with("cogview") {
+        "zai".to_string()
+    } else if lowered.starts_with("qwen") {
+        "qwen".to_string()
+    } else if lowered.starts_with("deepseek") {
+        "deepseek".to_string()
+    } else if lowered.starts_with("mistral") || lowered.starts_with("codestral") || lowered.starts_with("ministral") {
+        "mistral".to_string()
+    } else if lowered.starts_with("grok") {
+        "grok".to_string()
+    } else if lowered.starts_with("minimax") || lowered.starts_with("abab") {
+        "minimax".to_string()
+    } else if lowered.starts_with("nemotron") {
+        "nvidia".to_string()
     } else {
         "custom".to_string()
     }

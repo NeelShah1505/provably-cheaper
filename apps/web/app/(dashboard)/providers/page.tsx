@@ -190,7 +190,9 @@ export default function ProvidersPage() {
       const result = await api.testProvider(credential.id);
       setTestResult((previous) => ({
         ...previous,
-        [credential.id]: result.ok ? "Working" : (result.error ?? "Failed"),
+        [credential.id]: result.ok
+          ? `✓ Verified — ${result.model_count ?? 0} models ready`
+          : (result.error ?? "Failed"),
       }));
       await load();
     } catch (caught) {
@@ -447,6 +449,44 @@ export default function ProvidersPage() {
               required
               hint="Encrypted at rest. Only the last four characters are ever displayed again."
             />
+          )}
+
+          {provider === "zai" && (
+            <div className="space-y-1.5">
+              <Field
+                label="Base URL (Optional)"
+                id="base-url"
+                value={baseUrl}
+                onChange={setBaseUrl}
+                placeholder="https://api.z.ai/api/paas/v4"
+                hint="Default is International (https://api.z.ai/api/paas/v4). If using a Mainland China account, select Mainland China below."
+              />
+              <div className="flex items-center gap-2 pt-1 text-xs">
+                <span className="text-[var(--color-muted)]">Endpoint:</span>
+                <button
+                  type="button"
+                  onClick={() => setBaseUrl("https://api.z.ai/api/paas/v4")}
+                  className={`rounded px-2 py-0.5 font-mono text-[11px] border transition-colors ${
+                    !baseUrl || baseUrl === "https://api.z.ai/api/paas/v4"
+                      ? "border-[var(--color-ink)] bg-[var(--color-surface2)] font-bold text-[var(--color-ink)]"
+                      : "border-[var(--color-line)] text-[var(--color-muted)] hover:text-[var(--color-ink)]"
+                  }`}
+                >
+                  International (z.ai)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBaseUrl("https://open.bigmodel.cn/api/paas/v4")}
+                  className={`rounded px-2 py-0.5 font-mono text-[11px] border transition-colors ${
+                    baseUrl === "https://open.bigmodel.cn/api/paas/v4"
+                      ? "border-[var(--color-ink)] bg-[var(--color-surface2)] font-bold text-[var(--color-ink)]"
+                      : "border-[var(--color-line)] text-[var(--color-muted)] hover:text-[var(--color-ink)]"
+                  }`}
+                >
+                  Mainland China (bigmodel.cn)
+                </button>
+              </div>
+            </div>
           )}
 
           {provider === "custom" && (

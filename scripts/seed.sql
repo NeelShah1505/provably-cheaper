@@ -151,6 +151,15 @@ INSERT INTO model_pricing (
 ('moonshot/kimi-k2',             'moonshot', 'Kimi K2',        'mid',   600000, 2500000, 128000, true, false, true, 'Moonshot published pricing — verified 2026-09-01'),
 
 -- ---------------- ZAI / NVIDIA / Bedrock / MiniMax / Grok / Qwen / Mistral ----------------
+('zai/glm-5.3',                  'zai',     'GLM-5.3',                        'frontier', 2500000,  2500000, 1000000, true, true,  true, 'ZAI published pricing — verified 2026-09-01'),
+('zai/glm-5.3-flash',            'zai',     'GLM-5.3 Flash',                  'cheap',      20000,    20000,  128000, true, true,  true, 'ZAI published pricing — verified 2026-09-01'),
+('zai/glm-5',                    'zai',     'GLM-5',                          'frontier', 2000000,  2000000,  128000, true, true,  true, 'ZAI published pricing — verified 2026-09-01'),
+('zai/glm-4.5',                  'zai',     'GLM-4.5',                        'premium',  1200000,  1200000,  128000, true, true,  true, 'ZAI published pricing — verified 2026-09-01'),
+('zai/glm-4.5-air',              'zai',     'GLM-4.5 Air',                    'cheap',     120000,   120000,  128000, true, false, true, 'ZAI published pricing — verified 2026-09-01'),
+('zai/glm-4.5-flash',            'zai',     'GLM-4.5 Flash',                  'cheap',      10000,    10000,  128000, true, false, true, 'ZAI published pricing — verified 2026-09-01'),
+('zai/glm-zero-preview',         'zai',     'GLM Zero Preview',               'frontier', 2000000,  2000000,  128000, true, false, true, 'ZAI published pricing — verified 2026-09-01'),
+('zai/glm-4-0520',               'zai',     'GLM-4 0520',                     'premium',  1400000,  1400000,  128000, true, false, true, 'ZAI published pricing — verified 2026-09-01'),
+('zai/glm-4-airx',               'zai',     'GLM-4 AirX',                     'cheap',     140000,   140000,  128000, true, false, true, 'ZAI published pricing — verified 2026-09-01'),
 ('zai/glm-4-plus',               'zai',     'GLM-4 Plus',                     'premium',  1400000,  1400000,  128000, true, true,  true, 'ZAI published pricing — verified 2026-09-01'),
 ('zai/glm-4-air',                'zai',     'GLM-4 Air',                      'cheap',     140000,   140000,  128000, true, false, true, 'ZAI published pricing — verified 2026-09-01'),
 ('zai/glm-4-flash',              'zai',     'GLM-4 Flash',                    'cheap',      10000,    10000,  128000, true, false, true, 'ZAI published pricing — verified 2026-09-01'),
