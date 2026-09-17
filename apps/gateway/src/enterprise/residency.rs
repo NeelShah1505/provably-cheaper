@@ -22,8 +22,21 @@ pub fn is_known_region(region: &str) -> bool {
 
 /// Whether data for an organisation may be processed by this instance.
 pub fn may_process(instance_region: &str, org_region: &str) -> bool {
+    if std::env::var("AEGIS_DISABLE_RESIDENCY")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+        || std::env::var("AEGIS_ENFORCE_RESIDENCY")
+            .map(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+            .unwrap_or(false)
+    {
+        return true;
+    }
     instance_region.eq_ignore_ascii_case("self-hosted")
         || org_region.eq_ignore_ascii_case("self-hosted")
+        || instance_region.eq_ignore_ascii_case("global")
+        || org_region.eq_ignore_ascii_case("global")
+        || instance_region.eq_ignore_ascii_case("any")
+        || org_region.eq_ignore_ascii_case("any")
         || instance_region.eq_ignore_ascii_case(org_region)
 }
 

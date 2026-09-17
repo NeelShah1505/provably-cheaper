@@ -1558,7 +1558,7 @@ pub(crate) async fn resolve_credential(
     }
 
     if has_org_credentials {
-        return Err(AegisError::Config(format!(
+        return Err(AegisError::BadRequest(format!(
             "No API key configured for provider '{provider_id}'. Your organisation has BYOK keys configured for: [{}]. Please add a {provider_id} key under Providers or request a model from your configured providers.",
             configured_list.join(", ")
         )));
@@ -2468,7 +2468,19 @@ async fn record_rejection_for_model(
 /// a field we do not model still receives it.
 pub fn to_openai_response(outcome: &PipelineOutcome) -> serde_json::Value {
     if let Some(raw) = &outcome.response.raw {
-        return raw.clone();
+        // Only pass through raw verbatim if it is NOT a foreign provider format (e.g. Gemini candidates or Anthropic message)
+        let is_foreign = raw.get("candidates").is_some()
+            || (raw.get("type").and_then(|v| v.as_str()) == Some("message") && raw.get("choices").is_none());
+        if !is_foreign {
+            return raw.clone();
+        }
+    }
+    let mut message = serde_json::json!({
+        "role": "assistant",
+        "content": outcome.response.content,
+    });
+    if let Some(tool_calls) = &outcome.response.tool_calls {
+        message["tool_calls"] = tool_calls.clone();
     }
     serde_json::json!({
         "id": if outcome.response.id.is_empty() {
@@ -2481,7 +2493,7 @@ pub fn to_openai_response(outcome: &PipelineOutcome) -> serde_json::Value {
         "model": outcome.served_model,
         "choices": [{
             "index": 0,
-            "message": {"role": "assistant", "content": outcome.response.content},
+            "message": message,
             "finish_reason": outcome.response.finish_reason.clone().unwrap_or_else(|| "stop".into()),
         }],
         "usage": {
