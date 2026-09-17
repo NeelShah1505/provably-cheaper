@@ -48,21 +48,21 @@ export default function RequestsPage() {
   const [teamId, setTeamId] = useState("");
   const [userId, setUserId] = useState("");
   // The selected project's roster, for the member filter. Null until it loads and on any
-  // failure (a reader without standing in the project gets a 404) — the filter simply
+  // failure (a reader without standing in the project gets a 404) - the filter simply
   // doesn't render rather than the page erroring.
   const [roster, setRoster] = useState<TeamMember[] | null>(null);
   // Per-member totals for the selected project. Scoped to the project, so a project lead
-  // may read it too — unlike the org-wide form on the Savings page, which is
+  // may read it too - unlike the org-wide form on the Savings page, which is
   // owner/admin only. Null when no project is selected or the call was refused.
   const [memberTotals, setMemberTotals] = useState<MemberUsageRow[] | null>(null);
-  // The readable project summary — same call the project's own page makes, reused here
+  // The readable project summary - same call the project's own page makes, reused here
   // so "pick a project" answers "what has it actually been doing" without a page switch.
   const [projectUsage, setProjectUsage] = useState<ProjectUsageResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
-  // The team list is fetched once — it doesn't change while filtering — and best-effort:
+  // The team list is fetched once - it doesn't change while filtering - and best-effort:
   // an org with no team-management feature simply gets an empty list back, and the filter
   // control below renders nothing rather than an error.
   useEffect(() => {
@@ -138,7 +138,7 @@ export default function RequestsPage() {
   }, [teamId, userId]);
 
   const projectName = (id?: string | null) =>
-    id ? (teams.find((t) => t.id === id)?.name ?? "—") : "—";
+    id ? (teams.find((t) => t.id === id)?.name ?? "-") : "-";
 
   const selectedProjectName = teams.find((team) => team.id === teamId)?.name ?? null;
 
@@ -148,8 +148,8 @@ export default function RequestsPage() {
         title="Requests"
         description={
           selectedProjectName
-            ? `Metadata for every request ${selectedProjectName} sent. Prompt and response content is never stored, so it is not shown here — that is by design, not an omission.`
-            : "Metadata for every request, organised by project. Prompt and response content is never stored, so it is not shown here — that is by design, not an omission."
+            ? `Metadata for every request ${selectedProjectName} sent. Prompt and response content is never stored, so it is not shown here - that is by design, not an omission.`
+            : "Metadata for every request, organised by project. Prompt and response content is never stored, so it is not shown here - that is by design, not an omission."
         }
         action={
           teamId && roster && roster.length > 0 ? (
@@ -201,7 +201,7 @@ export default function RequestsPage() {
                 {formatUsd(projectUsage.summary.gross_savings_mc)}
               </span>{" "}
               ({formatPercent(projectUsage.derived.savings_percent)} of what the models
-              originally requested would have cost) —{" "}
+              originally requested would have cost) -{" "}
               {formatPercent(projectUsage.derived.cache_hit_rate)} of requests were
               answered from cache at zero cost.
             </p>
@@ -264,7 +264,7 @@ export default function RequestsPage() {
                       <Td muted={!member.user_id}>
                         {member.user_id
                           ? (member.user_name ?? member.user_email ?? "Removed user")
-                          : "Shared keys — no person assigned"}
+                          : "Shared keys - no person assigned"}
                       </Td>
                       <Td align="right">{member.requests.toLocaleString()}</Td>
                       <Td align="right">{member.input_tokens.toLocaleString()}</Td>
@@ -331,7 +331,7 @@ export default function RequestsPage() {
                     {teams.length > 0 && (
                       <Td muted={!row.team_id}>{projectName(row.team_id)}</Td>
                     )}
-                    <Td muted={!row.user_name}>{row.user_name ?? "—"}</Td>
+                    <Td muted={!row.user_name}>{row.user_name ?? "-"}</Td>
                     <Td>
                       <AttributionChip actor="you" label={bareModelName(row.requested_model)} />
                     </Td>
@@ -384,7 +384,7 @@ export default function RequestsPage() {
                           {formatUsd(row.gross_savings_mc)}
                         </span>
                       ) : (
-                        <span className="text-[var(--color-muted-light)]">—</span>
+                        <span className="text-[var(--color-muted-light)]">-</span>
                       )}
                     </Td>
                     <Td align="right" mono muted>

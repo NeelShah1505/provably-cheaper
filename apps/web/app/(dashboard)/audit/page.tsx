@@ -15,7 +15,7 @@ import { formatTimestamp } from "@/lib/format";
 
 function renderAuditDetails(entry: AuditEntry) {
   if (!entry.metadata || Object.keys(entry.metadata).length === 0) {
-    return <span className="text-[var(--color-muted-light)]">—</span>;
+    return <span className="text-[var(--color-muted-light)]">-</span>;
   }
   const m = entry.metadata;
   if (entry.action === "team.created" && m.name) {

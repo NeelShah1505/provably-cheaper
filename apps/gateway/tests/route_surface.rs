@@ -67,6 +67,9 @@ fn advertised_routes() -> Vec<(&'static str, &'static str)> {
         // Organisation.
         ("GET", "/api/org"),
         ("PATCH", "/api/org"),
+        ("GET", "/api/org/settings/email"),
+        ("POST", "/api/org/settings/email"),
+        ("POST", "/api/org/settings/email/test"),
         ("GET", "/api/org/members"),
         ("POST", "/api/org/members/invite"),
         (

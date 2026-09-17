@@ -3,13 +3,13 @@
 import { Card } from "@/components/ui";
 
 /**
- * A request's routing decision, in its own words — one numbered step per entry in the
+ * A request's routing decision, in its own words - one numbered step per entry in the
  * persisted `explanation` array (migration 0014; `routes::openai_compat`'s pipeline builds
  * this on every request, previously visible only on the `x-aegis-routing-explanation`
  * response header of the one live call that produced it).
  *
  * Aegis's explanation strings aren't pre-labeled by pipeline stage the way some reference
- * products tag theirs (`auth` / `entitlement` / `controls` / ...) — each stored string is
+ * products tag theirs (`auth` / `entitlement` / `controls` / ...) - each stored string is
  * shown as its own step verbatim. Stage-labeling the pipeline's own explanation-building
  * code is a clean follow-up, not required to make this real.
  */
@@ -36,7 +36,7 @@ export function DecisionTrace({ steps }: { steps: string[] }) {
   );
 }
 
-/** The same trace, wrapped in its own titled `Card` — for a standalone panel rather than
+/** The same trace, wrapped in its own titled `Card` - for a standalone panel rather than
  *  embedding inside a request's existing detail view. */
 export function DecisionTraceCard({ steps }: { steps: string[] }) {
   return (

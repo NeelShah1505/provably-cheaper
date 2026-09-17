@@ -3,11 +3,11 @@
 import { useEffect } from "react";
 
 /**
- * The last resort — only reached when the root layout itself throws, which `error.tsx`
+ * The last resort - only reached when the root layout itself throws, which `error.tsx`
  * cannot catch (it renders *inside* the layout it's meant to protect). Next.js requires
  * this file to render its own complete `<html>`/`<body>`, replacing the root layout
  * entirely, so nothing here can depend on it: no `globals.css`, no next/font, no shared
- * component. Hardcoded, inline-styled, and deliberately boring — the one job this page
+ * component. Hardcoded, inline-styled, and deliberately boring - the one job this page
  * has is to never itself become the reason the page is blank.
  */
 export default function GlobalError({

@@ -76,6 +76,14 @@ pub fn build_router(state: AppState) -> Router {
             "/api/org",
             get(management::get_org).patch(management::update_org),
         )
+        .route(
+            "/api/org/settings/email",
+            get(management::get_email_settings).post(management::save_email_settings),
+        )
+        .route(
+            "/api/org/settings/email/test",
+            post(management::test_email_settings),
+        )
         .route("/api/org/members", get(management::list_members))
         .route("/api/org/members/invite", post(management::invite_member))
         .route(

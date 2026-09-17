@@ -31,20 +31,20 @@ import { useAuth } from "@/lib/auth-context";
 /**
  * The shapes the routing engine understands, as a human would describe them.
  *
- * The API expects `rules` as an array of `{"when": {...}, "then": {...}}` objects —
+ * The API expects `rules` as an array of `{"when": {...}, "then": {...}}` objects -
  * `engine::policy::RoutingPolicy::from_json` parses `Vec<Rule>` and falls back to an
  * empty (no-op) policy on any shape mismatch, and `routes::management::create_policy`
  * rejects that with a 400 before it can save silently-broken. These four presets used
  * to be flat objects with invented field names (`action`, `target_tier`, `pin_provider`,
  * `allowed_models`) that matched none of the real `Condition`/`Action` fields
  * (`complexity`, `model_requested`, `team`, `requires_tools`, `min_input_tokens` /
- * `model_tier`, `max_model_tier`, `pin_model`, `deny`, `passthrough`) — every save of
+ * `model_tier`, `max_model_tier`, `pin_model`, `deny`, `passthrough`) - every save of
  * every preset failed the 400 check. Found while chasing an unrelated bug report.
  *
  * "Pin to a single provider" and "Restrict to an approved model list" are dropped rather
  * than patched: the policy DSL has no provider-level field and no negative/exclusion
  * matcher, so neither was ever expressible as a policy rule. A true model allowlist is a
- * real feature — it just lives on the API key itself (see Keys), not here.
+ * real feature - it just lives on the API key itself (see Keys), not here.
  */
 const PRESETS = [
   {
@@ -130,8 +130,8 @@ export default function PoliciesPage() {
 
     // Parse before sending. A malformed rules object accepted by the browser becomes a
     // policy that matches nothing, which looks identical to a policy that is simply not
-    // being applied — one of the hardest things to debug from the outside. The API
-    // requires an array of {"when": {...}, "then": {...}} objects — checked here too,
+    // being applied - one of the hardest things to debug from the outside. The API
+    // requires an array of {"when": {...}, "then": {...}} objects - checked here too,
     // not just left to the server's 400, so the error shows up next to the field that's
     // actually wrong rather than as a bare request failure.
     let rules: PolicyRule[];
@@ -279,7 +279,7 @@ export default function PoliciesPage() {
               </p>
             ) : (
               <p className="mt-1.5 text-xs font-medium text-[var(--color-muted-light)]">
-                Edit freely — the presets are a starting point, not a limit.
+                Edit freely - the presets are a starting point, not a limit.
               </p>
             )}
           </div>

@@ -17,6 +17,7 @@ use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
+use uuid::Uuid;
 
 /// Thresholds, as percentages of the budget.
 pub const THRESHOLDS: &[u32] = &[50, 80, 90, 100];
@@ -193,15 +194,31 @@ fn parse_mailbox(raw: &str, default_fallback: &str) -> lettre::message::Mailbox 
         ))
 }
 
-async fn send_email_smtp(
-    config: &crate::config::Config,
+/// Low-level SMTP email dispatcher supporting STARTTLS, direct SSL/TLS, and plain unencrypted relays.
+pub async fn send_smtp_message(
     host: &str,
+    port: u16,
+    username: Option<&str>,
+    password: Option<&str>,
+    secure: Option<&str>,
+    from_raw: &str,
     to: &str,
     subject: &str,
     text: &str,
     html: Option<&str>,
 ) -> Result<EmailDeliveryStatus> {
-    let from_mb = parse_mailbox(&config.email_from, "Aegis <noreply@aegis.dev>");
+    // If from is default/generic and username is an email address, adapt it so Gmail/SMTP relays don't reject it
+    let effective_from = if let Some(user) = username {
+        if user.contains('@') && (from_raw.contains("resend.dev") || from_raw.contains("aegis.dev") || from_raw.trim().is_empty()) {
+            format!("Aegis <{user}>")
+        } else {
+            from_raw.to_string()
+        }
+    } else {
+        from_raw.to_string()
+    };
+
+    let from_mb = parse_mailbox(&effective_from, "Aegis <noreply@aegis.dev>");
     let to_mb: lettre::message::Mailbox = match to.trim().parse() {
         Ok(m) => m,
         Err(e) => {
@@ -253,15 +270,19 @@ async fn send_email_smtp(
         }
     };
 
-    let transport_result = match config.smtp_port {
-        465 => AsyncSmtpTransport::<Tokio1Executor>::relay(host),
+    // Determine TLS mode: 465 or 'tls'/'ssl' => direct TLS, 25/1025 or 'none'/'plain' => unencrypted, else STARTTLS
+    let transport_result = match secure {
+        Some("tls") | Some("ssl") => AsyncSmtpTransport::<Tokio1Executor>::relay(host),
+        Some("none") | Some("plain") => Ok(AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)),
+        _ if port == 465 => AsyncSmtpTransport::<Tokio1Executor>::relay(host),
+        _ if port == 25 || port == 1025 => Ok(AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)),
         _ => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(host),
     };
 
     let mut transport_builder = match transport_result {
-        Ok(b) => b.port(config.smtp_port),
+        Ok(b) => b.port(port).timeout(Some(std::time::Duration::from_secs(15))),
         Err(e) => {
-            let err = format!("Failed to create SMTP relay for host '{host}': {e}");
+            let err = format!("Failed to create SMTP transport for host '{host}': {e}");
             tracing::warn!("{err}");
             return Ok(EmailDeliveryStatus {
                 sent: false,
@@ -271,8 +292,14 @@ async fn send_email_smtp(
         }
     };
 
-    if let (Some(ref user), Some(ref pass)) = (&config.smtp_username, &config.smtp_password) {
-        transport_builder = transport_builder.credentials(Credentials::new(user.clone(), pass.clone()));
+    if let (Some(user), Some(pass)) = (username, password) {
+        // Strip spaces from Google App Passwords
+        let clean_pass = if host.contains("gmail.com") || user.contains("@gmail.com") {
+            pass.trim().replace(' ', "")
+        } else {
+            pass.trim().to_string()
+        };
+        transport_builder = transport_builder.credentials(Credentials::new(user.trim().to_string(), clean_pass));
     }
 
     let transport = transport_builder.build();
@@ -286,7 +313,17 @@ async fn send_email_smtp(
             })
         }
         Err(e) => {
-            let err = format!("SMTP delivery failed: {e}");
+            let raw_err = e.to_string();
+            let err = if raw_err.contains("535") || raw_err.contains("BadCredentials") || raw_err.contains("Username and Password not accepted") {
+                format!("SMTP authentication failed (535 Bad Credentials). If using Gmail, you must use a 16-character Google App Password (not your personal Google account password) and ensure 2-Step Verification is on.")
+            } else if raw_err.contains("connection refused") || raw_err.contains("timed out") || raw_err.contains("ConnectionRefused") {
+                format!("Could not connect to SMTP server at {host}:{port}. Please check that the server is online and port {port} is open: {raw_err}")
+            } else if raw_err.contains("certificate") || raw_err.contains("handshake") {
+                format!("TLS handshake failed for {host}:{port}: {raw_err}. Try changing security mode to STARTTLS, TLS, or Plain.")
+            } else {
+                format!("SMTP delivery failed: {raw_err}")
+            };
+
             tracing::warn!(to, subject, error = %err, "SMTP email delivery failed");
             Ok(EmailDeliveryStatus {
                 sent: false,
@@ -297,17 +334,23 @@ async fn send_email_smtp(
     }
 }
 
-async fn send_email_resend(
+pub async fn send_resend_message(
     http: &reqwest::Client,
-    config: &crate::config::Config,
     api_key: &str,
+    from: &str,
     to: &str,
     subject: &str,
     text: &str,
     html: Option<&str>,
 ) -> Result<EmailDeliveryStatus> {
+    let effective_from = if from.trim().is_empty() {
+        "Aegis <onboarding@resend.dev>"
+    } else {
+        from
+    };
+
     let mut payload = serde_json::json!({
-        "from": config.email_from,
+        "from": effective_from,
         "to": [to],
         "subject": subject,
         "text": text,
@@ -318,9 +361,9 @@ async fn send_email_resend(
 
     let response = match http
         .post("https://api.resend.com/emails")
-        .bearer_auth(api_key)
+        .bearer_auth(api_key.trim())
         .json(&payload)
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(12))
         .send()
         .await
     {
@@ -346,7 +389,11 @@ async fn send_email_resend(
         })
     } else {
         let err_body = response.text().await.unwrap_or_default();
-        let err = format!("Resend rejected email (HTTP {status}): {err_body}");
+        let err = if err_body.contains("domain is not verified") {
+            format!("Resend rejected email (HTTP {status}): The sender domain is not verified in your Resend account. Either verify your domain in Resend or set From to 'Aegis <onboarding@resend.dev>'.")
+        } else {
+            format!("Resend rejected email (HTTP {status}): {err_body}")
+        };
         tracing::warn!(%status, error = %err, "Resend rejected message");
         Ok(EmailDeliveryStatus {
             sent: false,
@@ -354,6 +401,41 @@ async fn send_email_resend(
             error: Some(err),
         })
     }
+}
+
+async fn send_email_smtp(
+    config: &crate::config::Config,
+    host: &str,
+    to: &str,
+    subject: &str,
+    text: &str,
+    html: Option<&str>,
+) -> Result<EmailDeliveryStatus> {
+    send_smtp_message(
+        host,
+        config.smtp_port,
+        config.smtp_username.as_deref(),
+        config.smtp_password.as_deref(),
+        config.smtp_secure.as_deref(),
+        &config.email_from,
+        to,
+        subject,
+        text,
+        html,
+    )
+    .await
+}
+
+async fn send_email_resend(
+    http: &reqwest::Client,
+    config: &crate::config::Config,
+    api_key: &str,
+    to: &str,
+    subject: &str,
+    text: &str,
+    html: Option<&str>,
+) -> Result<EmailDeliveryStatus> {
+    send_resend_message(http, api_key, &config.email_from, to, subject, text, html).await
 }
 
 /// Send an email via SMTP (if configured) or Resend (if configured), returning full delivery status.
@@ -384,8 +466,65 @@ pub async fn send_email_with_status(
     Ok(EmailDeliveryStatus {
         sent: false,
         provider: "none".into(),
-        error: Some("No email service configured. Set SMTP_HOST/SMTP_USER/SMTP_PASS or RESEND_API_KEY in your .env configuration to deliver emails automatically.".into()),
+        error: Some("No email service configured. Set SMTP_HOST/SMTP_USER/SMTP_PASS or RESEND_API_KEY in your .env configuration, or configure Email Delivery in Settings to send emails automatically.".into()),
     })
+}
+
+/// Send an email on behalf of an organisation, resolving database settings first, then env fallbacks.
+pub async fn send_email_for_org(
+    state: &crate::AppState,
+    org_id: Option<Uuid>,
+    to: &str,
+    subject: &str,
+    text: &str,
+    html: Option<&str>,
+) -> EmailDeliveryStatus {
+    // 1. Try DB-stored organisation email settings
+    if let Some(id) = org_id {
+        if let Ok(pool) = state.db() {
+            if let Ok(Some(db_settings)) = crate::db::repo::get_org_email_settings(pool, id).await {
+                let provider = db_settings.provider.as_deref().unwrap_or("none");
+                if provider == "smtp" {
+                    if let Some(ref host) = db_settings.smtp_host {
+                        let from = db_settings.from_email.as_deref().unwrap_or(&state.config.email_from);
+                        let port = db_settings.smtp_port.unwrap_or(587);
+                        if let Ok(status) = send_smtp_message(
+                            host,
+                            port,
+                            db_settings.smtp_username.as_deref(),
+                            db_settings.smtp_password.as_deref(),
+                            db_settings.smtp_secure.as_deref(),
+                            from,
+                            to,
+                            subject,
+                            text,
+                            html,
+                        )
+                        .await
+                        {
+                            return status;
+                        }
+                    }
+                } else if provider == "resend" {
+                    if let Some(ref key) = db_settings.resend_api_key {
+                        let from = db_settings.from_email.as_deref().unwrap_or(&state.config.email_from);
+                        if let Ok(status) = send_resend_message(&state.http, key, from, to, subject, text, html).await {
+                            return status;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fall back to system configuration from environment
+    send_email_with_status(&state.http, &state.config, to, subject, text, html)
+        .await
+        .unwrap_or_else(|e| EmailDeliveryStatus {
+            sent: false,
+            provider: "error".into(),
+            error: Some(format!("Internal email dispatch error: {e}")),
+        })
 }
 
 /// Send a transactional email through the configured email service (SMTP or Resend).

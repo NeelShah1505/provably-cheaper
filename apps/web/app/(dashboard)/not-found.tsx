@@ -8,7 +8,7 @@ export const metadata: Metadata = {
 
 /**
  * 404 scoped to the dashboard route group. Renders inside `(dashboard)/layout.tsx`, so the
- * sidebar and org switcher stay put — a signed-in person following a stale link should not
+ * sidebar and org switcher stay put - a signed-in person following a stale link should not
  * lose their place in the product to find out the page they wanted doesn't exist.
  */
 export default function DashboardNotFound() {

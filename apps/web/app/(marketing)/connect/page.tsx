@@ -3,7 +3,7 @@ import { IntegrationGuides } from "./IntegrationGuides";
 import { BaseUrlCard } from "./BaseUrlCard";
 
 export const metadata: Metadata = {
-  title: "Connect Anything — Aegis Gateway",
+  title: "Connect Anything - Aegis Gateway",
   description:
     "Drop-in replacement for OpenAI, Anthropic, and Google APIs. Point Cursor, Claude Code, Python, Node.js, or any tool at Aegis with no code changes.",
 };
@@ -20,7 +20,7 @@ export default function ConnectPage() {
           Connect Anything.
         </h1>
         <p className="mt-3 text-[var(--color-muted)] text-sm sm:text-base font-semibold leading-relaxed">
-          Aegis is a <b className="text-[var(--color-ink)]">drop-in replacement</b> for the OpenAI and Anthropic APIs, and it routes to Google models too. Point your app, IDE, or SDK at it and instantly spend less, with full governance and analytics — <b className="text-[var(--color-ink)]">with no code changes</b>.
+          Aegis is a <b className="text-[var(--color-ink)]">drop-in replacement</b> for the OpenAI and Anthropic APIs, and it routes to Google models too. Point your app, IDE, or SDK at it and instantly spend less, with full governance and analytics - <b className="text-[var(--color-ink)]">with no code changes</b>.
         </p>
       </section>
 
@@ -41,7 +41,7 @@ export default function ConnectPage() {
           />
           <StepCard
             num="3"
-            title="Run — unchanged"
+            title="Run - unchanged"
             desc="Same SDK calls, now cheaper and metered."
           />
         </div>
@@ -137,7 +137,7 @@ export default function ConnectPage() {
           <ol className="mt-2 space-y-1 text-xs sm:text-sm text-[var(--color-muted)] font-semibold">
             <li>1. <b>Bring your own key</b> for Anthropic, OpenAI, or Google in Settings.</li>
             <li>2. Point your editor at <b>the model you already use</b>.</li>
-            <li>3. Aegis does the rest — live dashboard itemizes your net savings.</li>
+            <li>3. Aegis does the rest - live dashboard itemizes your net savings.</li>
           </ol>
         </div>
 

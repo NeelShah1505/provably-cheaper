@@ -48,14 +48,14 @@ const ICON = {
 } as const;
 
 /**
- * One tenant's full detail, as staff — the "everything about this organisation" panel a
+ * One tenant's full detail, as staff - the "everything about this organisation" panel a
  * self-service org's own session builds from four separate pages
  * (`/team`, `/budgets`, `/policies`, `/settings`), assembled here from the same
  * `GET /api/admin/orgs/{id}` response that already joins them.
  *
  * Keys are grouped by project deliberately: a key belongs to at most one project, fixed
  * at creation, and this is the one screen that answers "which keys are pointed at which
- * project, at what rate limit and routing default" across the whole tenant — the org's
+ * project, at what rate limit and routing default" across the whole tenant - the org's
  * own `/keys` page narrows this to "yours plus shared" for anyone who isn't an owner or
  * admin, so staff need the unfiltered view to actually support a customer.
  */
@@ -95,7 +95,7 @@ export default function AdminOrgDetailPage() {
   }, [orgId]);
 
   // Keys grouped by the project they're scoped to, plus the shared/org-wide bucket for
-  // keys naming no project — computed once per load rather than filtering the same array
+  // keys naming no project - computed once per load rather than filtering the same array
   // repeatedly while rendering each project's card.
   const keysByTeam = useMemo(() => {
     const map = new Map<string, ApiKey[]>();
@@ -293,7 +293,7 @@ export default function AdminOrgDetailPage() {
           </h3>
         </div>
         <p className="mb-3 text-xs font-medium text-[var(--color-muted-light)]">
-          Every project&rsquo;s budget and routing default, and every key scoped to it — its own
+          Every project&rsquo;s budget and routing default, and every key scoped to it - its own
           rate limit and routing override, when it sets one.
         </p>
         {teams.length === 0 ? (
@@ -378,7 +378,7 @@ export default function AdminOrgDetailPage() {
             </h3>
           </div>
           <p className="mb-3 text-xs font-medium text-[var(--color-muted-light)]">
-            Keys with no project — a real, supported state, not every key&rsquo;s default.
+            Keys with no project - a real, supported state, not every key&rsquo;s default.
           </p>
           <TableShell>
             <thead>

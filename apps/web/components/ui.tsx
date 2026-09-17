@@ -134,7 +134,7 @@ export function Card({
 }
 
 /**
- * Always used bare, directly on the dashboard's dark desk main area — never inside a
+ * Always used bare, directly on the dashboard's dark desk main area - never inside a
  * paper card. Its text colors are therefore the `*-on-desk` trio, not `--color-ink`.
  * If this ever gets used inside a `Card`, it will need a `variant` prop instead.
  */
@@ -172,13 +172,13 @@ export function SectionHeader({
 }
 
 /**
- * The project switcher used on every page that reports "per project" — Requests,
+ * The project switcher used on every page that reports "per project" - Requests,
  * Analytics, Usage & Tokens. One implementation so picking a project reads and behaves
  * identically everywhere, and so the shift from a plain `<select>` doesn't have to be
  * made three times.
  *
- * "All projects" is always the first, unmissable option — organisation-wide is the
- * default view — followed by each project as its own pill. A horizontally scrolling row
+ * "All projects" is always the first, unmissable option - organisation-wide is the
+ * default view - followed by each project as its own pill. A horizontally scrolling row
  * of real buttons rather than a `<select multiple>`-style dropdown: every project is
  * visible at a glance instead of hidden behind a click, which is the whole point of
  * making projects the primary axis rather than a filter bolted onto an org-wide table.
@@ -228,7 +228,7 @@ export function ProjectTabs({
 }
 
 /**
- * The three-lever savings proportion bar — first built for the Savings page, reused
+ * The three-lever savings proportion bar - first built for the Savings page, reused
  * wherever a savings breakdown appears (Analytics) so the same figures render the same
  * way rather than growing a second implementation. Compression and caching are each
  * priced directly; routing absorbs whatever of the total those two don't explain, so the
@@ -268,7 +268,7 @@ export function SavingsBreakdownBar({
             className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--color-muted)]"
           >
             <span className="h-2 w-2 rounded-full" style={{ backgroundColor: segment.color }} />
-            {segment.label} — {((segment.mc / denominator) * 100).toFixed(1)}%
+            {segment.label} - {((segment.mc / denominator) * 100).toFixed(1)}%
           </span>
         ))}
       </div>
@@ -356,7 +356,7 @@ export function Badge({
 }
 
 /**
- * Stamp — a rotated, bordered one-word chip for a routing reason, a cache
+ * Stamp - a rotated, bordered one-word chip for a routing reason, a cache
  * outcome, a plan tier. The border always matches the text color (see
  * `.stamp` in globals.css), so a single `tone` sets the whole chip.
  */
@@ -381,7 +381,7 @@ export function Stamp({
 }
 
 /**
- * AttributionChip — who is responsible for this value: the caller (YOU),
+ * AttributionChip - who is responsible for this value: the caller (YOU),
  * the routing engine (AEGIS), or an upstream party (a provider name). This
  * is the on-brand home for the requested-vs-served model pair.
  */
@@ -410,7 +410,7 @@ export function AttributionChip({
 }
 
 /**
- * DecisionCard — narrates one thing the routing engine did: who/what acted,
+ * DecisionCard - narrates one thing the routing engine did: who/what acted,
  * what it did, when, the exact value, and why. The left rail color is the
  * outcome at a glance; everything else is read left-to-right like a log
  * line that happens to be legible.
@@ -464,10 +464,10 @@ export function DecisionCard({
 }
 
 /**
- * DisclosureMeter — a spend/usage bar where the solid fill is committed
+ * DisclosureMeter - a spend/usage bar where the solid fill is committed
  * spend and a diagonal hatch is reserved-but-not-final (an atomic budget
  * hold, a projection). Reading the hatch as "not settled yet" is the whole
- * point — don't replace it with a second solid color.
+ * point - don't replace it with a second solid color.
  */
 export function DisclosureMeter({
   label,
@@ -537,7 +537,7 @@ export function EmptyState({
 
 /**
  * Shown in place of a page's real content when the org's plan doesn't include the
- * feature — defense in depth for a direct URL visit, since the sidebar already hides the
+ * feature - defense in depth for a direct URL visit, since the sidebar already hides the
  * nav entry that would normally lead here. `feature`/`requiredPlan` should read as plain
  * English ("Budgets" / "Team"), not the machine-readable `PlanFeature` key.
  */
@@ -560,7 +560,7 @@ export function UpgradeRequired({
         {feature} needs the {requiredPlan} plan
       </p>
       <p className="mx-auto mt-1 max-w-md text-xs text-[var(--color-muted)] font-medium">
-        Nothing about your current usage or data changes until you upgrade — this is the
+        Nothing about your current usage or data changes until you upgrade - this is the
         only thing that does.
       </p>
       <div className="mt-5">
@@ -690,6 +690,7 @@ export function Field({
   hint,
   required = false,
   autoComplete,
+  disabled = false,
 }: {
   label: string;
   id: string;
@@ -700,6 +701,7 @@ export function Field({
   hint?: string;
   required?: boolean;
   autoComplete?: string;
+  disabled?: boolean;
 }) {
   return (
     <div>
@@ -715,11 +717,12 @@ export function Field({
         name={id}
         type={type}
         value={value}
+        disabled={disabled}
         required={required}
         autoComplete={autoComplete}
         placeholder={placeholder}
         onChange={(event) => onChange(event.target.value)}
-        className="mt-1.5 w-full rounded-lg border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] px-3.5 py-2.5 text-xs text-[var(--color-ink)] placeholder:text-[var(--color-muted-light)] focus:border-[var(--color-accent)] focus:ring-1 focus:ring-[var(--color-accent)] focus:outline-none transition-colors"
+        className="mt-1.5 w-full rounded-lg border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] px-3.5 py-2.5 text-xs text-[var(--color-ink)] placeholder:text-[var(--color-muted-light)] focus:border-[var(--color-accent)] focus:ring-1 focus:ring-[var(--color-accent)] focus:outline-none transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
       />
       {hint && <p className="mt-1 text-[11px] text-[var(--color-muted-light)] font-medium">{hint}</p>}
     </div>

@@ -6,7 +6,9 @@ import { useParams } from "next/navigation";
 import {
   api,
   ApiError,
+  getErrorMessage,
   type ApiKey,
+  type EmailSettings,
   type MemberUsageRow,
   type Member,
   type ProjectUsageResponse,
@@ -29,12 +31,13 @@ import {
 import { AllocationMeters } from "@/components/allocation-meters";
 import { formatRelative, formatTokens, formatUsd } from "@/lib/format";
 import { useAuth } from "@/lib/auth-context";
+import { copyToClipboard } from "@/lib/clipboard";
 
 /**
  * One project: its lead, its members, their allocations, and what it spent.
  *
  * Split out of the Projects & People list deliberately. A project is the unit spend is
- * attributed to and budgets are scoped to, so it earns a page rather than an expander —
+ * attributed to and budgets are scoped to, so it earns a page rather than an expander -
  * and the standing needed to see it is different from the standing needed to see the
  * organisation's people: an org owner/admin reaches any project, a project **lead** reaches
  * only the one they lead, and everyone else gets a 404 from the gateway rather than a 403,
@@ -55,7 +58,7 @@ export default function ProjectPage() {
   const [tokensByMember, setTokensByMember] = useState<MemberUsageRow[] | null>(null);
   // Keys scoped to this project. `GET /api/keys` narrows itself by the caller's own
   // standing (an owner/admin sees every key; anyone else sees only their own plus
-  // shared ones) — filtered here by team_id rather than needing a project-scoped
+  // shared ones) - filtered here by team_id rather than needing a project-scoped
   // endpoint of its own, since the visibility rule already lives in one place.
   const [projectKeys, setProjectKeys] = useState<ApiKey[] | null>(null);
   const [loading, setLoading] = useState(true);
@@ -63,11 +66,19 @@ export default function ProjectPage() {
   const [notFound, setNotFound] = useState(false);
 
   // Roster mutations
+  const [emailConfig, setEmailConfig] = useState<EmailSettings | null>(null);
+  const [addMode, setAddMode] = useState<"existing" | "invite">("existing");
   const [newMemberId, setNewMemberId] = useState("");
   const [newMemberRole, setNewMemberRole] = useState<"lead" | "member">("member");
   const [newMemberDollarAllocation, setNewMemberDollarAllocation] = useState("");
   const [newMemberTokenAllocation, setNewMemberTokenAllocation] = useState("");
   const [addingMember, setAddingMember] = useState(false);
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [inviteName, setInviteName] = useState("");
+  const [invitingMember, setInvitingMember] = useState(false);
+  const [lastInviteUrl, setLastInviteUrl] = useState<string | null>(null);
+  const [copiedLink, setCopiedLink] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   const [editingAllocationFor, setEditingAllocationFor] = useState<string | null>(null);
   const [allocationDollarDraft, setAllocationDollarDraft] = useState("");
   const [allocationTokenDraft, setAllocationTokenDraft] = useState("");
@@ -104,13 +115,11 @@ export default function ProjectPage() {
       setError(null);
     } catch (caught) {
       // A 404 here is the honest answer for a caller with no standing in this project,
-      // not an error state — say so plainly rather than showing a scary failure.
+      // not an error state - say so plainly rather than showing a scary failure.
       if (caught instanceof ApiError && caught.status === 404) {
         setNotFound(true);
       } else {
-        setError(
-          caught instanceof ApiError ? caught.message : "Could not load this project.",
-        );
+        setError(getErrorMessage(caught, "Could not load this project."));
       }
     }
     setLoading(false);
@@ -155,7 +164,7 @@ export default function ProjectPage() {
     };
   }, [teamId]);
 
-  // Only writers can add someone, and only an org member can be added — so the candidate
+  // Only writers can add someone, and only an org member can be added - so the candidate
   // list is worth fetching only for them.
   useEffect(() => {
     if (!canWrite) return;
@@ -163,6 +172,10 @@ export default function ProjectPage() {
       .listMembers()
       .then((response) => setOrgMembers(response.members))
       .catch(() => setOrgMembers([]));
+    api
+      .getEmailSettings()
+      .then(setEmailConfig)
+      .catch(() => setEmailConfig(null));
   }, [canWrite]);
 
   async function handleAddMember(event: React.FormEvent) {
@@ -208,17 +221,93 @@ export default function ProjectPage() {
       setNewMemberRole("member");
       setError(null);
     } catch (caught) {
-      setError(
-        caught instanceof ApiError ? caught.message : "Could not add that person.",
-      );
+      setError(getErrorMessage(caught, "Could not add that person."));
     }
     setAddingMember(false);
+  }
+
+  async function handleInviteAndAddToProject(event: React.FormEvent) {
+    event.preventDefault();
+    if (!inviteEmail.trim()) return;
+    setInvitingMember(true);
+    setError(null);
+    setNotice(null);
+    setLastInviteUrl(null);
+    try {
+      const inviteRes = await api.inviteMember(
+        inviteEmail.trim(),
+        "member",
+        inviteName.trim() || undefined,
+      );
+
+      if (inviteRes.user_id) {
+        await api.addTeamMember(teamId, inviteRes.user_id, newMemberRole);
+
+        const dollarStr = newMemberDollarAllocation.replace(/[$,_\s]/g, "");
+        const tokenStr = newMemberTokenAllocation.replace(/[,_\s]/g, "");
+        const dollarVal = dollarStr ? Number(dollarStr) : null;
+        const tokenVal = tokenStr ? Number(tokenStr) : null;
+
+        const hasDollar = dollarVal !== null && dollarVal > 0;
+        const hasToken = tokenVal !== null && tokenVal > 0;
+
+        if (hasDollar || hasToken) {
+          await api.setMemberAllocation(teamId, inviteRes.user_id, {
+            limit_mc: hasDollar ? Math.round(dollarVal! * 1_000_000) : null,
+            limit_tokens: hasToken ? Math.round(tokenVal!) : null,
+            hard_limit: true,
+          });
+        }
+      }
+
+      if (inviteRes.invite_url) {
+        let linkToUse = inviteRes.invite_url;
+        try {
+          const url = new URL(inviteRes.invite_url);
+          url.protocol = window.location.protocol;
+          url.host = window.location.host;
+          linkToUse = url.toString();
+        } catch {
+          linkToUse = inviteRes.invite_url;
+        }
+        setLastInviteUrl(linkToUse);
+        await copyToClipboard(linkToUse);
+        setCopiedLink(true);
+        setTimeout(() => setCopiedLink(false), 3000);
+      }
+
+      if (inviteRes.email_sent) {
+        setNotice(
+          `Invitation email delivered to ${inviteEmail.trim()} via ${inviteRes.email_provider ?? "email service"} and added to ${team?.name ?? "project"}!`,
+        );
+      } else {
+        const errDetail = inviteRes.email_error ? ` (Email delivery note: ${inviteRes.email_error})` : "";
+        setNotice(
+          `Colleague invited and added to project! Direct activation link generated and copied for ${inviteEmail.trim()}.${errDetail}`,
+        );
+      }
+
+      setInviteEmail("");
+      setInviteName("");
+      setNewMemberDollarAllocation("");
+      setNewMemberTokenAllocation("");
+      setNewMemberRole("member");
+
+      await Promise.all([
+        refreshRoster(),
+        api.listMembers().then((res) => setOrgMembers(res.members)).catch(() => {}),
+      ]);
+    } catch (caught) {
+      setError(getErrorMessage(caught, "Could not invite and add that person."));
+    } finally {
+      setInvitingMember(false);
+    }
   }
 
   async function handleRemoveMember(member: TeamMember) {
     if (
       !window.confirm(
-        `Remove ${member.email} from "${team?.name ?? "this project"}"? They keep their organisation access — this only removes them from the project, along with any allocation they had here.`,
+        `Remove ${member.email} from "${team?.name ?? "this project"}"? They keep their organisation access: this only removes them from the project, along with any allocation they had here.`,
       )
     ) {
       return;
@@ -227,9 +316,7 @@ export default function ProjectPage() {
       await api.removeTeamMember(teamId, member.user_id);
       await refreshRoster();
     } catch (caught) {
-      setError(
-        caught instanceof ApiError ? caught.message : "Could not remove that person.",
-      );
+      setError(getErrorMessage(caught, "Could not remove that person."));
     }
   }
 
@@ -254,7 +341,7 @@ export default function ProjectPage() {
       }
 
       if (dollarVal === null && tokenVal === null) {
-        // Both cleared — clear the allocation row entirely
+        // Both cleared - clear the allocation row entirely
         await api.clearMemberAllocation(teamId, member.user_id);
       } else {
         await api.setMemberAllocation(teamId, member.user_id, {
@@ -267,9 +354,7 @@ export default function ProjectPage() {
       setEditingAllocationFor(null);
       setError(null);
     } catch (caught) {
-      setError(
-        caught instanceof ApiError ? caught.message : "Could not save that allocation.",
-      );
+      setError(getErrorMessage(caught, "Could not save that allocation."));
     }
     setSavingAllocation(false);
   }
@@ -286,9 +371,7 @@ export default function ProjectPage() {
       await api.clearMemberAllocation(teamId, member.user_id);
       await refreshRoster();
     } catch (caught) {
-      setError(
-        caught instanceof ApiError ? caught.message : "Could not clear that allocation.",
-      );
+      setError(getErrorMessage(caught, "Could not clear that allocation."));
     }
   }
 
@@ -305,9 +388,7 @@ export default function ProjectPage() {
       setEditingName(false);
       setError(null);
     } catch (caught) {
-      setError(
-        caught instanceof ApiError ? caught.message : "Could not rename this project.",
-      );
+      setError(getErrorMessage(caught, "Could not rename this project."));
     }
     setRenaming(false);
   }
@@ -354,7 +435,7 @@ export default function ProjectPage() {
 
       <SectionHeader
         title={team?.name ?? "Project"}
-        description="This project's lead, its people, what each of them may spend here, and what it has actually cost. Renaming does not move its usage history — the figures follow the new name."
+        description="This project's lead, its people, what each of them may spend here, and what it has actually cost. Renaming does not move its usage history; the figures follow the new name."
         action={
           canWrite && team && !editingName ? (
             <Button
@@ -395,6 +476,61 @@ export default function ProjectPage() {
       {error && (
         <div className="mb-4">
           <ErrorState message={error} />
+        </div>
+      )}
+
+      {notice && (
+        <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-[var(--color-positive-line)] bg-[var(--color-positive-surface)] p-3.5 text-xs font-medium text-[var(--color-positive)]">
+          <span>{notice}</span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="text-[11px] font-bold underline cursor-pointer shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {lastInviteUrl && (
+        <div className="mb-6 rounded-2xl border-2 border-[var(--color-ink)] bg-[var(--color-surface)] p-5 shadow-[3px_3px_0_var(--shadow-color)]">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex-1 min-w-0">
+              <div className="flex items-center gap-2">
+                <span className="font-mono text-xs font-bold uppercase tracking-wider text-[var(--color-accent)]">
+                  One-Click Invite Link
+                </span>
+                <span className="rounded bg-[var(--color-surface2)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-muted)]">
+                  Single-use
+                </span>
+              </div>
+              <div
+                onClick={async () => {
+                  await copyToClipboard(lastInviteUrl);
+                  setCopiedLink(true);
+                  setTimeout(() => setCopiedLink(false), 3000);
+                }}
+                className="mt-2 block cursor-pointer select-all truncate rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] px-3 py-2 font-mono text-xs text-[var(--color-ink)] transition-colors hover:border-[var(--color-accent)]"
+                title="Click to copy"
+              >
+                {lastInviteUrl}
+              </div>
+              <p className="mt-1.5 text-[11px] text-[var(--color-muted-light)]">
+                Send this link directly to your colleague to activate their account and access this project.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={async () => {
+                await copyToClipboard(lastInviteUrl);
+                setCopiedLink(true);
+                setTimeout(() => setCopiedLink(false), 3000);
+              }}
+              className="shrink-0 rounded-xl bg-[var(--color-accent)] px-5 py-2.5 text-xs font-bold text-[var(--color-surface)] shadow-[2px_2px_0_var(--shadow-color)] hover:bg-[var(--color-accent-dark)] transition-all cursor-pointer flex items-center gap-1.5"
+            >
+              {copiedLink ? "Copied to clipboard!" : "Copy Link"}
+            </button>
+          </div>
         </div>
       )}
 
@@ -441,7 +577,7 @@ export default function ProjectPage() {
                   {lead.name ?? lead.email}
                 </span>{" "}
                 leads this project. A lead can open it, manage its roster and allocations,
-                and read its spend — without full organisation admin.
+                and read its spend, without full organisation admin.
               </p>
             ) : (
               <p className="text-xs font-medium text-[var(--color-muted-light)]">
@@ -457,8 +593,8 @@ export default function ProjectPage() {
               People in this project
             </h3>
             <p className="mb-4 text-xs font-medium text-[var(--color-muted-light)]">
-              Each person&rsquo;s allocation is their own cap inside this project —
-              enforced at the gateway, under the project&rsquo;s budget and the
+              Each person&rsquo;s allocation is their own cap inside this project,
+              enforced at the gateway under the project&rsquo;s budget and the
               organisation ceiling.
             </p>
 
@@ -553,7 +689,7 @@ export default function ProjectPage() {
                               id={`allocation-dollar-${member.user_id}`}
                               value={allocationDollarDraft}
                               onChange={setAllocationDollarDraft}
-                              placeholder="Optional — e.g. 50.00"
+                              placeholder="Optional (e.g. 50.00)"
                             />
                           </div>
                           <div className="w-36">
@@ -562,7 +698,7 @@ export default function ProjectPage() {
                               id={`allocation-token-${member.user_id}`}
                               value={allocationTokenDraft}
                               onChange={setAllocationTokenDraft}
-                              placeholder="Optional — e.g. 100,000"
+                              placeholder="Optional (e.g. 100,000)"
                             />
                           </div>
                           <Button type="submit" disabled={savingAllocation}>
@@ -586,73 +722,181 @@ export default function ProjectPage() {
             )}
 
             {canWrite && (
-              <form
-                onSubmit={handleAddMember}
-                className="grid gap-3 sm:grid-cols-[1.5fr_1fr_1fr_auto_auto] sm:items-end"
-              >
-                <div>
-                  <label
-                    htmlFor="new-member"
-                    className="block text-xs font-bold text-[var(--color-ink)]"
-                  >
-                    Add a person
-                  </label>
-                  <select
-                    id="new-member"
-                    value={newMemberId}
-                    onChange={(event) => setNewMemberId(event.target.value)}
-                    className="mt-1.5 w-full rounded-lg border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] px-3.5 py-2.5 text-xs text-[var(--color-ink)] focus:border-[var(--color-accent)] focus:ring-1 focus:ring-[var(--color-accent)] focus:outline-none transition-colors"
-                  >
-                    <option value="">Choose an organisation member…</option>
-                    {orgMembers
-                      .filter(
-                        (candidate) =>
-                          !roster.some((m) => m.user_id === candidate.user_id),
-                      )
-                      .map((candidate) => (
-                        <option key={candidate.user_id} value={candidate.user_id}>
-                          {candidate.name ?? candidate.email}
-                        </option>
-                      ))}
-                  </select>
+              <div className="mt-4 border-t border-[var(--color-line)] pt-4">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-bold text-[var(--color-ink)]">
+                      Add to this project:
+                    </span>
+                    <div className="flex rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] p-0.5 text-[11px] font-semibold">
+                      <button
+                        type="button"
+                        onClick={() => setAddMode("existing")}
+                        className={`rounded-md px-2.5 py-1 transition-colors cursor-pointer ${
+                          addMode === "existing"
+                            ? "bg-[var(--color-ink)] text-[var(--color-surface)] shadow-[1px_1px_0_var(--shadow-color)]"
+                            : "text-[var(--color-muted)] hover:text-[var(--color-ink)]"
+                        }`}
+                      >
+                        Existing Member
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAddMode("invite")}
+                        className={`rounded-md px-2.5 py-1 transition-colors cursor-pointer ${
+                          addMode === "invite"
+                            ? "bg-[var(--color-ink)] text-[var(--color-surface)] shadow-[1px_1px_0_var(--shadow-color)]"
+                            : "text-[var(--color-muted)] hover:text-[var(--color-ink)]"
+                        }`}
+                      >
+                        ＋ Invite by Email
+                      </button>
+                    </div>
+                  </div>
+
+                  {emailConfig?.configured ? (
+                    <span className="inline-flex items-center gap-1.5 text-[11px] text-[var(--color-positive)] font-bold">
+                      <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-positive)]" />
+                      Auto-mail active ({emailConfig.provider.toUpperCase()})
+                    </span>
+                  ) : (
+                    <Link
+                      href="/settings#email"
+                      className="text-[11px] text-[var(--color-muted-light)] hover:text-[var(--color-accent)] underline"
+                    >
+                      Configure Auto-Email &rarr;
+                    </Link>
+                  )}
                 </div>
-                <Field
-                  label="Dollar budget ($)"
-                  id="new-member-dollar-allocation"
-                  value={newMemberDollarAllocation}
-                  onChange={setNewMemberDollarAllocation}
-                  placeholder="Optional — e.g. 50.00"
-                />
-                <Field
-                  label="Token allocation"
-                  id="new-member-token-allocation"
-                  value={newMemberTokenAllocation}
-                  onChange={setNewMemberTokenAllocation}
-                  placeholder="Optional — e.g. 100,000"
-                />
-                <div>
-                  <label
-                    htmlFor="new-member-role"
-                    className="block text-xs font-bold text-[var(--color-ink)]"
+
+                {addMode === "existing" ? (
+                  <form
+                    onSubmit={handleAddMember}
+                    className="grid gap-3 sm:grid-cols-[1.5fr_1fr_1fr_auto_auto] sm:items-end"
                   >
-                    Role
-                  </label>
-                  <select
-                    id="new-member-role"
-                    value={newMemberRole}
-                    onChange={(event) =>
-                      setNewMemberRole(event.target.value as "lead" | "member")
-                    }
-                    className="mt-1.5 w-full rounded-lg border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] px-3.5 py-2.5 text-xs text-[var(--color-ink)] focus:border-[var(--color-accent)] focus:ring-1 focus:ring-[var(--color-accent)] focus:outline-none transition-colors"
+                    <div>
+                      <label
+                        htmlFor="new-member"
+                        className="block text-xs font-bold text-[var(--color-ink)]"
+                      >
+                        Add a person
+                      </label>
+                      <select
+                        id="new-member"
+                        value={newMemberId}
+                        onChange={(event) => setNewMemberId(event.target.value)}
+                        className="mt-1.5 w-full rounded-lg border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] px-3.5 py-2.5 text-xs text-[var(--color-ink)] focus:border-[var(--color-accent)] focus:ring-1 focus:ring-[var(--color-accent)] focus:outline-none transition-colors"
+                      >
+                        <option value="">Choose an organisation member…</option>
+                        {orgMembers
+                          .filter(
+                            (candidate) =>
+                              !roster.some((m) => m.user_id === candidate.user_id),
+                          )
+                          .map((candidate) => (
+                            <option key={candidate.user_id} value={candidate.user_id}>
+                              {candidate.name ?? candidate.email}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                    <Field
+                      label="Dollar budget ($)"
+                      id="new-member-dollar-allocation"
+                      value={newMemberDollarAllocation}
+                      onChange={setNewMemberDollarAllocation}
+                      placeholder="Optional (e.g. 50.00)"
+                    />
+                    <Field
+                      label="Token allocation"
+                      id="new-member-token-allocation"
+                      value={newMemberTokenAllocation}
+                      onChange={setNewMemberTokenAllocation}
+                      placeholder="Optional (e.g. 100,000)"
+                    />
+                    <div>
+                      <label
+                        htmlFor="new-member-role"
+                        className="block text-xs font-bold text-[var(--color-ink)]"
+                      >
+                        Role
+                      </label>
+                      <select
+                        id="new-member-role"
+                        value={newMemberRole}
+                        onChange={(event) =>
+                          setNewMemberRole(event.target.value as "lead" | "member")
+                        }
+                        className="mt-1.5 w-full rounded-lg border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] px-3.5 py-2.5 text-xs text-[var(--color-ink)] focus:border-[var(--color-accent)] focus:ring-1 focus:ring-[var(--color-accent)] focus:outline-none transition-colors"
+                      >
+                        <option value="member">Member</option>
+                        <option value="lead">Lead</option>
+                      </select>
+                    </div>
+                    <Button type="submit" disabled={addingMember || !newMemberId}>
+                      {addingMember ? "Adding…" : "Add to project"}
+                    </Button>
+                  </form>
+                ) : (
+                  <form
+                    onSubmit={handleInviteAndAddToProject}
+                    className="grid gap-3 sm:grid-cols-[1.3fr_1.1fr_0.9fr_0.9fr_auto_auto] sm:items-end"
                   >
-                    <option value="member">Member</option>
-                    <option value="lead">Lead</option>
-                  </select>
-                </div>
-                <Button type="submit" disabled={addingMember || !newMemberId}>
-                  {addingMember ? "Adding…" : "Add to project"}
-                </Button>
-              </form>
+                    <Field
+                      label="Colleague's work email"
+                      id="project-invite-email"
+                      type="email"
+                      value={inviteEmail}
+                      onChange={setInviteEmail}
+                      required
+                      placeholder="colleague@company.com"
+                    />
+                    <Field
+                      label="Full name (optional)"
+                      id="project-invite-name"
+                      value={inviteName}
+                      onChange={setInviteName}
+                      placeholder="Alex Mercer"
+                    />
+                    <Field
+                      label="Dollar budget ($)"
+                      id="invite-member-dollar-allocation"
+                      value={newMemberDollarAllocation}
+                      onChange={setNewMemberDollarAllocation}
+                      placeholder="e.g. 50.00"
+                    />
+                    <Field
+                      label="Token allocation"
+                      id="invite-member-token-allocation"
+                      value={newMemberTokenAllocation}
+                      onChange={setNewMemberTokenAllocation}
+                      placeholder="e.g. 100,000"
+                    />
+                    <div>
+                      <label
+                        htmlFor="invite-member-role"
+                        className="block text-xs font-bold text-[var(--color-ink)]"
+                      >
+                        Role
+                      </label>
+                      <select
+                        id="invite-member-role"
+                        value={newMemberRole}
+                        onChange={(event) =>
+                          setNewMemberRole(event.target.value as "lead" | "member")
+                        }
+                        className="mt-1.5 w-full rounded-lg border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] px-3.5 py-2.5 text-xs text-[var(--color-ink)] focus:border-[var(--color-accent)] focus:ring-1 focus:ring-[var(--color-accent)] focus:outline-none transition-colors"
+                      >
+                        <option value="member">Member</option>
+                        <option value="lead">Lead</option>
+                      </select>
+                    </div>
+                    <Button type="submit" disabled={invitingMember || !inviteEmail.trim()}>
+                      {invitingMember ? "Inviting…" : "Invite & Add"}
+                    </Button>
+                  </form>
+                )}
+              </div>
             )}
             <p className="mt-2 text-xs font-medium leading-relaxed text-[var(--color-muted-light)]">
               A <span className="font-bold">lead</span> may open this project and manage
@@ -677,7 +921,7 @@ export default function ProjectPage() {
                 </Link>
               </div>
               <p className="mb-4 text-xs font-medium text-[var(--color-muted-light)]">
-                Every key here is fixed to this project — its rate limit and routing
+                Every key here is fixed to this project: its rate limit and routing
                 default apply only to the traffic it sends. Create or edit one from the
                 API Keys page.
               </p>
@@ -764,7 +1008,7 @@ export default function ProjectPage() {
                       <Td muted={!row.user_id}>
                         {row.user_id
                           ? (row.user_name ?? row.user_email ?? "Removed user")
-                          : "Shared keys — no person assigned"}
+                          : "Shared keys (no person assigned)"}
                       </Td>
                       <Td align="right">{row.requests.toLocaleString()}</Td>
                       <Td align="right">

@@ -80,7 +80,7 @@ function OpenAiPanel({ baseUrl }: { baseUrl: string }) {
   return (
     <div className="space-y-3">
       <PanelIntro>
-        Any model Aegis routes to is reachable here — OpenAI, Anthropic, or Google — the
+        Any model Aegis routes to is reachable here - OpenAI, Anthropic, or Google - the
         &quot;OpenAI-compatible&quot; name describes the request/response shape, not which
         provider ends up serving it. Change only the <code>model</code> field to switch
         providers.
@@ -105,7 +105,7 @@ client = OpenAI(
 )
 
 response = client.chat.completions.create(
-    model="gpt-4o",  # or "claude-sonnet-4-5", "google/gemini-2.5-flash" — same call
+    model="gpt-4o",  # or "claude-sonnet-4-5", "google/gemini-2.5-flash" - same call
     messages=[{"role": "user", "content": "Hello Aegis!"}],
 )`}
         language="python"
@@ -147,7 +147,7 @@ function AnthropicPanel({ rawHost }: { rawHost: string }) {
   return (
     <div className="space-y-3">
       <PanelIntro>
-        The real Anthropic SDK and Claude Code point here unchanged — same headers, same
+        The real Anthropic SDK and Claude Code point here unchanged - same headers, same
         message shape, same streaming events. Just like the OpenAI-compatible surface,
         every model Aegis routes to is reachable, not only Claude.
       </PanelIntro>
@@ -163,7 +163,7 @@ claude`}
 
       <GuideItem
         title="Python (anthropic SDK)"
-        instruction="Pass base_url and your Aegis key during client initialization — no /v1 suffix, the SDK appends /v1/messages itself:"
+        instruction="Pass base_url and your Aegis key during client initialization - no /v1 suffix, the SDK appends /v1/messages itself:"
         code={`from anthropic import Anthropic
 
 client = Anthropic(
@@ -172,7 +172,7 @@ client = Anthropic(
 )
 
 response = client.messages.create(
-    model="claude-sonnet-4-5",  # or "gpt-4o", "google/gemini-2.5-flash" — same call
+    model="claude-sonnet-4-5",  # or "gpt-4o", "google/gemini-2.5-flash" - same call
     max_tokens=1024,
     messages=[{"role": "user", "content": "Hello Aegis!"}],
 )`}
@@ -199,7 +199,7 @@ const response = await client.messages.create({
 
       <GuideItem
         title="Raw HTTP / cURL"
-        instruction="The SDK's own auth header works directly — x-api-key or Authorization: Bearer, either is accepted:"
+        instruction="The SDK's own auth header works directly - x-api-key or Authorization: Bearer, either is accepted:"
         code={`curl ${rawHost}/v1/messages \\
   -H "x-api-key: aegis_sk_live_your_key_here" \\
   -H "anthropic-version: 2023-06-01" \\
@@ -218,7 +218,7 @@ function GooglePanel({ baseUrl }: { baseUrl: string }) {
   return (
     <div className="space-y-3">
       <PanelIntro>
-        There&apos;s no native Gemini SDK passthrough — Google&apos;s own SDK speaks a
+        There&apos;s no native Gemini SDK passthrough - Google&apos;s own SDK speaks a
         wire protocol neither surface above emulates. Call Gemini models through the
         OpenAI-compatible or Anthropic-compatible surface instead, naming the model
         directly. Same routing, same cost savings, same dashboard.
@@ -255,7 +255,7 @@ response = client.chat.completions.create(
 
       <GuideItem
         title="Not sure which Gemini model to pin?"
-        instruction={`Send "auto" as the model and Aegis starts from a strong current default (currently google/gemini-2.5-flash) — normal cost-routing still applies on top of it:`}
+        instruction={`Send "auto" as the model and Aegis starts from a strong current default (currently google/gemini-2.5-flash) - normal cost-routing still applies on top of it:`}
         code={`{
   "model": "auto",
   "messages": [{"role": "user", "content": "Hello Aegis!"}]
@@ -330,7 +330,7 @@ function RoutingModes({ baseUrl }: { baseUrl: string }) {
 
       <GuideItem
         title="Set a mode on a single request"
-        instruction="Any surface, any SDK — it is just a header:"
+        instruction="Any surface, any SDK - it is just a header:"
         code={`curl ${baseUrl}/chat/completions \\
   -H "Authorization: Bearer aegis_sk_live_your_key_here" \\
   -H "X-Aegis-Routing-Hint: economy" \\
@@ -343,7 +343,7 @@ function RoutingModes({ baseUrl }: { baseUrl: string }) {
 
       <GuideItem
         title="Never substitute, for one request"
-        instruction="The escape hatch. Outranks every routing rule and organisation policy — always available, by design:"
+        instruction="The escape hatch. Outranks every routing rule and organisation policy - always available, by design:"
         code={`X-Aegis-Routing-Hint: passthrough`}
         language="text"
       />

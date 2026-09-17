@@ -36,7 +36,7 @@ const ROUTING_MODE_LABEL: Record<RoutingMode, string> = {
 };
 
 /**
- * Every provider a key's `allowed_models` scope can name — the same bare-provider-name
+ * Every provider a key's `allowed_models` scope can name - the same bare-provider-name
  * convention `engine::router::is_allowed()` already matches (see `providers/page.tsx`'s
  * identical list). Deliberately not a full model picker: scoping to a provider is the
  * granularity customers actually ask for ("this key may only spend on Groq"), and a
@@ -62,7 +62,7 @@ const SCOPE_PROVIDERS = [
 
 /**
  * The provider multi-select used both at key creation and when editing an existing key's
- * scope — a set of toggle chips rather than a `<select multiple>`, which is desktop-only
+ * scope - a set of toggle chips rather than a `<select multiple>`, which is desktop-only
  * usable and gives no visual sense of how many are already chosen.
  */
 function ScopeChips({
@@ -103,13 +103,13 @@ function ScopeChips({
  * API key management.
  *
  * Two things this page has to make unmissable. First, key creation: the plaintext exists
- * exactly once, in the response, and is never recoverable — a user who dismisses the
- * dialog without copying has to create a new key. Second, a key's **project** — every key
+ * exactly once, in the response, and is never recoverable - a user who dismisses the
+ * dialog without copying has to create a new key. Second, a key's **project** - every key
  * belongs to at most one project, chosen at creation and fixed for the key's life (the
  * gateway has no endpoint to move one afterward, deliberately: a key's project is its
  * cost-center and routing-default source, and letting that shift silently under an
  * already-deployed credential would be a worse surprise than asking for a new key). A key
- * with no project is a genuine, supported state — a shared org-wide credential — not an
+ * with no project is a genuine, supported state - a shared org-wide credential - not an
  * oversight, so it is labelled as a real choice rather than left blank.
  */
 export default function KeysPage() {
@@ -141,7 +141,7 @@ export default function KeysPage() {
       const [keysResponse, teamsResponse, membersResponse] = await Promise.all([
         api.listKeys(),
         // Best-effort: an org with no team-management feature simply gets no project
-        // picker at creation and every key reads as "Shared / org-wide" — a correct
+        // picker at creation and every key reads as "Shared / org-wide" - a correct
         // rendering of that plan, not an error.
         api.listTeams().catch(() => ({ teams: [] as Team[] })),
         api.listMembers().catch(() => ({ members: [] as Member[] })),
@@ -260,7 +260,7 @@ export default function KeysPage() {
   async function saveScope(key: ApiKey) {
     setSavingScope(true);
     try {
-      // An empty selection means "all configured providers" — but `allowed_models: []`
+      // An empty selection means "all configured providers" - but `allowed_models: []`
       // does not carry that meaning on the wire (see the type's own doc comment), so
       // clearing every chip sends `clear_allowed_models: true` instead of an empty array.
       const updated =
@@ -325,7 +325,7 @@ export default function KeysPage() {
     <>
       <SectionHeader
         title="API keys"
-        description="Use these in place of your provider key. The base URL change is the only other thing your application needs. Every key belongs to one project, chosen when it's created — or none, for a shared credential."
+        description="Use these in place of your provider key. The base URL change is the only other thing your application needs. Every key belongs to one project, chosen when it's created - or none, for a shared credential."
       />
 
       {error && (
@@ -338,7 +338,7 @@ export default function KeysPage() {
       {created && (
         <Card className="mb-6 border-[var(--color-accent-dark)] bg-[var(--color-accent-bg)] p-5">
           <h3 className="text-sm font-medium text-[var(--color-accent)]">
-            Copy this key now — it will not be shown again
+            Copy this key now - it will not be shown again
           </h3>
           <p className="mt-1 text-xs text-[var(--color-muted)]">
             {created.warning}
@@ -392,7 +392,7 @@ export default function KeysPage() {
               </select>
               <p className="mt-1.5 text-xs text-[var(--color-muted)]">
                 {teams.length === 0
-                  ? "You have no projects yet — this key will be a shared, org-wide credential."
+                  ? "You have no projects yet - this key will be a shared, org-wide credential."
                   : "Fixed for the life of this key. Its spend attributes to this project's budget and chargeback line."}
               </p>
             </div>
@@ -482,7 +482,7 @@ export default function KeysPage() {
               />
               <p className="mt-1.5 text-xs text-[var(--color-muted)]">
                 {newKeyScope.size === 0
-                  ? "Nothing selected — the key may spend on any configured provider."
+                  ? "Nothing selected - the key may spend on any configured provider."
                   : `Restricted to ${[...newKeyScope].join(", ")}.`}
               </p>
             </div>
@@ -634,7 +634,7 @@ export default function KeysPage() {
                     </Td>
                     <Td mono>
                       {key.monthly_budget_mc === null
-                        ? "—"
+                        ? "-"
                         : formatUsd(key.monthly_budget_mc)}
                     </Td>
                     <Td>
@@ -738,7 +738,7 @@ export default function KeysPage() {
                             />
                             <p className="mt-1.5 text-xs text-[var(--color-muted)]">
                               {draftScope.size === 0
-                                ? "Nothing selected — saving will restore unrestricted access to every configured provider."
+                                ? "Nothing selected - saving will restore unrestricted access to every configured provider."
                                 : `Restricted to ${[...draftScope].join(", ")}.`}
                             </p>
                           </div>

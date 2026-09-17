@@ -3,7 +3,7 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 
 // ---------------------------------------------------------------------------
-// Station 3: "X-Ray Mode" — The Audit Trail
+// Station 3: "X-Ray Mode" - The Audit Trail
 // Interactive terminal/receipt that shows exactly what Aegis adds to every
 // response. Headers appear one-by-one with a typewriter effect, building
 // the full audit trail. 1-click code export in Python, TypeScript, cURL.

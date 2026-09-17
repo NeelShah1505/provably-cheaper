@@ -16,20 +16,14 @@
 /** Base URL of the gateway. */
 export function getApiUrl(): string {
   if (typeof window !== "undefined") {
+    if (process.env.NEXT_PUBLIC_AEGIS_API_URL) {
+      return process.env.NEXT_PUBLIC_AEGIS_API_URL;
+    }
     const hostname = window.location.hostname;
     const protocol = window.location.protocol;
-    // In local dev / LAN mode, always target port 8080 on the EXACT same host the browser is viewing
-    // (e.g. localhost -> localhost:8080, or 192.168.x.x -> 192.168.x.x:8080).
+    // When in browser, target port 8080 on the same host (localhost, LAN IP, or public VPS IP like 129.121.135.39).
     // This ensures requests remain same-site so SameSite=Lax session cookies are preserved.
-    if (
-      hostname === "localhost" ||
-      hostname === "127.0.0.1" ||
-      hostname.startsWith("192.168.") ||
-      hostname.startsWith("10.") ||
-      hostname.startsWith("172.")
-    ) {
-      return `${protocol}//${hostname}:8080`;
-    }
+    return `${protocol}//${hostname}:8080`;
   }
   return process.env.NEXT_PUBLIC_AEGIS_API_URL ?? "http://localhost:8080";
 }
@@ -63,6 +57,7 @@ export class ApiError extends Error {
     upgradeUrl?: string,
   ) {
     super(message);
+    Object.setPrototypeOf(this, ApiError.prototype);
     this.name = "ApiError";
     this.status = status;
     this.type = type;
@@ -74,6 +69,34 @@ export class ApiError extends Error {
   get isUnauthorized(): boolean {
     return this.status === 401;
   }
+}
+
+/** Check if an unknown caught error is an ApiError */
+export function isApiError(caught: unknown): caught is ApiError {
+  return (
+    caught instanceof ApiError ||
+    (caught instanceof Error && caught.name === "ApiError") ||
+    (typeof caught === "object" && caught !== null && "status" in caught && "type" in caught)
+  );
+}
+
+/** Extract a human-readable message from an unknown caught error */
+export function getErrorMessage(caught: unknown, fallback: string): string {
+  if (isApiError(caught)) {
+    return caught.message || fallback;
+  }
+  if (caught instanceof Error && caught.message) {
+    return caught.message;
+  }
+  if (
+    typeof caught === "object" &&
+    caught !== null &&
+    "message" in caught &&
+    typeof (caught as Record<string, unknown>).message === "string"
+  ) {
+    return (caught as { message: string }).message;
+  }
+  return fallback;
 }
 
 interface RequestOptions {
@@ -496,6 +519,36 @@ export interface BillingPlan {
   features?: Partial<Record<PlanFeature, boolean>>;
 }
 
+export interface EmailSettings {
+  configured: boolean;
+  provider: "smtp" | "resend" | "none";
+  smtp_host?: string | null;
+  smtp_port?: number;
+  smtp_username?: string | null;
+  smtp_secure?: string | null;
+  from_email?: string | null;
+  has_password?: boolean;
+  has_api_key?: boolean;
+  source: "database" | "environment" | "none";
+}
+
+export interface UpdateEmailSettingsPayload {
+  provider: "smtp" | "resend" | "none";
+  smtp_host?: string;
+  smtp_port?: number;
+  smtp_username?: string;
+  smtp_password?: string;
+  smtp_secure?: string;
+  from_email?: string;
+  resend_api_key?: string;
+}
+
+export interface TestEmailResponse {
+  sent: boolean;
+  provider: string;
+  error?: string | null;
+  recipient: string;
+}
 
 export interface ModelPrice {
   model_id: string;
@@ -693,6 +746,20 @@ export const api = {
     content_capture?: boolean;
     default_routing_mode?: RoutingMode;
   }) => apiRequest<Organization>("/api/org", { method: "PATCH", body: input }),
+
+  getEmailSettings: () => apiRequest<EmailSettings>("/api/org/settings/email"),
+
+  updateEmailSettings: (settings: UpdateEmailSettingsPayload) =>
+    apiRequest<{ saved: boolean; provider: string; message: string }>(
+      "/api/org/settings/email",
+      { method: "POST", body: settings },
+    ),
+
+  testEmailDelivery: (to?: string) =>
+    apiRequest<TestEmailResponse>("/api/org/settings/email/test", {
+      method: "POST",
+      body: { to },
+    }),
 
   listKeys: () => apiRequest<{ keys: ApiKey[] }>("/api/keys"),
 

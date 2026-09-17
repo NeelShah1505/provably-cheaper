@@ -27,7 +27,7 @@ import {
  * The overview.
  *
  * `MASTER_BUILD.md` calls this "the money page". The single number that matters is what
- * the customer *kept* — not gross savings, which flatters us by including our own fee.
+ * the customer *kept* - not gross savings, which flatters us by including our own fee.
  * Showing the gross figure as the headline would be the small dishonesty that makes
  * everything else on the page suspect.
  */

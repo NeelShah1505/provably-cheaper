@@ -9,7 +9,7 @@ import { Button, Card, ErrorState, Field } from "@/components/ui";
 /**
  * Detect whether `email`'s domain has an active SSO connection, without ever completing
  * a login attempt or exposing anything a plain unauthenticated GET to `sso_start`
- * wouldn't already reveal (whether *some* org owns this domain — the same domain-based
+ * wouldn't already reveal (whether *some* org owns this domain - the same domain-based
  * discovery every real "sign in with SSO" flow depends on).
  *
  * `redirect: "manual"` is what makes this a check rather than a navigation: the fetch
@@ -24,7 +24,7 @@ async function domainHasSso(email: string): Promise<string | null> {
       `${getApiUrl()}/api/auth/sso/start?domain=${encodeURIComponent(domain)}`,
       { redirect: "manual" },
     );
-    // A same-origin non-redirect response (404, in practice — no connection for this
+    // A same-origin non-redirect response (404, in practice - no connection for this
     // domain) is followed normally by fetch; an actual redirect comes back opaque.
     if (response.type === "opaqueredirect" || response.status === 0) {
       return `${getApiUrl()}/api/auth/sso/start?domain=${encodeURIComponent(domain)}`;
@@ -110,7 +110,7 @@ export default function LoginPage() {
         {error && <ErrorState message={error} />}
         {ssoUnavailable && (
           <p className="text-xs font-medium text-[var(--color-muted)]">
-            No single sign-on is configured for that email domain — sign in with your
+            No single sign-on is configured for that email domain - sign in with your
             password instead, or ask your Aegis admin to set it up under Security &amp;
             Compliance.
           </p>

@@ -4,19 +4,19 @@ import { XrayAudit } from "@/components/xray-audit";
 import Link from "next/link";
 
 /**
- * /experience — Aegis Live Experience Page
+ * /experience - Aegis Live Experience Page
  *
  * Three immersive interactive stations that let visitors *feel* the gateway
  * working, not just read about it. Each station is a self-contained demo
  * that visitors can control, powered entirely by client-side logic with
  * Aegis's actual pricing models and algorithms.
  *
- * Design: Deskwork system — ink borders, hard offset shadows, Spectral
+ * Design: Deskwork system - ink borders, hard offset shadows, Spectral
  * for headlines, JetBrains Mono for data, red as the sole event color.
  */
 
 export const metadata = {
-  title: "Experience Aegis — Live Interactive Demonstration",
+  title: "Experience Aegis: Live Interactive Demonstration",
   description:
     "Watch Aegis route, cache, and compress AI requests in real-time. Interactive pipeline visualizer, cost battle arena, and X-Ray audit trail.",
 };
@@ -38,11 +38,11 @@ export default function ExperiencePage() {
             Live Interactive Experience
           </div>
           <h1 className="mt-3 text-balance text-3xl font-bold leading-tight tracking-tight sm:text-5xl text-[var(--color-ink)]">
-            Watch every dollar saved — in real time
+            Watch every dollar saved - in real time
           </h1>
           <p className="mx-auto mt-4 max-w-xl text-[var(--color-muted)] text-sm sm:text-base font-semibold leading-relaxed">
             Three interactive stations that show exactly how Aegis classifies, routes, caches, and compresses
-            every AI request. No backend required — this is the live logic running in your browser.
+            every AI request. No backend required - this is the live logic running in your browser.
           </p>
           <div className="mt-6 flex flex-wrap justify-center gap-3 text-xs font-bold font-mono uppercase tracking-wider text-[var(--color-muted-light)]">
             <a href="#pipeline" className="rounded-full border border-[var(--color-ink)] bg-[var(--color-surface2)] px-4 py-2 hover:bg-[var(--color-line)] transition-colors">
@@ -119,7 +119,7 @@ export default function ExperiencePage() {
             See it on your own traffic
           </h2>
           <p className="mt-3 text-sm text-[var(--color-muted)] font-semibold">
-            Everything you just saw runs on every request through Aegis — automatically. No code changes, no SDK, no rebuild.
+            Everything you just saw runs on every request through Aegis: automatically. No code changes, no SDK, no rebuild.
             Point your tools at Aegis and watch the savings appear in minutes.
           </p>
           <div className="mt-6 flex flex-wrap items-center justify-center gap-3">

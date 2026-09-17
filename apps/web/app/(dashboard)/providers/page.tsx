@@ -91,7 +91,7 @@ function formatMc(mc: number): string {
 /**
  * BYOK credential management and Reachable Models explorer.
  *
- * Stored keys are never shown again — the API returns only a four-character hint, because
+ * Stored keys are never shown again - the API returns only a four-character hint, because
  * the ciphertext is marked non-serialisable on the server. The Test button exists because
  * customers mistype keys constantly, and discovering that during a production request is
  * considerably worse than discovering it here.
@@ -150,7 +150,7 @@ export default function ProvidersPage() {
   }
 
   useEffect(() => {
-    // A direct URL visit from an under-plan session shouldn't even fetch — the write
+    // A direct URL visit from an under-plan session shouldn't even fetch - the write
     // this page exists for is refused server-side anyway, and there's nothing to show.
     if (!hasByok) {
       setLoading(false);
@@ -223,7 +223,7 @@ export default function ProvidersPage() {
       <>
         <SectionHeader
           title="Provider keys"
-          description="Bring your own keys and settle directly with each provider — we never mark up their pricing."
+          description="Bring your own keys and settle directly with each provider - we never mark up their pricing."
         />
         <UpgradeRequired feature="Provider keys (BYOK)" requiredPlan="Pro" />
       </>
@@ -234,7 +234,7 @@ export default function ProvidersPage() {
     <>
       <SectionHeader
         title="Provider keys"
-        description="Bring your own keys and settle directly with each provider — we never mark up their pricing. Keys are encrypted with AES-256-GCM and never returned to the browser."
+        description="Bring your own keys and settle directly with each provider - we never mark up their pricing. Keys are encrypted with AES-256-GCM and never returned to the browser."
       />
 
       {error && (
@@ -275,7 +275,7 @@ export default function ProvidersPage() {
               id="label"
               value={label}
               onChange={setLabel}
-              placeholder="Optional — e.g. production"
+              placeholder="Optional (e.g. production)"
             />
           </div>
 
@@ -302,7 +302,7 @@ export default function ProvidersPage() {
                       <div className="text-[11px] text-[var(--color-muted)] font-mono">
                         {isProviderConfigured ? (
                           <span className="text-[var(--color-positive)] font-semibold">
-                            ✓ Key active — all {selectedProviderModels.length} models are currently reachable
+                            ✓ Key active - all {selectedProviderModels.length} models are currently reachable
                           </span>
                         ) : (
                           <span>
@@ -432,7 +432,7 @@ export default function ProvidersPage() {
               />
               <p className="mt-1.5 text-xs text-[var(--color-muted)]">
                 Paste the full contents of the key file downloaded from your GCP service
-                account — not an API key. Region defaults to <code>us-central1</code>; add
+                account - not an API key. Region defaults to <code>us-central1</code>; add
                 an <code>&quot;aegis_region&quot;</code> field to the JSON to use a
                 different one. Encrypted at rest, never returned to the browser.
               </p>
@@ -469,7 +469,7 @@ export default function ProvidersPage() {
       ) : (
         <Card className="mb-6 p-5">
           <p className="text-xs font-medium text-[var(--color-muted-light)]">
-            Only an owner or admin can add, test, or remove provider keys — these are live
+            Only an owner or admin can add, test, or remove provider keys - these are live
             credentials billed directly by the provider. Ask one of them to make changes.
           </p>
         </Card>
@@ -844,7 +844,7 @@ export default function ProvidersPage() {
 /**
  * The system check: what the last background sweep found.
  *
- * Three states, kept deliberately distinct — reachable, unreachable, and *unchecked*.
+ * Three states, kept deliberately distinct - reachable, unreachable, and *unchecked*.
  * Collapsing "we have not looked" into "it failed" would put a red mark against a key that
  * may be perfectly fine, which is exactly the kind of false alarm that teaches people to
  * ignore a health display.
@@ -902,7 +902,7 @@ function ProviderHealthPanel({ health }: { health: ProviderHealthResponse | null
       {totals.unreachable > 0 && (
         <p className="mt-3 text-xs font-medium leading-relaxed text-[var(--color-muted)]">
           An unreachable key is usually a typo, a rotated secret, or an account out of
-          quota. Routing skips it and falls back to another provider — which still works,
+          quota. Routing skips it and falls back to another provider - which still works,
           but costs more than the key you configured. Use Test below for the exact error.
         </p>
       )}

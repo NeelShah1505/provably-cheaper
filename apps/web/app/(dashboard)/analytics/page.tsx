@@ -51,7 +51,7 @@ const RANGES = [
 ] as const;
 
 /**
- * Analytics — the day-by-day view.
+ * Analytics - the day-by-day view.
  *
  * The other reporting pages each answer one question about a single period: `/usage` says
  * what this month cost, `/savings` says what the levers saved. Neither shows a *trend*, and
@@ -61,7 +61,7 @@ const RANGES = [
  * member (and narrows to a single project when a lead asks for one), while the
  * project comparison is org-wide and writer-gated. A project lead therefore sees this page
  * with the chart populated and the comparison table replaced by a note, rather than an
- * error — which is the honest rendering of what they are allowed to know.
+ * error - which is the honest rendering of what they are allowed to know.
  */
 export default function AnalyticsPage() {
   const { canWrite } = useAuth();
@@ -72,7 +72,7 @@ export default function AnalyticsPage() {
 
   const [series, setSeries] = useState<DailyUsageRow[]>([]);
   const [projects, setProjects] = useState<TeamUsageRow[] | null>(null);
-  // Cache hit rate and the savings-by-lever split — neither is derivable from the daily
+  // Cache hit rate and the savings-by-lever split - neither is derivable from the daily
   // series alone (a day's row has no cache or lever breakdown), so this is a second,
   // small call: the org-wide summary when no project is picked, that project's own
   // summary otherwise. Both shapes are `UsageSummaryResponse`, so one piece of state
@@ -157,7 +157,7 @@ export default function AnalyticsPage() {
       const row = byDay.get(key);
       filled.push({
         day: key,
-        label: key.slice(5), // MM-DD — the year is already implied by the range picker.
+        label: key.slice(5), // MM-DD - the year is already implied by the range picker.
         spentUsd: (row?.actual_cost_mc ?? 0) / MICRO_CENTS_PER_USD,
         savedUsd: (row?.gross_savings_mc ?? 0) / MICRO_CENTS_PER_USD,
         requests: row?.requests ?? 0,
@@ -212,7 +212,7 @@ export default function AnalyticsPage() {
         description={
           selectedProjectName
             ? `Daily spend, savings and traffic for ${selectedProjectName}.`
-            : "Complete insight across the organisation — daily spend, savings, cache performance, and how each project compares."
+            : "Complete insight across the organisation - daily spend, savings, cache performance, and how each project compares."
         }
         action={
           <select
@@ -271,7 +271,7 @@ export default function AnalyticsPage() {
               value={
                 summary
                   ? formatPercent(summary.derived.cache_hit_rate)
-                  : "—"
+                  : "-"
               }
               sublabel="served free, no provider call"
             />
@@ -424,17 +424,17 @@ export default function AnalyticsPage() {
 
           <div className="mt-6">
             <h3 className="mb-1 text-sm font-bold text-[var(--color-ink)]">
-              Organisation-wide — every project side by side
+              Organisation-wide - every project side by side
             </h3>
             <p className="mb-3 text-xs font-medium text-[var(--color-muted-light)]">
-              How spend is distributed across every project, for this period — regardless
+              How spend is distributed across every project, for this period - regardless
               of which project is selected above.
             </p>
             {!canWrite || projects === null ? (
               <Card>
                 <p className="px-6 py-8 text-center text-sm text-[var(--color-muted-light)]">
                   Comparing every project&rsquo;s spend is an owner and admin view. Your own
-                  project&rsquo;s figures are in the chart above — pick it from the tabs.
+                  project&rsquo;s figures are in the chart above - pick it from the tabs.
                 </p>
               </Card>
             ) : projectRows.length === 0 ? (
@@ -483,7 +483,7 @@ export default function AnalyticsPage() {
                             {formatUsd(row.gross_savings_mc)}
                           </span>
                         ) : (
-                          <span className="text-[var(--color-muted-light)]">—</span>
+                          <span className="text-[var(--color-muted-light)]">-</span>
                         )}
                       </Td>
                       <Td align="right" mono muted>

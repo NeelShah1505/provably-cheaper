@@ -37,7 +37,7 @@ function meterPct(used: number, limit: number): number {
   return (used / limit) * 100;
 }
 
-/** A token-only allocation stores the UNCAPPED_MC sentinel (i64::MAX) on the money side —
+/** A token-only allocation stores the UNCAPPED_MC sentinel (i64::MAX) on the money side -
  *  a number larger than JS's MAX_SAFE_INTEGER, which is how "no money cap" is told from a
  *  real one without a second boolean. */
 function moneyLimit(budget: Budget): number | null {
@@ -49,13 +49,13 @@ function moneyLimit(budget: Budget): number | null {
  *
  * These are two different safety nets and the page keeps them visually distinct because
  * they catch different failures. A budget catches spend above a line you chose. An
- * anomaly catches spend that is *within* the line but nothing like normal — the runaway
+ * anomaly catches spend that is *within* the line but nothing like normal - the runaway
  * agent loop that burns a month of budget in an afternoon and is invisible until the
  * invoice arrives.
  *
  * Budgets themselves are grouped the way they are enforced: the organisation ceiling
  * first, then each project with its own cap and the per-person allocations inside it
- * (ADR-013) — the hierarchy a reader needs to answer "who can still spend, and where?"
+ * (ADR-013) - the hierarchy a reader needs to answer "who can still spend, and where?"
  */
 export default function BudgetsPage() {
   const { canWrite, planFeatures } = useAuth();
@@ -67,7 +67,7 @@ export default function BudgetsPage() {
   // ceiling meter; null until it loads, and the meter simply doesn't render.
   const [monthSpendMc, setMonthSpendMc] = useState<number | null>(null);
   // Rosters per project, for the per-member meters. Null per project when the call was
-  // refused (a non-writer gets 404s on projects they have no standing in) — the rows
+  // refused (a non-writer gets 404s on projects they have no standing in) - the rows
   // still render, without meters, rather than the page failing.
   const [rosters, setRosters] = useState<Record<string, TeamMember[] | null>>({});
   const [anomaly, setAnomaly] = useState<AnomalyReport | null>(null);
@@ -75,7 +75,7 @@ export default function BudgetsPage() {
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
-  // "org", "team:<id>", or "person:<id>" — one control rather than a scope-type selector
+  // "org", "team:<id>", or "person:<id>" - one control rather than a scope-type selector
   // plus a dependent second dropdown, to keep the form the same shape it already was.
   const [scope, setScope] = useState<string>("org");
   const [period, setPeriod] = useState<string>("monthly");
@@ -102,7 +102,7 @@ export default function BudgetsPage() {
 
       // Per-person meters need each project's roster. Fetched only for writers (readers
       // get 404s on most rosters anyway), one failure per project rather than for the
-      // page — the analytics page's pattern.
+      // page - the analytics page's pattern.
       if (canWrite) {
         const entries = await Promise.all(
           teamResponse.teams.map(async (team) => {
@@ -164,7 +164,7 @@ export default function BudgetsPage() {
         user_id: kind === "person" ? id : null,
         period,
         // Dollars to micro-cents. Rounded once, here, so the integer that reaches the
-        // server is exact — the server never sees a float.
+        // server is exact - the server never sees a float.
         limit_mc: Math.round(dollars * 1_000_000),
         limit_tokens: limitTokens.trim() ? tokens : null,
         hard_limit: hardLimit,
@@ -199,7 +199,7 @@ export default function BudgetsPage() {
 
   function scopeLabel(budget: Budget): string {
     // Membership first: a row naming both a project and a person is that person's share
-    // of that project, not a person-cap and not a project-cap — checking user_id first
+    // of that project, not a person-cap and not a project-cap - checking user_id first
     // would mislabel it as an org-wide person budget.
     if (budget.team_id && budget.user_id) {
       const person = members.find((m) => m.user_id === budget.user_id);
@@ -210,9 +210,9 @@ export default function BudgetsPage() {
     if (budget.api_key_id) return "Single API key";
     if (budget.user_id) {
       const person = members.find((m) => m.user_id === budget.user_id);
-      return person ? `Person (org-wide) — ${person.name ?? person.email}` : "Person";
+      return person ? `Person (org-wide) - ${person.name ?? person.email}` : "Person";
     }
-    if (budget.region) return `Region — ${budget.region}`;
+    if (budget.region) return `Region - ${budget.region}`;
     if (!budget.team_id) return "Whole organisation";
     return "Project budget";
   }
@@ -291,7 +291,7 @@ export default function BudgetsPage() {
                   <span className="capitalize">{budget.period}</span>
                 </Td>
                 <Td align="right" mono muted={moneyLimit(budget) === null}>
-                  {moneyLimit(budget) === null ? "—" : formatUsd(budget.limit_mc)}
+                  {moneyLimit(budget) === null ? "-" : formatUsd(budget.limit_mc)}
                 </Td>
                 <Td align="right" mono muted={budget.limit_tokens === null}>
                   {budget.limit_tokens === null
@@ -300,12 +300,12 @@ export default function BudgetsPage() {
                 </Td>
                 <Td>
                   {meterCell ?? (
-                    <span className="text-[11px] text-[var(--color-muted-light)]">—</span>
+                    <span className="text-[11px] text-[var(--color-muted-light)]">-</span>
                   )}
                 </Td>
                 <Td>
                   <Badge tone={budget.hard_limit ? "danger" : "neutral"} size="sm">
-                    {budget.hard_limit ? "hard — rejects" : "soft — records"}
+                    {budget.hard_limit ? "hard - rejects" : "soft - records"}
                   </Badge>
                 </Td>
                 <Td align="right">
@@ -329,7 +329,7 @@ export default function BudgetsPage() {
         <SectionHeader
           eyebrow="Governance"
           title="Budgets and spend alerts"
-          description="Cap spend per project, per person, or org-wide — hard or soft."
+          description="Cap spend per project, per person, or org-wide - hard or soft."
         />
         <UpgradeRequired feature="Budgets" requiredPlan="Team" />
       </>
@@ -354,7 +354,7 @@ export default function BudgetsPage() {
       <SectionHeader
         eyebrow="Governance"
         title="Budgets and spend alerts"
-        description="The organisation ceiling bounds everything under it. Each project can carry its own cap, and each person inside a project their own token share — all evaluated before a request reaches a provider, so a hard limit costs nothing to enforce."
+        description="The organisation ceiling bounds everything under it. Each project can carry its own cap, and each person inside a project their own token share - all evaluated before a request reaches a provider, so a hard limit costs nothing to enforce."
       />
 
       {error && (
@@ -521,7 +521,7 @@ export default function BudgetsPage() {
           </div>
           <p className="-mt-1 text-[11px] font-medium text-[var(--color-muted-light)]">
             A token ceiling is enforced independently of the dollar limit, on the same
-            scope — a promotional rate or a very cheap model can be well under budget in
+            scope - a promotional rate or a very cheap model can be well under budget in
             dollars and still unbounded in tokens without one. To cap one person&rsquo;s
             share inside one project specifically, set it from that project&rsquo;s roster
             on Projects &amp; People.
@@ -537,7 +537,7 @@ export default function BudgetsPage() {
             <span className="text-xs font-medium leading-relaxed text-[var(--color-muted)]">
               <span className="font-bold text-[var(--color-ink)]">Hard limit.</span> Reject requests
               with HTTP 402 once the limit is reached. Leave this off to keep serving and
-              only record the breach — safer for production traffic, more expensive when
+              only record the breach - safer for production traffic, more expensive when
               something goes wrong.
             </span>
           </label>
@@ -558,7 +558,7 @@ export default function BudgetsPage() {
       ) : budgets.length === 0 ? (
         <EmptyState
           title="No budgets set"
-          description="Spend is currently uncapped. A monthly organisation budget is the single cheapest piece of protection you can add — it costs nothing to enforce and turns an unbounded bill into a bounded one."
+          description="Spend is currently uncapped. A monthly organisation budget is the single cheapest piece of protection you can add - it costs nothing to enforce and turns an unbounded bill into a bounded one."
         />
       ) : (
         <div className="space-y-10">
@@ -597,7 +597,7 @@ export default function BudgetsPage() {
                 Other scopes
               </h3>
               <p className="mb-3 text-xs font-medium text-[var(--color-muted-light)]">
-                Caps that sit outside the project hierarchy — a single key, a region, or a
+                Caps that sit outside the project hierarchy - a single key, a region, or a
                 person across every project.
               </p>
               {budgetTable(otherBudgets, () => null)}

@@ -6,7 +6,9 @@ import { useRouter } from "next/navigation";
 import {
   api,
   ApiError,
+  getErrorMessage,
   ROUTING_MODES,
+  type EmailSettings,
   type Member,
   type RoutingMode,
   type Team,
@@ -78,6 +80,7 @@ export default function TeamPage() {
   const [roleFilter, setRoleFilter] = useState<string>("all");
 
   // Create member state
+  const [emailConfig, setEmailConfig] = useState<EmailSettings | null>(null);
   const [inviteName, setInviteName] = useState("");
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<string>("member");
@@ -109,12 +112,14 @@ export default function TeamPage() {
 
   async function load() {
     try {
-      const [memberResponse, teamResponse] = await Promise.all([
+      const [memberResponse, teamResponse, emailResponse] = await Promise.all([
         api.listMembers(),
         api.listTeams(),
+        api.getEmailSettings().catch(() => null),
       ]);
       setMembers(memberResponse.members);
       setTeams(teamResponse.teams);
+      if (emailResponse) setEmailConfig(emailResponse);
 
       // Fetch team rosters in parallel so we know project assignments for each person
       const rosters: Record<string, TeamMember[]> = {};
@@ -131,11 +136,7 @@ export default function TeamPage() {
       setTeamRosters(rosters);
       setError(null);
     } catch (caught) {
-      setError(
-        caught instanceof ApiError
-          ? caught.message
-          : "Could not load the organisation.",
-      );
+      setError(getErrorMessage(caught, "Could not load teams."));
     } finally {
       setLoading(false);
     }
@@ -206,7 +207,7 @@ export default function TeamPage() {
       }
 
       if (res && "email_sent" in res && res.email_sent) {
-        setNotice(`✅ Invitation email sent automatically to ${inviteEmail.trim()} via ${res.email_provider ?? "configured email service"}!`);
+        setNotice(`Invitation email sent automatically to ${inviteEmail.trim()} via ${res.email_provider ?? "configured email service"}!`);
       } else {
         const errDetail = res?.email_error ? ` (${res.email_error})` : "";
         setNotice(`Member added! Direct activation link generated and copied for ${inviteEmail.trim()}.${errDetail ? ` Note: Email was not sent${errDetail}` : ""}`);
@@ -217,9 +218,7 @@ export default function TeamPage() {
       setInviteProjectId("");
       await load();
     } catch (caught) {
-      setError(
-        caught instanceof ApiError ? caught.message : "Could not add the member.",
-      );
+      setError(getErrorMessage(caught, "Could not add the member."));
     } finally {
       setInviting(false);
     }
@@ -244,17 +243,13 @@ export default function TeamPage() {
         setCopiedLink(true);
         setTimeout(() => setCopiedLink(false), 3000);
         if (copied) {
-          setNotice(`✅ Copied activation link for ${member.name ?? member.email} to your clipboard!`);
+          setNotice(`Copied activation link for ${member.name ?? member.email} to your clipboard!`);
         } else {
           setNotice(`Activation link ready for ${member.name ?? member.email} (shown in banner above).`);
         }
       }
     } catch (caught) {
-      setError(
-        caught instanceof ApiError
-          ? caught.message
-          : "Could not generate invite link.",
-      );
+      setError(getErrorMessage(caught, "Could not generate invite link."));
     }
   }
 
@@ -265,10 +260,10 @@ export default function TeamPage() {
     try {
       const res = await api.inviteMember(member.email, member.role, member.name ?? undefined);
       if (res.email_sent) {
-        setNotice(`✅ Invitation email sent to ${member.email} via ${res.email_provider ?? "email service"}!`);
+        setNotice(`Invitation email sent to ${member.email} via ${res.email_provider ?? "email service"}!`);
       } else {
         const errorDetail = res.email_error ? `: ${res.email_error}` : "";
-        setError(`⚠️ Could not send email automatically${errorDetail}. You can copy and share the activation link directly using the 🔗 Link button.`);
+        setError(`Could not send email automatically${errorDetail}. You can copy and share the activation link directly using the Link button.`);
       }
       if (res.invite_url) {
         let linkToUse = res.invite_url;
@@ -284,7 +279,7 @@ export default function TeamPage() {
         await copyToClipboard(linkToUse);
       }
     } catch (caught) {
-      setError(caught instanceof ApiError ? caught.message : "Failed to resend invite.");
+      setError(getErrorMessage(caught, "Failed to resend invite."));
     } finally {
       setResendingEmail(null);
     }
@@ -488,9 +483,12 @@ export default function TeamPage() {
           <button
             type="button"
             onClick={() => setNotice(null)}
-            className="text-[var(--color-muted)] hover:text-[var(--color-ink)] font-mono text-sm cursor-pointer"
+            className="text-[var(--color-muted)] hover:text-[var(--color-ink)] p-1 rounded-md cursor-pointer"
+            aria-label="Dismiss notice"
           >
-            ✕
+            <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+              <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+            </svg>
           </button>
         </div>
       )}
@@ -507,7 +505,7 @@ export default function TeamPage() {
                 </span>
                 {copiedLink && (
                   <span className="rounded bg-[var(--color-positive)]/20 px-2 py-0.5 text-[10px] font-bold text-[var(--color-positive)]">
-                    ✓ Copied to clipboard!
+                    Copied to clipboard!
                   </span>
                 )}
               </div>
@@ -539,7 +537,7 @@ export default function TeamPage() {
               }}
               className="shrink-0 rounded-xl bg-[var(--color-accent)] px-5 py-2.5 text-xs font-bold text-[var(--color-surface)] shadow-[2px_2px_0_var(--shadow-color)] hover:bg-[var(--color-accent-dark)] transition-all cursor-pointer flex items-center gap-1.5"
             >
-              {copiedLink ? "✓ Copied to Clipboard!" : "📋 Copy Link"}
+              {copiedLink ? "Copied to clipboard!" : "Copy Link"}
             </button>
           </div>
         </div>
@@ -548,17 +546,48 @@ export default function TeamPage() {
       {/* CREATE: Add / Invite Colleague Form */}
       {canWrite ? (
         <Card className="mb-8 p-6 shadow-[2px_2px_0_var(--shadow-color)]">
-          <div className="flex items-center justify-between border-b border-[var(--color-line)] pb-4 mb-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--color-line)] pb-4 mb-5">
             <div>
               <h3 className="text-sm font-bold text-[var(--color-ink)]">Add a team member</h3>
               <p className="text-xs text-[var(--color-muted-light)]">
                 Invite a colleague or collaborator. They can sign in, generate scoped keys, or manage resources.
               </p>
             </div>
-            <Badge tone="accent" size="sm">
-              CRUD: Add Member
-            </Badge>
+            <div className="flex items-center gap-2">
+              {emailConfig?.configured ? (
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--color-positive-surface)] border border-[var(--color-positive-line)] px-2.5 py-0.5 text-[11px] font-bold text-[var(--color-positive)]">
+                  <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-positive)]" />
+                  Auto-Email: {emailConfig.provider.toUpperCase()}
+                </span>
+              ) : (
+                <Link
+                  href="/settings#email"
+                  className="inline-flex items-center gap-1 rounded-full border border-[var(--color-line)] bg-[var(--color-surface2)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--color-muted)] hover:border-[var(--color-accent)] hover:text-[var(--color-accent)] transition-colors"
+                >
+                  <span>Email not configured</span>
+                  <span className="font-bold">&rarr; Setup</span>
+                </Link>
+              )}
+              <Badge tone="accent" size="sm">
+                CRUD: Add Member
+              </Badge>
+            </div>
           </div>
+
+          {emailConfig && !emailConfig.configured && (
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--color-line)] bg-[var(--color-surface2)] px-4 py-3 text-xs">
+              <div className="text-[var(--color-muted)] leading-relaxed max-w-2xl">
+                <span className="font-bold text-[var(--color-ink)]">Automated invite emails are inactive.</span>{" "}
+                When you add a member, a one-click direct activation link will be generated for you to copy. To have invitation emails delivered automatically to colleagues&apos; inboxes, configure your SMTP relay or Resend API in Settings.
+              </div>
+              <Link
+                href="/settings#email"
+                className="shrink-0 rounded-lg bg-[var(--color-ink)] text-[var(--color-surface)] px-3 py-1.5 text-xs font-bold hover:bg-[var(--color-accent)] transition-colors"
+              >
+                Configure Email Delivery
+              </Link>
+            </div>
+          )}
 
           <form onSubmit={handleInvite} className="grid gap-4">
             <div className="grid gap-4 sm:grid-cols-2 md:grid-cols-4">
@@ -621,7 +650,7 @@ export default function TeamPage() {
                   <option value="">None (Org-wide access only)</option>
                   {teams.map((t) => (
                     <option key={t.id} value={t.id}>
-                      📁 {t.name}
+                      {t.name}
                     </option>
                   ))}
                 </select>
@@ -801,7 +830,7 @@ export default function TeamPage() {
                               href={`/team/${team.id}`}
                               className="inline-flex items-center gap-1 rounded border border-[var(--color-line)] bg-[var(--color-surface2)] px-2 py-0.5 font-mono text-[10px] text-[var(--color-ink)] hover:border-[var(--color-ink)] transition-colors"
                             >
-                              <span>📁 {team.name}</span>
+                              <span>{team.name}</span>
                               {role === "lead" && (
                                 <span className="font-bold text-[var(--color-accent)]">· lead</span>
                               )}
@@ -825,7 +854,7 @@ export default function TeamPage() {
                               title="Edit person details and project assignments"
                               className="rounded-lg border border-[var(--color-line-dark)] bg-[var(--color-surface)] px-2.5 py-1 font-mono text-xs font-bold text-[var(--color-ink)] shadow-[1px_1px_0_var(--shadow-color)] hover:border-[var(--color-accent)] hover:bg-[var(--color-surface2)] transition-colors cursor-pointer"
                             >
-                              ✎ Edit
+                              Edit
                             </button>
 
                             <button
@@ -835,7 +864,7 @@ export default function TeamPage() {
                               title="Resend invitation email to this person"
                               className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] px-2 py-1 font-mono text-xs text-[var(--color-ink)] hover:border-[var(--color-accent)] hover:bg-[var(--color-surface)] transition-colors cursor-pointer disabled:opacity-50"
                             >
-                              {resendingEmail === member.user_id ? "Sending…" : "✉️ Resend"}
+                              {resendingEmail === member.user_id ? "Sending…" : "Resend"}
                             </button>
 
                             <button
@@ -844,7 +873,7 @@ export default function TeamPage() {
                               title="Generate/Copy active activation link"
                               className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] px-2 py-1 font-mono text-xs text-[var(--color-muted)] hover:text-[var(--color-ink)] hover:border-[var(--color-ink)] transition-colors cursor-pointer"
                             >
-                              🔗 Link
+                              Link
                             </button>
 
                             <Button
@@ -881,9 +910,12 @@ export default function TeamPage() {
               <button
                 type="button"
                 onClick={() => setEditingMember(null)}
-                className="rounded-lg border border-[var(--color-line)] p-1 text-sm text-[var(--color-muted)] hover:text-[var(--color-ink)] cursor-pointer"
+                className="rounded-lg border border-[var(--color-line)] p-1 text-[var(--color-muted)] hover:text-[var(--color-ink)] cursor-pointer"
+                aria-label="Close modal"
               >
-                ✕
+                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+                </svg>
               </button>
             </div>
 
@@ -926,7 +958,7 @@ export default function TeamPage() {
                 >
                   {ROLES.map((r) => (
                     <option key={r.id} value={r.id}>
-                      {r.label} — {r.description}
+                      {r.label}: {r.description}
                     </option>
                   ))}
                 </select>
@@ -973,7 +1005,7 @@ export default function TeamPage() {
                               }
                               className="h-4 w-4 rounded border-[var(--color-line)]"
                             />
-                            <span>📁 {t.name}</span>
+                            <span>{t.name}</span>
                           </label>
 
                           {assignment.assigned && (
@@ -1086,21 +1118,21 @@ export default function TeamPage() {
                 onClick={() => setTeamName("Cursor IDE")}
                 className="rounded-full border border-[var(--color-line-dark)] bg-[var(--color-surface)] px-2.5 py-1 text-xs font-medium text-[var(--color-ink)] shadow-[1px_1px_0px_var(--color-line-dark)] transition hover:bg-[var(--color-surface-warm)] cursor-pointer"
               >
-                🤖 Cursor IDE
+                Cursor IDE
               </button>
               <button
                 type="button"
                 onClick={() => setTeamName("Claude Code")}
                 className="rounded-full border border-[var(--color-line-dark)] bg-[var(--color-surface)] px-2.5 py-1 text-xs font-medium text-[var(--color-ink)] shadow-[1px_1px_0px_var(--color-line-dark)] transition hover:bg-[var(--color-surface-warm)] cursor-pointer"
               >
-                💻 Claude Code
+                Claude Code
               </button>
               <button
                 type="button"
                 onClick={() => setTeamName("Platform API")}
                 className="rounded-full border border-[var(--color-line-dark)] bg-[var(--color-surface)] px-2.5 py-1 text-xs font-medium text-[var(--color-ink)] shadow-[1px_1px_0px_var(--color-line-dark)] transition hover:bg-[var(--color-surface-warm)] cursor-pointer"
               >
-                ⚡ Platform API
+                Platform API
               </button>
             </div>
           </div>

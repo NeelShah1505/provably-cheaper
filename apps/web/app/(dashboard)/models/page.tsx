@@ -12,14 +12,14 @@ import {
   Th,
 } from "@/components/ui";
 
-// Wire values from `ModelTier::as_str()` (apps/gateway/src/types.rs) — must match exactly,
+// Wire values from `ModelTier::as_str()` (apps/gateway/src/types.rs) - must match exactly,
 // or a filter button silently matches nothing. Previously "economy"/"standard", which never
 // matched the real "cheap"/"mid" the API sends, so two of four buttons always showed an
 // empty table.
 const TIERS = ["all", "cheap", "mid", "premium", "frontier"] as const;
 type Tier = (typeof TIERS)[number];
 
-/** Customer-facing label for a tier button — the wire value stays the comparison key. */
+/** Customer-facing label for a tier button - the wire value stays the comparison key. */
 const TIER_LABELS: Record<Tier, string> = {
   all: "All",
   cheap: "Economy",
@@ -31,7 +31,7 @@ const TIER_LABELS: Record<Tier, string> = {
 /**
  * The model catalogue, framed as a substitution question.
  *
- * A price list on its own answers nothing useful — nobody memorises dollars per million
+ * A price list on its own answers nothing useful - nobody memorises dollars per million
  * tokens. What a customer actually wants to know is: if the router moves off this model,
  * what does it move to, and what does that save? So every row carries the cheapest
  * equivalent in its own tier and the resulting percentage, which is precisely the
@@ -139,7 +139,7 @@ export default function ModelsPage() {
           </p>
           <p className="mt-1 text-xs font-medium text-[var(--color-muted)]">
             Every model below is listed for comparison, whether or not your plan can be
-            routed there — a request naming one marked{" "}
+            routed there - a request naming one marked{" "}
             <span className="font-bold">above your plan</span> is not refused, it is
             silently served by the best model your plan allows instead. Upgrade to route
             to it directly.

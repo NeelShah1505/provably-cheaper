@@ -4,12 +4,14 @@ import { useEffect, useState } from "react";
 import {
   api,
   ApiError,
+  getErrorMessage,
   ROUTING_MODES,
   type BillingPlan,
+  type EmailSettings,
   type OrgResponse,
   type RoutingMode,
 } from "@/lib/api";
-import { Badge, Button, Card, ErrorState, SectionHeader } from "@/components/ui";
+import { Badge, Button, Card, ErrorState, Field, SectionHeader } from "@/components/ui";
 import { formatCount, formatUsd } from "@/lib/format";
 import { useAuth } from "@/lib/auth-context";
 import { OnboardingTour } from "@/components/onboarding-tour";
@@ -41,6 +43,25 @@ export default function SettingsPage() {
   const [savingMode, setSavingMode] = useState(false);
   const [modeNotice, setModeNotice] = useState<string | null>(null);
 
+  // Email Delivery Configuration
+  const [emailConfig, setEmailConfig] = useState<EmailSettings | null>(null);
+  const [emailProvider, setEmailProvider] = useState<"smtp" | "resend" | "none">("smtp");
+  const [smtpHost, setSmtpHost] = useState("");
+  const [smtpPort, setSmtpPort] = useState("587");
+  const [smtpUsername, setSmtpUsername] = useState("");
+  const [smtpPassword, setSmtpPassword] = useState("");
+  const [smtpSecure, setSmtpSecure] = useState("starttls");
+  const [fromEmail, setFromEmail] = useState("");
+  const [resendApiKey, setResendApiKey] = useState("");
+  const [savingEmail, setSavingEmail] = useState(false);
+  const [emailNotice, setEmailNotice] = useState<string | null>(null);
+  const [emailError, setEmailError] = useState<string | null>(null);
+
+  // Test Email
+  const [testRecipient, setTestRecipient] = useState("");
+  const [testingEmail, setTestingEmail] = useState(false);
+  const [testResult, setTestResult] = useState<{ sent: boolean; message: string } | null>(null);
+
   useEffect(() => {
     let cancelled = false;
 
@@ -60,10 +81,30 @@ export default function SettingsPage() {
         setLoading(false);
       });
 
+    if (canWrite) {
+      api
+        .getEmailSettings()
+        .then((res) => {
+          if (cancelled) return;
+          setEmailConfig(res);
+          if (res.provider && res.provider !== "none") {
+            setEmailProvider(res.provider);
+          }
+          if (res.smtp_host) setSmtpHost(res.smtp_host);
+          if (res.smtp_port) setSmtpPort(String(res.smtp_port));
+          if (res.smtp_username) setSmtpUsername(res.smtp_username);
+          if (res.smtp_secure) setSmtpSecure(res.smtp_secure);
+          if (res.from_email) setFromEmail(res.from_email);
+        })
+        .catch(() => {
+          // Non-fatal if email settings cannot be read
+        });
+    }
+
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [canWrite]);
 
   async function handleSaveRoutingMode() {
     if (!routingMode) return;
@@ -84,6 +125,89 @@ export default function SettingsPage() {
     }
   }
 
+  function applyPreset(preset: "gmail" | "brevo" | "sendgrid" | "ses") {
+    setEmailProvider("smtp");
+    if (preset === "gmail") {
+      setSmtpHost("smtp.gmail.com");
+      setSmtpPort("587");
+      setSmtpSecure("starttls");
+      if (!fromEmail && smtpUsername) {
+        setFromEmail(`Aegis <${smtpUsername}>`);
+      }
+    } else if (preset === "brevo") {
+      setSmtpHost("smtp-relay.brevo.com");
+      setSmtpPort("587");
+      setSmtpSecure("starttls");
+    } else if (preset === "sendgrid") {
+      setSmtpHost("smtp.sendgrid.net");
+      setSmtpPort("587");
+      setSmtpUsername("apikey");
+      setSmtpSecure("starttls");
+    } else if (preset === "ses") {
+      setSmtpPort("587");
+      setSmtpSecure("starttls");
+    }
+  }
+
+  async function handleSaveEmailSettings(event?: React.FormEvent) {
+    if (event) event.preventDefault();
+    setSavingEmail(true);
+    setEmailNotice(null);
+    setEmailError(null);
+    setTestResult(null);
+
+    try {
+      const portNum = Number(smtpPort);
+      const res = await api.updateEmailSettings({
+        provider: emailProvider,
+        smtp_host: smtpHost.trim() || undefined,
+        smtp_port: Number.isFinite(portNum) && portNum > 0 ? portNum : undefined,
+        smtp_username: smtpUsername.trim() || undefined,
+        smtp_password: smtpPassword ? smtpPassword.trim() : undefined,
+        smtp_secure: smtpSecure || undefined,
+        from_email: fromEmail.trim() || undefined,
+        resend_api_key: resendApiKey ? resendApiKey.trim() : undefined,
+      });
+
+      setEmailNotice(res.message ?? "Email settings saved successfully.");
+      const updated = await api.getEmailSettings();
+      setEmailConfig(updated);
+      setSmtpPassword("");
+      setResendApiKey("");
+    } catch (caught) {
+      setEmailError(getErrorMessage(caught, "Could not save email settings."));
+    } finally {
+      setSavingEmail(false);
+    }
+  }
+
+  async function handleSendTestEmail() {
+    setTestingEmail(true);
+    setTestResult(null);
+    setEmailError(null);
+    try {
+      const res = await api.testEmailDelivery(testRecipient.trim() || undefined);
+      if (res.sent) {
+        setTestResult({
+          sent: true,
+          message: `Test email successfully sent to ${res.recipient} via ${res.provider}! Check your inbox.`,
+        });
+      } else {
+        setTestResult({
+          sent: false,
+          message: res.error || "Email delivery failed. Please verify your credentials.",
+        });
+      }
+    } catch (caught) {
+      setTestResult({
+        sent: false,
+        message: getErrorMessage(caught, "Failed to dispatch test email."),
+      });
+    } finally {
+      setTestingEmail(false);
+    }
+  }
+
   if (loading) {
     return <p className="text-sm text-[var(--color-muted-on-desk)]">Loading…</p>;
   }
@@ -101,9 +225,9 @@ export default function SettingsPage() {
         <Card className="p-6">
           <h3 className="text-sm font-medium text-[var(--color-ink)]">Organisation</h3>
           <dl className="mt-4 space-y-3">
-            <SettingRow label="Name" value={organization?.name ?? "—"} />
-            <SettingRow label="Slug" value={organization?.slug ?? "—"} mono />
-            <SettingRow label="Region" value={organization?.region ?? "—"} mono />
+            <SettingRow label="Name" value={organization?.name ?? "-"} />
+            <SettingRow label="Slug" value={organization?.slug ?? "-"} mono />
+            <SettingRow label="Region" value={organization?.region ?? "-"} mono />
             <SettingRow
               label="Billing email"
               value={organization?.billing_email ?? "not set"}
@@ -197,7 +321,7 @@ export default function SettingsPage() {
           <p className="mt-1 text-xs text-[var(--color-muted-light)]">
             The mode a request uses when the caller sends no{" "}
             <code className="text-[var(--color-muted)]">X-Aegis-Routing-Hint</code> header
-            and its key or project sets no default of its own — the last rung before the
+            and its key or project sets no default of its own - the last rung before the
             ladder&rsquo;s own <code className="text-[var(--color-muted)]">auto</code>.
           </p>
 
@@ -243,6 +367,350 @@ export default function SettingsPage() {
             )}
           </div>
         </Card>
+
+        {/* Transactional Email & SMTP Configuration */}
+        <div id="email">
+          <Card className="p-6">
+            <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[var(--color-line)] pb-4 mb-5">
+              <div>
+                <div className="flex items-center gap-2">
+                  <h3 className="text-sm font-bold text-[var(--color-ink)]">
+                    Transactional Email &amp; SMTP
+                  </h3>
+                  {emailConfig?.configured ? (
+                    <Badge tone="success">
+                      Active ({emailConfig.provider.toUpperCase()})
+                    </Badge>
+                  ) : (
+                    <Badge tone="neutral">Not Configured</Badge>
+                  )}
+                {emailConfig?.source && emailConfig.source !== "none" && (
+                  <span className="text-[11px] text-[var(--color-muted-light)]">
+                    via {emailConfig.source}
+                  </span>
+                )}
+              </div>
+              <p className="mt-1 text-xs text-[var(--color-muted-light)]">
+                Configure how Aegis automatically delivers team invitations, password resets, and notifications.
+              </p>
+            </div>
+
+            {/* Quick Provider Switcher */}
+            {canWrite && (
+              <div className="flex items-center rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] p-1 text-xs font-semibold">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEmailProvider("smtp");
+                    setEmailNotice(null);
+                    setEmailError(null);
+                  }}
+                  className={`rounded-md px-3 py-1.5 transition-colors cursor-pointer ${
+                    emailProvider === "smtp"
+                      ? "bg-[var(--color-accent)] text-white"
+                      : "text-[var(--color-muted)] hover:text-[var(--color-ink)]"
+                  }`}
+                >
+                  SMTP Relay
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEmailProvider("resend");
+                    setEmailNotice(null);
+                    setEmailError(null);
+                  }}
+                  className={`rounded-md px-3 py-1.5 transition-colors cursor-pointer ${
+                    emailProvider === "resend"
+                      ? "bg-[var(--color-accent)] text-white"
+                      : "text-[var(--color-muted)] hover:text-[var(--color-ink)]"
+                  }`}
+                >
+                  Resend API
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEmailProvider("none");
+                    setEmailNotice(null);
+                    setEmailError(null);
+                  }}
+                  className={`rounded-md px-3 py-1.5 transition-colors cursor-pointer ${
+                    emailProvider === "none"
+                      ? "bg-[var(--color-accent)] text-white"
+                      : "text-[var(--color-muted)] hover:text-[var(--color-ink)]"
+                  }`}
+                >
+                  Disabled
+                </button>
+              </div>
+            )}
+          </div>
+
+          {emailProvider === "smtp" && (
+            <div className="space-y-4">
+              {/* Presets */}
+              {canWrite && (
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="font-semibold text-[var(--color-muted-light)]">Quick Presets:</span>
+                  <button
+                    type="button"
+                    onClick={() => applyPreset("gmail")}
+                    className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] px-2.5 py-1 text-xs font-medium text-[var(--color-ink)] hover:border-[var(--color-accent)] hover:text-[var(--color-accent)] cursor-pointer transition-colors"
+                  >
+                    Gmail
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyPreset("brevo")}
+                    className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] px-2.5 py-1 text-xs font-medium text-[var(--color-ink)] hover:border-[var(--color-accent)] hover:text-[var(--color-accent)] cursor-pointer transition-colors"
+                  >
+                    Brevo (Sendinblue)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyPreset("sendgrid")}
+                    className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] px-2.5 py-1 text-xs font-medium text-[var(--color-ink)] hover:border-[var(--color-accent)] hover:text-[var(--color-accent)] cursor-pointer transition-colors"
+                  >
+                    SendGrid
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyPreset("ses")}
+                    className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] px-2.5 py-1 text-xs font-medium text-[var(--color-ink)] hover:border-[var(--color-accent)] hover:text-[var(--color-accent)] cursor-pointer transition-colors"
+                  >
+                    Amazon SES
+                  </button>
+                </div>
+              )}
+
+              {/* Informative tips */}
+              {smtpHost.includes("gmail.com") && (
+                <div className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] p-3 text-xs text-[var(--color-muted-light)] leading-relaxed">
+                  <span className="font-bold text-[var(--color-ink)]">Gmail Setup:</span> To send emails through Gmail, enable 2-Step Verification on your Google account, then create a 16-character App Password at{" "}
+                  <a
+                    href="https://myaccount.google.com/apppasswords"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[var(--color-accent)] underline hover:text-[var(--color-accent-dark)]"
+                  >
+                    myaccount.google.com/apppasswords
+                  </a>
+                  . Enter that 16-character password below (spaces will be stripped automatically).
+                </div>
+              )}
+
+              <form onSubmit={handleSaveEmailSettings} className="grid gap-4 sm:grid-cols-2 md:grid-cols-3">
+                <Field
+                  label="SMTP Host"
+                  id="smtp-host"
+                  value={smtpHost}
+                  onChange={setSmtpHost}
+                  placeholder="e.g. smtp.gmail.com"
+                  disabled={!canWrite}
+                  required
+                />
+
+                <Field
+                  label="SMTP Port"
+                  id="smtp-port"
+                  value={smtpPort}
+                  onChange={setSmtpPort}
+                  placeholder="587"
+                  disabled={!canWrite}
+                  required
+                />
+
+                <div>
+                  <label
+                    htmlFor="smtp-secure"
+                    className="block text-sm font-medium text-[var(--color-muted)]"
+                  >
+                    Encryption
+                  </label>
+                  <select
+                    id="smtp-secure"
+                    value={smtpSecure}
+                    onChange={(e) => setSmtpSecure(e.target.value)}
+                    disabled={!canWrite}
+                    className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)] disabled:opacity-50"
+                  >
+                    <option value="starttls">STARTTLS (Port 587 - Recommended)</option>
+                    <option value="tls">Direct SSL / TLS (Port 465)</option>
+                    <option value="none">Plain / Unencrypted (Port 25 or Local)</option>
+                  </select>
+                </div>
+
+                <Field
+                  label="SMTP Username / Email"
+                  id="smtp-username"
+                  value={smtpUsername}
+                  onChange={setSmtpUsername}
+                  placeholder="e.g. user@company.com"
+                  disabled={!canWrite}
+                />
+
+                <Field
+                  label="SMTP Password / App Password"
+                  id="smtp-password"
+                  type="password"
+                  value={smtpPassword}
+                  onChange={setSmtpPassword}
+                  placeholder={
+                    emailConfig?.has_password
+                      ? "•••••••• (stored securely)"
+                      : "Password or App Password"
+                  }
+                  disabled={!canWrite}
+                />
+
+                <Field
+                  label="Sender Address (From)"
+                  id="smtp-from"
+                  value={fromEmail}
+                  onChange={setFromEmail}
+                  placeholder="Aegis <noreply@company.com>"
+                  disabled={!canWrite}
+                />
+
+                {canWrite && (
+                  <div className="sm:col-span-2 md:col-span-3 flex flex-wrap items-center gap-3 pt-2">
+                    <Button type="submit" disabled={savingEmail}>
+                      {savingEmail ? "Saving…" : "Save SMTP Settings"}
+                    </Button>
+                    {emailNotice && (
+                      <span className="text-xs font-bold text-[var(--color-positive)]">
+                        {emailNotice}
+                      </span>
+                    )}
+                    {emailError && (
+                      <span className="text-xs font-bold text-[var(--color-negative)]">
+                        {emailError}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </form>
+            </div>
+          )}
+
+          {emailProvider === "resend" && (
+            <div className="space-y-4">
+              <div className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] p-3 text-xs text-[var(--color-muted-light)] leading-relaxed">
+                <span className="font-bold text-[var(--color-ink)]">Resend API:</span> Use your API key from resend.com. If you have not verified your custom domain in Resend, use <code className="text-[var(--color-ink)]">Aegis &lt;onboarding@resend.dev&gt;</code> as your From address.
+              </div>
+
+              <form onSubmit={handleSaveEmailSettings} className="grid gap-4 sm:grid-cols-2">
+                <Field
+                  label="Resend API Key"
+                  id="resend-key"
+                  type="password"
+                  value={resendApiKey}
+                  onChange={setResendApiKey}
+                  placeholder={
+                    emailConfig?.has_api_key
+                      ? "re_•••••••• (stored securely)"
+                      : "re_123456789..."
+                  }
+                  disabled={!canWrite}
+                  required
+                />
+
+                <Field
+                  label="Sender Address (From)"
+                  id="resend-from"
+                  value={fromEmail}
+                  onChange={setFromEmail}
+                  placeholder="Aegis <onboarding@resend.dev>"
+                  disabled={!canWrite}
+                />
+
+                {canWrite && (
+                  <div className="sm:col-span-2 flex flex-wrap items-center gap-3 pt-2">
+                    <Button type="submit" disabled={savingEmail}>
+                      {savingEmail ? "Saving…" : "Save Resend Settings"}
+                    </Button>
+                    {emailNotice && (
+                      <span className="text-xs font-bold text-[var(--color-positive)]">
+                        {emailNotice}
+                      </span>
+                    )}
+                    {emailError && (
+                      <span className="text-xs font-bold text-[var(--color-negative)]">
+                        {emailError}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </form>
+            </div>
+          )}
+
+          {emailProvider === "none" && (
+            <div className="space-y-3">
+              <p className="text-xs text-[var(--color-muted-light)]">
+                Transactional email delivery is disabled. Member invitations will generate a direct single-use activation link that can be copied manually from the Teams page.
+              </p>
+              {canWrite && (
+                <Button onClick={() => handleSaveEmailSettings()} disabled={savingEmail}>
+                  {savingEmail ? "Saving…" : "Save Setting (Disable Email)"}
+                </Button>
+              )}
+            </div>
+          )}
+
+          {/* Test Email Verification Box */}
+          {canWrite && emailProvider !== "none" && (
+            <div className="mt-6 border-t border-[var(--color-line)] pt-5">
+              <div className="flex flex-wrap items-end justify-between gap-4">
+                <div>
+                  <h4 className="text-xs font-bold text-[var(--color-ink)]">
+                    Verify Email Delivery
+                  </h4>
+                  <p className="text-[11px] text-[var(--color-muted-light)]">
+                    Dispatch a real test message to verify your SMTP server or Resend connection.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-end gap-2.5">
+                  <div className="w-56">
+                    <Field
+                      label="Test Recipient (Optional)"
+                      id="test-recipient"
+                      type="email"
+                      value={testRecipient}
+                      onChange={setTestRecipient}
+                      placeholder="Defaults to your email"
+                    />
+                  </div>
+                  <Button
+                    variant="secondary"
+                    type="button"
+                    onClick={handleSendTestEmail}
+                    disabled={testingEmail}
+                  >
+                    {testingEmail ? "Testing…" : "Send Test Email"}
+                  </Button>
+                </div>
+              </div>
+
+              {testResult && (
+                <div
+                  className={`mt-3 rounded-xl border p-3.5 text-xs font-medium ${
+                    testResult.sent
+                      ? "border-[var(--color-positive-line)] bg-[var(--color-positive-surface)] text-[var(--color-positive)]"
+                      : "border-[var(--color-negative-line)] bg-[var(--color-negative-surface)] text-[var(--color-negative)]"
+                  }`}
+                >
+                  <div className="font-bold mb-0.5">
+                    {testResult.sent ? "Delivery Successful" : "Delivery Refused"}
+                  </div>
+                  <p className="leading-relaxed">{testResult.message}</p>
+                </div>
+              )}
+            </div>
+          )}
+        </Card>
+      </div>
 
         <Card className="p-6">
           <h3 className="text-sm font-medium text-[var(--color-ink)]">Data handling</h3>

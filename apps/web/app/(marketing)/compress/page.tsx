@@ -56,7 +56,7 @@ export default function CompressPage() {
       messages = JSON.parse(input);
       if (!Array.isArray(messages)) throw new Error("Must be an array");
     } catch {
-      setError("Invalid JSON — paste a messages array like the example.");
+      setError("Invalid JSON - paste a messages array like the example.");
       setLoading(false);
       return;
     }
@@ -95,7 +95,7 @@ export default function CompressPage() {
         </h1>
         <p className="text-lg text-gray-400 max-w-2xl mx-auto">
           Paste any OpenAI-format conversation. Aegis runs its actual compression
-          pipeline and shows you exactly how many tokens — and dollars — it
+          pipeline and shows you exactly how many tokens - and dollars - it
           would save, live.
         </p>
       </section>
@@ -218,7 +218,7 @@ export default function CompressPage() {
                       {result.cache_bust.occurrences} dynamic value
                       {result.cache_bust.occurrences !== 1 ? "s" : ""}{" "}
                       (timestamp, UUID, etc.) that invalidate the provider&apos;s
-                      prefix cache on every request — costing you cached-token
+                      prefix cache on every request - costing you cached-token
                       discounts.
                     </p>
                   </div>

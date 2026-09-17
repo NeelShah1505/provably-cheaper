@@ -8,7 +8,7 @@ export const metadata: Metadata = {
 };
 
 /**
- * Global 404 — catches any URL that matches no route at all.
+ * Global 404 - catches any URL that matches no route at all.
  *
  * Deliberately self-contained rather than reusing the marketing header: a mistyped or
  * stale link could point anywhere (a dashboard page, an old docs anchor, a typo), so this
@@ -32,7 +32,7 @@ export default function NotFound() {
         This page took a wrong turn.
       </h1>
       <p className="mx-auto mt-4 max-w-md text-sm font-medium text-[var(--color-muted-on-desk)]">
-        Nothing lives at this address — the link may be old, or the URL has a typo.
+        Nothing lives at this address - the link may be old, or the URL has a typo.
         Everything else on Aegis is exactly where you left it.
       </p>
 

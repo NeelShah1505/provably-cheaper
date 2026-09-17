@@ -4,7 +4,7 @@ import { useMemo, useState } from "react";
 import { formatUsd, savingsSharePercent } from "@/lib/format";
 
 /**
- * Enterprise AI Savings & ROI Calculator — Deskwork design system (see app/globals.css, docs/design.md).
+ * Enterprise AI Savings & ROI Calculator - Deskwork design system (see app/globals.css, docs/design.md).
  */
 
 const PLANS = [

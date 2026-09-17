@@ -28,7 +28,7 @@ import { useAuth } from "@/lib/auth-context";
  * Billing, credits and chargeback.
  *
  * The number that matters on this page is the customer net, not the fee. Aegis charges a
- * share of savings it created, so the honest framing is "you kept X after we took Y" —
+ * share of savings it created, so the honest framing is "you kept X after we took Y" -
  * and if that number is ever negative or zero the page should say so plainly rather than
  * showing a large gross-savings figure and hoping nobody subtracts.
  */
@@ -105,7 +105,7 @@ export default function BillingPage() {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 2000);
     } catch {
-      // Clipboard access can be denied outright. Say nothing rather than throwing — the
+      // Clipboard access can be denied outright. Say nothing rather than throwing - the
       // URL is visible on screen and can be selected by hand.
     }
   }
@@ -129,7 +129,7 @@ export default function BillingPage() {
       <SectionHeader
         eyebrow="Account"
         title="Billing and credits"
-        description="Aegis charges a share of the savings it produced, and nothing when it produced none. Provider costs are billed to you directly by each provider under BYOK — they never pass through us."
+        description="Aegis charges a share of the savings it produced, and nothing when it produced none. Provider costs are billed to you directly by each provider under BYOK - they never pass through us."
       />
 
       {error && (

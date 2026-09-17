@@ -14,13 +14,13 @@ import {
 import { formatTimestamp } from "@/lib/format";
 
 /**
- * Every mutating action across every organisation, with the actor and what changed —
+ * Every mutating action across every organisation, with the actor and what changed -
  * the operator view. `GET /api/admin/audit` with no `org_id` is genuinely cross-org; the
  * filter below narrows it, same idea as the Request Logs page's own project filter.
  */
 function renderAuditDetails(entry: AuditEntry) {
   if (!entry.metadata || Object.keys(entry.metadata).length === 0) {
-    return <span className="text-[var(--color-muted-light)]">—</span>;
+    return <span className="text-[var(--color-muted-light)]">-</span>;
   }
   const m = entry.metadata;
   if (entry.action === "team.created" && m.name) {

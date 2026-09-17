@@ -3,7 +3,7 @@ import { Space_Grotesk, Spectral, Caveat, JetBrains_Mono } from "next/font/googl
 import "./globals.css";
 
 // Four voices: UI chrome (Space Grotesk), documents & headings (Spectral),
-// exact/machine values (JetBrains Mono), and the human voice (Caveat) —
+// exact/machine values (JetBrains Mono), and the human voice (Caveat) -
 // used sparingly, never as a system font.
 const sans = Space_Grotesk({
   subsets: ["latin"],
@@ -35,7 +35,7 @@ const mono = JetBrains_Mono({
 export const metadata: Metadata = {
   metadataBase: new URL(process.env.NEXT_PUBLIC_SITE_URL ?? "https://aegis.dev"),
   title: {
-    default: "Aegis — Enterprise AI Cost Optimization & Intelligent Gateway",
+    default: "Aegis: Enterprise AI Cost Optimization & Intelligent Gateway",
     template: "%s · Aegis",
   },
   description:
@@ -61,7 +61,7 @@ export const metadata: Metadata = {
   },
   twitter: {
     card: "summary_large_image",
-    title: "Aegis — Cut Enterprise AI bills by up to 70%",
+    title: "Aegis: Cut Enterprise AI bills by up to 70%",
     description:
       "Intelligent AI gateway with quality-aware routing, semantic caching, and auditable savings.",
   },

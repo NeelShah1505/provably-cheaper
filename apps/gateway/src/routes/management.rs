@@ -1179,6 +1179,317 @@ pub async fn update_org(
     }
 }
 
+/// `GET /api/org/settings/email`
+pub async fn get_email_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    match async {
+        let context = require_writer(&state, &headers).await?;
+        let pool = state.db()?;
+        let db_settings = repo::get_org_email_settings(pool, context.org_id).await?;
+
+        let (configured, provider, host, port, username, secure, from_email, has_password, has_api_key, source) =
+            if let Some(ref db) = db_settings {
+                let p = db.provider.as_deref().unwrap_or("none");
+                if p == "smtp" && db.smtp_host.is_some() {
+                    (
+                        true,
+                        "smtp".to_string(),
+                        db.smtp_host.clone(),
+                        db.smtp_port.unwrap_or(587),
+                        db.smtp_username.clone(),
+                        db.smtp_secure.clone().or_else(|| Some("starttls".into())),
+                        db.from_email.clone(),
+                        db.smtp_password.as_ref().map(|s| !s.is_empty()).unwrap_or(false),
+                        false,
+                        "database".to_string(),
+                    )
+                } else if p == "resend" && db.resend_api_key.is_some() {
+                    (
+                        true,
+                        "resend".to_string(),
+                        None,
+                        587,
+                        None,
+                        Some("tls".to_string()),
+                        db.from_email.clone(),
+                        false,
+                        db.resend_api_key.as_ref().map(|s| !s.is_empty()).unwrap_or(false),
+                        "database".to_string(),
+                    )
+                } else {
+                    check_system_email_config(&state.config)
+                }
+            } else {
+                check_system_email_config(&state.config)
+            };
+
+        Ok::<_, AegisError>(respond(
+            StatusCode::OK,
+            serde_json::json!({
+                "configured": configured,
+                "provider": provider,
+                "smtp_host": host,
+                "smtp_port": port,
+                "smtp_username": username,
+                "smtp_secure": secure,
+                "from_email": from_email,
+                "has_password": has_password,
+                "has_api_key": has_api_key,
+                "source": source,
+            }),
+        ))
+    }
+    .await
+    {
+        Ok(response) => response,
+        Err(e) => e.into_response(),
+    }
+}
+
+fn check_system_email_config(
+    config: &crate::config::Config,
+) -> (
+    bool,
+    String,
+    Option<String>,
+    u16,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    bool,
+    bool,
+    String,
+) {
+    if let Some(ref host) = config.smtp_host {
+        (
+            true,
+            "smtp".into(),
+            Some(host.clone()),
+            config.smtp_port,
+            config.smtp_username.clone(),
+            config.smtp_secure.clone().or_else(|| Some("starttls".into())),
+            Some(config.email_from.clone()),
+            config.smtp_password.is_some(),
+            false,
+            "environment".into(),
+        )
+    } else if let Some(ref _key) = config.resend_api_key {
+        (
+            true,
+            "resend".into(),
+            None,
+            587,
+            None,
+            Some("tls".into()),
+            Some(config.email_from.clone()),
+            false,
+            true,
+            "environment".into(),
+        )
+    } else {
+        (
+            false,
+            "none".into(),
+            None,
+            587,
+            None,
+            Some("starttls".into()),
+            Some(config.email_from.clone()),
+            false,
+            false,
+            "none".into(),
+        )
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateEmailSettingsRequest {
+    pub provider: String,
+    #[serde(default)]
+    pub smtp_host: Option<String>,
+    #[serde(default)]
+    pub smtp_port: Option<u16>,
+    #[serde(default)]
+    pub smtp_username: Option<String>,
+    #[serde(default)]
+    pub smtp_password: Option<String>,
+    #[serde(default)]
+    pub smtp_secure: Option<String>,
+    #[serde(default)]
+    pub from_email: Option<String>,
+    #[serde(default)]
+    pub resend_api_key: Option<String>,
+}
+
+/// `POST /api/org/settings/email`
+pub async fn save_email_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<UpdateEmailSettingsRequest>,
+) -> Response {
+    match async {
+        let context = require_writer(&state, &headers).await?;
+        let pool = state.db()?;
+
+        if !matches!(request.provider.as_str(), "smtp" | "resend" | "none") {
+            return Err(AegisError::BadRequest(
+                "provider must be 'smtp', 'resend', or 'none'".into(),
+            ));
+        }
+
+        let existing = repo::get_org_email_settings(pool, context.org_id).await?;
+
+        // Merge password and api key so masked placeholders or empty strings preserve previous secret
+        let smtp_password = match request.smtp_password {
+            Some(p) if !p.trim().is_empty() && !p.contains('•') => Some(p.trim().to_string()),
+            _ => existing.as_ref().and_then(|e| e.smtp_password.clone()),
+        };
+        let resend_api_key = match request.resend_api_key {
+            Some(k) if !k.trim().is_empty() && !k.contains('•') => Some(k.trim().to_string()),
+            _ => existing.as_ref().and_then(|e| e.resend_api_key.clone()),
+        };
+
+        let settings = repo::OrgEmailSettings {
+            provider: Some(request.provider.clone()),
+            smtp_host: request.smtp_host.filter(|s| !s.trim().is_empty()),
+            smtp_port: request.smtp_port,
+            smtp_username: request.smtp_username.filter(|s| !s.trim().is_empty()),
+            smtp_password,
+            smtp_secure: request.smtp_secure.filter(|s| !s.trim().is_empty()),
+            from_email: request.from_email.filter(|s| !s.trim().is_empty()),
+            resend_api_key,
+        };
+
+        repo::save_org_email_settings(pool, context.org_id, &settings).await?;
+
+        audit(
+            &state,
+            &context,
+            "org.email_settings_updated",
+            "organization",
+            Some(context.org_id),
+            Some(serde_json::json!({
+                "provider": request.provider,
+                "smtp_host": settings.smtp_host,
+                "smtp_port": settings.smtp_port,
+                "smtp_username": settings.smtp_username,
+                "from_email": settings.from_email,
+            })),
+        )
+        .await;
+
+        Ok::<_, AegisError>(respond(
+            StatusCode::OK,
+            serde_json::json!({
+                "saved": true,
+                "provider": request.provider,
+                "message": "Email settings saved successfully",
+            }),
+        ))
+    }
+    .await
+    {
+        Ok(response) => response,
+        Err(e) => e.into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TestEmailRequest {
+    #[serde(default)]
+    pub to: Option<String>,
+}
+
+/// `POST /api/org/settings/email/test`
+pub async fn test_email_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<TestEmailRequest>,
+) -> Response {
+    match async {
+        let context = require_writer(&state, &headers).await?;
+        let pool = state.db()?;
+
+        let recipient = match request.to {
+            Some(ref to) if !to.trim().is_empty() => to.trim().to_string(),
+            _ => {
+                if let Some(uid) = context.user_id {
+                    let user = repo::find_user_by_id(pool, uid)
+                        .await?
+                        .ok_or_else(|| AegisError::NotFound("current user not found".into()))?;
+                    user.email
+                } else {
+                    let org = repo::find_org(pool, context.org_id).await?;
+                    org.and_then(|o| o.billing_email)
+                        .unwrap_or_else(|| "admin@aegis.dev".into())
+                }
+            }
+        };
+
+        if !is_plausible_email(&recipient) {
+            return Err(AegisError::BadRequest("invalid recipient email address".into()));
+        }
+
+        let org = repo::find_org(pool, context.org_id).await?;
+        let org_name = org.as_ref().map(|o| o.name.as_str()).unwrap_or("Aegis");
+
+        let subject = format!("Aegis Email Delivery Test ({org_name})");
+        let text = format!(
+            "Hello,\n\nThis is a test message sent from your Aegis instance to verify that your transactional email delivery configuration is working.\n\n\
+             Organisation: {org_name}\n\
+             Timestamp: {}\n\n\
+             If you received this message, your email provider is configured properly and invitation emails will be delivered automatically!",
+            Utc::now().to_rfc3339()
+        );
+        let html = format!(
+            r#"<!DOCTYPE html>
+<html>
+<body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0f172a; color: #f8fafc; padding: 40px 20px;">
+  <div style="max-width: 520px; margin: 0 auto; background: #1e293b; border-radius: 16px; border: 1px solid #334155; padding: 32px; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.1);">
+    <div style="font-size: 20px; font-weight: 700; color: #10b981; margin-bottom: 8px;">Aegis &bull; Connection Verified</div>
+    <h1 style="font-size: 22px; font-weight: 700; color: #f8fafc; margin: 0 0 16px;">Email Delivery Works!</h1>
+    <p style="font-size: 15px; color: #94a3b8; line-height: 1.6; margin: 0 0 24px;">
+      This test message confirms that your transactional email settings for <strong style="color: #f8fafc;">{org_name}</strong> are working properly. Invitation emails and alerts will now be delivered automatically.
+    </p>
+    <div style="font-size: 12px; color: #64748b; border-top: 1px solid #334155; padding-top: 16px;">
+      Delivered to: <span style="color: #38bdf8;">{recipient}</span><br>
+      Timestamp: {}
+    </div>
+  </div>
+</body>
+</html>"#,
+            Utc::now().to_rfc3339()
+        );
+
+        let delivery = crate::workers::budget_alerts::send_email_for_org(
+            &state,
+            Some(context.org_id),
+            &recipient,
+            &subject,
+            &text,
+            Some(&html),
+        )
+        .await;
+
+        Ok::<_, AegisError>(respond(
+            StatusCode::OK,
+            serde_json::json!({
+                "sent": delivery.sent,
+                "provider": delivery.provider,
+                "error": delivery.error,
+                "recipient": recipient,
+            }),
+        ))
+    }
+    .await
+    {
+        Ok(response) => response,
+        Err(e) => e.into_response(),
+    }
+}
+
 /// `GET /api/org/members`
 pub async fn list_members(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match async {
@@ -1369,20 +1680,15 @@ pub(crate) async fn add_member_and_send_invite(
 </html>"#
     );
 
-    let delivery_status = crate::workers::budget_alerts::send_email_with_status(
-        &state.http,
-        &state.config,
+    let delivery_status = crate::workers::budget_alerts::send_email_for_org(
+        state,
+        Some(org_id),
         email,
         &subject,
         &text,
         Some(&html),
     )
-    .await
-    .unwrap_or_else(|e| crate::workers::budget_alerts::EmailDeliveryStatus {
-        sent: false,
-        provider: "unknown".into(),
-        error: Some(format!("Internal email dispatch failure: {e}")),
-    });
+    .await;
 
     Ok((user.id, invite_url, delivery_status))
 }
@@ -2431,6 +2737,64 @@ pub async fn add_team_member(
             Some(serde_json::json!({"user_id": request.user_id, "role": request.role})),
         )
         .await;
+
+        // Notify member of project assignment
+        if let Ok(Some(target_user)) = repo::find_user_by_id(pool, request.user_id).await {
+            let team_name = repo::find_team(pool, team_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|t| t.name)
+                .unwrap_or_else(|| "project".into());
+            let org_name = repo::find_org(pool, context.org_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|o| o.name)
+                .unwrap_or_else(|| "Aegis".into());
+
+            let role_label = match request.role.as_str() {
+                "lead" => "Project Lead",
+                _ => "Project Member",
+            };
+            let subject = format!("You've been added to project {team_name} in {org_name}");
+            let text = format!(
+                "Hello,\n\nYou have been added to the project '{team_name}' in {org_name} on Aegis with the standing of {role_label}.\n\n\
+                 Log in to your Aegis dashboard to access project resources and view allocations:\n\
+                 {}/team/{team_id}",
+                state.config.app_url
+            );
+            let html = format!(
+                r#"<!DOCTYPE html>
+<html>
+<body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0f172a; color: #f8fafc; padding: 40px 20px;">
+  <div style="max-width: 520px; margin: 0 auto; background: #1e293b; border-radius: 16px; border: 1px solid #334155; padding: 32px;">
+    <div style="font-size: 20px; font-weight: 700; color: #38bdf8; margin-bottom: 8px;">Aegis</div>
+    <h1 style="font-size: 22px; font-weight: 700; color: #f8fafc; margin: 0 0 16px;">Added to {team_name}</h1>
+    <p style="font-size: 15px; color: #94a3b8; line-height: 1.6; margin: 0 0 24px;">
+      You have been added to project <strong style="color: #f8fafc;">{team_name}</strong> in {org_name} as a <strong style="color: #f8fafc;">{role_label}</strong>.
+    </p>
+    <div style="margin: 28px 0;">
+      <a href="{}/team/{team_id}" style="display: inline-block; background: #0284c7; color: #ffffff; padding: 12px 24px; border-radius: 10px; font-size: 14px; font-weight: 600; text-decoration: none;">
+        View Project &rarr;
+      </a>
+    </div>
+  </div>
+</body>
+</html>"#,
+                state.config.app_url
+            );
+            crate::workers::budget_alerts::send_email_for_org(
+                &state,
+                Some(context.org_id),
+                &target_user.email,
+                &subject,
+                &text,
+                Some(&html),
+            )
+            .await;
+        }
+
         Ok::<_, AegisError>(respond(
             StatusCode::OK,
             serde_json::json!({"team_id": team_id, "user_id": request.user_id, "role": request.role}),

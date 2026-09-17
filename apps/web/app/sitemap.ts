@@ -4,7 +4,7 @@ import type { MetadataRoute } from "next";
  * Sitemap for the marketing site.
  *
  * Only public pages appear. Authenticated routes are excluded here, disallowed in
- * `public/robots.txt`, and marked `noindex` by the dashboard layout — three layers,
+ * `public/robots.txt`, and marked `noindex` by the dashboard layout - three layers,
  * because a sitemap listing a page a crawler cannot reach is a crawl error, and a
  * dashboard URL appearing in a search result is worse than that.
  *

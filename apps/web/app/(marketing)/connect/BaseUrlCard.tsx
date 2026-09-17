@@ -43,7 +43,7 @@ export function BaseUrlCard() {
         </button>
       </div>
       <div className="mt-2 text-xs text-[var(--color-muted)] font-medium">
-        Paste this one URL into any tool — OpenAI-compatible apps and Claude Code alike. That&apos;s it.
+        Paste this one URL into any tool - OpenAI-compatible apps and Claude Code alike. That&apos;s it.
       </div>
     </div>
   );

@@ -14,7 +14,7 @@ export function meterPct(used: number, limit: number): number {
 }
 
 /**
- * The meters under one roster row — or the quiet line that says there is no allocation.
+ * The meters under one roster row - or the quiet line that says there is no allocation.
  *
  * The token and money sides are independent: a token-only allocation carries the
  * `UNCAPPED_MC` sentinel on the money side, a number larger than `MAX_SAFE_INTEGER`, which
@@ -22,7 +22,7 @@ export function meterPct(used: number, limit: number): number {
  * a near-exhausted allocation reads as a warning, not a coincidence.
  *
  * Lives here rather than inside a page because the project page and the projects list both
- * render it — one implementation, so a change to what a meter means cannot land in one
+ * render it - one implementation, so a change to what a meter means cannot land in one
  * place and not the other.
  */
 export function AllocationMeters({ member }: { member: TeamMember }) {
@@ -37,7 +37,7 @@ export function AllocationMeters({ member }: { member: TeamMember }) {
   if (tokenPct === null && moneyPct === null) {
     return (
       <p className="text-[11px] font-medium text-[var(--color-muted-light)]">
-        No allocation set — bounded by this project&rsquo;s budget and the organisation
+        No allocation set: bounded by this project&rsquo;s budget and the organisation
         ceiling.
       </p>
     );

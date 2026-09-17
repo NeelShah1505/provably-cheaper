@@ -24,17 +24,17 @@ import { formatRelative } from "@/lib/format";
 import { useAuth } from "@/lib/auth-context";
 
 /**
- * Security & Compliance — the Enterprise administration surface.
+ * Security & Compliance - the Enterprise administration surface.
  *
  * This page is the fix for a real gap: the onboarding tour has told every Enterprise
  * admin since it was written that "Settings includes SSO/SCIM configuration, an
- * exportable audit log, and data-residency controls" — none of which existed anywhere
+ * exportable audit log, and data-residency controls" - none of which existed anywhere
  * in the dashboard. `GET /api/auth/sso/connections` was read-only (nothing could ever
  * write the row it reads), SCIM tokens had a full API and no UI, and the audit-log
  * endpoints had no plan gate at all despite being sold as Enterprise-exclusive. All four
  * are real here: SSO is configurable, SCIM tokens are issued and revoked from this page,
  * the audit log is browsable and exportable, and data residency is shown as what it
- * actually is — a value fixed at provisioning, not a toggle a dashboard should offer.
+ * actually is - a value fixed at provisioning, not a toggle a dashboard should offer.
  */
 export default function SecurityPage() {
   const { canWrite, planFeatures, organization } = useAuth();
@@ -193,7 +193,7 @@ export default function SecurityPage() {
         <SectionHeader
           eyebrow="Governance"
           title="Security & Compliance"
-          description="Single sign-on, SCIM provisioning, an exportable audit log, and data residency — everything a compliance review asks for."
+          description="Single sign-on, SCIM provisioning, an exportable audit log, and data residency - everything a compliance review asks for."
         />
         <UpgradeRequired feature="Security & Compliance" requiredPlan="Enterprise" />
       </>
@@ -211,7 +211,7 @@ export default function SecurityPage() {
       <SectionHeader
         eyebrow="Governance"
         title="Security & Compliance"
-        description="Single sign-on, SCIM provisioning, an exportable audit log, and data residency — everything a compliance review asks for."
+        description="Single sign-on, SCIM provisioning, an exportable audit log, and data residency - everything a compliance review asks for."
       />
 
       {error && (
@@ -227,7 +227,7 @@ export default function SecurityPage() {
           </h3>
           <p className="mt-1 text-xs font-medium text-[var(--color-ink)]">
             Two things most Enterprise teams configure before rolling this out
-            org-wide — neither is required to keep using Aegis in the meantime.
+            org-wide - neither is required to keep using Aegis in the meantime.
           </p>
           <ul className="mt-3 space-y-1.5 text-xs font-medium text-[var(--color-ink)]">
             <li>1. Connect your identity provider below, so people sign in with SSO instead of a password.</li>
@@ -296,7 +296,7 @@ export default function SecurityPage() {
               required
               hint={
                 connection
-                  ? "Leave set to rotate it — it's never shown back once saved."
+                  ? "Leave set to rotate it - it's never shown back once saved."
                   : "Stored encrypted, never returned by the API."
               }
             />
@@ -350,7 +350,7 @@ export default function SecurityPage() {
             </h3>
             <p className="mt-1 text-xs text-[var(--color-muted-light)]">
               Give this token to your identity provider so it can create, update, and
-              deprovision accounts automatically — a departing employee loses access the
+              deprovision accounts automatically - a departing employee loses access the
               moment your IdP removes them, not whenever someone remembers to.
             </p>
           </div>
@@ -386,7 +386,7 @@ export default function SecurityPage() {
         {justIssued && (
           <div className="mt-4 rounded-xl border border-[var(--color-accent-dark)] bg-[var(--color-accent-bg)] p-4">
             <p className="text-xs font-bold text-[var(--color-accent-dark)]">
-              Copy this token now — it will not be shown again
+              Copy this token now - it will not be shown again
             </p>
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <code className="tabular flex-1 overflow-x-auto rounded-lg border border-[#3C3324] bg-[#201B14] px-3 py-2 text-xs text-[#F7F1E4]">
@@ -439,14 +439,14 @@ export default function SecurityPage() {
       <Card className="mb-6 p-6">
         <h3 className="text-sm font-medium text-[var(--color-ink)]">Data residency</h3>
         <p className="mt-1 text-xs text-[var(--color-muted-light)]">
-          Fixed at provisioning, not a setting this page can change — moving a live
+          Fixed at provisioning, not a setting this page can change - moving a live
           tenant&rsquo;s region means migrating its data, which is a supported but
           deliberate operation, not a toggle.
         </p>
         <div className="mt-4 flex items-baseline justify-between gap-4 rounded-xl border border-[var(--color-line)] bg-[var(--color-surface2)] p-3 text-sm">
           <span className="text-[var(--color-muted-light)]">Region</span>
           <span className="tabular font-bold text-[var(--color-ink)]">
-            {organization?.region ?? "—"}
+            {organization?.region ?? "-"}
           </span>
         </div>
         <p className="mt-3 text-xs font-medium text-[var(--color-muted-light)]">

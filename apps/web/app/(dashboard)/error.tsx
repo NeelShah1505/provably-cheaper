@@ -5,7 +5,7 @@ import Link from "next/link";
 import { Card } from "@/components/ui";
 
 /**
- * Error boundary scoped to the dashboard route group — a crash on, say, the usage page
+ * Error boundary scoped to the dashboard route group - a crash on, say, the usage page
  * loses that one page's content but keeps the sidebar and org context intact, rather than
  * dropping a signed-in person back to a bare error screen with no way back into the
  * product. Shows no exception detail, same reasoning as the root `error.tsx`.
@@ -37,7 +37,7 @@ export default function DashboardError({
       </p>
       <p className="mx-auto mt-1 max-w-md text-xs font-medium text-[var(--color-muted)]">
         Nothing you did caused this, and the rest of your dashboard is unaffected. Try again
-        — if it keeps happening, our team can look it up
+        - if it keeps happening, our team can look it up
         {error.digest ? " from the reference below" : ""}.
       </p>
       {error.digest && (

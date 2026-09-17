@@ -5,13 +5,13 @@ import Link from "next/link";
 import { AegisLogo } from "@/components/ui";
 
 /**
- * Global error boundary — catches a render-time exception anywhere under the root layout.
+ * Global error boundary - catches a render-time exception anywhere under the root layout.
  * Must be a Client Component; Next.js requirement, not a stylistic choice.
  *
  * Deliberately shows nothing from `error.message`: this boundary can catch failures from
  * any page, including ones handling billing or credentials, and an unfiltered exception
  * message is exactly the kind of internal detail `AegisError::Internal`'s own client-facing
- * rule on the gateway side already refuses to leak. `error.digest` is safe and useful —
+ * rule on the gateway side already refuses to leak. `error.digest` is safe and useful -
  * it's an opaque correlation id Next.js mints for production errors, meant to be quoted to
  * support, not a description of what broke.
  */
@@ -42,7 +42,7 @@ export default function GlobalErrorBoundary({
         This page hit a snag on our end.
       </h1>
       <p className="mx-auto mt-4 max-w-md text-sm font-medium text-[var(--color-muted-on-desk)]">
-        Nothing you did caused this. Try again — if it keeps happening, our team can look
+        Nothing you did caused this. Try again - if it keeps happening, our team can look
         it up{error.digest ? " from the reference below" : ""}.
       </p>
 

@@ -3,7 +3,7 @@ import { SavingsCalculator } from "@/components/savings-calculator";
 import { AegisLogo } from "@/components/ui";
 
 /**
- * Aegis Homepage — Deskwork design system: dark desk chrome, warm paper
+ * Aegis Homepage - Deskwork design system: dark desk chrome, warm paper
  * content surfaces, hard offset shadows, ink structure, red as the only
  * event color. See app/globals.css and docs/design.md.
  */
@@ -36,11 +36,11 @@ export default function HomePage() {
           </div>
 
           <h1 className="mt-3 text-balance text-3xl font-bold leading-tight tracking-tight sm:text-5xl text-[var(--color-ink)]">
-            Every AI call — cheaper, governed, audited.
+            Every AI call - cheaper, governed, audited.
           </h1>
 
           <p className="mx-auto mt-5 max-w-xl text-[var(--color-muted)] text-base sm:text-lg font-semibold leading-relaxed">
-            Cut AI spend, enforce policy, and keep an audit trail for every request — no code changes.
+            Cut AI spend, enforce policy, and keep an audit trail for every request - no code changes.
           </p>
 
           <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
@@ -59,7 +59,7 @@ export default function HomePage() {
           </div>
 
           <p className="mt-3 text-xs text-[var(--color-muted-light)] font-medium">
-            Aegis is live — request access or start free on shared models. No credit card required.
+            Aegis is live - request access or start free on shared models. No credit card required.
           </p>
 
           {/* 4 Stat Metrics, paper-toned */}
@@ -83,10 +83,10 @@ export default function HomePage() {
         />
         <div className="relative mx-auto max-w-3xl text-center">
           <div className="font-mono text-[11px] font-bold uppercase tracking-[0.2em] text-[var(--color-accent)]">
-            ✦ New — Interactive Experience
+            ✦ New - Interactive Experience
           </div>
           <h2 className="mt-3 text-2xl sm:text-3xl font-bold tracking-tight text-[var(--color-ink)]">
-            Watch every request get classified, routed, and saved — live
+            Watch every request get classified, routed, and saved - live
           </h2>
           <p className="mx-auto mt-3 max-w-xl text-xs sm:text-sm text-[var(--color-muted)] font-semibold">
             Three interactive stations: a pipeline visualizer, a cost battle arena, and an X-Ray audit trail.
@@ -135,11 +135,11 @@ export default function HomePage() {
             />
             <ProblemCard
               title="No governance"
-              description="One team, one runaway agent, or one bad prompt can burn the month's budget — with no hard limits and no per-client controls."
+              description="One team, one runaway agent, or one bad prompt can burn the month's budget - with no hard limits and no per-client controls."
             />
             <ProblemCard
               title="Quality is a guess"
-              description="“Use a cheaper model” is the obvious lever, but no one can prove it won't hurt the customer experience — so nobody pulls it."
+              description="“Use a cheaper model” is the obvious lever, but no one can prove it won't hurt the customer experience - so nobody pulls it."
             />
           </div>
         </div>
@@ -157,7 +157,7 @@ export default function HomePage() {
         </div>
         <div className="mt-5">
           <p className="mx-auto max-w-2xl text-center text-[var(--color-muted-on-desk)] font-semibold text-sm sm:text-base">
-            Point your apps at Aegis instead of a model provider. From that moment your AI runs cheaper, stays governed, and every dollar is accounted for — across whichever models you choose to use.
+            Point your apps at Aegis instead of a model provider. From that moment your AI runs cheaper, stays governed, and every dollar is accounted for - across whichever models you choose to use.
           </p>
 
           <div className="mt-6 flex flex-col items-stretch gap-3 sm:flex-row sm:items-stretch">
@@ -166,7 +166,7 @@ export default function HomePage() {
                 Your side
               </div>
               <div className="mt-2 font-bold text-[var(--color-ink)] text-base">Apps &amp; agents</div>
-              <p className="mt-1 text-xs text-[var(--color-muted)] font-medium">No code changes — one endpoint, one key.</p>
+              <p className="mt-1 text-xs text-[var(--color-muted)] font-medium">No code changes - one endpoint, one key.</p>
             </div>
 
             <span className="self-center text-center text-2xl text-[var(--color-paper-on-desk)] font-bold sm:px-1">→</span>
@@ -191,12 +191,12 @@ export default function HomePage() {
                 Any model
               </div>
               <div className="mt-2 font-bold text-[var(--color-ink)] text-base">Your key or ours</div>
-              <p className="mt-1 text-xs text-[var(--color-muted)] font-medium">Open, premium, or private — per model.</p>
+              <p className="mt-1 text-xs text-[var(--color-muted)] font-medium">Open, premium, or private - per model.</p>
             </div>
           </div>
 
           <p className="mx-auto mt-6 max-w-2xl text-center text-xs sm:text-sm text-[var(--color-muted-on-desk)] font-medium">
-            <b className="text-[var(--color-paper-on-desk)] font-bold">Works with the tools you already use.</b> Anything with an API base-URL setting is one paste away — <b>Cursor, Continue, Cline, aider, VS Code, the OpenAI SDK</b>, and <b>Claude Code</b> (we speak the Anthropic API too). No SDK to adopt, no code to rewrite.
+            <b className="text-[var(--color-paper-on-desk)] font-bold">Works with the tools you already use.</b> Anything with an API base-URL setting is one paste away - <b>Cursor, Continue, Cline, aider, VS Code, the OpenAI SDK</b>, and <b>Claude Code</b> (we speak the Anthropic API too). No SDK to adopt, no code to rewrite.
           </p>
         </div>
       </section>
@@ -213,7 +213,7 @@ export default function HomePage() {
         </div>
         <div className="mt-5">
           <p className="mx-auto max-w-2xl text-center text-[var(--color-muted-on-desk)] font-semibold text-xs sm:text-sm">
-            Automatic savings and governance are the same for everyone. Where the tokens come from is your choice — per workspace, and per model.
+            Automatic savings and governance are the same for everyone. Where the tokens come from is your choice - per workspace, and per model.
           </p>
           <div className="mt-6 grid gap-4 sm:grid-cols-2">
             <div className="rounded-2xl border border-[var(--color-ink)] bg-[var(--color-surface)] p-6 shadow-[3px_3px_0_var(--shadow-color)]">
@@ -222,7 +222,7 @@ export default function HomePage() {
               </span>
               <div className="mt-3 font-bold text-[var(--color-ink)] text-lg">Shared models, zero setup</div>
               <p className="mt-1 text-xs sm:text-sm text-[var(--color-muted)] font-medium leading-relaxed">
-                New workspaces run on our shared models out of the box — no key, no card. Savings apply from the first call. Pick your default model any time.
+                New workspaces run on our shared models out of the box - no key, no card. Savings apply from the first call. Pick your default model any time.
               </p>
             </div>
 
@@ -230,7 +230,7 @@ export default function HomePage() {
               <span className="rounded-full bg-[var(--color-accent)] px-3 py-1 font-mono text-[10px] font-bold uppercase tracking-wide text-[var(--color-surface)] border border-[var(--color-accent-dark)]">
                 Bring your own key
               </span>
-              <div className="mt-3 font-bold text-[var(--color-ink)] text-lg">Your account, premium models — Pro</div>
+              <div className="mt-3 font-bold text-[var(--color-ink)] text-lg">Your account, premium models - Pro</div>
               <p className="mt-1 text-xs sm:text-sm text-[var(--color-muted)] font-medium leading-relaxed">
                 On Pro, point any model at your own Anthropic, OpenAI, or Google key and run premium models (Claude, GPT-4o, Gemini) through your account. You pay your provider directly; Aegis makes every call cheaper automatically.
               </p>
@@ -247,10 +247,10 @@ export default function HomePage() {
               Privacy &amp; control
             </div>
             <h2 className="mt-2 text-2xl sm:text-3xl font-bold tracking-tight text-[var(--color-ink)]">
-              A walled garden — your data stays yours
+              A walled garden - your data stays yours
             </h2>
             <p className="mx-auto mt-2 max-w-2xl text-xs sm:text-sm text-[var(--color-muted)] font-semibold">
-              Your AI traffic stays private and provably safe. For regulated and sensitive workloads, Aegis runs as a private, isolated tier — no shared pool, no third-party hop, nothing retained.
+              Your AI traffic stays private and provably safe. For regulated and sensitive workloads, Aegis runs as a private, isolated tier - no shared pool, no third-party hop, nothing retained.
             </p>
           </div>
 
@@ -261,7 +261,7 @@ export default function HomePage() {
               </span>
               <div className="mt-2.5 font-bold text-[var(--color-ink)] text-sm">Per-tenant zero-retention</div>
               <p className="mt-1.5 text-xs text-[var(--color-muted)] font-medium leading-relaxed">
-                Flip a switch and Aegis stores nothing for that tenant — no saved prompts or responses. Usage metering carries no prompt or output content.
+                Flip a switch and Aegis stores nothing for that tenant - no saved prompts or responses. Usage metering carries no prompt or output content.
               </p>
             </div>
 
@@ -271,7 +271,7 @@ export default function HomePage() {
               </span>
               <div className="mt-2.5 font-bold text-[var(--color-ink)] text-sm">Your account, not a shared pool</div>
               <p className="mt-1.5 text-xs text-[var(--color-muted)] font-medium leading-relaxed">
-                Sensitive traffic runs on a direct provider or the tenant&apos;s own key — never a third-party aggregator hop. Per-tenant isolation means data never leaks.
+                Sensitive traffic runs on a direct provider or the tenant&apos;s own key - never a third-party aggregator hop. Per-tenant isolation means data never leaks.
               </p>
             </div>
 
@@ -303,12 +303,12 @@ export default function HomePage() {
             <OutcomeCard
               icon="↓"
               title="Dramatically lower AI spend"
-              description="In our testing across benchmark enterprise workloads, requests cost 74–89% less than the premium baseline — with no drop in quality."
+              description="In our testing across benchmark enterprise workloads, requests cost 74–89% less than the premium baseline - with no drop in quality."
             />
             <OutcomeCard
               icon="⛨"
               title="Spend that can't run away"
-              description="Hard budgets, rate limits, and per-client controls stop overspend before it happens — not after the monthly invoice lands."
+              description="Hard budgets, rate limits, and per-client controls stop overspend before it happens - not after the monthly invoice lands."
             />
             <OutcomeCard
               icon="✓"
@@ -352,7 +352,7 @@ export default function HomePage() {
           <div className="mt-8 grid gap-6 sm:grid-cols-2">
             <div>
               <div className="font-mono text-[11px] font-bold uppercase tracking-wide text-[var(--color-muted-light)]">
-                Before — premium only
+                Before - premium only
               </div>
               <div className="my-1.5 text-3xl font-bold text-[var(--color-accent)]">
                 $100,000 / mo
@@ -364,7 +364,7 @@ export default function HomePage() {
 
             <div>
               <div className="font-mono text-[11px] font-bold uppercase tracking-wide text-[var(--color-ink)]">
-                After — with Aegis
+                After - with Aegis
               </div>
               <div className="my-1.5 text-3xl font-bold text-[var(--color-positive)]">
                 $18,000 / mo
@@ -387,7 +387,7 @@ export default function HomePage() {
               Premium quality, only-when-needed pricing
             </h3>
             <p className="mt-1.5 text-xs sm:text-sm text-[var(--color-muted)] font-medium leading-relaxed">
-              On your own key, simple requests never pay premium prices — while the hardest work still gets your strongest model, so quality never slips. Works across Claude, OpenAI, and Gemini.
+              On your own key, simple requests never pay premium prices - while the hardest work still gets your strongest model, so quality never slips. Works across Claude, OpenAI, and Gemini.
             </p>
           </div>
         </div>
@@ -421,7 +421,7 @@ export default function HomePage() {
             <div className="rounded-2xl border border-[var(--color-ink)] bg-[var(--color-surface)] p-5 shadow-[3px_3px_0_var(--shadow-color)]">
               <div className="font-bold text-[var(--color-ink)] text-base">AI-native product teams</div>
               <p className="mt-1 text-xs sm:text-sm text-[var(--color-muted)] font-medium leading-relaxed">
-                Ship faster and cheaper — cut inference cost without touching your product or risking quality.
+                Ship faster and cheaper - cut inference cost without touching your product or risking quality.
               </p>
             </div>
             <div className="rounded-2xl border border-[var(--color-ink)] bg-[var(--color-surface)] p-5 shadow-[3px_3px_0_var(--shadow-color)]">
@@ -443,7 +443,7 @@ export default function HomePage() {
               Why Aegis, not a gateway or a dashboard
             </h3>
             <p className="mt-2 max-w-3xl text-xs sm:text-sm text-[var(--color-muted)] font-medium leading-relaxed">
-              Point tools give you one piece — a way to call many models, or a spend report. <b className="text-[var(--color-ink)]">Aegis does it all in one place: lowers the bill, keeps you in control, and proves the savings</b>.
+              Point tools give you one piece - a way to call many models, or a spend report. <b className="text-[var(--color-ink)]">Aegis does it all in one place: lowers the bill, keeps you in control, and proves the savings</b>.
             </p>
           </div>
         </div>
@@ -455,7 +455,7 @@ export default function HomePage() {
           Spend less on AI. Control all of it. Prove every dollar.
         </h2>
         <p className="mx-auto max-w-xl text-xs sm:text-sm text-[var(--color-muted-on-desk)] font-semibold">
-          See it on your own traffic — request access and watch the savings and controls appear in minutes.
+          See it on your own traffic - request access and watch the savings and controls appear in minutes.
         </p>
         <div className="flex flex-wrap items-center justify-center gap-3">
           <Link

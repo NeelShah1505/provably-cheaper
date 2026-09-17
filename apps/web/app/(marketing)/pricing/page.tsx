@@ -3,7 +3,7 @@ import Link from "next/link";
 import { SavingsCalculator } from "@/components/savings-calculator";
 
 export const metadata: Metadata = {
-  title: "Transparent Enterprise Pricing — Aegis Gateway",
+  title: "Transparent Enterprise Pricing - Aegis Gateway",
   description:
     "Predictable base subscription plus an auditable share of verified savings. If we deliver zero savings in a month, you owe zero performance fee.",
 };
@@ -18,7 +18,7 @@ const TIERS = [
     summary: "For side projects & initial traffic benchmarking.",
     features: [
       "10,000 requests per month",
-      "Capped to cost-efficient models — Aegis's shared keys, cheap tier only",
+      "Capped to cost-efficient models - Aegis's shared keys, cheap tier only",
       "Full savings dashboard & metrics",
       "Exact-match request caching",
       "Community Discord support",
@@ -36,7 +36,7 @@ const TIERS = [
     summary: "For production SaaS apps, indie hackers, and growing startups.",
     features: [
       "Unlimited monthly requests",
-      "No model-tier cap — cheap through frontier, same classifier, no ceiling",
+      "No model-tier cap - cheap through frontier, same classifier, no ceiling",
       "Bring your own provider keys",
       "Multi-tier semantic caching",
       "Custom routing policies",

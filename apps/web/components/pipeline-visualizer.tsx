@@ -3,7 +3,7 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 
 // ---------------------------------------------------------------------------
-// Station 1: "The Request Journey" — Animated Pipeline Visualizer
+// Station 1: "The Request Journey" - Animated Pipeline Visualizer
 // A glowing request orb travels through Aegis's 5-stage pipeline. Visitors
 // type a prompt and watch it get classified, cached, and routed in real-time.
 // ---------------------------------------------------------------------------
@@ -44,7 +44,7 @@ const PIPELINE_SCENARIOS: PipelineScenario[] = [
     cacheTier: 0,
     requestedModel: "gpt-4o",
     routedModel: "gpt-4o-mini",
-    routingReason: "Complexity downscale — simple classification",
+    routingReason: "Complexity downscale - simple classification",
     compressionBefore: 312,
     compressionAfter: 298,
     baselineCostMc: 7500,
@@ -62,7 +62,7 @@ const PIPELINE_SCENARIOS: PipelineScenario[] = [
     cacheTier: 1,
     requestedModel: "claude-3.5-sonnet",
     routedModel: "cache-layer",
-    routingReason: "Exact match — L1 in-memory hit (<50ns)",
+    routingReason: "Exact match - L1 in-memory hit (<50ns)",
     compressionBefore: 0,
     compressionAfter: 0,
     baselineCostMc: 15000,
@@ -80,7 +80,7 @@ const PIPELINE_SCENARIOS: PipelineScenario[] = [
     cacheTier: 0,
     requestedModel: "claude-3.5-sonnet",
     routedModel: "claude-3.5-sonnet",
-    routingReason: "High reasoning — flagship passthrough",
+    routingReason: "High reasoning - flagship passthrough",
     compressionBefore: 1840,
     compressionAfter: 1620,
     baselineCostMc: 24000,
@@ -98,7 +98,7 @@ const PIPELINE_SCENARIOS: PipelineScenario[] = [
     cacheTier: 3,
     requestedModel: "gpt-4o",
     routedModel: "cache-layer",
-    routingReason: "Semantic match — Qdrant cosine similarity 0.96",
+    routingReason: "Semantic match - Qdrant cosine similarity 0.96",
     compressionBefore: 0,
     compressionAfter: 0,
     baselineCostMc: 10500,
@@ -195,7 +195,7 @@ export function PipelineVisualizer() {
       {/* Prompt Selector */}
       <div className="rounded-2xl border border-[var(--color-ink)] bg-[var(--color-surface)] p-5 shadow-[3px_3px_0_var(--shadow-color)]">
         <div className="text-[11px] font-bold uppercase tracking-[0.16em] text-[var(--color-muted-light)] mb-3">
-          Choose a workload — or watch the request travel
+          Choose a workload - or watch the request travel
         </div>
         <div className="flex flex-wrap gap-2">
           {PIPELINE_SCENARIOS.map((s) => (
@@ -230,7 +230,7 @@ export function PipelineVisualizer() {
         </div>
       </div>
 
-      {/* Pipeline Track — the visual journey */}
+      {/* Pipeline Track - the visual journey */}
       <div className="rounded-2xl border border-[var(--color-ink)] bg-[var(--color-surface)] p-5 shadow-[3px_3px_0_var(--shadow-color)] overflow-hidden">
         <div className="text-[11px] font-bold uppercase tracking-[0.16em] text-[var(--color-ink)] mb-4">
           Deterministic Microsecond Pipeline
@@ -397,7 +397,7 @@ function StageFeatureExtraction({
   return (
     <div>
       <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--color-ink)] mb-2">
-        14-Feature ML Classifier — Top 5 Signals
+        14-Feature ML Classifier - Top 5 Signals
       </div>
       <div className="grid grid-cols-5 gap-2">
         {featureEntries.map(([label, value]) => (
@@ -419,7 +419,7 @@ function StageFeatureExtraction({
           />
         </div>
         <span className="text-xs font-bold font-mono text-[var(--color-ink)]">
-          {score.toFixed(2)} — {band}
+          {score.toFixed(2)} - {band}
         </span>
       </div>
     </div>
@@ -458,8 +458,8 @@ function StageCacheLookup({ result, tier }: { result: string; tier: number }) {
       </div>
       <div className="mt-2 text-xs font-bold text-[var(--color-ink)]">
         Result: <span className="font-mono">{result}</span>
-        {tier === 0 && " — forwarding to routing engine"}
-        {tier > 0 && " — served instantly, zero upstream cost"}
+        {tier === 0 && " - forwarding to routing engine"}
+        {tier > 0 && " - served instantly, zero upstream cost"}
       </div>
     </div>
   );

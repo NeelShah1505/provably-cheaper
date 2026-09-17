@@ -2,7 +2,7 @@ import Link from "next/link";
 import { AegisLogo } from "@/components/ui";
 
 /**
- * Aegis Marketing Shell — dark desk chrome (header, footer), warm paper
+ * Aegis Marketing Shell - dark desk chrome (header, footer), warm paper
  * content sections below. See app/globals.css and docs/design.md.
  */
 export default function MarketingLayout({
@@ -81,7 +81,7 @@ export default function MarketingLayout({
       {/* Main Content */}
       <main>{children}</main>
 
-      {/* Footer — a raised desk panel, not another paper surface */}
+      {/* Footer - a raised desk panel, not another paper surface */}
       <footer className="mt-16 flex flex-wrap items-center justify-between gap-4 border border-[var(--color-desk-line)] bg-[var(--color-desk-raised)] rounded-2xl p-6 text-xs text-[var(--color-muted-on-desk)] font-bold">
         <div className="flex items-center gap-3">
           <div className="flex items-center gap-2">

@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 
 export const metadata: Metadata = {
-  title: "FAQ & Comparison — Aegis Gateway",
+  title: "FAQ & Comparison - Aegis Gateway",
   description:
     "How Aegis compares to gateways, routers, and observability tools. Transparent answers on pricing, zero-retention privacy, and verified savings.",
 };
@@ -73,10 +73,10 @@ const COMPARISON_DATA = [
 const FAQS = [
   {
     q: "How is Aegis different from gateways, routers, and observability tools?",
-    a: "Point tools give you one slice — a way to call many models, or a passive spend report. Aegis sits under your entire AI stack: it actively lowers the bill through microsecond deterministic downscaling, exact-match caching, and lossless context compression, enforces hard budgets, protects quality, and provides an audited breakdown of savings for finance.",
+    a: "Point tools give you one slice - a way to call many models, or a passive spend report. Aegis sits under your entire AI stack: it actively lowers the bill through microsecond deterministic downscaling, exact-match caching, and lossless context compression, enforces hard budgets, protects quality, and provides an audited breakdown of savings for finance.",
   },
   {
-    q: "I already use Cursor / Claude Code / OpenAI SDK — where does Aegis fit?",
+    q: "I already use Cursor / Claude Code / OpenAI SDK - where does Aegis fit?",
     a: "You don't change your code or workflow. You simply set your tool's API base URL to Aegis (http://localhost:8080/v1 or https://api.aegis.dev/v1). Aegis handles prompt classification, cache lookups, and failovers transparently behind the scenes.",
   },
   {
@@ -84,12 +84,12 @@ const FAQS = [
     a: "Yes. Our sub-millisecond classifier evaluates prompt structure, ambiguity, and reasoning depth. Simple queries, categorizations, and extractions route to ultra-fast models (like GPT-4o mini or Haiku), saving up to 94% on those calls without sacrificing user experience.",
   },
   {
-    q: "Will my conversation stay consistent — or could the model change mid-thread?",
+    q: "Will my conversation stay consistent - or could the model change mid-thread?",
     a: "You retain total control. You can lock specific models permanently, use routing hints, or let Aegis optimize only when confidence is 100% assured. High-reasoning and coding tasks are never downgraded.",
   },
   {
     q: "Do I pay twice for the same question?",
-    a: "Not for an exact repeat — a byte-identical prompt returns instantly from cache at $0.00 cost. Fuzzy matching on differently-worded but semantically identical questions is built and tested, and is rolling out as we finish provisioning the on-box model it depends on.",
+    a: "Not for an exact repeat - a byte-identical prompt returns instantly from cache at $0.00 cost. Fuzzy matching on differently-worded but semantically identical questions is built and tested, and is rolling out as we finish provisioning the on-box model it depends on.",
   },
   {
     q: "Are my prompts and data private?",
@@ -118,7 +118,7 @@ export default function FaqPage() {
             One control layer, not another point tool
           </h1>
           <p className="mt-3 text-xs sm:text-sm leading-relaxed text-[var(--color-muted)] font-medium">
-            You don&apos;t run Aegis <i>instead</i> of your favorite tools — you run it <i>underneath</i> them. Aegis manages the whole bill — <b className="text-[var(--color-ink)]">cutting cost, protecting quality, and showing you the savings.</b>
+            You don&apos;t run Aegis <i>instead</i> of your favorite tools - you run it <i>underneath</i> them. Aegis manages the whole bill - <b className="text-[var(--color-ink)]">cutting cost, protecting quality, and showing you the savings.</b>
           </p>
         </header>
 

@@ -35,18 +35,18 @@ import {
  * rendering "NaN" when a series has a gap.
  */
 function formatChartUsd(value: unknown): string {
-  return typeof value === "number" ? `$${value.toFixed(4)}` : "—";
+  return typeof value === "number" ? `$${value.toFixed(4)}` : "-";
 }
 
 /**
- * Usage over time — the "savings ribbon".
+ * Usage over time - the "savings ribbon".
  *
  * The chart plots what each day *would* have cost against what it actually did. The gap
  * between the two lines is the product, which is why they share an axis rather than being
  * shown as separate charts: the comparison is the point.
  *
- * The series comes from the analytics endpoint (`/api/analytics/daily`) — the same one the
- * Analytics page charts — narrowed to one project when a project is picked, rather than
+ * The series comes from the analytics endpoint (`/api/analytics/daily`) - the same one the
+ * Analytics page charts - narrowed to one project when a project is picked, rather than
  * the request log aggregated in the browser, which capped history at the last 1000
  * requests no matter how far back the chart claimed to reach.
  */
@@ -57,7 +57,7 @@ export default function UsagePage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  // The whole tenant's daily series, independent of the project filter below — "per
+  // The whole tenant's daily series, independent of the project filter below - "per
   // tenant" usage and tokens, always visible regardless of which project's breakdown is
   // being read. Fetched once, separately, so switching projects never has to re-fetch
   // (or momentarily blank) this row.
@@ -65,7 +65,7 @@ export default function UsagePage() {
 
   // Separate from the org-wide series above: what's attributed to the signed-in person
   // specifically, across every key issued to them. Loaded independently and allowed to
-  // fail quietly — a service-account-only session has no "me" to report on, and that must
+  // fail quietly - a service-account-only session has no "me" to report on, and that must
   // not block the rest of the page.
   const [myUsage, setMyUsage] = useState<MyUsageResponse | null>(null);
 
@@ -111,7 +111,7 @@ export default function UsagePage() {
         if (!cancelled) setMyUsage(response);
       })
       .catch(() => {
-        // No "me" to report on for this credential — the org-wide view above still holds.
+        // No "me" to report on for this credential - the org-wide view above still holds.
       });
 
     return () => {
@@ -153,7 +153,7 @@ export default function UsagePage() {
     [daily],
   );
 
-  // The always-visible "per tenant" row — the whole organisation, independent of
+  // The always-visible "per tenant" row - the whole organisation, independent of
   // whichever project's breakdown is selected below.
   const orgTotals = useMemo(
     () =>
@@ -184,7 +184,7 @@ export default function UsagePage() {
     <>
       <SectionHeader
         title="Usage & Tokens"
-        description="What the organisation sent and received, and what it cost — the tenant total below, then a daily, per-project breakdown."
+        description="What the organisation sent and received, and what it cost - the tenant total below, then a daily, per-project breakdown."
       />
 
       <Card className="mb-6 p-6">
@@ -192,7 +192,7 @@ export default function UsagePage() {
           Organisation totals
         </h3>
         <p className="mt-1 text-xs text-[var(--color-muted-light)]">
-          The whole tenant, last 30 days — independent of the project selected below.
+          The whole tenant, last 30 days - independent of the project selected below.
         </p>
         <div className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
           <Stat label="Requests" value={formatCount(orgTotals.requests)} />
@@ -226,7 +226,7 @@ export default function UsagePage() {
             Your own usage
           </h3>
           <p className="mt-1 text-xs text-[var(--color-muted-light)]">
-            Attributed to keys issued to you specifically, last 30 days — a subset of the
+            Attributed to keys issued to you specifically, last 30 days - a subset of the
             organisation-wide totals {selectedProjectName ? "on the All projects view" : "below"}.
           </p>
           <div className="mt-4 grid gap-4 sm:grid-cols-3">
@@ -264,8 +264,8 @@ export default function UsagePage() {
         <>
           <h3 className="mb-3 text-sm font-bold text-[var(--color-ink)]">
             {selectedProjectName
-              ? `Daily breakdown — ${selectedProjectName}`
-              : "Daily breakdown — every project"}
+              ? `Daily breakdown - ${selectedProjectName}`
+              : "Daily breakdown - every project"}
           </h3>
           <Card className="p-6">
             <div className="flex flex-wrap items-baseline justify-between gap-4">

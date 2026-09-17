@@ -3,7 +3,7 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 
 // ---------------------------------------------------------------------------
-// Station 2: "The Arena" — Side-by-Side Cost Battle
+// Station 2: "The Arena" - Side-by-Side Cost Battle
 // Split-screen comparison with animated ticking counters. A draggable volume
 // slider controls the simulated request flow, and a running "money saved"
 // counter accumulates with satisfying spring animations.
@@ -130,7 +130,7 @@ export function CostArena() {
   const animatedWith = useAnimatedNumber(withAegisMc);
   const animatedSaved = useAnimatedNumber(savedMc);
 
-  // Flow simulation — animates the "requests flowing" counter
+  // Flow simulation - animates the "requests flowing" counter
   const startFlow = useCallback(() => {
     if (isFlowing) return;
     setIsFlowing(true);
@@ -225,7 +225,7 @@ export function CostArena() {
         </div>
       </div>
 
-      {/* The Arena — Split Screen */}
+      {/* The Arena - Split Screen */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         {/* WITHOUT Aegis */}
         <div className="rounded-2xl border border-[var(--color-accent)] bg-[var(--color-accent-bg)] p-5 shadow-[3px_3px_0_var(--shadow-color)]">
@@ -239,7 +239,7 @@ export function CostArena() {
             {formatUsdPrecise(animatedWithout)}
           </div>
           <div className="text-xs text-[var(--color-muted)] font-medium mt-1">
-            per month — premium models at full price
+            per month - premium models at full price
           </div>
           {/* Cost bar */}
           <div className="mt-4 h-4 rounded-full bg-[var(--color-surface)] border border-[var(--color-line)] overflow-hidden">
@@ -265,7 +265,7 @@ export function CostArena() {
             {formatUsdPrecise(animatedWith)}
           </div>
           <div className="text-xs text-[var(--color-muted)] font-medium mt-1">
-            per month — smart routing, caching, compression
+            per month - smart routing, caching, compression
           </div>
           {/* Cost bar */}
           <div className="mt-4 h-4 rounded-full bg-[var(--color-surface)] border border-[var(--color-line)] overflow-hidden">

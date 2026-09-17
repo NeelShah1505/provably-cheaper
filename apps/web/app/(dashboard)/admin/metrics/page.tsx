@@ -42,8 +42,8 @@ function formatUptime(seconds: number): string {
 }
 
 /**
- * The three admin.rs endpoints that existed and had never had a dashboard page at all —
- * `/api/admin/metrics`, `/routing`, `/pricing` — wrapped in one screen. System health,
+ * The three admin.rs endpoints that existed and had never had a dashboard page at all -
+ * `/api/admin/metrics`, `/routing`, `/pricing` - wrapped in one screen. System health,
  * what the outcome bandit has learned, and the live pricing table's own provenance.
  */
 export default function AdminMetricsPage() {
@@ -155,7 +155,7 @@ export default function AdminMetricsPage() {
               </h3>
               {arms.length === 0 ? (
                 <p className="text-xs font-medium text-[var(--color-muted-light)]">
-                  No established arms yet — needs real production traffic to learn from.
+                  No established arms yet - needs real production traffic to learn from.
                 </p>
               ) : (
                 <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">

@@ -21,7 +21,7 @@ import { formatCount, formatRelative, formatUsd } from "@/lib/format";
 const PLANS = ["free", "pro", "team", "enterprise"] as const;
 
 /**
- * Every tenant on the platform — staff only. Aegis's own org-scoped session never reaches
+ * Every tenant on the platform - staff only. Aegis's own org-scoped session never reaches
  * this data for any org but its own; this is the deliberate exception, the same trust
  * boundary the cross-org audit trail already sits behind.
  */
@@ -193,7 +193,7 @@ export default function AdminOrgsPage() {
             type="email"
             value={ownerEmail}
             onChange={setOwnerEmail}
-            placeholder="Optional — invites them as owner"
+            placeholder="Optional - invites them as owner"
           />
           <Button type="submit" disabled={creating || !name.trim()}>
             {creating ? "Creating…" : "Create tenant"}

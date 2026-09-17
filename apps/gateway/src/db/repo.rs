@@ -753,6 +753,71 @@ pub async fn find_org(pool: &PgPool, org_id: Uuid) -> Result<Option<Organization
     .map_err(AegisError::Database)
 }
 
+/// Organisation-specific email settings stored in `organizations.settings -> 'email'`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OrgEmailSettings {
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub smtp_host: Option<String>,
+    #[serde(default)]
+    pub smtp_port: Option<u16>,
+    #[serde(default)]
+    pub smtp_username: Option<String>,
+    #[serde(default)]
+    pub smtp_password: Option<String>,
+    #[serde(default)]
+    pub smtp_secure: Option<String>,
+    #[serde(default)]
+    pub from_email: Option<String>,
+    #[serde(default)]
+    pub resend_api_key: Option<String>,
+}
+
+/// Retrieve the organisation's email settings if configured in database.
+pub async fn get_org_email_settings(
+    pool: &PgPool,
+    org_id: Uuid,
+) -> Result<Option<OrgEmailSettings>> {
+    let row: Option<(serde_json::Value,)> = sqlx::query_as(
+        "SELECT settings->'email' FROM organizations WHERE id = $1",
+    )
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(AegisError::Database)?;
+
+    match row.and_then(|(v,)| if v.is_null() { None } else { Some(v) }) {
+        Some(val) => serde_json::from_value(val)
+            .map(Some)
+            .map_err(|e| AegisError::Internal(format!("failed to parse email settings: {e}"))),
+        None => Ok(None),
+    }
+}
+
+/// Save the organisation's email settings into `organizations.settings -> 'email'`.
+pub async fn save_org_email_settings(
+    pool: &PgPool,
+    org_id: Uuid,
+    settings: &OrgEmailSettings,
+) -> Result<()> {
+    let json_val = serde_json::to_value(settings)
+        .map_err(|e| AegisError::BadRequest(format!("invalid email settings json: {e}")))?;
+
+    sqlx::query(
+        "UPDATE organizations
+         SET settings = jsonb_set(COALESCE(settings, '{}'::jsonb), '{email}', $1::jsonb, true),
+             updated_at = NOW()
+         WHERE id = $2",
+    )
+    .bind(json_val)
+    .bind(org_id)
+    .execute(pool)
+    .await
+    .map(|_| ())
+    .map_err(AegisError::Database)
+}
+
 /// Every organisation id, nothing else.
 ///
 /// For maintenance jobs that iterate tenants (the semantic-cache purge). Ids only: the
@@ -1114,7 +1179,16 @@ pub async fn list_api_keys_for_member(
                 expires_at, revoked_at, created_at, default_routing_mode
          FROM api_keys
          WHERE org_id = $1
-           AND (assigned_to_user_id = $2 OR created_by = $2)
+           AND (
+               assigned_to_user_id = $2
+               OR created_by = $2
+               OR (
+                   team_id IS NOT NULL
+                   AND team_id IN (SELECT team_id FROM team_memberships WHERE user_id = $2)
+                   AND (assigned_to_user_id IS NULL OR assigned_to_user_id = $2)
+               )
+               OR (team_id IS NULL AND assigned_to_user_id IS NULL)
+           )
          ORDER BY created_at DESC",
     )
     .bind(org_id)
@@ -1460,6 +1534,18 @@ pub async fn list_teams(pool: &PgPool, org_id: Uuid) -> Result<Vec<Team>> {
     )
     .bind(org_id)
     .fetch_all(pool)
+    .await
+    .map_err(AegisError::Database)
+}
+
+/// Look up a single team by id.
+pub async fn find_team(pool: &PgPool, team_id: Uuid) -> Result<Option<Team>> {
+    sqlx::query_as::<_, Team>(
+        "SELECT id, org_id, name, monthly_budget_mc, created_at, default_routing_mode
+         FROM teams WHERE id = $1",
+    )
+    .bind(team_id)
+    .fetch_optional(pool)
     .await
     .map_err(AegisError::Database)
 }

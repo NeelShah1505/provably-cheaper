@@ -19,10 +19,10 @@ interface NavItem {
   label: string;
   icon: string;
   /** Omitted for a page every plan includes (Free through Enterprise). Present names the
-   *  `PlanFeature` that must be included, per `GET /api/billing/plan` — the mapping lives
+   *  `PlanFeature` that must be included, per `GET /api/billing/plan` - the mapping lives
    *  once on the gateway (`billing::features`), never duplicated here. */
   feature?: PlanFeature;
-  /** Staff only — `users.is_admin`, unrelated to plan. Every `/api/admin/*` call 404s for
+  /** Staff only - `users.is_admin`, unrelated to plan. Every `/api/admin/*` call 404s for
    *  anyone else regardless of what this hides, so this is UX, not the real gate. */
   adminOnly?: boolean;
 }
@@ -92,7 +92,7 @@ export default function DashboardShell({
     let cancelled = false;
 
     // Both requests need a session, and the nav must not flash gated items before
-    // billingPlan() resolves — so both are awaited before the shell ever renders, same as
+    // billingPlan() resolves - so both are awaited before the shell ever renders, same as
     // me() alone did before this plan-gating existed.
     Promise.all([api.me(), api.billingPlan().catch(() => null)])
       .then(([response, plan]) => {
@@ -212,7 +212,7 @@ export default function DashboardShell({
       }}
     >
     <div className="flex min-h-screen bg-[var(--color-bg)] text-[var(--color-paper-on-desk)]">
-      {/* Sidebar — a raised desk panel; the active page is a paper tab set into it */}
+      {/* Sidebar - a raised desk panel; the active page is a paper tab set into it */}
       <aside className="hidden w-60 shrink-0 border-r border-[var(--color-desk-line)] bg-[var(--color-desk-raised)] md:block">
         <div className="sticky top-0 flex h-screen flex-col p-4">
           <Link href="/dashboard" className="flex items-center gap-2.5 px-2 py-2 group">
@@ -266,7 +266,7 @@ export default function DashboardShell({
                   {org.plan} tier
                 </div>
                 {/* Whoever ends up on this dashboard should never have to wonder whose
-                    account they're looking at — the identity and role are always visible,
+                    account they're looking at - the identity and role are always visible,
                     right next to the one control that leaves it. */}
                 {user && (
                   <div className="mt-2 border-t border-[var(--color-desk-line)] pt-2">

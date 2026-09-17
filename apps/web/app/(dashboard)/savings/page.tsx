@@ -47,14 +47,14 @@ import { useAuth } from "@/lib/auth-context";
  * rendering "NaN" when a series has a gap.
  */
 function formatChartUsd(value: unknown): string {
-  return typeof value === "number" ? `$${value.toFixed(4)}` : "—";
+  return typeof value === "number" ? `$${value.toFixed(4)}` : "-";
 }
 
 /**
  * The savings report.
  *
  * This page exists to be checked. A finance team should be able to export the CSV,
- * recompute every figure, and arrive at exactly our numbers — the arithmetic is integer
+ * recompute every figure, and arrive at exactly our numbers - the arithmetic is integer
  * micro-cents specifically so that reconciliation is possible rather than approximate.
  *
  * The per-model breakdown is derived client-side from the request log rather than from a
@@ -66,7 +66,7 @@ export default function SavingsPage() {
   const hasSavings = planFeatures.savings === true;
   const [usage, setUsage] = useState<UsageSummaryResponse | null>(null);
   const [rows, setRows] = useState<RequestLogRow[]>([]);
-  // Per-person rollup. Owner/admin only — the gateway refuses the org-wide form for
+  // Per-person rollup. Owner/admin only - the gateway refuses the org-wide form for
   // anyone else, so this stays null for a lead or member and the section doesn't render
   // rather than showing an error for a permission they were never offered.
   const [members, setMembers] = useState<MemberUsageRow[] | null>(null);
@@ -261,7 +261,7 @@ export default function SavingsPage() {
               </h3>
               <p className="mt-1 text-xs text-[var(--color-muted-light)]">
                 What each person sent and what it cost, across every project. Rows sum to
-                the organisation totals above — including traffic from shared keys with
+                the organisation totals above - including traffic from shared keys with
                 nobody assigned, which is listed rather than dropped.
               </p>
 
@@ -400,7 +400,7 @@ export default function SavingsPage() {
             <p className="mt-2 text-sm leading-relaxed text-[var(--color-muted)]">
               We charge a share of savings we actually delivered, and only when the figure
               is positive. If a routing decision costs more than the model you asked for
-              would have, the saving floors at zero and no fee applies — that overspend is
+              would have, the saving floors at zero and no fee applies - that overspend is
               ours to absorb.
             </p>
             <pre className="tabular mt-4 overflow-x-auto rounded-[var(--radius)] border border-[#3C3324] bg-[#201B14] p-4 text-xs text-[#B8AC8E]">
