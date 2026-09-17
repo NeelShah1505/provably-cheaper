@@ -311,7 +311,7 @@ export default function RequestsPage() {
                   <Th align="right">Tokens</Th>
                   <Th align="right">Cost</Th>
                   <Th align="right">Saved</Th>
-                  <Th align="right">Latency</Th>
+                  <Th align="right"><span title="Time to first token (TTFT) for streaming; total latency for non-streaming">Latency / TTFT</span></Th>
                   <Th align="right">Status</Th>
                 </tr>
               </thead>

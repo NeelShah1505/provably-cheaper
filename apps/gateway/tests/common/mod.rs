@@ -162,6 +162,7 @@ pub async fn create_key_assigned(
         None,
         None,
         assigned_to,
+        None,
     )
     .await
     .expect("key creation");

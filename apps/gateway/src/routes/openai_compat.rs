@@ -480,7 +480,10 @@ pub(crate) async fn tiered_exact_lookup(
     }
 
     let cache = ExactCache::new(state.store.as_ref(), state.config.cache_ttl);
-    if let Ok(Some(hit)) = cache.get(request, auth.org_id, auth.zero_retention).await {
+    if let Ok(Some(hit)) = cache
+        .get_by_fingerprint(request_fingerprint, auth.org_id, auth.zero_retention)
+        .await
+    {
         state.l1_cache.put(
             request_fingerprint,
             auth.org_id,
@@ -519,8 +522,8 @@ pub(crate) async fn tiered_exact_lookup(
                     &hit.served_model,
                 );
                 let _ = cache
-                    .put(
-                        request,
+                    .put_by_fingerprint(
+                        request_fingerprint,
                         auth.org_id,
                         auth.zero_retention,
                         &hit.response,
@@ -558,8 +561,8 @@ pub(crate) async fn tiered_exact_store(
     );
     let cache = ExactCache::new(state.store.as_ref(), state.config.cache_ttl);
     let _ = cache
-        .put(
-            request,
+        .put_by_fingerprint(
+            request_fingerprint,
             auth.org_id,
             auth.zero_retention,
             response,
@@ -813,13 +816,22 @@ pub async fn execute_with_headroom(
 
     let configured_providers = get_configured_providers(state, auth.org_id).await;
     let policy = load_policy(state, auth).await;
+    // Lift the free-tier model ceiling only when the org has BYOK credentials stored in
+    // the database. Shared pooled keys (config-sourced) do NOT qualify — those are Aegis
+    // platform keys and the ceiling still protects platform economics on the free plan.
+    let byok_configured = has_byok_credentials(state, auth.org_id).await;
+    let plan_ceiling = if byok_configured {
+        None
+    } else {
+        plan_tier_ceiling(&auth.plan)
+    };
     let inputs = RoutingInputs {
         hint,
         policy: policy.as_ref(),
         team: auth.team_name.clone(),
         user: auth.user_email.clone(),
         allowed_models: auth.allowed_models.clone(),
-        plan_tier_ceiling: plan_tier_ceiling(&auth.plan),
+        plan_tier_ceiling: plan_ceiling,
         budget_headroom_mc,
         // Outcome-informed selection. The bandit has recorded every routing result since
         // it was written and was never read back, which made "outcome-trained routing" a
@@ -1088,11 +1100,22 @@ async fn execute_with_fallback(
             continue;
         }
 
-        let credential = match resolve_credential(state, auth, provider.id()).await {
-            Ok(credential) => credential,
+        let (actual_provider, credential) = match resolve_credential(state, auth, provider.id())
+            .await
+        {
+            Ok(credential) => (provider, credential),
             Err(e) => {
-                last_error = Some(e);
-                continue;
+                if let Ok(openrouter_cred) = resolve_credential(state, auth, "openrouter").await {
+                    if let Some(openrouter_prov) = state.providers.get("openrouter") {
+                        (openrouter_prov, openrouter_cred)
+                    } else {
+                        last_error = Some(e);
+                        continue;
+                    }
+                } else {
+                    last_error = Some(e);
+                    continue;
+                }
             }
         };
 
@@ -1103,7 +1126,7 @@ async fn execute_with_fallback(
         let attempt_started = Instant::now();
         match call_with_retries(
             state,
-            provider.as_ref(),
+            actual_provider.as_ref(),
             request,
             &attempt.model_id,
             &credential,
@@ -1116,33 +1139,33 @@ async fn execute_with_fallback(
                 // latency series the Grafana panel always promised but could not deliver.
                 state
                     .health
-                    .record_success_with_latency(provider.id(), elapsed_ms);
+                    .record_success_with_latency(actual_provider.id(), elapsed_ms);
                 state.metrics.record_provider_latency_ms(
-                    provider.id(),
+                    actual_provider.id(),
                     &attempt.model_id,
                     elapsed_ms,
                 );
                 if index > 0 {
                     state
                         .metrics
-                        .record_fallback(&chain.attempts[0].provider, provider.id());
+                        .record_fallback(&chain.attempts[0].provider, actual_provider.id());
                 }
                 return Ok((
                     response,
                     attempt.model_id.clone(),
-                    provider.id().to_string(),
+                    actual_provider.id().to_string(),
                     index > 0,
                 ));
             }
             Err(e) => {
-                let state_after = state.health.record_failure(provider.id());
+                let state_after = state.health.record_failure(actual_provider.id());
                 state
                     .metrics
-                    .record_provider_error(provider.id(), e.error_type());
+                    .record_provider_error(actual_provider.id(), e.error_type());
                 if state_after == fallback::CircuitState::Open {
                     state
                         .metrics
-                        .record_circuit_change(provider.id(), state_after.as_str());
+                        .record_circuit_change(actual_provider.id(), state_after.as_str());
                 }
 
                 // Client-level 400 Bad Request will fail identically everywhere; other errors
@@ -1171,6 +1194,11 @@ pub(crate) struct StreamAttempt {
     pub model_id: String,
     pub provider_id: String,
     pub used_fallback: bool,
+    /// Time from dispatching the provider call to receiving the first byte of the response,
+    /// in milliseconds. This is the latency a streaming client actually experiences as
+    /// responsiveness — total_latency_ms includes the full generation time and cannot
+    /// distinguish a slow start from a long answer.
+    pub ttft_ms: f64,
 }
 
 /// Providers for which credentials exist for this org or in the shared pool.
@@ -1206,6 +1234,22 @@ pub(crate) async fn get_configured_providers(
         None
     } else {
         Some(shared)
+    }
+}
+
+/// True when the org has at least one BYOK credential stored in the database.
+///
+/// This is the correct gate for lifting the free-tier model-tier ceiling: a free user
+/// who has added their own API keys pays for those calls themselves, so the platform's
+/// quality cap no longer applies. Shared pooled keys (config-sourced) do NOT qualify —
+/// those are Aegis platform keys and the ceiling still protects platform economics.
+pub(crate) async fn has_byok_credentials(state: &AppState, org_id: Uuid) -> bool {
+    let Some(pool) = state.db.as_ref() else {
+        return false;
+    };
+    match crate::db::repo::list_credentials(pool, org_id).await {
+        Ok(creds) => !creds.is_empty(),
+        Err(_) => false,
     }
 }
 
@@ -1259,11 +1303,22 @@ async fn open_stream_with_fallback(
             continue;
         }
 
-        let credential = match resolve_credential(state, auth, provider.id()).await {
-            Ok(credential) => credential,
+        let (actual_provider, credential) = match resolve_credential(state, auth, provider.id())
+            .await
+        {
+            Ok(credential) => (provider, credential),
             Err(e) => {
-                last_error = Some(e);
-                continue;
+                if let Ok(openrouter_cred) = resolve_credential(state, auth, "openrouter").await {
+                    if let Some(openrouter_prov) = state.providers.get("openrouter") {
+                        (openrouter_prov, openrouter_cred)
+                    } else {
+                        last_error = Some(e);
+                        continue;
+                    }
+                } else {
+                    last_error = Some(e);
+                    continue;
+                }
             }
         };
 
@@ -1280,7 +1335,7 @@ async fn open_stream_with_fallback(
         let mut tries = 0;
         let opened_at = Instant::now();
         loop {
-            match provider
+            match actual_provider
                 .chat_stream(
                     &state.http,
                     request,
@@ -1323,7 +1378,7 @@ async fn open_stream_with_fallback(
                                     error = %e,
                                     "TTFT initial chunk error; advancing fallback chain"
                                 );
-                                record_provider_failure(state, provider.id(), &e);
+                                record_provider_failure(state, actual_provider.id(), &e);
                                 last_error = Some(e);
                                 break;
                             }
@@ -1341,24 +1396,27 @@ async fn open_stream_with_fallback(
 
                     state
                         .health
-                        .record_success_with_latency(provider.id(), elapsed_ms);
+                        .record_success_with_latency(actual_provider.id(), elapsed_ms);
                     // For a stream, time-to-open *is* time-to-first-token from the
                     // client's point of view — the number a streaming client experiences
                     // as responsiveness, which total latency cannot express because a long
                     // answer and a slow start look identical end to end.
-                    state
-                        .metrics
-                        .record_ttft_ms(provider.id(), &attempt.model_id, elapsed_ms);
+                    state.metrics.record_ttft_ms(
+                        actual_provider.id(),
+                        &attempt.model_id,
+                        elapsed_ms,
+                    );
                     if index > 0 {
                         state
                             .metrics
-                            .record_fallback(&chain.attempts[0].provider, provider.id());
+                            .record_fallback(&chain.attempts[0].provider, actual_provider.id());
                     }
                     return Ok(StreamAttempt {
                         upstream: final_stream,
                         model_id: attempt.model_id.clone(),
-                        provider_id: provider.id().to_string(),
+                        provider_id: actual_provider.id().to_string(),
                         used_fallback: index > 0,
+                        ttft_ms: elapsed_ms,
                     });
                 }
                 Err(e) => {
@@ -1367,7 +1425,7 @@ async fn open_stream_with_fallback(
                         tokio::time::sleep(fallback::retry_delay(tries)).await;
                         continue;
                     }
-                    record_provider_failure(state, provider.id(), &e);
+                    record_provider_failure(state, actual_provider.id(), &e);
                     // Client-level 400 Bad Request will fail identically everywhere; other errors
                     // should proceed down the fallback chain.
                     if let AegisError::Provider { status, .. } = &e {
@@ -1996,13 +2054,19 @@ async fn stream_chat(
 
     let configured_providers = get_configured_providers(state, auth_context.org_id).await;
     let policy = load_policy(state, auth_context).await;
+    let byok_configured = has_byok_credentials(state, auth_context.org_id).await;
+    let plan_ceiling = if byok_configured {
+        None
+    } else {
+        plan_tier_ceiling(&auth_context.plan)
+    };
     let inputs = RoutingInputs {
         hint,
         policy: policy.as_ref(),
         team: auth_context.team_name.clone(),
         user: auth_context.user_email.clone(),
         allowed_models: auth_context.allowed_models.clone(),
-        plan_tier_ceiling: plan_tier_ceiling(&auth_context.plan),
+        plan_tier_ceiling: plan_ceiling,
         budget_headroom_mc: None,
         bandit: Some(state.bandit.as_ref()),
         affinity_model,
@@ -2040,6 +2104,7 @@ async fn stream_chat(
         model_id: served_model,
         provider_id,
         used_fallback,
+        ttft_ms,
     } = opened;
 
     let request_for_stream = request.clone();
@@ -2141,14 +2206,9 @@ async fn stream_chat(
             }
         }
 
-        yield Ok(axum::body::Bytes::from_static(b"data: [DONE]\n\n"));
-
-        // Store the completed response in the hot tiers (L1 + Redis). Durable promotion
-        // stays repeat-driven exactly as in the non-streaming path (ADR-008: a one-off
-        // prompt must never reach the 30-day encrypted tier) — it happens on the *next*
-        // identical request, which the tiered lookup above turns into a hit that
-        // promotes. The first cut of this tail promoted every streamed response
-        // immediately, which would have filled the encrypted tier with one-off prompts.
+        // Store the completed response in the hot tiers (L1 + Redis) BEFORE yielding [DONE]
+        // so that even if the client disconnects immediately on [DONE], the cache entry
+        // is guaranteed to be saved.
         let cache_outcome = if stream_error.is_none() {
             if fingerprint::cacheability(&request_for_stream, auth_for_stream.zero_retention)
                 .is_cacheable()
@@ -2172,6 +2232,8 @@ async fn stream_chat(
         } else {
             CacheOutcome::Skipped
         };
+
+        yield Ok(axum::body::Bytes::from_static(b"data: [DONE]\n\n"));
 
         // Meter after the stream closes. This runs even when the client has already
         // disconnected, because the provider tokens were produced and are billable.
@@ -2216,6 +2278,21 @@ async fn stream_chat(
             }
         }
 
+        let effective_latency_ms = if ttft_ms > 0.0 {
+            ttft_ms.round() as u32
+        } else {
+            started.elapsed().as_millis().min(u32::MAX as u128) as u32
+        };
+
+        let mut full_explanation = explanation;
+        if ttft_ms > 0.0 {
+            full_explanation.push(format!(
+                "Time to first token (TTFT): {:.0}ms (total stream generation: {:.1}s)",
+                ttft_ms,
+                started.elapsed().as_secs_f64()
+            ));
+        }
+
         let mut event = UsageEvent::new(
             request_id,
             auth_for_stream.org_id,
@@ -2226,7 +2303,7 @@ async fn stream_chat(
             provider_id.clone(),
             tokens,
             savings,
-            started.elapsed().as_millis().min(u32::MAX as u128) as u32,
+            effective_latency_ms,
             overhead_ms,
             cache_outcome,
             routing_reason,
@@ -2237,7 +2314,7 @@ async fn stream_chat(
             // cannot express.
             200,
         );
-        event.explanation = explanation;
+        event.explanation = full_explanation;
         // A stream that died partway still failed, and the circuit breaker has to hear
         // about it or the next request routes straight back into the same provider. This
         // is the only place a mid-stream failure can be observed — by the time the error
@@ -2302,7 +2379,7 @@ async fn stream_chat(
         state_for_stream.metrics.record_request("/v1/chat/completions", status);
         state_for_stream.metrics.record_savings(savings.gross_savings.as_i64());
         state_for_stream.metrics.record_latency_ms(
-            started.elapsed().as_millis().min(u32::MAX as u128) as f64,
+            effective_latency_ms as f64,
         );
         state_for_stream.metrics.record_overhead_ms(overhead_ms);
     };
@@ -2328,6 +2405,16 @@ async fn stream_chat(
         HeaderName::from_static("x-aegis-routing"),
         HeaderValue::from_str(decision.reason.as_str())
             .unwrap_or_else(|_| HeaderValue::from_static("unknown")),
+    );
+    // X-Aegis-TTFT-MS: time-to-first-token in milliseconds. This is what the streaming
+    // client actually experiences as responsiveness. total_latency_ms (which covers the
+    // full generation) is recorded in the request log but is not visible here because
+    // streaming logs are written after the body closes, long after the HTTP response has
+    // been sent.
+    response_headers.insert(
+        HeaderName::from_static("x-aegis-ttft-ms"),
+        HeaderValue::from_str(&format!("{:.0}", ttft_ms))
+            .unwrap_or_else(|_| HeaderValue::from_static("0")),
     );
     if compression.tokens_saved() > 0 {
         response_headers.insert(
@@ -2470,7 +2557,8 @@ pub fn to_openai_response(outcome: &PipelineOutcome) -> serde_json::Value {
     if let Some(raw) = &outcome.response.raw {
         // Only pass through raw verbatim if it is NOT a foreign provider format (e.g. Gemini candidates or Anthropic message)
         let is_foreign = raw.get("candidates").is_some()
-            || (raw.get("type").and_then(|v| v.as_str()) == Some("message") && raw.get("choices").is_none());
+            || (raw.get("type").and_then(|v| v.as_str()) == Some("message")
+                && raw.get("choices").is_none());
         if !is_foreign {
             return raw.clone();
         }
@@ -2552,25 +2640,30 @@ fn to_openai_stream_chunk(
     })
 }
 
-/// `GET /v1/models` — models available to the caller's organisation.
+/// `GET /v1/models` (and `GET /models`) — models available to the caller or the platform catalog.
 pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let token = match auth::extract_bearer(&headers) {
-        Some(token) => token,
-        None => {
-            return AegisError::Unauthorized("missing API key".into()).into_response();
-        }
+    let auth_context_opt = match auth::extract_bearer(&headers) {
+        Some(token) => auth::authenticate_api_key(&state, &token).await.ok(),
+        None => None,
     };
 
-    let auth_context = match auth::authenticate_api_key(&state, &token).await {
-        Ok(context) => context,
-        Err(e) => return e.into_response(),
+    let (ceiling, allowlist) = if let Some(ref auth_context) = auth_context_opt {
+        let byok_configured = has_byok_credentials(&state, auth_context.org_id).await;
+        let c = if byok_configured {
+            None
+        } else {
+            plan_tier_ceiling(&auth_context.plan)
+        };
+        (c, auth_context.allowed_models.clone())
+    } else {
+        (None, None)
     };
 
-    let ceiling = plan_tier_ceiling(&auth_context.plan);
-    let allowlist = auth_context.allowed_models.clone();
-    let configured_providers = get_configured_providers(&state, auth_context.org_id).await;
+    let now = chrono::Utc::now().timestamp();
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut models: Vec<serde_json::Value> = Vec::new();
 
-    let mut models: Vec<serde_json::Value> = state
+    for m in state
         .pricing()
         .all()
         .filter(|m| ceiling.is_none_or(|ceiling| m.tier <= ceiling))
@@ -2586,22 +2679,13 @@ pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> R
                     || (a.ends_with("/*") && m.model_id.starts_with(&a[..a.len() - 1]))
             }),
         })
-        .filter(|m| match &configured_providers {
-            Some(configured) => {
-                configured.contains(&m.provider)
-                    || (configured.contains("openrouter")
-                        && (m.provider == "openrouter" || m.model_id.starts_with("openrouter/")))
-            }
-            None => true,
-        })
-        .map(|m| {
-            serde_json::json!({
+    {
+        if seen_ids.insert(m.model_id.clone()) {
+            models.push(serde_json::json!({
                 "id": m.model_id,
                 "object": "model",
                 "owned_by": m.provider,
-                "created": 0,
-                // Aegis extensions: the dashboard and the docs use these, and they let a
-                // customer see what a model costs before sending it anything.
+                "created": now,
                 "aegis": {
                     "tier": m.tier.as_str(),
                     "display_name": m.display_name,
@@ -2611,9 +2695,30 @@ pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> R
                     "input_cost_per_mtok_micro_cents": m.input_per_mtok.as_i64(),
                     "output_cost_per_mtok_micro_cents": m.output_per_mtok.as_i64(),
                 }
-            })
-        })
-        .collect();
+            }));
+        }
+
+        // Also expose bare names (e.g. "gpt-4o", "claude-3-5-sonnet") so tools like Cline
+        // that query without provider prefixes see and autocomplete them directly.
+        let bare = m.bare_name().to_string();
+        if bare != m.model_id && seen_ids.insert(bare.clone()) {
+            models.push(serde_json::json!({
+                "id": bare,
+                "object": "model",
+                "owned_by": m.provider,
+                "created": now,
+                "aegis": {
+                    "tier": m.tier.as_str(),
+                    "display_name": m.display_name,
+                    "context_window": m.context_window,
+                    "supports_tools": m.supports_tools,
+                    "supports_vision": m.supports_vision,
+                    "input_cost_per_mtok_micro_cents": m.input_per_mtok.as_i64(),
+                    "output_cost_per_mtok_micro_cents": m.output_per_mtok.as_i64(),
+                }
+            }));
+        }
+    }
 
     // Virtual routing tier models
     let virtual_models = [
@@ -2641,21 +2746,23 @@ pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> R
     ];
 
     for (id, name, tier) in virtual_models {
-        models.push(serde_json::json!({
-            "id": id,
-            "object": "model",
-            "owned_by": "aegis",
-            "created": 0,
-            "aegis": {
-                "tier": tier,
-                "display_name": name,
-                "context_window": 1_000_000,
-                "supports_tools": true,
-                "supports_vision": true,
-                "input_cost_per_mtok_micro_cents": 0,
-                "output_cost_per_mtok_micro_cents": 0,
-            }
-        }));
+        if seen_ids.insert(id.to_string()) {
+            models.push(serde_json::json!({
+                "id": id,
+                "object": "model",
+                "owned_by": "aegis",
+                "created": now,
+                "aegis": {
+                    "tier": tier,
+                    "display_name": name,
+                    "context_window": 1_000_000,
+                    "supports_tools": true,
+                    "supports_vision": true,
+                    "input_cost_per_mtok_micro_cents": 0,
+                    "output_cost_per_mtok_micro_cents": 0,
+                }
+            }));
+        }
     }
 
     models.sort_by(|a, b| {

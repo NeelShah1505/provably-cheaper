@@ -91,7 +91,8 @@ impl Feature {
     /// The lowest plan tier that includes this feature.
     pub fn min_plan(self) -> PlanTier {
         match self {
-            Feature::Byok | Feature::Savings => PlanTier::Pro,
+            Feature::Byok => PlanTier::Free,
+            Feature::Savings => PlanTier::Pro,
             Feature::Budgets | Feature::Policies | Feature::TeamManagement => PlanTier::Team,
             Feature::Enterprise => PlanTier::Enterprise,
         }
@@ -168,11 +169,18 @@ mod tests {
     }
 
     #[test]
-    fn free_includes_nothing_gated() {
-        for feature in Feature::ALL {
+    fn free_includes_byok_only() {
+        assert!(plan_includes("free", Feature::Byok));
+        for feature in [
+            Feature::Savings,
+            Feature::Budgets,
+            Feature::Policies,
+            Feature::TeamManagement,
+            Feature::Enterprise,
+        ] {
             assert!(!plan_includes("free", feature), "{feature:?}");
         }
-        assert!(plan_features("free").is_empty());
+        assert_eq!(plan_features("free"), vec![Feature::Byok]);
     }
 
     #[test]

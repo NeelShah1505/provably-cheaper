@@ -289,6 +289,25 @@ export interface ApiKey {
    * falls through to the team's default, then the org's, then `auto`.
    */
   default_routing_mode: RoutingMode | null;
+  can_reveal?: boolean;
+}
+
+export interface KeyRequest {
+  id: string;
+  org_id: string;
+  user_id: string;
+  team_id: string | null;
+  name: string;
+  reason: string | null;
+  monthly_budget_mc: number | null;
+  status: "pending" | "approved" | "rejected";
+  api_key_id: string | null;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+  rejection_reason: string | null;
+  created_at: string;
+  requester_email?: string | null;
+  team_name?: string | null;
 }
 
 export interface CreatedKey {
@@ -806,6 +825,35 @@ export const api = {
 
   deleteKey: (id: string) =>
     apiRequest<{ deleted: boolean }>(`/api/keys/${id}?permanent=true`, { method: "DELETE" }),
+
+  revealKey: (id: string) =>
+    apiRequest<{ id: string; name: string; api_key: string }>(`/api/keys/${id}/reveal`),
+
+  listKeyRequests: () =>
+    apiRequest<{ requests: KeyRequest[] }>("/api/key-requests"),
+
+  createKeyRequest: (input: {
+    name: string;
+    reason?: string;
+    team_id?: string;
+    monthly_budget_mc?: number;
+  }) =>
+    apiRequest<{ request: KeyRequest }>("/api/key-requests", {
+      method: "POST",
+      body: input,
+    }),
+
+  approveKeyRequest: (id: string) =>
+    apiRequest<{ request: KeyRequest; key: ApiKey; api_key: string }>(
+      `/api/key-requests/${id}/approve`,
+      { method: "POST" },
+    ),
+
+  rejectKeyRequest: (id: string, reason?: string) =>
+    apiRequest<{ request: KeyRequest }>(`/api/key-requests/${id}/reject`, {
+      method: "POST",
+      body: { reason },
+    }),
 
   usageSummary: (start?: string, end?: string) => {
     const params = new URLSearchParams();

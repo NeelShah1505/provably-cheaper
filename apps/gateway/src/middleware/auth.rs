@@ -226,13 +226,22 @@ pub fn extract_bearer(headers: &HeaderMap) -> Option<String> {
             if let Some(token) = trimmed.strip_prefix("bearer ") {
                 return Some(token.trim().to_string());
             }
+            // Some clients send raw key in Authorization header without Bearer prefix
+            if trimmed.starts_with("aegis_sk_") || trimmed.starts_with("sk-") {
+                return Some(trimmed.to_string());
+            }
         }
     }
-    headers
-        .get("x-api-key")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
+    // Also accept api-key (Azure OpenAI style) or x-api-key (Anthropic style)
+    if let Some(value) = headers.get("api-key").or_else(|| headers.get("x-api-key")) {
+        if let Ok(text) = value.to_str() {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Extract the session token from the cookie header.

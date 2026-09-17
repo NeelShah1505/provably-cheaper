@@ -129,8 +129,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 PricingSnapshot::seed()
             } else {
                 let seed_table = PricingTable::with_seed_data();
-                let mut models: Vec<ModelPricing> =
-                    rows.into_iter().map(Into::into).collect();
+                let mut models: Vec<ModelPricing> = rows.into_iter().map(Into::into).collect();
                 let existing_ids: std::collections::HashSet<String> =
                     models.iter().map(|m| m.model_id.clone()).collect();
                 for seed_model in seed_table.all() {

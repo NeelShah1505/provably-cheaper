@@ -103,6 +103,59 @@ impl<'a> ExactCache<'a> {
         Ok(true)
     }
 
+    /// Look up a response using a precomputed fingerprint.
+    pub async fn get_by_fingerprint(
+        &self,
+        fingerprint: &Fingerprint,
+        org_id: Uuid,
+        zero_retention: bool,
+    ) -> Result<Option<CachedResponse>> {
+        if zero_retention {
+            return Ok(None);
+        }
+
+        let key = fingerprint.cache_key(org_id);
+        let Some(raw) = self.store.get(&key).await? else {
+            return Ok(None);
+        };
+
+        match serde_json::from_str::<CachedResponse>(&raw) {
+            Ok(cached) => Ok(Some(cached)),
+            Err(e) => {
+                tracing::warn!(error = %e, "discarding malformed cache entry");
+                let _ = self.store.del(&key).await;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Store a response using a precomputed fingerprint.
+    pub async fn put_by_fingerprint(
+        &self,
+        fingerprint: &Fingerprint,
+        org_id: Uuid,
+        zero_retention: bool,
+        response: &NormalizedResponse,
+        served_model: &str,
+    ) -> Result<bool> {
+        if zero_retention {
+            return Ok(false);
+        }
+
+        let entry = CachedResponse {
+            response: response.clone(),
+            served_model: served_model.to_string(),
+            stored_at: chrono::Utc::now().timestamp(),
+        };
+
+        let payload = serde_json::to_string(&entry)
+            .map_err(|e| crate::error::AegisError::Internal(format!("cache encode: {e}")))?;
+
+        let key = fingerprint.cache_key(org_id);
+        self.store.set_ex(&key, &payload, self.ttl).await?;
+        Ok(true)
+    }
+
     /// Drop every entry for one organisation.
     ///
     /// Called when settings change in a way that invalidates stored answers, and exposed

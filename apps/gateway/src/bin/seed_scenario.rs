@@ -555,6 +555,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             None,
                             None, // expires_at — scenario keys do not expire
                             Some(dev.id),
+                            None,
                         )
                         .await?;
                         dev.id

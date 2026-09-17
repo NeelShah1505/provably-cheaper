@@ -7,6 +7,7 @@ import {
   ROUTING_MODES,
   type ApiKey,
   type CreatedKey,
+  type KeyRequest,
   type Member,
   type RoutingMode,
   type Team,
@@ -136,19 +137,36 @@ export default function KeysPage() {
   const [rateDraft, setRateDraft] = useState("");
   const [savingRate, setSavingRate] = useState(false);
 
+  // ---- Reveal Key state ---------------------------------------------------
+  const [revealedKey, setRevealedKey] = useState<{ id: string; key: string } | null>(null);
+  const [revealCopied, setRevealCopied] = useState(false);
+  const [revealing, setRevealing] = useState<string | null>(null);
+
+  // ---- Key Request state (member: submit, admin: review) ------------------
+  const [keyRequests, setKeyRequests] = useState<KeyRequest[]>([]);
+  const [showRequestForm, setShowRequestForm] = useState(false);
+  const [reqName, setReqName] = useState("");
+  const [reqReason, setReqReason] = useState("");
+  const [reqTeam, setReqTeam] = useState("");
+  const [reqBudget, setReqBudget] = useState("");
+  const [submittingRequest, setSubmittingRequest] = useState(false);
+  const [approvingId, setApprovingId] = useState<string | null>(null);
+  const [rejectingId, setRejectingId] = useState<string | null>(null);
+  const [rejectReason, setRejectReason] = useState("");
+
   async function load() {
     try {
       const [keysResponse, teamsResponse, membersResponse] = await Promise.all([
         api.listKeys(),
-        // Best-effort: an org with no team-management feature simply gets no project
-        // picker at creation and every key reads as "Shared / org-wide" - a correct
-        // rendering of that plan, not an error.
         api.listTeams().catch(() => ({ teams: [] as Team[] })),
         api.listMembers().catch(() => ({ members: [] as Member[] })),
       ]);
       setKeys(keysResponse.keys);
       setTeams(teamsResponse.teams);
       setMembers(membersResponse.members);
+      // Load key requests for admin review or member status
+      const reqRes = await api.listKeyRequests().catch(() => ({ requests: [] as KeyRequest[] }));
+      setKeyRequests(reqRes.requests);
       setError(null);
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : "Could not load keys.");
@@ -220,6 +238,79 @@ export default function KeysPage() {
       await load();
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : "Could not revoke the key.");
+    }
+  }
+
+  // ---- Reveal Key ---------------------------------------------------------
+  async function handleReveal(key: ApiKey) {
+    setRevealing(key.id);
+    try {
+      const res = await api.revealKey(key.id);
+      setRevealedKey({ id: key.id, key: res.api_key });
+      setRevealCopied(false);
+    } catch (caught) {
+      setError(caught instanceof ApiError ? caught.message : "Could not reveal the key.");
+    } finally {
+      setRevealing(null);
+    }
+  }
+
+  async function copyRevealedKey() {
+    if (!revealedKey) return;
+    const ok = await copyToClipboard(revealedKey.key);
+    setRevealCopied(ok);
+  }
+
+  // ---- Key Requests -------------------------------------------------------
+  async function handleSubmitRequest(event: React.FormEvent) {
+    event.preventDefault();
+    if (!reqName.trim()) return;
+    const budgetClean = reqBudget.replace(/[$,_\s]/g, "");
+    const budgetVal = budgetClean ? Number(budgetClean) : null;
+    const monthlyBudgetMc =
+      budgetVal !== null && Number.isFinite(budgetVal) && budgetVal > 0
+        ? Math.round(budgetVal * 1_000_000)
+        : undefined;
+    setSubmittingRequest(true);
+    try {
+      await api.createKeyRequest({
+        name: reqName.trim(),
+        reason: reqReason.trim() || undefined,
+        team_id: reqTeam || undefined,
+        monthly_budget_mc: monthlyBudgetMc,
+      });
+      setReqName(""); setReqReason(""); setReqTeam(""); setReqBudget("");
+      setShowRequestForm(false);
+      await load();
+    } catch (caught) {
+      setError(caught instanceof ApiError ? caught.message : "Could not submit key request.");
+    } finally {
+      setSubmittingRequest(false);
+    }
+  }
+
+  async function handleApproveRequest(id: string) {
+    setApprovingId(id);
+    try {
+      await api.approveKeyRequest(id);
+      await load();
+    } catch (caught) {
+      setError(caught instanceof ApiError ? caught.message : "Could not approve the request.");
+    } finally {
+      setApprovingId(null);
+    }
+  }
+
+  async function handleRejectRequest(id: string) {
+    setRejectingId(id);
+    try {
+      await api.rejectKeyRequest(id, rejectReason.trim() || undefined);
+      setRejectReason("");
+      await load();
+    } catch (caught) {
+      setError(caught instanceof ApiError ? caught.message : "Could not reject the request.");
+    } finally {
+      setRejectingId(null);
     }
   }
 
@@ -499,10 +590,78 @@ export default function KeysPage() {
         </Card>
       ) : (
         <Card className="mb-6 p-5">
-          <p className="text-xs font-medium text-[var(--color-muted-light)]">
-            Viewers can see keys but not create, edit, or revoke them. Ask an owner, admin,
-            or member to make changes.
-          </p>
+          <div className="flex items-center justify-between">
+            <p className="text-xs font-medium text-[var(--color-muted-light)]">
+              Viewers can see keys but not create, edit, or revoke them. Ask an owner, admin,
+              or member to make changes.
+            </p>
+            <Button
+              variant="secondary"
+              onClick={() => setShowRequestForm((v) => !v)}
+              className="text-xs"
+            >
+              {showRequestForm ? "Cancel request" : "Request API Key"}
+            </Button>
+          </div>
+          {showRequestForm && (
+            <form onSubmit={handleSubmitRequest} className="mt-4 grid gap-4 sm:grid-cols-2">
+              <Field
+                label="Key name"
+                id="req-name"
+                value={reqName}
+                onChange={setReqName}
+                placeholder="e.g. my-coding-agent"
+                required
+              />
+              <div>
+                <label htmlFor="req-team" className="block text-sm font-medium text-[var(--color-muted)]">
+                  Project
+                </label>
+                <select
+                  id="req-team"
+                  value={reqTeam}
+                  onChange={(e) => setReqTeam(e.target.value)}
+                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)]"
+                >
+                  <option value="">Org-wide / no project</option>
+                  {teams.map((t) => (
+                    <option key={t.id} value={t.id}>{t.name}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="sm:col-span-2">
+                <label htmlFor="req-reason" className="block text-sm font-medium text-[var(--color-muted)]">
+                  Reason / use-case
+                </label>
+                <textarea
+                  id="req-reason"
+                  value={reqReason}
+                  onChange={(e) => setReqReason(e.target.value)}
+                  rows={2}
+                  placeholder="What will you use this key for?"
+                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)] placeholder:text-[var(--color-muted-light)]"
+                />
+              </div>
+              <div>
+                <label htmlFor="req-budget" className="block text-sm font-medium text-[var(--color-muted)]">
+                  Requested monthly budget ($)
+                </label>
+                <input
+                  id="req-budget"
+                  type="text"
+                  value={reqBudget}
+                  onChange={(e) => setReqBudget(e.target.value)}
+                  placeholder="Optional (e.g. 20)"
+                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)] placeholder:text-[var(--color-muted-light)]"
+                />
+              </div>
+              <div className="sm:col-span-2 flex justify-end">
+                <Button type="submit" disabled={submittingRequest || !reqName.trim()}>
+                  {submittingRequest ? "Submitting…" : "Submit request"}
+                </Button>
+              </div>
+            </form>
+          )}
         </Card>
       )}
 
@@ -658,23 +817,36 @@ export default function KeysPage() {
                     </Td>
                     <Td muted>{formatRelative(key.last_used_at)}</Td>
                     <Td align="right">
-                      {!revoked && canManageKeys ? (
-                        <button
-                          type="button"
-                          onClick={() => handleRevoke(key)}
-                          className="text-sm text-[var(--color-muted-light)] transition-colors hover:text-[var(--color-red)]"
-                        >
-                          Revoke
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => handleDelete(key)}
-                          className="text-sm font-medium text-[var(--color-red)] transition-colors hover:underline"
-                        >
-                          Delete
-                        </button>
-                      )}
+                      <div className="flex items-center justify-end gap-3">
+                        {key.can_reveal && (
+                          <button
+                            type="button"
+                            disabled={revealing === key.id}
+                            onClick={() => handleReveal(key)}
+                            title="Reveal your full API key"
+                            className="text-xs font-bold text-[var(--color-accent)] hover:underline disabled:opacity-50"
+                          >
+                            {revealing === key.id ? "…" : "Reveal"}
+                          </button>
+                        )}
+                        {!revoked && canManageKeys ? (
+                          <button
+                            type="button"
+                            onClick={() => handleRevoke(key)}
+                            className="text-sm text-[var(--color-muted-light)] transition-colors hover:text-[var(--color-red)]"
+                          >
+                            Revoke
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => handleDelete(key)}
+                            className="text-sm font-medium text-[var(--color-red)] transition-colors hover:underline"
+                          >
+                            Delete
+                          </button>
+                        )}
+                      </div>
                     </Td>
                   </tr>
                   {isEditingRate && (
@@ -765,6 +937,99 @@ export default function KeysPage() {
           </TableShell>
         )}
       </Card>
+
+      {/* ---- Reveal Key Modal ----------------------------------------- */}
+      {revealedKey && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
+          <Card className="w-full max-w-md p-6 border-[var(--color-accent-dark)] bg-[var(--color-accent-bg)]">
+            <h3 className="text-sm font-semibold text-[var(--color-accent)] mb-1">Your API Key</h3>
+            <p className="text-xs text-[var(--color-muted)] mb-4">
+              Copy it now — closing this panel does not delete the key, but the full value will not be shown in this session again without another reveal.
+            </p>
+            <div className="flex items-center gap-2">
+              <code className="tabular flex-1 overflow-x-auto rounded-[var(--radius)] border border-[#3C3324] bg-[#201B14] px-3 py-2 text-xs text-[#F7F1E4] break-all">
+                {revealedKey.key}
+              </code>
+            </div>
+            <div className="mt-4 flex gap-2 justify-end">
+              <Button variant="secondary" onClick={copyRevealedKey}>
+                {revealCopied ? "Copied ✓" : "Copy"}
+              </Button>
+              <Button variant="ghost" onClick={() => { setRevealedKey(null); setRevealCopied(false); }}>
+                Done
+              </Button>
+            </div>
+          </Card>
+        </div>
+      )}
+
+      {/* ---- Key Requests panel --------------------------------------- */}
+      {keyRequests.length > 0 && (
+        <Card className="mt-6">
+          <div className="border-b border-[var(--color-line)] px-5 py-3">
+            <h2 className="text-sm font-semibold text-[var(--color-ink)]">Key Requests</h2>
+            <p className="text-xs text-[var(--color-muted)]">Pending and recent requests from team members.</p>
+          </div>
+          <div className="divide-y divide-[var(--color-line)]">
+            {keyRequests.map((req) => (
+              <div key={req.id} className="px-5 py-4 flex flex-col gap-1 sm:flex-row sm:items-start sm:gap-4">
+                <div className="flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className="font-semibold text-sm text-[var(--color-ink)]">{req.name}</span>
+                    <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
+                      req.status === "pending" ? "bg-yellow-500/20 text-yellow-400"
+                      : req.status === "approved" ? "bg-green-500/20 text-green-400"
+                      : "bg-red-500/20 text-red-400"
+                    }`}>{req.status}</span>
+                  </div>
+                  {req.requester_email && (
+                    <p className="text-xs text-[var(--color-muted)]">From: {req.requester_email}</p>
+                  )}
+                  {req.reason && (
+                    <p className="text-xs text-[var(--color-muted)] mt-0.5">{req.reason}</p>
+                  )}
+                  {req.monthly_budget_mc !== null && (
+                    <p className="text-xs text-[var(--color-muted-light)]">Budget: ${(req.monthly_budget_mc / 1_000_000).toFixed(2)}/mo</p>
+                  )}
+                  {req.rejection_reason && (
+                    <p className="text-xs text-red-400 mt-0.5">Rejected: {req.rejection_reason}</p>
+                  )}
+                </div>
+                {canManageKeys && req.status === "pending" && (
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <Button
+                      variant="secondary"
+                      disabled={approvingId === req.id}
+                      onClick={() => handleApproveRequest(req.id)}
+                      className="text-xs"
+                    >
+                      {approvingId === req.id ? "Approving…" : "Approve"}
+                    </Button>
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="text"
+                        value={rejectingId === req.id ? rejectReason : ""}
+                        placeholder="Reason (optional)"
+                        onFocus={() => setRejectingId(req.id)}
+                        onChange={(e) => setRejectReason(e.target.value)}
+                        className="w-36 rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] px-2 py-1 text-xs text-[var(--color-ink)] placeholder:text-[var(--color-muted-light)]"
+                      />
+                      <button
+                        type="button"
+                        disabled={rejectingId !== req.id}
+                        onClick={() => handleRejectRequest(req.id)}
+                        className="text-xs font-bold text-[var(--color-red)] hover:underline disabled:opacity-40"
+                      >
+                        Reject
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
     </>
   );
 }

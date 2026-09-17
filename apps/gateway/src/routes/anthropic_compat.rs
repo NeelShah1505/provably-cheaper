@@ -714,13 +714,20 @@ async fn stream_messages(
     // consulted it, while the identical policy fully applied to the same org's traffic on
     // `/v1/chat/completions`. Found wiring `team`/`user` conditions into this same call.
     let policy = crate::routes::openai_compat::load_policy(state, auth_context).await;
+    let byok_configured =
+        crate::routes::openai_compat::has_byok_credentials(state, auth_context.org_id).await;
+    let plan_ceiling = if byok_configured {
+        None
+    } else {
+        crate::routes::openai_compat::plan_tier_ceiling(&auth_context.plan)
+    };
     let inputs = RoutingInputs {
         hint,
         policy: policy.as_ref(),
         team: auth_context.team_name.clone(),
         user: auth_context.user_email.clone(),
         allowed_models: auth_context.allowed_models.clone(),
-        plan_tier_ceiling: crate::routes::openai_compat::plan_tier_ceiling(&auth_context.plan),
+        plan_tier_ceiling: plan_ceiling,
         budget_headroom_mc: None,
         bandit: Some(state.bandit.as_ref()),
         affinity_model,

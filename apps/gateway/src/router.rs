@@ -42,15 +42,20 @@ pub fn build_router(state: AppState) -> Router {
         );
 
     // The OpenAI- and Anthropic-compatible surfaces. These are what a customer points
-    // their SDK at.
+    // The OpenAI- and Anthropic-compatible surfaces. These are what a customer points
+    // their SDK at. Supports both /v1/ prefixed and non-prefixed routes for maximum IDE compatibility.
     let gateway = Router::new()
         .route(
             "/v1/chat/completions",
             post(openai_compat::chat_completions),
         )
+        .route("/chat/completions", post(openai_compat::chat_completions))
         .route("/v1/models", get(openai_compat::list_models))
+        .route("/models", get(openai_compat::list_models))
         .route("/v1/embeddings", post(openai_compat::embeddings))
-        .route("/v1/messages", post(anthropic_compat::messages));
+        .route("/embeddings", post(openai_compat::embeddings))
+        .route("/v1/messages", post(anthropic_compat::messages))
+        .route("/messages", post(anthropic_compat::messages));
 
     let api = Router::new()
         .route("/api/auth/signup", post(management::signup))
@@ -72,6 +77,19 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/keys/{id}", get(management::get_key))
         .route("/api/keys/{id}", patch(management::update_key))
         .route("/api/keys/{id}", delete(management::revoke_key))
+        .route("/api/keys/{id}/reveal", get(management::reveal_key))
+        .route(
+            "/api/key-requests",
+            get(management::list_key_requests).post(management::create_key_request),
+        )
+        .route(
+            "/api/key-requests/{id}/approve",
+            post(management::approve_key_request),
+        )
+        .route(
+            "/api/key-requests/{id}/reject",
+            post(management::reject_key_request),
+        )
         .route(
             "/api/org",
             get(management::get_org).patch(management::update_org),

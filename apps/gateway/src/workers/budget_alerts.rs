@@ -181,17 +181,23 @@ fn parse_mailbox(raw: &str, default_fallback: &str) -> lettre::message::Mailbox 
             let inside = trimmed[start + 1..end].trim();
             if let Ok(addr) = inside.parse::<lettre::Address>() {
                 let name = trimmed[..start].trim();
-                let name_opt = if name.is_empty() { None } else { Some(name.to_string()) };
+                let name_opt = if name.is_empty() {
+                    None
+                } else {
+                    Some(name.to_string())
+                };
                 return lettre::message::Mailbox::new(name_opt, addr);
             }
         }
     }
-    default_fallback
-        .parse()
-        .unwrap_or_else(|_| lettre::message::Mailbox::new(
+    default_fallback.parse().unwrap_or_else(|_| {
+        lettre::message::Mailbox::new(
             Some("Aegis".into()),
-            "noreply@aegis.dev".parse().expect("valid static fallback email"),
-        ))
+            "noreply@aegis.dev"
+                .parse()
+                .expect("valid static fallback email"),
+        )
+    })
 }
 
 /// Low-level SMTP email dispatcher supporting STARTTLS, direct SSL/TLS, and plain unencrypted relays.
@@ -209,7 +215,11 @@ pub async fn send_smtp_message(
 ) -> Result<EmailDeliveryStatus> {
     // If from is default/generic and username is an email address, adapt it so Gmail/SMTP relays don't reject it
     let effective_from = if let Some(user) = username {
-        if user.contains('@') && (from_raw.contains("resend.dev") || from_raw.contains("aegis.dev") || from_raw.trim().is_empty()) {
+        if user.contains('@')
+            && (from_raw.contains("resend.dev")
+                || from_raw.contains("aegis.dev")
+                || from_raw.trim().is_empty())
+        {
             format!("Aegis <{user}>")
         } else {
             from_raw.to_string()
@@ -232,10 +242,7 @@ pub async fn send_smtp_message(
         }
     };
 
-    let builder = Message::builder()
-        .from(from_mb)
-        .to(to_mb)
-        .subject(subject);
+    let builder = Message::builder().from(from_mb).to(to_mb).subject(subject);
 
     let email_msg = if let Some(html_body) = html {
         builder.multipart(
@@ -273,14 +280,20 @@ pub async fn send_smtp_message(
     // Determine TLS mode: 465 or 'tls'/'ssl' => direct TLS, 25/1025 or 'none'/'plain' => unencrypted, else STARTTLS
     let transport_result = match secure {
         Some("tls") | Some("ssl") => AsyncSmtpTransport::<Tokio1Executor>::relay(host),
-        Some("none") | Some("plain") => Ok(AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)),
+        Some("none") | Some("plain") => Ok(
+            AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host),
+        ),
         _ if port == 465 => AsyncSmtpTransport::<Tokio1Executor>::relay(host),
-        _ if port == 25 || port == 1025 => Ok(AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)),
+        _ if port == 25 || port == 1025 => Ok(
+            AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host),
+        ),
         _ => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(host),
     };
 
     let mut transport_builder = match transport_result {
-        Ok(b) => b.port(port).timeout(Some(std::time::Duration::from_secs(15))),
+        Ok(b) => b
+            .port(port)
+            .timeout(Some(std::time::Duration::from_secs(15))),
         Err(e) => {
             let err = format!("Failed to create SMTP transport for host '{host}': {e}");
             tracing::warn!("{err}");
@@ -299,7 +312,8 @@ pub async fn send_smtp_message(
         } else {
             pass.trim().to_string()
         };
-        transport_builder = transport_builder.credentials(Credentials::new(user.trim().to_string(), clean_pass));
+        transport_builder =
+            transport_builder.credentials(Credentials::new(user.trim().to_string(), clean_pass));
     }
 
     let transport = transport_builder.build();
@@ -314,9 +328,15 @@ pub async fn send_smtp_message(
         }
         Err(e) => {
             let raw_err = e.to_string();
-            let err = if raw_err.contains("535") || raw_err.contains("BadCredentials") || raw_err.contains("Username and Password not accepted") {
+            let err = if raw_err.contains("535")
+                || raw_err.contains("BadCredentials")
+                || raw_err.contains("Username and Password not accepted")
+            {
                 format!("SMTP authentication failed (535 Bad Credentials). If using Gmail, you must use a 16-character Google App Password (not your personal Google account password) and ensure 2-Step Verification is on.")
-            } else if raw_err.contains("connection refused") || raw_err.contains("timed out") || raw_err.contains("ConnectionRefused") {
+            } else if raw_err.contains("connection refused")
+                || raw_err.contains("timed out")
+                || raw_err.contains("ConnectionRefused")
+            {
                 format!("Could not connect to SMTP server at {host}:{port}. Please check that the server is online and port {port} is open: {raw_err}")
             } else if raw_err.contains("certificate") || raw_err.contains("handshake") {
                 format!("TLS handshake failed for {host}:{port}: {raw_err}. Try changing security mode to STARTTLS, TLS, or Plain.")
@@ -486,7 +506,10 @@ pub async fn send_email_for_org(
                 let provider = db_settings.provider.as_deref().unwrap_or("none");
                 if provider == "smtp" {
                     if let Some(ref host) = db_settings.smtp_host {
-                        let from = db_settings.from_email.as_deref().unwrap_or(&state.config.email_from);
+                        let from = db_settings
+                            .from_email
+                            .as_deref()
+                            .unwrap_or(&state.config.email_from);
                         let port = db_settings.smtp_port.unwrap_or(587);
                         if let Ok(status) = send_smtp_message(
                             host,
@@ -507,8 +530,14 @@ pub async fn send_email_for_org(
                     }
                 } else if provider == "resend" {
                     if let Some(ref key) = db_settings.resend_api_key {
-                        let from = db_settings.from_email.as_deref().unwrap_or(&state.config.email_from);
-                        if let Ok(status) = send_resend_message(&state.http, key, from, to, subject, text, html).await {
+                        let from = db_settings
+                            .from_email
+                            .as_deref()
+                            .unwrap_or(&state.config.email_from);
+                        if let Ok(status) =
+                            send_resend_message(&state.http, key, from, to, subject, text, html)
+                                .await
+                        {
                             return status;
                         }
                     }

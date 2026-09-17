@@ -779,14 +779,10 @@ fn combine_ceilings(a: Option<ModelTier>, b: Option<ModelTier>) -> Option<ModelT
 }
 
 /// Whether a model's provider is configured for the org.
-fn is_provider_configured(provider: &str, model_id: &str, inputs: &RoutingInputs<'_>) -> bool {
+fn is_provider_configured(provider: &str, _model_id: &str, inputs: &RoutingInputs<'_>) -> bool {
     match &inputs.configured_providers {
         None => true,
-        Some(configured) => {
-            configured.contains(provider)
-                || (configured.contains("openrouter")
-                    && (provider == "openrouter" || model_id.starts_with("openrouter/")))
-        }
+        Some(configured) => configured.contains(provider) || configured.contains("openrouter"),
     }
 }
 
@@ -829,13 +825,19 @@ fn infer_provider(model: &str) -> String {
         "anthropic".to_string()
     } else if lowered.starts_with("gemini") {
         "google".to_string()
-    } else if lowered.starts_with("glm") || lowered.starts_with("codegeex") || lowered.starts_with("cogview") {
+    } else if lowered.starts_with("glm")
+        || lowered.starts_with("codegeex")
+        || lowered.starts_with("cogview")
+    {
         "zai".to_string()
     } else if lowered.starts_with("qwen") {
         "qwen".to_string()
     } else if lowered.starts_with("deepseek") {
         "deepseek".to_string()
-    } else if lowered.starts_with("mistral") || lowered.starts_with("codestral") || lowered.starts_with("ministral") {
+    } else if lowered.starts_with("mistral")
+        || lowered.starts_with("codestral")
+        || lowered.starts_with("ministral")
+    {
         "mistral".to_string()
     } else if lowered.starts_with("grok") {
         "grok".to_string()

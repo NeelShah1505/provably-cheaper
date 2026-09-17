@@ -826,6 +826,7 @@ async fn do_create_key(
     }
 
     let generated = crypto::generate_api_key();
+    let encrypted_key = crypto::encrypt(&state.config.master_key, generated.plaintext.as_bytes())?;
     let key = repo::create_api_key(
         pool,
         context.org_id,
@@ -841,6 +842,7 @@ async fn do_create_key(
         request.allowed_models.map(|m| serde_json::json!(m)),
         request.expires_at,
         assignee,
+        Some(&encrypted_key),
     )
     .await?;
 
@@ -884,6 +886,70 @@ pub async fn get_key(
             .await?
             .ok_or_else(|| AegisError::NotFound("key not found".into()))?;
         Ok::<_, AegisError>(respond(StatusCode::OK, key))
+    }
+    .await
+    {
+        Ok(response) => response,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `GET /api/keys/:id/reveal`
+///
+/// Decrypt and return the plaintext API key for authorized callers:
+/// - Org owner or admin
+/// - The member to whom the key is assigned
+pub async fn reveal_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(key_id): Path<Uuid>,
+) -> Response {
+    match async {
+        let context = require_reader(&state, &headers).await?;
+        let key = repo::find_api_key(state.db()?, context.org_id, key_id)
+            .await?
+            .ok_or_else(|| AegisError::NotFound("key not found".into()))?;
+
+        let can_reveal = context.can_write()
+            || (context.user_id.is_some() && key.assigned_to_user_id == context.user_id);
+
+        if !can_reveal {
+            return Err(AegisError::Forbidden(
+                "you are not authorized to view this API key".into(),
+            ));
+        }
+
+        let encrypted = key.encrypted_key.ok_or_else(|| {
+            AegisError::BadRequest(
+                "this key was created before plaintext recovery was supported and cannot be revealed. Please generate a new key.".into(),
+            )
+        })?;
+
+        let decrypted = crypto::decrypt(&state.config.master_key, &encrypted)?;
+        let plaintext = String::from_utf8(decrypted)
+            .map_err(|_| AegisError::Internal("corrupt key data".into()))?;
+
+        audit(
+            &state,
+            &context,
+            "key.revealed",
+            "api_key",
+            Some(key.id),
+            Some(serde_json::json!({
+                "name": key.name,
+                "key_prefix": key.key_prefix,
+            })),
+        )
+        .await;
+
+        Ok::<_, AegisError>(respond(
+            StatusCode::OK,
+            serde_json::json!({
+                "id": key.id,
+                "name": key.name,
+                "api_key": plaintext,
+            }),
+        ))
     }
     .await
     {
@@ -1180,50 +1246,63 @@ pub async fn update_org(
 }
 
 /// `GET /api/org/settings/email`
-pub async fn get_email_settings(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
+pub async fn get_email_settings(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match async {
         let context = require_writer(&state, &headers).await?;
         let pool = state.db()?;
         let db_settings = repo::get_org_email_settings(pool, context.org_id).await?;
 
-        let (configured, provider, host, port, username, secure, from_email, has_password, has_api_key, source) =
-            if let Some(ref db) = db_settings {
-                let p = db.provider.as_deref().unwrap_or("none");
-                if p == "smtp" && db.smtp_host.is_some() {
-                    (
-                        true,
-                        "smtp".to_string(),
-                        db.smtp_host.clone(),
-                        db.smtp_port.unwrap_or(587),
-                        db.smtp_username.clone(),
-                        db.smtp_secure.clone().or_else(|| Some("starttls".into())),
-                        db.from_email.clone(),
-                        db.smtp_password.as_ref().map(|s| !s.is_empty()).unwrap_or(false),
-                        false,
-                        "database".to_string(),
-                    )
-                } else if p == "resend" && db.resend_api_key.is_some() {
-                    (
-                        true,
-                        "resend".to_string(),
-                        None,
-                        587,
-                        None,
-                        Some("tls".to_string()),
-                        db.from_email.clone(),
-                        false,
-                        db.resend_api_key.as_ref().map(|s| !s.is_empty()).unwrap_or(false),
-                        "database".to_string(),
-                    )
-                } else {
-                    check_system_email_config(&state.config)
-                }
+        let (
+            configured,
+            provider,
+            host,
+            port,
+            username,
+            secure,
+            from_email,
+            has_password,
+            has_api_key,
+            source,
+        ) = if let Some(ref db) = db_settings {
+            let p = db.provider.as_deref().unwrap_or("none");
+            if p == "smtp" && db.smtp_host.is_some() {
+                (
+                    true,
+                    "smtp".to_string(),
+                    db.smtp_host.clone(),
+                    db.smtp_port.unwrap_or(587),
+                    db.smtp_username.clone(),
+                    db.smtp_secure.clone().or_else(|| Some("starttls".into())),
+                    db.from_email.clone(),
+                    db.smtp_password
+                        .as_ref()
+                        .map(|s| !s.is_empty())
+                        .unwrap_or(false),
+                    false,
+                    "database".to_string(),
+                )
+            } else if p == "resend" && db.resend_api_key.is_some() {
+                (
+                    true,
+                    "resend".to_string(),
+                    None,
+                    587,
+                    None,
+                    Some("tls".to_string()),
+                    db.from_email.clone(),
+                    false,
+                    db.resend_api_key
+                        .as_ref()
+                        .map(|s| !s.is_empty())
+                        .unwrap_or(false),
+                    "database".to_string(),
+                )
             } else {
                 check_system_email_config(&state.config)
-            };
+            }
+        } else {
+            check_system_email_config(&state.config)
+        };
 
         Ok::<_, AegisError>(respond(
             StatusCode::OK,
@@ -1269,7 +1348,10 @@ fn check_system_email_config(
             Some(host.clone()),
             config.smtp_port,
             config.smtp_username.clone(),
-            config.smtp_secure.clone().or_else(|| Some("starttls".into())),
+            config
+                .smtp_secure
+                .clone()
+                .or_else(|| Some("starttls".into())),
             Some(config.email_from.clone()),
             config.smtp_password.is_some(),
             false,
@@ -1623,7 +1705,11 @@ pub(crate) async fn add_member_and_send_invite(
     email: &str,
     role: &str,
     invited_by: Option<Uuid>,
-) -> Result<(Uuid, String, crate::workers::budget_alerts::EmailDeliveryStatus)> {
+) -> Result<(
+    Uuid,
+    String,
+    crate::workers::budget_alerts::EmailDeliveryStatus,
+)> {
     let pool = state.db()?;
 
     let user = match repo::find_user_by_email(pool, email).await? {
@@ -1833,23 +1919,13 @@ pub async fn update_member_role(
         }
 
         if let Some(ref role) = request.role {
-            if !matches!(
-                role.as_str(),
-                "owner" | "admin" | "member" | "viewer"
-            ) {
+            if !matches!(role.as_str(), "owner" | "admin" | "member" | "viewer") {
                 return Err(AegisError::BadRequest(
                     "role must be one of: owner, admin, member, viewer".into(),
                 ));
             }
 
-            repo::add_member(
-                pool,
-                context.org_id,
-                user_id,
-                role,
-                context.user_id,
-            )
-            .await?;
+            repo::add_member(pool, context.org_id, user_id, role, context.user_id).await?;
 
             audit(
                 &state,
@@ -2107,6 +2183,22 @@ pub async fn create_provider(
         .await?;
         let pool = state.db()?;
 
+        // Free plan allows up to 2 BYOK provider keys; Pro and higher have unlimited keys
+        let org = repo::find_org(pool, context.org_id)
+            .await?
+            .ok_or_else(|| AegisError::NotFound("organisation not found".into()))?;
+        let is_self_hosted = state.config.environment == crate::config::Environment::SelfHosted;
+        if org.plan == "free" && !is_self_hosted {
+            let existing = repo::list_credentials(pool, context.org_id).await?;
+            let updating_existing = existing.iter().any(|c| c.provider == request.provider);
+            if !updating_existing && existing.len() >= 2 {
+                return Err(AegisError::PlanRestricted {
+                    feature: "free tier allows up to 2 BYOK provider keys. Upgrade to Pro for unlimited keys".into(),
+                    required_plan: "pro".to_string(),
+                });
+            }
+        }
+
         if state.providers.get(&request.provider).is_none() {
             return Err(AegisError::BadRequest(format!(
                 "unknown provider {:?}. Supported: {}",
@@ -2249,19 +2341,15 @@ fn infer_model_pricing_row(provider: &str, raw_id: &str) -> repo::PricingRow {
         ("mid", 140_000, 140_000)
     };
 
-    let context_window = if lowered.contains("long")
-        || lowered.contains("1m")
-        || lowered.contains("glm-5.3")
-    {
-        1_000_000
-    } else if lowered.contains("128k")
-        || lowered.contains("glm-4")
-        || lowered.contains("glm-5")
-    {
-        128_000
-    } else {
-        131_072
-    };
+    let context_window =
+        if lowered.contains("long") || lowered.contains("1m") || lowered.contains("glm-5.3") {
+            1_000_000
+        } else if lowered.contains("128k") || lowered.contains("glm-4") || lowered.contains("glm-5")
+        {
+            128_000
+        } else {
+            131_072
+        };
 
     let supports_vision = lowered.contains("vision")
         || lowered.contains("4v")
@@ -2354,14 +2442,16 @@ pub async fn test_provider(
                 if let Ok(m_res) = send_models_query(&mainland_models).send().await {
                     if m_res.status().is_success() {
                         models_res = Some(m_res);
-                        detected_base_url = Some(crate::providers::zai::MAINLAND_BASE_URL.to_string());
+                        detected_base_url =
+                            Some(crate::providers::zai::MAINLAND_BASE_URL.to_string());
                     }
                 }
             }
         }
 
         if let Some(w_url) = detected_base_url {
-            let _ = repo::update_credential_base_url(pool, context.org_id, credential_id, &w_url).await;
+            let _ =
+                repo::update_credential_base_url(pool, context.org_id, credential_id, &w_url).await;
         }
 
         if let Some(res) = models_res {
@@ -4071,10 +4161,16 @@ pub async fn model_catalogue(State(state): State<AppState>, headers: HeaderMap) 
 
                 let is_reachable = match &configured_providers {
                     Some(configured) => {
-                        configured.contains(&m.provider)
-                            || (configured.contains("openrouter")
-                                && (m.provider == "openrouter"
-                                    || m.model_id.starts_with("openrouter/")))
+                        // OpenRouter is an aggregator: when it is configured it can serve
+                        // any model in the catalog, not just models prefixed "openrouter/".
+                        // Without this, adding an OpenRouter key showed 0 reachable models
+                        // because the pricing table stores native-provider IDs like
+                        // "openai/gpt-4o" with provider="openai", not provider="openrouter".
+                        if configured.contains("openrouter") {
+                            true
+                        } else {
+                            configured.contains(&m.provider)
+                        }
                     }
                     None => true,
                 };
@@ -5089,7 +5185,9 @@ pub async fn compression_preview_public(
     let (input_rate_mc, cost_saved_mc) = match pricing.get(&model) {
         Some(m) => (
             m.input_per_mtok.as_i64(),
-            (m.input_per_mtok.as_i64().saturating_mul(result.tokens_saved() as i64))
+            (m.input_per_mtok
+                .as_i64()
+                .saturating_mul(result.tokens_saved() as i64))
                 / 1_000_000,
         ),
         None => (0, 0),
@@ -5125,4 +5223,257 @@ pub async fn compression_preview_public(
         })),
     )
         .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Member Key Requests
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct CreateKeyRequestBody {
+    pub name: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub team_id: Option<Uuid>,
+    #[serde(default)]
+    pub monthly_budget_mc: Option<i64>,
+}
+
+/// `POST /api/key-requests`
+///
+/// Any organisation member can submit a request for an API key.
+pub async fn create_key_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<CreateKeyRequestBody>,
+) -> Response {
+    match async {
+        let context = require_reader(&state, &headers).await?;
+        let user_id = context.user_id.ok_or_else(|| {
+            AegisError::BadRequest("API key request requires an authenticated user session".into())
+        })?;
+
+        let pool = state.db()?;
+        if let Some(team_id) = request.team_id {
+            if !repo::team_belongs_to_org(pool, team_id, context.org_id).await? {
+                return Err(AegisError::BadRequest(
+                    "that project does not belong to your organisation".into(),
+                ));
+            }
+        }
+
+        if request.name.trim().is_empty() {
+            return Err(AegisError::BadRequest("a key name is required".into()));
+        }
+
+        let created = repo::create_key_request(
+            pool,
+            context.org_id,
+            user_id,
+            request.team_id,
+            request.name.trim(),
+            request.reason.as_deref().map(str::trim),
+            request.monthly_budget_mc,
+        )
+        .await?;
+
+        audit(
+            &state,
+            &context,
+            "key_request.created",
+            "key_request",
+            Some(created.id),
+            Some(serde_json::json!({
+                "name": created.name,
+                "team_id": created.team_id,
+            })),
+        )
+        .await;
+
+        Ok::<_, AegisError>(respond(
+            StatusCode::CREATED,
+            serde_json::json!({ "request": created }),
+        ))
+    }
+    .await
+    {
+        Ok(response) => response,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `GET /api/key-requests`
+///
+/// Returns key requests. Admins see all requests in the organisation; members see their own requests.
+pub async fn list_key_requests(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    match async {
+        let context = require_reader(&state, &headers).await?;
+        let pool = state.db()?;
+        let user_filter = if context.can_write() {
+            None
+        } else {
+            context.user_id
+        };
+        let requests = repo::list_key_requests(pool, context.org_id, user_filter).await?;
+        Ok::<_, AegisError>(respond(
+            StatusCode::OK,
+            serde_json::json!({ "requests": requests }),
+        ))
+    }
+    .await
+    {
+        Ok(response) => response,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `POST /api/key-requests/:id/approve`
+///
+/// Org admin approves a request, minting the key assigned to the member.
+pub async fn approve_key_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(request_id): Path<Uuid>,
+) -> Response {
+    match async {
+        let context = require_writer(&state, &headers).await?;
+        let pool = state.db()?;
+        let req = repo::find_key_request(pool, context.org_id, request_id)
+            .await?
+            .ok_or_else(|| AegisError::NotFound("key request not found".into()))?;
+
+        if req.status != "pending" {
+            return Err(AegisError::BadRequest(format!(
+                "key request has already been {}",
+                req.status
+            )));
+        }
+
+        let generated = crypto::generate_api_key();
+        let encrypted_key =
+            crypto::encrypt(&state.config.master_key, generated.plaintext.as_bytes())?;
+        let key = repo::create_api_key(
+            pool,
+            context.org_id,
+            context.user_id,
+            &req.name,
+            &generated.prefix,
+            &generated.hash,
+            req.team_id,
+            state.config.default_rate_limit_per_minute as i32,
+            req.monthly_budget_mc,
+            None,
+            None,
+            Some(req.user_id),
+            Some(&encrypted_key),
+        )
+        .await?;
+
+        let updated = repo::update_key_request_status(
+            pool,
+            context.org_id,
+            request_id,
+            "approved",
+            Some(key.id),
+            context.user_id,
+            None,
+        )
+        .await?
+        .ok_or_else(|| AegisError::NotFound("key request not found".into()))?;
+
+        audit(
+            &state,
+            &context,
+            "key_request.approved",
+            "key_request",
+            Some(req.id),
+            Some(serde_json::json!({
+                "key_id": key.id,
+                "name": key.name,
+                "assigned_to": req.user_id,
+            })),
+        )
+        .await;
+
+        Ok::<_, AegisError>(respond(
+            StatusCode::OK,
+            serde_json::json!({
+                "request": updated,
+                "key": key,
+                "api_key": generated.plaintext,
+            }),
+        ))
+    }
+    .await
+    {
+        Ok(response) => response,
+        Err(e) => e.into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct RejectKeyRequestBody {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `POST /api/key-requests/:id/reject`
+///
+/// Org admin rejects a key request with an optional reason.
+pub async fn reject_key_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(request_id): Path<Uuid>,
+    body: Option<Json<RejectKeyRequestBody>>,
+) -> Response {
+    match async {
+        let context = require_writer(&state, &headers).await?;
+        let pool = state.db()?;
+        let req = repo::find_key_request(pool, context.org_id, request_id)
+            .await?
+            .ok_or_else(|| AegisError::NotFound("key request not found".into()))?;
+
+        if req.status != "pending" {
+            return Err(AegisError::BadRequest(format!(
+                "key request has already been {}",
+                req.status
+            )));
+        }
+
+        let reason = body.and_then(|b| b.reason.clone());
+        let updated = repo::update_key_request_status(
+            pool,
+            context.org_id,
+            request_id,
+            "rejected",
+            None,
+            context.user_id,
+            reason.as_deref(),
+        )
+        .await?
+        .ok_or_else(|| AegisError::NotFound("key request not found".into()))?;
+
+        audit(
+            &state,
+            &context,
+            "key_request.rejected",
+            "key_request",
+            Some(req.id),
+            Some(serde_json::json!({
+                "reason": reason,
+            })),
+        )
+        .await;
+
+        Ok::<_, AegisError>(respond(
+            StatusCode::OK,
+            serde_json::json!({ "request": updated }),
+        ))
+    }
+    .await
+    {
+        Ok(response) => response,
+        Err(e) => e.into_response(),
+    }
 }

@@ -231,13 +231,7 @@ impl Config {
 
         let master_key = load_master_key(environment)?;
 
-        let default_org_plan = opt("AEGIS_DEFAULT_PLAN").unwrap_or_else(|| {
-            if environment == Environment::SelfHosted || environment == Environment::Dev {
-                "enterprise".to_string()
-            } else {
-                "free".to_string()
-            }
-        });
+        let default_org_plan = opt("AEGIS_DEFAULT_PLAN").unwrap_or_else(|| "free".to_string());
 
         let config = Config {
             environment,

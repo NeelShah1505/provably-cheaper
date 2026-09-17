@@ -227,7 +227,10 @@ pub fn with_idempotency_key(
 pub fn translate_provider_message(msg: &str) -> String {
     if msg.contains("账户欠费") || msg.contains("无可用资源包") {
         format!("{msg} (Account has insufficient balance or no available resource pack; please top up your provider account)")
-    } else if msg.contains("API Key不存在") || msg.contains("API Key 不存在") || msg.contains("ApiKey不存在") {
+    } else if msg.contains("API Key不存在")
+        || msg.contains("API Key 不存在")
+        || msg.contains("ApiKey不存在")
+    {
         format!("{msg} (API key does not exist on this endpoint. If using a Z.ai global account, ensure base URL is https://api.z.ai/api/paas/v4)")
     } else if msg.contains("身份验证失败") {
         format!("{msg} (Authentication failed: invalid or expired API key for this endpoint)")

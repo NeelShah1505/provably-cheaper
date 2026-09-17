@@ -172,8 +172,11 @@ impl Provider for ZaiProvider {
     ) -> Result<NormalizedResponse> {
         let explicit_base = credential.base_url.as_deref();
         let primary_base = explicit_base.unwrap_or(INTERNATIONAL_BASE_URL);
-        let primary_url =
-            format!("{}{}", primary_base.trim_end_matches('/'), self.chat_path(model));
+        let primary_url = format!(
+            "{}{}",
+            primary_base.trim_end_matches('/'),
+            self.chat_path(model)
+        );
 
         let res = do_chat_post(
             self,
@@ -195,8 +198,11 @@ impl Provider for ZaiProvider {
             } else {
                 INTERNATIONAL_BASE_URL
             };
-            let fallback_url =
-                format!("{}{}", fallback_base.trim_end_matches('/'), self.chat_path(model));
+            let fallback_url = format!(
+                "{}{}",
+                fallback_base.trim_end_matches('/'),
+                self.chat_path(model)
+            );
 
             if let Ok(fallback_res) = do_chat_post(
                 self,
@@ -228,18 +234,19 @@ impl Provider for ZaiProvider {
     ) -> Result<ChunkStream> {
         let explicit_base = credential.base_url.as_deref();
         let primary_base = explicit_base.unwrap_or(INTERNATIONAL_BASE_URL);
-        let primary_url =
-            format!("{}{}", primary_base.trim_end_matches('/'), self.chat_path(model));
+        let primary_url = format!(
+            "{}{}",
+            primary_base.trim_end_matches('/'),
+            self.chat_path(model)
+        );
 
         let mut body = self.build_body(request, model);
         if let Some(map) = body.as_object_mut() {
             map.insert("stream".into(), serde_json::json!(true));
         }
 
-        let headers = crate::providers::with_idempotency_key(
-            self.auth_headers(credential),
-            idempotency_key,
-        );
+        let headers =
+            crate::providers::with_idempotency_key(self.auth_headers(credential), idempotency_key);
 
         let res = openai::open_stream(
             http,
@@ -258,8 +265,11 @@ impl Provider for ZaiProvider {
             } else {
                 INTERNATIONAL_BASE_URL
             };
-            let fallback_url =
-                format!("{}{}", fallback_base.trim_end_matches('/'), self.chat_path(model));
+            let fallback_url = format!(
+                "{}{}",
+                fallback_base.trim_end_matches('/'),
+                self.chat_path(model)
+            );
 
             if let Ok(fallback_res) = openai::open_stream(
                 http,

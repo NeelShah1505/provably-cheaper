@@ -863,6 +863,30 @@ export function getCatalogModelsForProvider(
   // Normalize provider alias
   const normalizedProvider = provider.toLowerCase();
 
+  // OpenRouter is an aggregator: it can serve any model in the catalog, not just
+  // models explicitly labelled provider="openrouter". Without this special case,
+  // adding an OpenRouter key showed "0 Reachable Models" because the static catalog
+  // stores entries under their native providers (openai, anthropic, google, etc.).
+  if (normalizedProvider === "openrouter") {
+    // Return every model from the full catalog, enriched with dynamic pricing if
+    // available, and flagged as reachable (the point of this view).
+    const dynamicMap = new Map<string, ModelPrice>();
+    for (const m of dynamicModels) {
+      dynamicMap.set(m.model_id, m);
+    }
+    return STATIC_CATALOG.map((sm) => {
+      const dyn = dynamicMap.get(sm.model_id);
+      return {
+        ...sm,
+        input_per_mtok_mc: dyn?.input_per_mtok_mc ?? sm.input_per_mtok_mc,
+        output_per_mtok_mc: dyn?.output_per_mtok_mc ?? sm.output_per_mtok_mc,
+        blended_per_mtok_mc: dyn?.blended_per_mtok_mc ?? sm.blended_per_mtok_mc,
+        context_window: dyn?.context_window ?? sm.context_window,
+        is_reachable: true,
+      };
+    });
+  }
+
   // Find all static models matching this provider
   const staticModels = STATIC_CATALOG.filter(
     (m) => m.provider.toLowerCase() === normalizedProvider,

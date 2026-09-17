@@ -119,6 +119,13 @@ pub struct ApiKey {
     #[sqlx(default)]
     #[serde(default)]
     pub default_routing_mode: Option<String>,
+    #[sqlx(default)]
+    #[serde(skip)]
+    pub encrypted_key: Option<Vec<u8>>,
+    /// True when this key has an encrypted backup and can be revealed/copied by authorized users.
+    #[sqlx(default)]
+    #[serde(default)]
+    pub can_reveal: bool,
 }
 
 impl ApiKey {
@@ -156,6 +163,30 @@ pub struct ProviderCredential {
     pub last_tested_at: Option<DateTime<Utc>>,
     pub last_test_ok: Option<bool>,
     pub created_at: DateTime<Utc>,
+}
+
+/// A member request for an API key.
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+pub struct KeyRequest {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub user_id: Uuid,
+    pub team_id: Option<Uuid>,
+    pub name: String,
+    pub reason: Option<String>,
+    pub monthly_budget_mc: Option<i64>,
+    pub status: String,
+    pub api_key_id: Option<Uuid>,
+    pub reviewed_by: Option<Uuid>,
+    pub reviewed_at: Option<DateTime<Utc>>,
+    pub rejection_reason: Option<String>,
+    pub created_at: DateTime<Utc>,
+    #[sqlx(default)]
+    #[serde(default)]
+    pub requester_email: Option<String>,
+    #[sqlx(default)]
+    #[serde(default)]
+    pub team_name: Option<String>,
 }
 
 /// A team.
@@ -779,13 +810,12 @@ pub async fn get_org_email_settings(
     pool: &PgPool,
     org_id: Uuid,
 ) -> Result<Option<OrgEmailSettings>> {
-    let row: Option<(serde_json::Value,)> = sqlx::query_as(
-        "SELECT settings->'email' FROM organizations WHERE id = $1",
-    )
-    .bind(org_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(AegisError::Database)?;
+    let row: Option<(serde_json::Value,)> =
+        sqlx::query_as("SELECT settings->'email' FROM organizations WHERE id = $1")
+            .bind(org_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(AegisError::Database)?;
 
     match row.and_then(|(v,)| if v.is_null() { None } else { Some(v) }) {
         Some(val) => serde_json::from_value(val)
@@ -1087,16 +1117,18 @@ pub async fn create_api_key(
     allowed_models: Option<serde_json::Value>,
     expires_at: Option<DateTime<Utc>>,
     assigned_to_user_id: Option<Uuid>,
+    encrypted_key: Option<&[u8]>,
 ) -> Result<ApiKey> {
     sqlx::query_as::<_, ApiKey>(
         "INSERT INTO api_keys
             (org_id, team_id, created_by, name, key_prefix, key_hash,
              rate_limit_per_minute, monthly_budget_mc, allowed_models, expires_at,
-             assigned_to_user_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             assigned_to_user_id, encrypted_key)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
          RETURNING id, org_id, team_id, assigned_to_user_id, name, key_prefix, key_hash,
                    rate_limit_per_minute, monthly_budget_mc, allowed_models, last_used_at,
-                   expires_at, revoked_at, created_at",
+                   expires_at, revoked_at, created_at, default_routing_mode, encrypted_key,
+                   (encrypted_key IS NOT NULL) AS can_reveal",
     )
     .bind(org_id)
     .bind(team_id)
@@ -1109,6 +1141,7 @@ pub async fn create_api_key(
     .bind(allowed_models)
     .bind(expires_at)
     .bind(assigned_to_user_id)
+    .bind(encrypted_key)
     .fetch_one(pool)
     .await
     .map_err(AegisError::Database)
@@ -1149,7 +1182,8 @@ pub async fn list_api_keys(pool: &PgPool, org_id: Uuid) -> Result<Vec<ApiKey>> {
     sqlx::query_as::<_, ApiKey>(
         "SELECT id, org_id, team_id, assigned_to_user_id, name, key_prefix, key_hash,
                 rate_limit_per_minute, monthly_budget_mc, allowed_models, last_used_at,
-                expires_at, revoked_at, created_at, default_routing_mode
+                expires_at, revoked_at, created_at, default_routing_mode, encrypted_key,
+                (encrypted_key IS NOT NULL) AS can_reveal
          FROM api_keys WHERE org_id = $1 ORDER BY created_at DESC",
     )
     .bind(org_id)
@@ -1176,7 +1210,8 @@ pub async fn list_api_keys_for_member(
     sqlx::query_as::<_, ApiKey>(
         "SELECT id, org_id, team_id, assigned_to_user_id, name, key_prefix, key_hash,
                 rate_limit_per_minute, monthly_budget_mc, allowed_models, last_used_at,
-                expires_at, revoked_at, created_at, default_routing_mode
+                expires_at, revoked_at, created_at, default_routing_mode, encrypted_key,
+                (encrypted_key IS NOT NULL) AS can_reveal
          FROM api_keys
          WHERE org_id = $1
            AND (
@@ -1203,9 +1238,10 @@ pub async fn list_api_keys_for_member(
 /// Note the two-part predicate: passing another org's key id returns `None`, not the key.
 pub async fn find_api_key(pool: &PgPool, org_id: Uuid, key_id: Uuid) -> Result<Option<ApiKey>> {
     sqlx::query_as::<_, ApiKey>(
-        "SELECT id, org_id, team_id, name, key_prefix, key_hash, rate_limit_per_minute,
-                monthly_budget_mc, allowed_models, last_used_at, expires_at, revoked_at,
-                created_at
+        "SELECT id, org_id, team_id, assigned_to_user_id, name, key_prefix, key_hash,
+                rate_limit_per_minute, monthly_budget_mc, allowed_models, last_used_at,
+                expires_at, revoked_at, created_at, default_routing_mode, encrypted_key,
+                (encrypted_key IS NOT NULL) AS can_reveal
          FROM api_keys WHERE id = $1 AND org_id = $2",
     )
     .bind(key_id)
@@ -1245,9 +1281,10 @@ pub async fn update_api_key(
             allowed_models = CASE WHEN $8 THEN NULL ELSE COALESCE($6, allowed_models) END,
             default_routing_mode = COALESCE($7, default_routing_mode)
          WHERE id = $1 AND org_id = $2
-         RETURNING id, org_id, team_id, name, key_prefix, key_hash, rate_limit_per_minute,
-                   monthly_budget_mc, allowed_models, last_used_at, expires_at, revoked_at,
-                   created_at, default_routing_mode",
+         RETURNING id, org_id, team_id, assigned_to_user_id, name, key_prefix, key_hash,
+                   rate_limit_per_minute, monthly_budget_mc, allowed_models, last_used_at,
+                   expires_at, revoked_at, created_at, default_routing_mode, encrypted_key,
+                   (encrypted_key IS NOT NULL) AS can_reveal",
     )
     .bind(key_id)
     .bind(org_id)
@@ -1298,6 +1335,130 @@ pub async fn touch_api_key(pool: &PgPool, key_id: Uuid) -> Result<()> {
         .await
         .map(|_| ())
         .map_err(AegisError::Database)
+}
+
+/// Create a member request for an API key.
+pub async fn create_key_request(
+    pool: &PgPool,
+    org_id: Uuid,
+    user_id: Uuid,
+    team_id: Option<Uuid>,
+    name: &str,
+    reason: Option<&str>,
+    monthly_budget_mc: Option<i64>,
+) -> Result<KeyRequest> {
+    sqlx::query_as::<_, KeyRequest>(
+        "INSERT INTO key_requests
+            (org_id, user_id, team_id, name, reason, monthly_budget_mc)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING id, org_id, user_id, team_id, name, reason, monthly_budget_mc,
+                   status, api_key_id, reviewed_by, reviewed_at, rejection_reason, created_at,
+                   NULL::TEXT AS requester_email, NULL::TEXT AS team_name",
+    )
+    .bind(org_id)
+    .bind(user_id)
+    .bind(team_id)
+    .bind(name)
+    .bind(reason)
+    .bind(monthly_budget_mc)
+    .fetch_one(pool)
+    .await
+    .map_err(AegisError::Database)
+}
+
+/// List key requests for an organisation.
+/// If `user_id` is provided, filters to requests made by that user.
+pub async fn list_key_requests(
+    pool: &PgPool,
+    org_id: Uuid,
+    user_id: Option<Uuid>,
+) -> Result<Vec<KeyRequest>> {
+    let query = match user_id {
+        Some(_) => {
+            "SELECT kr.id, kr.org_id, kr.user_id, kr.team_id, kr.name, kr.reason,
+                    kr.monthly_budget_mc, kr.status, kr.api_key_id, kr.reviewed_by,
+                    kr.reviewed_at, kr.rejection_reason, kr.created_at,
+                    u.email AS requester_email, t.name AS team_name
+             FROM key_requests kr
+             LEFT JOIN users u ON u.id = kr.user_id
+             LEFT JOIN teams t ON t.id = kr.team_id
+             WHERE kr.org_id = $1 AND kr.user_id = $2
+             ORDER BY kr.created_at DESC"
+        }
+        None => {
+            "SELECT kr.id, kr.org_id, kr.user_id, kr.team_id, kr.name, kr.reason,
+                    kr.monthly_budget_mc, kr.status, kr.api_key_id, kr.reviewed_by,
+                    kr.reviewed_at, kr.rejection_reason, kr.created_at,
+                    u.email AS requester_email, t.name AS team_name
+             FROM key_requests kr
+             LEFT JOIN users u ON u.id = kr.user_id
+             LEFT JOIN teams t ON t.id = kr.team_id
+             WHERE kr.org_id = $1
+             ORDER BY kr.created_at DESC"
+        }
+    };
+
+    let mut q = sqlx::query_as::<_, KeyRequest>(query).bind(org_id);
+    if let Some(uid) = user_id {
+        q = q.bind(uid);
+    }
+    q.fetch_all(pool).await.map_err(AegisError::Database)
+}
+
+/// Fetch a key request by ID within an org.
+pub async fn find_key_request(
+    pool: &PgPool,
+    org_id: Uuid,
+    request_id: Uuid,
+) -> Result<Option<KeyRequest>> {
+    sqlx::query_as::<_, KeyRequest>(
+        "SELECT kr.id, kr.org_id, kr.user_id, kr.team_id, kr.name, kr.reason,
+                kr.monthly_budget_mc, kr.status, kr.api_key_id, kr.reviewed_by,
+                kr.reviewed_at, kr.rejection_reason, kr.created_at,
+                u.email AS requester_email, t.name AS team_name
+         FROM key_requests kr
+         LEFT JOIN users u ON u.id = kr.user_id
+         LEFT JOIN teams t ON t.id = kr.team_id
+         WHERE kr.id = $1 AND kr.org_id = $2",
+    )
+    .bind(request_id)
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(AegisError::Database)
+}
+
+/// Update key request status upon approval or rejection.
+pub async fn update_key_request_status(
+    pool: &PgPool,
+    org_id: Uuid,
+    request_id: Uuid,
+    status: &str,
+    api_key_id: Option<Uuid>,
+    reviewed_by: Option<Uuid>,
+    rejection_reason: Option<&str>,
+) -> Result<Option<KeyRequest>> {
+    sqlx::query_as::<_, KeyRequest>(
+        "UPDATE key_requests SET
+            status = $3,
+            api_key_id = COALESCE($4, api_key_id),
+            reviewed_by = $5,
+            reviewed_at = NOW(),
+            rejection_reason = $6
+         WHERE id = $1 AND org_id = $2
+         RETURNING id, org_id, user_id, team_id, name, reason, monthly_budget_mc,
+                   status, api_key_id, reviewed_by, reviewed_at, rejection_reason, created_at,
+                   NULL::TEXT AS requester_email, NULL::TEXT AS team_name",
+    )
+    .bind(request_id)
+    .bind(org_id)
+    .bind(status)
+    .bind(api_key_id)
+    .bind(reviewed_by)
+    .bind(rejection_reason)
+    .fetch_optional(pool)
+    .await
+    .map_err(AegisError::Database)
 }
 
 // ---------------------------------------------------------------------------
@@ -2771,10 +2932,7 @@ pub async fn upsert_pricing(pool: &PgPool, row: &PricingRow) -> Result<()> {
 }
 
 /// Batch upsert discovered models into model_pricing, ensuring new models are persisted and active.
-pub async fn batch_upsert_discovered_models(
-    pool: &PgPool,
-    models: &[PricingRow],
-) -> Result<usize> {
+pub async fn batch_upsert_discovered_models(pool: &PgPool, models: &[PricingRow]) -> Result<usize> {
     if models.is_empty() {
         return Ok(0);
     }
@@ -3427,6 +3585,8 @@ mod tests {
             revoked_at: None,
             created_at: Utc::now(),
             default_routing_mode: None,
+            encrypted_key: None,
+            can_reveal: false,
         };
         assert!(base.is_usable());
 
@@ -3467,6 +3627,8 @@ mod tests {
             revoked_at: None,
             created_at: Utc::now(),
             default_routing_mode: None,
+            encrypted_key: None,
+            can_reveal: false,
         };
         assert_eq!(
             key.allowed_model_list(),
