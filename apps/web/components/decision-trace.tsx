@@ -1,48 +1,240 @@
 "use client";
 
-import { Card } from "@/components/ui";
+import { Card, Stamp } from "@/components/ui";
 
-/**
- * A request's routing decision, in its own words - one numbered step per entry in the
- * persisted `explanation` array (migration 0014; `routes::openai_compat`'s pipeline builds
- * this on every request, previously visible only on the `x-aegis-routing-explanation`
- * response header of the one live call that produced it).
- *
- * Aegis's explanation strings aren't pre-labeled by pipeline stage the way some reference
- * products tag theirs (`auth` / `entitlement` / `controls` / ...) - each stored string is
- * shown as its own step verbatim. Stage-labeling the pipeline's own explanation-building
- * code is a clean follow-up, not required to make this real.
- */
-export function DecisionTrace({ steps }: { steps: string[] }) {
-  if (steps.length === 0) {
-    return (
-      <p className="text-xs font-medium text-[var(--color-muted-light)]">
-        No decision trace was recorded for this request.
-      </p>
-    );
-  }
+const KNOWN_FACTORS: Record<
+  string,
+  { label: string; impact: string; weight: string; type: "add" | "sub" | "floor" }
+> = {
+  "tool calling requested": {
+    label: "Tool Calling Active",
+    impact: "Floor set to 0.75 (Frontier Tier required)",
+    weight: "floor 0.75",
+    type: "floor",
+  },
+  "asks for analysis or reasoning": {
+    label: "Complex Reasoning Detected",
+    impact: "+0.48 added to complexity score",
+    weight: "+0.48",
+    type: "add",
+  },
+  "asks for code to be written or changed": {
+    label: "Code Generation / Refactor Intent",
+    impact: "+0.22 added to complexity score",
+    weight: "+0.22",
+    type: "add",
+  },
+  "contains a code block": {
+    label: "Fenced Code Block Present",
+    impact: "+0.20 added to complexity score",
+    weight: "+0.20",
+    type: "add",
+  },
+  "asks for explanation or comparison": {
+    label: "Explanatory / Comparison Query",
+    impact: "+0.28 added to complexity score",
+    weight: "+0.28",
+    type: "add",
+  },
+  "several tasks chained in one request": {
+    label: "Chained Multi-Step Instructions",
+    impact: "+0.20 added to complexity score",
+    weight: "+0.20",
+    type: "add",
+  },
+  "long input context": {
+    label: "Extensive Input Context (>1.5k tokens)",
+    impact: "up to +0.30 added to score",
+    weight: "+0.30",
+    type: "add",
+  },
+  "deep conversation history": {
+    label: "Deep Conversation History (>8 turns)",
+    impact: "up to +0.12 added to score",
+    weight: "+0.12",
+    type: "add",
+  },
+  "short single question": {
+    label: "Single Short Query",
+    impact: "-0.16 dampener applied",
+    weight: "-0.16",
+    type: "sub",
+  },
+  "mechanical task vocabulary": {
+    label: "Mechanical / Low-Complexity Vocabulary",
+    impact: "up to -0.18 dampener applied",
+    weight: "-0.18",
+    type: "sub",
+  },
+};
+
+export function DecisionTrace({
+  steps,
+  score,
+  routingReason,
+  servedModel,
+  requestedModel,
+}: {
+  steps: string[];
+  score?: number | null;
+  routingReason?: string;
+  servedModel?: string;
+  requestedModel?: string;
+}) {
+  const numericScore = score != null ? (score > 1 ? score / 1000 : score) : null;
+  const tier =
+    numericScore != null
+      ? numericScore < 0.3
+        ? "Simple"
+        : numericScore < 0.7
+          ? "Moderate"
+          : "Complex"
+      : null;
+
+  // Extract detected factors from steps
+  const detectedFactors = steps.flatMap((step) => {
+    const lowered = step.toLowerCase();
+    const matches = [];
+    for (const [key, factor] of Object.entries(KNOWN_FACTORS)) {
+      if (lowered.includes(key)) {
+        matches.push(factor);
+      }
+    }
+    return matches;
+  });
 
   return (
-    <ol className="space-y-2">
-      {steps.map((step, index) => (
-        <li key={index} className="rail-agent flex gap-3 rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] px-4 py-2.5">
-          <span className="tabular mt-px shrink-0 font-mono text-[11px] font-bold text-[var(--color-accent)]">
-            {index + 1}
-          </span>
-          <span className="text-xs leading-relaxed text-[var(--color-ink)]">{step}</span>
-        </li>
-      ))}
-    </ol>
+    <div className="space-y-4">
+      {/* Score Diagnostics Section */}
+      {numericScore != null && (
+        <div className="rounded-xl border border-[var(--color-line)] bg-[var(--color-surface)] p-4 shadow-[2px_2px_0_0_var(--color-ink)]">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--color-line)] pb-3">
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-bold uppercase tracking-wider text-[var(--color-muted-light)] font-mono">
+                  Complexity Score Diagnostics
+                </span>
+                <Stamp tone={tier === "Complex" ? "agent" : tier === "Moderate" ? "other" : "verdict"}>
+                  {tier} Tier ({numericScore.toFixed(2)})
+                </Stamp>
+              </div>
+              <p className="mt-1 text-xs text-[var(--color-muted)]">
+                Classifier evaluated this request to determine if an economy model can safely answer without quality loss.
+                {requestedModel && servedModel && requestedModel !== servedModel && (
+                  <span className="block mt-1 font-mono text-[11px] text-[var(--color-ink)]">
+                    Requested: <span className="text-[var(--color-muted)]">{requestedModel}</span> &rarr; Served: <span className="font-semibold text-[var(--color-accent)]">{servedModel}</span> ({routingReason ?? "optimized"})
+                  </span>
+                )}
+              </p>
+            </div>
+
+            <div className="text-right font-mono">
+              <span className="text-2xl font-bold text-[var(--color-ink)]">
+                {numericScore.toFixed(2)}
+              </span>
+              <span className="text-xs text-[var(--color-muted-light)]"> / 1.00</span>
+            </div>
+          </div>
+
+          {/* Visual Spectrum Bar */}
+          <div className="mt-3">
+            <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-[var(--color-surface2)] border border-[var(--color-line)]">
+              {/* Tiers background */}
+              <div className="absolute inset-0 flex">
+                <div className="w-[30%] bg-[#DCE6CC] opacity-60" title="Simple Tier (0.00 - 0.29)" />
+                <div className="w-[40%] bg-[#F1E0B4] opacity-60" title="Moderate Tier (0.30 - 0.69)" />
+                <div className="w-[30%] bg-[#FBD5D5] opacity-60" title="Complex Tier (0.70 - 1.00)" />
+              </div>
+              {/* Score Fill Marker */}
+              <div
+                className="relative h-full bg-[var(--color-accent)] transition-all"
+                style={{ width: `${Math.min(Math.max(numericScore * 100, 2), 100)}%` }}
+              />
+            </div>
+
+            <div className="mt-1 flex justify-between text-[10px] font-mono text-[var(--color-muted-light)]">
+              <span>0.00 (Economy / Cheap)</span>
+              <span>0.30 (Balanced / Mid)</span>
+              <span>0.70 (Frontier / Quality)</span>
+              <span>1.00</span>
+            </div>
+          </div>
+
+          {/* Key Contributing Factor Chips */}
+          {detectedFactors.length > 0 && (
+            <div className="mt-3.5 pt-3 border-t border-[var(--color-line)]">
+              <span className="text-[11px] font-bold text-[var(--color-ink)]">
+                Key Scoring Signals Detected:
+              </span>
+              <div className="mt-2 flex flex-wrap gap-2">
+                {detectedFactors.map((factor, idx) => (
+                  <div
+                    key={idx}
+                    className="flex items-center gap-1.5 rounded-md border border-[var(--color-line)] bg-[var(--color-surface2)] px-2.5 py-1 text-xs"
+                    title={factor.impact}
+                  >
+                    <span
+                      className={`font-mono font-bold text-[11px] ${
+                        factor.type === "sub"
+                          ? "text-blue-600 dark:text-blue-400"
+                          : factor.type === "floor"
+                            ? "text-[var(--color-amber)]"
+                            : "text-[var(--color-accent)]"
+                      }`}
+                    >
+                      {factor.weight}
+                    </span>
+                    <span className="font-medium text-[var(--color-ink)]">{factor.label}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Numbered Pipeline Trace Steps */}
+      <div>
+        <div className="mb-2 text-[11px] font-bold uppercase tracking-wider text-[var(--color-muted)] font-mono">
+          Pipeline Decision Steps
+        </div>
+        {steps.length === 0 ? (
+          <p className="text-xs font-medium text-[var(--color-muted-light)]">
+            No decision trace recorded for this request.
+          </p>
+        ) : (
+          <ol className="space-y-2">
+            {steps.map((step, index) => (
+              <li
+                key={index}
+                className="flex gap-3 rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] px-4 py-2.5 shadow-[1px_1px_0_0_var(--color-ink)]"
+              >
+                <span className="tabular mt-px shrink-0 font-mono text-[11px] font-bold text-[var(--color-accent)]">
+                  {index + 1}
+                </span>
+                <span className="text-xs leading-relaxed text-[var(--color-ink)]">{step}</span>
+              </li>
+            ))}
+          </ol>
+        )}
+      </div>
+    </div>
   );
 }
 
-/** The same trace, wrapped in its own titled `Card` - for a standalone panel rather than
- *  embedding inside a request's existing detail view. */
-export function DecisionTraceCard({ steps }: { steps: string[] }) {
+export function DecisionTraceCard({
+  steps,
+  score,
+  routingReason,
+}: {
+  steps: string[];
+  score?: number | null;
+  routingReason?: string;
+}) {
   return (
     <Card className="p-5">
       <h3 className="mb-3 text-sm font-bold text-[var(--color-ink)]">Decision trace</h3>
-      <DecisionTrace steps={steps} />
+      <DecisionTrace steps={steps} score={score} routingReason={routingReason} />
     </Card>
   );
 }

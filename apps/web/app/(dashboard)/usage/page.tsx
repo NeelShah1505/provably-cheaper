@@ -14,17 +14,19 @@ import {
 import {
   api,
   ApiError,
+  type Budget,
+  type CreditsResponse,
   type DailyUsageRow,
   type MyUsageResponse,
   type Team,
+  type UsageSummaryResponse,
 } from "@/lib/api";
-import { Card, EmptyState, ErrorState, ProjectTabs, SectionHeader, Stat } from "@/components/ui";
+import { Card, EmptyState, ErrorState, ProjectTabs, SectionHeader } from "@/components/ui";
+import { UsageMatrix } from "@/components/usage-matrix";
 import {
   formatCount,
-  formatPercent,
   formatTokens,
   formatUsd,
-  formatUsdCompact,
 } from "@/lib/format";
 
 /**
@@ -69,6 +71,11 @@ export default function UsagePage() {
   // not block the rest of the page.
   const [myUsage, setMyUsage] = useState<MyUsageResponse | null>(null);
 
+  // Comprehensive summary for the current filter scope (all projects or selected project)
+  const [usageSummary, setUsageSummary] = useState<UsageSummaryResponse | null>(null);
+  const [budgets, setBudgets] = useState<Budget[]>([]);
+  const [credits, setCredits] = useState<CreditsResponse | null>(null);
+
   // Fetched once: the project list doesn't change while a filter is being adjusted, and an
   // org without the team-management feature simply gets an empty list and no filter.
   useEffect(() => {
@@ -76,6 +83,16 @@ export default function UsagePage() {
       .listTeams()
       .then((response) => setTeams(response.teams))
       .catch(() => setTeams([]));
+
+    api
+      .listBudgets()
+      .then((response) => setBudgets(response.budgets))
+      .catch(() => setBudgets([]));
+
+    api
+      .credits()
+      .then((response) => setCredits(response))
+      .catch(() => setCredits(null));
   }, []);
 
   useEffect(() => {
@@ -103,6 +120,14 @@ export default function UsagePage() {
           caught instanceof ApiError ? caught.message : "Could not load usage data.",
         );
         setLoading(false);
+      });
+
+    (teamId ? api.projectUsage(teamId) : api.usageSummary())
+      .then((response) => {
+        if (!cancelled) setUsageSummary(response);
+      })
+      .catch(() => {
+        if (!cancelled) setUsageSummary(null);
       });
 
     api
@@ -170,6 +195,24 @@ export default function UsagePage() {
     [orgDays],
   );
 
+  const activeBudget = useMemo(() => {
+    if (teamId) {
+      const match = budgets.find((b) => b.team_id === teamId);
+      if (match) return match;
+      const team = teams.find((t) => t.id === teamId);
+      if (team?.monthly_budget_mc) {
+        return { limit_mc: team.monthly_budget_mc } as Budget;
+      }
+      return null;
+    }
+    return budgets.find((b) => !b.team_id && !b.user_id && !b.api_key_id) ?? null;
+  }, [budgets, teamId, teams]);
+
+  const userBudget = useMemo(() => {
+    if (!myUsage) return null;
+    return budgets.find((b) => b.user_id === myUsage.user_id) ?? null;
+  }, [budgets, myUsage]);
+
   const selectedProjectName =
     teams.find((team) => team.id === teamId)?.name ?? null;
 
@@ -187,66 +230,66 @@ export default function UsagePage() {
         description="What the organisation sent and received, and what it cost - the tenant total below, then a daily, per-project breakdown."
       />
 
-      <Card className="mb-6 p-6">
-        <h3 className="text-sm font-medium text-[var(--color-ink)]">
-          Organisation totals
-        </h3>
-        <p className="mt-1 text-xs text-[var(--color-muted-light)]">
-          The whole tenant, last 30 days - independent of the project selected below.
-        </p>
-        <div className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
-          <Stat label="Requests" value={formatCount(orgTotals.requests)} />
-          <Stat label="Spend" value={formatUsdCompact(orgTotals.actual)} />
-          <Stat
-            label="Saved"
-            value={formatUsdCompact(orgTotals.baseline - orgTotals.actual)}
-            sublabel={
-              orgTotals.baseline > 0
-                ? formatPercent(
-                    ((orgTotals.baseline - orgTotals.actual) / orgTotals.baseline) * 100,
-                  )
-                : undefined
-            }
-            accent
-          />
-          <Stat label="Input tokens" value={formatTokens(orgTotals.inputTokens)} />
-          <Stat label="Output tokens" value={formatTokens(orgTotals.outputTokens)} />
-        </div>
-      </Card>
-
       {teams.length > 0 && (
         <div className="mb-6">
           <ProjectTabs teams={teams} value={teamId} onChange={setTeamId} />
         </div>
       )}
 
+      {/* Execution & Allocation Matrix */}
+      <div className="mb-6">
+        <UsageMatrix
+          data={{
+            title: selectedProjectName
+              ? `${selectedProjectName} — Execution & Allocation Matrix`
+              : "Organisation Execution & Allocation Matrix",
+            subtitle: selectedProjectName
+              ? "Traffic routing, token consumption, and budget runway for this project."
+              : "Organisation-wide traffic routing, token consumption, and budget runway across all projects.",
+            totalRequests: usageSummary?.summary.requests ?? orgTotals.requests,
+            cacheHits: usageSummary?.summary.cache_hits ?? 0,
+            passthroughRequests: usageSummary?.summary.passthrough_requests ?? 0,
+            policyRequests: usageSummary?.summary.policy_requests ?? 0,
+            inputTokens: usageSummary?.summary.input_tokens ?? orgTotals.inputTokens,
+            outputTokens: usageSummary?.summary.output_tokens ?? orgTotals.outputTokens,
+            totalTokens:
+              usageSummary?.derived.total_tokens ??
+              orgTotals.inputTokens + orgTotals.outputTokens,
+            budgetAllocatedMc: activeBudget?.limit_mc ?? null,
+            budgetConsumedMc: usageSummary?.summary.actual_cost_mc ?? orgTotals.actual,
+            creditsBalanceMc: credits?.balance_mc ?? null,
+          }}
+        />
+      </div>
+
       {myUsage && myUsage.summary.requests > 0 && (
-        <Card className="mb-6 p-6">
-          <h3 className="text-sm font-medium text-[var(--color-ink)]">
-            Your own usage
-          </h3>
-          <p className="mt-1 text-xs text-[var(--color-muted-light)]">
-            Attributed to keys issued to you specifically, last 30 days - a subset of the
-            organisation-wide totals {selectedProjectName ? "on the All projects view" : "below"}.
-          </p>
-          <div className="mt-4 grid gap-4 sm:grid-cols-3">
-            <Stat
-              label="You spent"
-              value={formatUsdCompact(myUsage.summary.actual_cost_mc)}
-              sublabel={`${formatCount(myUsage.summary.requests)} requests`}
-            />
-            <Stat
-              label="You saved"
-              value={formatUsdCompact(myUsage.summary.gross_savings_mc)}
-              sublabel={formatPercent(myUsage.derived.savings_percent)}
-              accent
-            />
-            <Stat
-              label="Cache hit rate"
-              value={formatPercent(myUsage.derived.cache_hit_rate)}
-            />
-          </div>
-        </Card>
+        <div className="mb-6">
+          <UsageMatrix
+            data={{
+              title: "Your Personal Execution & Allocation Matrix",
+              subtitle:
+                "Attributed to keys issued to you specifically, last 30 days.",
+              totalRequests: myUsage.summary.requests,
+              cacheHits: myUsage.summary.cache_hits,
+              passthroughRequests:
+                myUsage.summary.passthrough_requests ??
+                myUsage.derived.passthrough_requests ??
+                0,
+              policyRequests:
+                myUsage.summary.policy_requests ??
+                myUsage.derived.policy_requests ??
+                0,
+              inputTokens: myUsage.summary.input_tokens,
+              outputTokens: myUsage.summary.output_tokens,
+              totalTokens:
+                myUsage.derived.total_tokens ??
+                myUsage.summary.input_tokens + myUsage.summary.output_tokens,
+              budgetAllocatedMc: userBudget?.limit_mc ?? null,
+              budgetConsumedMc: myUsage.summary.actual_cost_mc,
+              creditsBalanceMc: credits?.balance_mc ?? null,
+            }}
+          />
+        </div>
       )}
 
       {daily.length === 0 ? (

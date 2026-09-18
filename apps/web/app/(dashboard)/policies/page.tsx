@@ -10,72 +10,69 @@ import {
   ErrorState,
   Field,
   SectionHeader,
+  Stamp,
   UpgradeRequired,
 } from "@/components/ui";
 import { formatRelative } from "@/lib/format";
 import { useAuth } from "@/lib/auth-context";
 
 /**
- * Routing policy management.
- *
- * A policy is the customer overriding the router. The router optimises for cost inside a
- * capability tier; a policy says "regardless of what you worked out, this class of
- * request goes here." That ordering matters and is stated on the page, because the most
- * common support question about routing is why a policy did or did not win.
- *
- * Policies are edited as presets rather than raw JSON. Raw JSON is still accepted by the
- * API for anyone scripting it, but a rules object typed by hand into a browser is a
- * reliable way to produce a policy that silently matches nothing.
+ * Routing policy presets that map to valid gateway RoutingPolicy DSL shapes.
  */
-
-/**
- * The shapes the routing engine understands, as a human would describe them.
- *
- * The API expects `rules` as an array of `{"when": {...}, "then": {...}}` objects -
- * `engine::policy::RoutingPolicy::from_json` parses `Vec<Rule>` and falls back to an
- * empty (no-op) policy on any shape mismatch, and `routes::management::create_policy`
- * rejects that with a 400 before it can save silently-broken. These four presets used
- * to be flat objects with invented field names (`action`, `target_tier`, `pin_provider`,
- * `allowed_models`) that matched none of the real `Condition`/`Action` fields
- * (`complexity`, `model_requested`, `team`, `requires_tools`, `min_input_tokens` /
- * `model_tier`, `max_model_tier`, `pin_model`, `deny`, `passthrough`) - every save of
- * every preset failed the 400 check. Found while chasing an unrelated bug report.
- *
- * "Pin to a single provider" and "Restrict to an approved model list" are dropped rather
- * than patched: the policy DSL has no provider-level field and no negative/exclusion
- * matcher, so neither was ever expressible as a policy rule. A true model allowlist is a
- * real feature - it just lives on the API key itself (see Keys), not here.
- */
-const PRESETS = [
+const PRESETS: Array<{
+  id: string;
+  label: string;
+  badge: string;
+  description: string;
+  condition: {
+    complexity?: string;
+    model_requested?: string;
+    requires_tools?: boolean;
+  };
+  action: {
+    passthrough?: boolean;
+    model_tier?: string;
+    pin_model?: string;
+    deny?: boolean;
+  };
+}> = [
   {
     id: "pin-complex",
     label: "Never downgrade complex work",
+    badge: "Quality Guard",
     description:
-      "Requests classified complex always go to the model that was asked for. Simple and medium requests still route for cost.",
-    rules: [{ when: { complexity: "complex" }, then: { passthrough: true } }],
+      "Requests classified as complex always go directly to the model asked for. Simple and medium requests still route for cost.",
+    condition: { complexity: "complex" },
+    action: { passthrough: true },
   },
   {
     id: "force-economy",
     label: "Send simple requests to economy models",
+    badge: "Max Savings",
     description:
-      "Anything classified simple is served by the cheapest model in the economy tier. The largest single source of savings for most teams.",
-    rules: [{ when: { complexity: "simple" }, then: { model_tier: "cheap" } }],
-  },
-  {
-    id: "deny-model",
-    label: "Block a specific model",
-    description:
-      "Requests naming this model are rejected outright rather than silently substituted onto something else. Useful for retiring a model or enforcing an exclusion.",
-    rules: [{ when: { model_requested: "gpt-3.5-turbo" }, then: { deny: true } }],
+      "Anything classified as simple is served by the cheapest model in the economy tier (e.g. GPT-4o-mini, Gemini Flash).",
+    condition: { complexity: "simple" },
+    action: { model_tier: "cheap" },
   },
   {
     id: "pin-model",
     label: "Pin everything to one model",
+    badge: "Fixed Routing",
     description:
-      "Every request, regardless of what was asked for, is served by exactly this model. For a true per-key model allowlist instead, set it on the API key itself in Keys.",
-    rules: [{ when: {}, then: { pin_model: "openai/gpt-4o-mini" } }],
+      "Every request, regardless of what was asked for, is served by this exact model (e.g. GPT-4o Mini or Claude 3.5 Haiku).",
+    condition: {},
+    action: { pin_model: "openai/gpt-4o-mini" },
   },
-] as const;
+  {
+    id: "deny-model",
+    label: "Block a specific retired model",
+    badge: "Exclusion",
+    description:
+      "Requests asking for a retired or banned model are rejected with 403 rather than silently substituted.",
+    condition: { model_requested: "gpt-3.5-turbo" },
+    action: { deny: true },
+  },
+];
 
 export default function PoliciesPage() {
   const { canWrite, planFeatures } = useAuth();
@@ -85,12 +82,62 @@ export default function PoliciesPage() {
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
+  // Form State
   const [name, setName] = useState("");
-  const [preset, setPreset] = useState<string>(PRESETS[0].id);
-  const [rulesJson, setRulesJson] = useState(
-    JSON.stringify(PRESETS[0].rules, null, 2),
-  );
+  const [activePreset, setActivePreset] = useState<string | null>("pin-complex");
+
+  // Visual Condition (WHEN)
+  const [condComplexity, setCondComplexity] = useState<string>("complex");
+  const [condModel, setCondModel] = useState<string>("");
+  const [condTools, setCondTools] = useState<string>("any");
+
+  // Visual Action (THEN)
+  const [actionType, setActionType] = useState<"passthrough" | "tier" | "pin" | "deny">("passthrough");
+  const [actionTier, setActionTier] = useState<string>("cheap");
+  const [actionPinModel, setActionPinModel] = useState<string>("openai/gpt-4o-mini");
+
+  // Advanced Raw JSON DSL Toggle
+  const [showAdvancedJson, setShowAdvancedJson] = useState(false);
+  const [rawJson, setRawJson] = useState("");
   const [jsonError, setJsonError] = useState<string | null>(null);
+
+  // Build the Rule object from visual form controls
+  function buildVisualRule(): PolicyRule {
+    const when: PolicyRule["when"] = {};
+    if (condComplexity && condComplexity !== "any") {
+      when.complexity = condComplexity;
+    }
+    if (condModel.trim()) {
+      when.model_requested = condModel.trim();
+    }
+    if (condTools === "yes") {
+      when.requires_tools = true;
+    } else if (condTools === "no") {
+      when.requires_tools = false;
+    }
+
+    const then: PolicyRule["then"] = {};
+    if (actionType === "passthrough") {
+      then.passthrough = true;
+    } else if (actionType === "tier") {
+      then.model_tier = actionTier;
+    } else if (actionType === "pin") {
+      then.pin_model = actionPinModel.trim() || "openai/gpt-4o-mini";
+    } else if (actionType === "deny") {
+      then.deny = true;
+    }
+
+    return { when, then };
+  }
+
+  // Synchronize visual state to raw JSON when visual controls change
+  useEffect(() => {
+    if (!showAdvancedJson) {
+      const rule = buildVisualRule();
+      setRawJson(JSON.stringify([rule], null, 2));
+      setJsonError(null);
+    }
+  }, [condComplexity, condModel, condTools, actionType, actionTier, actionPinModel, showAdvancedJson]);
 
   async function load() {
     try {
@@ -114,13 +161,37 @@ export default function PoliciesPage() {
     void load();
   }, [hasPolicies]);
 
-  function selectPreset(id: string) {
-    setPreset(id);
-    const found = PRESETS.find((entry) => entry.id === id);
-    if (found) {
-      setRulesJson(JSON.stringify(found.rules, null, 2));
-      setJsonError(null);
-      if (!name.trim()) setName(found.label);
+  function applyPreset(presetId: string) {
+    const found = PRESETS.find((p) => p.id === presetId);
+    if (!found) return;
+
+    setActivePreset(presetId);
+    if (!name.trim() || PRESETS.some((p) => p.label === name)) {
+      setName(found.label);
+    }
+
+    // Apply conditions
+    setCondComplexity(found.condition.complexity ?? "any");
+    setCondModel(found.condition.model_requested ?? "");
+    setCondTools(
+      found.condition.requires_tools === true
+        ? "yes"
+        : found.condition.requires_tools === false
+          ? "no"
+          : "any",
+    );
+
+    // Apply action
+    if (found.action.passthrough) {
+      setActionType("passthrough");
+    } else if (found.action.model_tier) {
+      setActionType("tier");
+      setActionTier(found.action.model_tier);
+    } else if (found.action.pin_model) {
+      setActionType("pin");
+      setActionPinModel(found.action.pin_model);
+    } else if (found.action.deny) {
+      setActionType("deny");
     }
   }
 
@@ -128,25 +199,21 @@ export default function PoliciesPage() {
     event.preventDefault();
     if (!name.trim()) return;
 
-    // Parse before sending. A malformed rules object accepted by the browser becomes a
-    // policy that matches nothing, which looks identical to a policy that is simply not
-    // being applied - one of the hardest things to debug from the outside. The API
-    // requires an array of {"when": {...}, "then": {...}} objects - checked here too,
-    // not just left to the server's 400, so the error shows up next to the field that's
-    // actually wrong rather than as a bare request failure.
     let rules: PolicyRule[];
-    try {
-      const parsed: unknown = JSON.parse(rulesJson);
-      if (!Array.isArray(parsed)) {
-        setJsonError(
-          'Rules must be an array: [{"when": {...}, "then": {...}}, ...].',
-        );
+    if (showAdvancedJson) {
+      try {
+        const parsed: unknown = JSON.parse(rawJson);
+        if (!Array.isArray(parsed)) {
+          setJsonError('Rules must be an array: [{"when": {...}, "then": {...}}]');
+          return;
+        }
+        rules = parsed as PolicyRule[];
+      } catch {
+        setJsonError("Invalid JSON syntax. Please correct it before saving.");
         return;
       }
-      rules = parsed as PolicyRule[];
-    } catch {
-      setJsonError("This is not valid JSON. Fix it before saving.");
-      return;
+    } else {
+      rules = [buildVisualRule()];
     }
 
     setSaving(true);
@@ -154,7 +221,7 @@ export default function PoliciesPage() {
     try {
       await api.createPolicy(name.trim(), rules);
       setName("");
-      selectPreset(PRESETS[0].id);
+      applyPreset("pin-complex");
       await load();
     } catch (caught) {
       setError(
@@ -167,7 +234,7 @@ export default function PoliciesPage() {
 
   async function handleDelete(policy: Policy) {
     const confirmed = window.confirm(
-      `Delete the policy "${policy.name}"? Requests it was pinning will fall back to normal cost routing on the next request.`,
+      `Delete the policy "${policy.name}"? Requests it was governing will fall back to default cost routing.`,
     );
     if (!confirmed) return;
 
@@ -181,7 +248,42 @@ export default function PoliciesPage() {
     }
   }
 
-  const selected = PRESETS.find((entry) => entry.id === preset);
+  // Human-readable summary for a single rule
+  function describeRule(rule: PolicyRule): { conditionText: string; actionText: string } {
+    const whenParts: string[] = [];
+    if (rule.when.complexity) {
+      whenParts.push(`Complexity is ${rule.when.complexity}`);
+    }
+    if (rule.when.model_requested) {
+      whenParts.push(`Model requested is "${rule.when.model_requested}"`);
+    }
+    if (rule.when.requires_tools === true) {
+      whenParts.push("Tool calling requested");
+    } else if (rule.when.requires_tools === false) {
+      whenParts.push("No tools requested");
+    }
+    if (whenParts.length === 0) {
+      whenParts.push("All incoming requests");
+    }
+
+    let actionText = "Route normally";
+    if (rule.then.passthrough) {
+      actionText = "Passthrough (Preserve requested model)";
+    } else if (rule.then.model_tier) {
+      actionText = `Force ${String(rule.then.model_tier).toUpperCase()} capability tier`;
+    } else if (rule.then.pin_model) {
+      actionText = `Pin strictly to ${rule.then.pin_model}`;
+    } else if (rule.then.deny) {
+      actionText = "Block request outright (403)";
+    }
+
+    return {
+      conditionText: whenParts.join(" AND "),
+      actionText,
+    };
+  }
+
+  const currentSummary = describeRule(buildVisualRule());
 
   if (!hasPolicies) {
     return (
@@ -189,7 +291,7 @@ export default function PoliciesPage() {
         <SectionHeader
           eyebrow="Governance"
           title="Routing policies"
-          description="Rules that override the cost router, automatically, for the whole organization."
+          description="Rules that override the cost router automatically across the entire organisation."
         />
         <UpgradeRequired feature="Routing policies" requiredPlan="Team" />
       </>
@@ -201,7 +303,7 @@ export default function PoliciesPage() {
       <SectionHeader
         eyebrow="Governance"
         title="Routing policies"
-        description="Rules that override the cost router. Policies are evaluated after an explicit per-request passthrough hint and before the complexity classifier, so a policy always beats the router but never beats a caller who explicitly asked for a specific model."
+        description="Rules that override the cost router. Evaluated before the complexity classifier, allowing you to enforce models, cap tiers, or block requests."
       />
 
       {error && (
@@ -211,127 +313,401 @@ export default function PoliciesPage() {
       )}
 
       {canWrite && (
-      <Card className="mb-8 p-5">
-        <form onSubmit={handleCreate} className="space-y-4">
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Field
-              label="Policy name"
-              id="policy-name"
-              value={name}
-              onChange={setName}
-              required
-              placeholder="e.g. Protect production agents"
-            />
-
+        <Card className="mb-8 p-6 shadow-[3px_3px_0_0_var(--color-ink)]">
+          <form onSubmit={handleCreate} className="space-y-6">
+            {/* Header & Presets */}
             <div>
-              <label
-                htmlFor="preset"
-                className="block text-sm font-medium text-[var(--color-muted)]"
-              >
-                Start from
-              </label>
-              <select
-                id="preset"
-                value={preset}
-                onChange={(event) => selectPreset(event.target.value)}
-                className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)]"
-              >
-                {PRESETS.map((entry) => (
-                  <option key={entry.id} value={entry.id}>
-                    {entry.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          {selected && (
-            <p className="rounded-xl border border-[var(--color-ink)] bg-[var(--color-surface2)] px-3 py-2 text-xs font-medium leading-relaxed text-[var(--color-muted)]">
-              {selected.description}
-            </p>
-          )}
-
-          <div>
-            <label
-              htmlFor="rules"
-              className="block text-sm font-medium text-[var(--color-muted)]"
-            >
-              Rules
-            </label>
-            <textarea
-              id="rules"
-              value={rulesJson}
-              onChange={(event) => {
-                setRulesJson(event.target.value);
-                setJsonError(null);
-              }}
-              rows={7}
-              spellCheck={false}
-              aria-invalid={jsonError !== null}
-              aria-describedby={jsonError ? "rules-error" : undefined}
-              className={`mt-1.5 w-full rounded-[12px] border bg-[var(--color-surface2)] px-3 py-2 font-mono text-xs text-[var(--color-ink)] ${
-                jsonError ? "border-[var(--color-accent)]" : "border-[var(--color-accent)]"
-              }`}
-            />
-            {jsonError ? (
-              <p id="rules-error" className="mt-1.5 text-xs font-bold text-[var(--color-accent)]">
-                {jsonError}
-              </p>
-            ) : (
-              <p className="mt-1.5 text-xs font-medium text-[var(--color-muted-light)]">
-                Edit freely - the presets are a starting point, not a limit.
-              </p>
-            )}
-          </div>
-
-          <div className="flex justify-end">
-            <Button type="submit" disabled={saving || !name.trim()}>
-              {saving ? "Saving…" : "Create policy"}
-            </Button>
-          </div>
-        </form>
-      </Card>
-      )}
-
-      {loading ? (
-        <Card className="p-10 text-center text-xs font-bold text-[var(--color-muted-light)]">
-          Loading policies…
-        </Card>
-      ) : policies.length === 0 ? (
-        <EmptyState
-          title="No policies yet"
-          description="Without a policy, every request is routed purely on cost within its capability tier. Add one when you need a class of traffic held to a specific model or provider."
-        />
-      ) : (
-        <div className="space-y-3">
-          {policies.map((policy) => (
-            <Card key={policy.id} className="p-5">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <h3 className="text-sm font-bold text-[var(--color-ink)]">{policy.name}</h3>
-                    <Badge tone={policy.is_active ? "accent" : "neutral"} size="sm">
-                      {policy.is_active ? "active" : "inactive"}
-                    </Badge>
-                  </div>
-                  <p className="mt-0.5 text-[11px] font-medium text-[var(--color-muted-light)]">
-                    Created {formatRelative(policy.created_at)}
-                  </p>
-                </div>
-                {canWrite && (
-                  <Button variant="danger" onClick={() => handleDelete(policy)}>
-                    Delete
-                  </Button>
-                )}
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <h3 className="font-serif text-base font-bold text-[var(--color-ink)]">
+                  Create Routing Policy
+                </h3>
+                <span className="text-xs text-[var(--color-muted-light)]">
+                  Step 1: Pick a preset or customize conditions
+                </span>
               </div>
 
-              <pre className="mt-3 overflow-x-auto rounded-xl border border-[var(--color-ink)] bg-[var(--color-surface2)] p-3 font-mono text-[11px] leading-relaxed text-[var(--color-muted)]">
-                {JSON.stringify(policy.rules, null, 2)}
-              </pre>
-            </Card>
-          ))}
-        </div>
+              {/* Quick Presets Carousel / Grid */}
+              <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                {PRESETS.map((preset) => {
+                  const isSelected = activePreset === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => applyPreset(preset.id)}
+                      className={`flex flex-col items-start rounded-lg border p-3 text-left transition-all ${
+                        isSelected
+                          ? "border-[var(--color-ink)] bg-[var(--color-surface2)] shadow-[2px_2px_0_0_var(--color-ink)]"
+                          : "border-[var(--color-line)] bg-[var(--color-surface)] hover:bg-[var(--color-surface2)]"
+                      }`}
+                    >
+                      <div className="flex w-full items-center justify-between">
+                        <span className="font-serif text-xs font-bold text-[var(--color-ink)]">
+                          {preset.label}
+                        </span>
+                        <Stamp tone={isSelected ? "agent" : "muted"}>{preset.badge}</Stamp>
+                      </div>
+                      <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--color-muted)]">
+                        {preset.description}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Policy Name */}
+            <div className="border-t border-[var(--color-line)] pt-4">
+              <Field
+                label="Policy Name"
+                id="policy-name"
+                value={name}
+                onChange={(val) => {
+                  setName(val);
+                  setActivePreset(null);
+                }}
+                required
+                placeholder="e.g. Protect Production Reasoning Models"
+              />
+            </div>
+
+            {/* Visual Builder: IF (Condition) -> THEN (Action) */}
+            <div className="rounded-xl border border-[var(--color-line)] bg-[var(--color-surface2)] p-4 shadow-[2px_2px_0_0_var(--color-ink)]">
+              <div className="grid gap-6 md:grid-cols-2">
+                {/* Left Column: WHEN (Condition) */}
+                <div className="space-y-3">
+                  <div className="flex items-center gap-2">
+                    <span className="rounded bg-[var(--color-ink)] px-2 py-0.5 font-mono text-[11px] font-bold text-[var(--color-surface)]">
+                      IF (WHEN)
+                    </span>
+                    <span className="text-xs font-bold text-[var(--color-muted)]">
+                      Match incoming requests
+                    </span>
+                  </div>
+
+                  {/* Complexity */}
+                  <div>
+                    <label className="block text-xs font-bold text-[var(--color-ink)]">
+                      Complexity Classification
+                    </label>
+                    <select
+                      value={condComplexity}
+                      onChange={(e) => {
+                        setCondComplexity(e.target.value);
+                        setActivePreset(null);
+                      }}
+                      className="mt-1 w-full rounded-md border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-2 text-xs font-medium text-[var(--color-ink)] focus:border-[var(--color-ink)]"
+                    >
+                      <option value="any">Any Complexity (All Requests)</option>
+                      <option value="simple">Simple (&lt; 0.30) — Conversational / Low difficulty</option>
+                      <option value="medium">Moderate (0.30 – 0.69) — General code / Explanatory</option>
+                      <option value="complex">Complex (&ge; 0.70) — Deep reasoning / Multi-step</option>
+                    </select>
+                  </div>
+
+                  {/* Requested Model */}
+                  <div>
+                    <label className="block text-xs font-bold text-[var(--color-ink)]">
+                      Requested Model (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={condModel}
+                      onChange={(e) => {
+                        setCondModel(e.target.value);
+                        setActivePreset(null);
+                      }}
+                      placeholder="e.g. gpt-3.5-turbo (leave empty for any)"
+                      className="mt-1 w-full rounded-md border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-2 font-mono text-xs text-[var(--color-ink)] placeholder:font-sans placeholder:text-[var(--color-muted-light)]"
+                    />
+                  </div>
+
+                  {/* Tools */}
+                  <div>
+                    <label className="block text-xs font-bold text-[var(--color-ink)]">
+                      Requires Tool Calling?
+                    </label>
+                    <select
+                      value={condTools}
+                      onChange={(e) => {
+                        setCondTools(e.target.value);
+                        setActivePreset(null);
+                      }}
+                      className="mt-1 w-full rounded-md border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-2 text-xs font-medium text-[var(--color-ink)]"
+                    >
+                      <option value="any">Any (Don&apos;t check tools)</option>
+                      <option value="yes">Yes (Only requests with tools / functions)</option>
+                      <option value="no">No (Only requests without tools)</option>
+                    </select>
+                  </div>
+                </div>
+
+                {/* Right Column: THEN (Action) */}
+                <div className="space-y-3">
+                  <div className="flex items-center gap-2">
+                    <span className="rounded bg-[var(--color-accent)] px-2 py-0.5 font-mono text-[11px] font-bold text-white">
+                      THEN (ACTION)
+                    </span>
+                    <span className="text-xs font-bold text-[var(--color-muted)]">
+                      Enforce routing action
+                    </span>
+                  </div>
+
+                  {/* Action Type Picker */}
+                  <div>
+                    <label className="block text-xs font-bold text-[var(--color-ink)]">
+                      Action to Apply
+                    </label>
+                    <div className="mt-1 grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActionType("passthrough");
+                          setActivePreset(null);
+                        }}
+                        className={`rounded-md border p-2 text-left text-xs font-bold transition-all ${
+                          actionType === "passthrough"
+                            ? "border-[var(--color-ink)] bg-[var(--color-surface)] shadow-[1px_1px_0_0_var(--color-ink)] text-[var(--color-ink)]"
+                            : "border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-muted)] hover:bg-[var(--color-surface)]"
+                        }`}
+                      >
+                        ⚡ Passthrough
+                        <span className="block text-[10px] font-normal text-[var(--color-muted-light)]">
+                          Preserve requested model
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActionType("tier");
+                          setActivePreset(null);
+                        }}
+                        className={`rounded-md border p-2 text-left text-xs font-bold transition-all ${
+                          actionType === "tier"
+                            ? "border-[var(--color-ink)] bg-[var(--color-surface)] shadow-[1px_1px_0_0_var(--color-ink)] text-[var(--color-ink)]"
+                            : "border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-muted)] hover:bg-[var(--color-surface)]"
+                        }`}
+                      >
+                        📊 Force Tier
+                        <span className="block text-[10px] font-normal text-[var(--color-muted-light)]">
+                          Direct to cheap/mid/quality
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActionType("pin");
+                          setActivePreset(null);
+                        }}
+                        className={`rounded-md border p-2 text-left text-xs font-bold transition-all ${
+                          actionType === "pin"
+                            ? "border-[var(--color-ink)] bg-[var(--color-surface)] shadow-[1px_1px_0_0_var(--color-ink)] text-[var(--color-ink)]"
+                            : "border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-muted)] hover:bg-[var(--color-surface)]"
+                        }`}
+                      >
+                        📌 Pin Model
+                        <span className="block text-[10px] font-normal text-[var(--color-muted-light)]">
+                          Always route to one model
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActionType("deny");
+                          setActivePreset(null);
+                        }}
+                        className={`rounded-md border p-2 text-left text-xs font-bold transition-all ${
+                          actionType === "deny"
+                            ? "border-red-600 bg-red-50 text-red-700 shadow-[1px_1px_0_0_red]"
+                            : "border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-muted)] hover:bg-[var(--color-surface)]"
+                        }`}
+                      >
+                        🚫 Block Request
+                        <span className="block text-[10px] font-normal text-[var(--color-muted-light)]">
+                          Deny with 403 Forbidden
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Tier Sub-Option */}
+                  {actionType === "tier" && (
+                    <div className="pt-1">
+                      <label className="block text-xs font-bold text-[var(--color-ink)]">
+                        Select Capability Tier
+                      </label>
+                      <select
+                        value={actionTier}
+                        onChange={(e) => setActionTier(e.target.value)}
+                        className="mt-1 w-full rounded-md border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-2 text-xs font-medium text-[var(--color-ink)]"
+                      >
+                        <option value="cheap">Cheap (Economy models — e.g. GPT-4o-mini, Gemini Flash)</option>
+                        <option value="mid">Mid (Balanced models — e.g. DeepSeek-V3, Qwen-Plus)</option>
+                        <option value="frontier">Frontier (Quality models — e.g. Claude 3.5 Sonnet, GPT-4o)</option>
+                      </select>
+                    </div>
+                  )}
+
+                  {/* Pin Model Sub-Option */}
+                  {actionType === "pin" && (
+                    <div className="pt-1">
+                      <label className="block text-xs font-bold text-[var(--color-ink)]">
+                        Model ID to Pin
+                      </label>
+                      <input
+                        type="text"
+                        value={actionPinModel}
+                        onChange={(e) => setActionPinModel(e.target.value)}
+                        placeholder="e.g. openai/gpt-4o-mini or anthropic/claude-3-5-haiku"
+                        className="mt-1 w-full rounded-md border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-2 font-mono text-xs text-[var(--color-ink)]"
+                      />
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Natural Language Live Preview */}
+              <div className="mt-4 border-t border-[var(--color-line)] pt-3">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-bold uppercase tracking-wider text-[var(--color-muted-light)] font-mono">
+                    Live Policy Summary
+                  </span>
+                </div>
+                <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs font-medium text-[var(--color-ink)]">
+                  <span>When</span>
+                  <Stamp tone="other">{currentSummary.conditionText}</Stamp>
+                  <span>&rarr;</span>
+                  <Stamp tone={actionType === "deny" ? "agent" : "verdict"}>
+                    {currentSummary.actionText}
+                  </Stamp>
+                </div>
+              </div>
+            </div>
+
+            {/* Advanced Raw JSON DSL Accordion */}
+            <div className="border-t border-[var(--color-line)] pt-3">
+              <button
+                type="button"
+                onClick={() => setShowAdvancedJson((prev) => !prev)}
+                className="flex items-center gap-2 text-xs font-bold text-[var(--color-muted)] hover:text-[var(--color-ink)]"
+              >
+                <span>{showAdvancedJson ? "▼" : "▶"}</span>
+                <span>Advanced: Raw Policy JSON DSL</span>
+              </button>
+
+              {showAdvancedJson && (
+                <div className="mt-2">
+                  <textarea
+                    id="rules"
+                    value={rawJson}
+                    onChange={(e) => {
+                      setRawJson(e.target.value);
+                      setJsonError(null);
+                    }}
+                    rows={6}
+                    spellCheck={false}
+                    className="w-full rounded-md border border-[var(--color-line)] bg-[var(--color-surface2)] p-3 font-mono text-xs text-[var(--color-ink)] focus:border-[var(--color-ink)]"
+                  />
+                  {jsonError && (
+                    <p className="mt-1 text-xs font-bold text-red-600">{jsonError}</p>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Submit */}
+            <div className="flex justify-end gap-3 pt-2">
+              <Button type="submit" disabled={saving || !name.trim()}>
+                {saving ? "Saving Policy…" : "Create Policy"}
+              </Button>
+            </div>
+          </form>
+        </Card>
       )}
+
+      {/* Existing Policies List */}
+      <div>
+        <h3 className="mb-3 font-serif text-base font-bold text-[var(--color-ink)]">
+          Active Policies ({policies.length})
+        </h3>
+
+        {loading ? (
+          <Card className="p-10 text-center text-xs font-bold text-[var(--color-muted-light)]">
+            Loading policies…
+          </Card>
+        ) : policies.length === 0 ? (
+          <EmptyState
+            title="No routing policies defined yet"
+            description="Without a policy, every request is routed strictly on cost within its capability tier. Create a policy above to govern, pin, or exclude specific models."
+          />
+        ) : (
+          <div className="space-y-4">
+            {policies.map((policy) => (
+              <Card
+                key={policy.id}
+                className="p-5 shadow-[2px_2px_0_0_var(--color-ink)] transition-all hover:bg-[var(--color-surface)]"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <h4 className="font-serif text-sm font-bold text-[var(--color-ink)]">
+                        {policy.name}
+                      </h4>
+                      <Badge tone={policy.is_active ? "accent" : "neutral"} size="sm">
+                        {policy.is_active ? "active" : "inactive"}
+                      </Badge>
+                    </div>
+                    <p className="mt-0.5 text-[11px] font-medium text-[var(--color-muted-light)]">
+                      Created {formatRelative(policy.created_at)}
+                    </p>
+                  </div>
+
+                  {canWrite && (
+                    <Button variant="danger" onClick={() => handleDelete(policy)} className="text-xs py-1 px-2.5">
+                      Delete
+                    </Button>
+                  )}
+                </div>
+
+                {/* Human-Readable Rules Cards */}
+                <div className="mt-4 space-y-2">
+                  {policy.rules.map((rule, idx) => {
+                    const desc = describeRule(rule);
+                    return (
+                      <div
+                        key={idx}
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] p-3"
+                      >
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span className="font-bold text-[var(--color-muted)]">IF:</span>
+                          <Stamp tone="other">{desc.conditionText}</Stamp>
+                          <span className="font-bold text-[var(--color-muted)]">&rarr; THEN:</span>
+                          <Stamp tone={rule.then.deny ? "agent" : "verdict"}>
+                            {desc.actionText}
+                          </Stamp>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Inspect Raw DSL Accordion */}
+                <details className="mt-3 text-xs text-[var(--color-muted-light)]">
+                  <summary className="cursor-pointer font-mono text-[11px] hover:text-[var(--color-ink)]">
+                    Inspect Raw JSON DSL
+                  </summary>
+                  <pre className="mt-2 overflow-x-auto rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] p-3 font-mono text-[11px] text-[var(--color-ink)]">
+                    {JSON.stringify(policy.rules, null, 2)}
+                  </pre>
+                </details>
+              </Card>
+            ))}
+          </div>
+        )}
+      </div>
     </>
   );
 }

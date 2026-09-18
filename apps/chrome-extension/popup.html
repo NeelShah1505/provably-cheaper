@@ -12,19 +12,32 @@
     <header class="header">
       <div class="brand">
         <div class="logo-shield">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" fill="url(#shield-grad)" stroke="#00f2fe"/>
+          <svg class="logo-svg" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
             <defs>
-              <linearGradient id="shield-grad" x1="0%" y1="0%" x2="100%" y2="100%">
-                <stop offset="0%" stop-color="#00f2fe" stop-opacity="0.3"/>
-                <stop offset="100%" stop-color="#4facfe" stop-opacity="0.1"/>
+              <linearGradient id="aegis-facet-left" x1="6" y1="5" x2="16" y2="28" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#A8341E" />
+                <stop offset="100%" stop-color="#822712" />
+              </linearGradient>
+              <linearGradient id="aegis-facet-right" x1="26" y1="5" x2="16" y2="28" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#211C14" />
+                <stop offset="100%" stop-color="#55492F" />
+              </linearGradient>
+              <linearGradient id="aegis-core-glow" x1="16" y1="8" x2="16" y2="24" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#A07A1E" />
+                <stop offset="100%" stop-color="#A8341E" />
               </linearGradient>
             </defs>
+            <path d="M16 2.5L5 6.5V14C5 21.2 9.7 27.8 16 30C22.3 27.8 27 21.2 27 14V6.5L16 2.5Z" stroke="#211C14" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M16 4.8L7.2 8.2V13.8C7.2 19.6 10.9 24.8 16 26.8V16L16 4.8Z" fill="url(#aegis-facet-left)" fill-opacity="0.9"/>
+            <path d="M16 4.8L24.8 8.2V13.8C24.8 19.6 21.1 24.8 16 26.8V16L16 4.8Z" fill="url(#aegis-facet-right)" fill-opacity="0.85"/>
+            <path d="M16 8.5L20.8 14.8L16 23.2L11.2 14.8L16 8.5Z" fill="#FBF8F1" stroke="#211C14" stroke-width="1.5" stroke-linejoin="round"/>
+            <path d="M16 11.2L18.8 15L16 19.8L13.2 15L16 11.2Z" fill="url(#aegis-core-glow)"/>
+            <circle cx="16" cy="15" r="1.25" fill="#FBF8F1"/>
           </svg>
         </div>
         <div>
-          <h1 class="brand-title">AEGIS</h1>
-          <span class="brand-sub">AI GATEWAY TESTER</span>
+          <h1 class="brand-title">Aegis</h1>
+          <span class="brand-sub">Gateway Tester</span>
         </div>
       </div>
       <div class="header-status">

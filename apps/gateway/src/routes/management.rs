@@ -3521,6 +3521,9 @@ fn derived_usage_metrics(summary: &repo::UsageSummary) -> serde_json::Value {
         "savings_percent": savings_percent,
         "cache_hit_rate": cache_hit_rate,
         "customer_net_mc": summary.gross_savings_mc - summary.aegis_fee_mc,
+        "total_tokens": summary.input_tokens + summary.output_tokens,
+        "passthrough_requests": summary.passthrough_requests,
+        "policy_requests": summary.policy_requests,
         "savings_breakdown_mc": {
             "routing": summary.routing_savings_mc,
             "compression": summary.compression_savings_mc,

@@ -19,7 +19,6 @@ import {
   ProjectTabs,
   SectionHeader,
   Stamp,
-  Stat,
   TableShell,
   Td,
   Th,
@@ -27,13 +26,12 @@ import {
 } from "@/components/ui";
 import {
   bareModelName,
-  formatCount,
   formatLatency,
-  formatPercent,
   formatTimestamp,
   formatUsd,
 } from "@/lib/format";
 import { DecisionTrace } from "@/components/decision-trace";
+import { UsageMatrix } from "@/components/usage-matrix";
 
 /**
  * The request log.
@@ -61,6 +59,7 @@ export default function RequestsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [showScoreModal, setShowScoreModal] = useState(false);
 
   // The team list is fetched once - it doesn't change while filtering - and best-effort:
   // an org with no team-management feature simply gets an empty list back, and the filter
@@ -152,28 +151,41 @@ export default function RequestsPage() {
             : "Metadata for every request, organised by project. Prompt and response content is never stored, so it is not shown here - that is by design, not an omission."
         }
         action={
-          teamId && roster && roster.length > 0 ? (
-            <div>
-              <label htmlFor="requests-member" className="sr-only">
-                Filter by member
-              </label>
-              <select
-                id="requests-member"
-                value={userId}
-                onChange={(event) => setUserId(event.target.value)}
-                className="rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-xs font-bold text-[var(--color-ink)]"
-              >
-                <option value="">All members</option>
-                {roster.map((member) => (
-                  <option key={member.user_id} value={member.user_id}>
-                    {member.name ?? member.email}
-                  </option>
-                ))}
-              </select>
-            </div>
-          ) : undefined
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setShowScoreModal(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 text-xs font-bold text-[var(--color-ink)] shadow-[2px_2px_0_0_var(--color-ink)] hover:bg-[var(--color-surface2)] transition-all"
+            >
+              <span className="text-[var(--color-accent)] font-mono">?</span> How Score is Calculated
+            </button>
+            {teamId && roster && roster.length > 0 && (
+              <div>
+                <label htmlFor="requests-member" className="sr-only">
+                  Filter by member
+                </label>
+                <select
+                  id="requests-member"
+                  value={userId}
+                  onChange={(event) => setUserId(event.target.value)}
+                  className="rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-1.5 text-xs font-bold text-[var(--color-ink)]"
+                >
+                  <option value="">All members</option>
+                  {roster.map((member) => (
+                    <option key={member.user_id} value={member.user_id}>
+                      {member.name ?? member.email}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
         }
       />
+
+      {showScoreModal && (
+        <ScoreExplainerModal onClose={() => setShowScoreModal(false)} />
+      )}
 
       {teams.length > 0 && (
         <div className="mb-6">
@@ -182,45 +194,26 @@ export default function RequestsPage() {
       )}
 
       {teamId && projectUsage && (
-        <Card className="mb-6 p-6">
-          <div className="flex flex-col gap-1">
-            <h3 className="font-serif text-lg font-semibold text-[var(--color-ink)]">
-              {selectedProjectName}, at a glance
-            </h3>
-            <p className="max-w-2xl text-sm leading-relaxed text-[var(--color-muted)]">
-              {selectedProjectName} made{" "}
-              <span className="font-bold text-[var(--color-ink)]">
-                {formatCount(projectUsage.summary.requests)}
-              </span>{" "}
-              requests in the last 30 days, spending{" "}
-              <span className="font-bold text-[var(--color-ink)]">
-                {formatUsd(projectUsage.summary.actual_cost_mc)}
-              </span>{" "}
-              and saving{" "}
-              <span className="font-bold text-[var(--color-positive)]">
-                {formatUsd(projectUsage.summary.gross_savings_mc)}
-              </span>{" "}
-              ({formatPercent(projectUsage.derived.savings_percent)} of what the models
-              originally requested would have cost) -{" "}
-              {formatPercent(projectUsage.derived.cache_hit_rate)} of requests were
-              answered from cache at zero cost.
-            </p>
-          </div>
-          <div className="mt-5 grid gap-3 sm:grid-cols-4">
-            <Stat label="Requests" value={formatCount(projectUsage.summary.requests)} />
-            <Stat label="Spend" value={formatUsd(projectUsage.summary.actual_cost_mc)} />
-            <Stat
-              label="Saved"
-              value={formatUsd(projectUsage.summary.gross_savings_mc)}
-              sublabel={formatPercent(projectUsage.derived.savings_percent)}
-              accent
-            />
-            <Stat
-              label="Cache hit rate"
-              value={formatPercent(projectUsage.derived.cache_hit_rate)}
-            />
-          </div>
-        </Card>
+        <div className="mb-6">
+          <UsageMatrix
+            data={{
+              title: `${selectedProjectName} — Execution & Allocation Matrix`,
+              subtitle: `Last 30 days routing distribution, token volume, and budget for ${selectedProjectName}.`,
+              totalRequests: projectUsage.summary.requests,
+              cacheHits: projectUsage.summary.cache_hits,
+              passthroughRequests: projectUsage.summary.passthrough_requests ?? 0,
+              policyRequests: projectUsage.summary.policy_requests ?? 0,
+              inputTokens: projectUsage.summary.input_tokens,
+              outputTokens: projectUsage.summary.output_tokens,
+              totalTokens:
+                projectUsage.derived.total_tokens ??
+                projectUsage.summary.input_tokens + projectUsage.summary.output_tokens,
+              budgetAllocatedMc:
+                teams.find((t) => t.id === teamId)?.monthly_budget_mc ?? null,
+              budgetConsumedMc: projectUsage.summary.actual_cost_mc,
+            }}
+          />
+        </div>
       )}
 
       {memberTotals && memberTotals.length > 0 && (
@@ -238,14 +231,18 @@ export default function RequestsPage() {
                 <tr>
                   <Th>Member</Th>
                   <Th align="right">Requests</Th>
-                  <Th align="right">Input tokens</Th>
-                  <Th align="right">Output tokens</Th>
+                  <Th align="right">Cached</Th>
+                  <Th align="right">Passthrough</Th>
+                  <Th align="right">Policy</Th>
+                  <Th align="right">In / Out Tokens</Th>
+                  <Th align="right">Total Tokens</Th>
                   <Th align="right">Cost</Th>
                 </tr>
               </thead>
               <tbody>
                 {memberTotals.map((member) => {
                   const selected = member.user_id !== null && member.user_id === userId;
+                  const totalTokens = member.input_tokens + member.output_tokens;
                   return (
                     <tr
                       key={member.user_id ?? "unattributed"}
@@ -266,10 +263,33 @@ export default function RequestsPage() {
                           ? (member.user_name ?? member.user_email ?? "Removed user")
                           : "Shared keys - no person assigned"}
                       </Td>
-                      <Td align="right">{member.requests.toLocaleString()}</Td>
-                      <Td align="right">{member.input_tokens.toLocaleString()}</Td>
-                      <Td align="right">{member.output_tokens.toLocaleString()}</Td>
-                      <Td align="right">{formatUsd(member.actual_cost_mc)}</Td>
+                      <Td align="right" mono>{member.requests.toLocaleString()}</Td>
+                      <Td align="right" mono>
+                        <span className={member.cache_hits > 0 ? "text-[var(--color-positive)] font-semibold" : "text-[var(--color-muted-light)]"}>
+                          {member.cache_hits.toLocaleString()}
+                        </span>
+                      </Td>
+                      <Td align="right" mono>
+                        <span className="text-[var(--color-muted)] font-mono">
+                          {(member.passthrough_requests ?? 0).toLocaleString()}
+                        </span>
+                      </Td>
+                      <Td align="right" mono>
+                        <span className={(member.policy_requests ?? 0) > 0 ? "text-[var(--color-accent)] font-semibold" : "text-[var(--color-muted-light)]"}>
+                          {(member.policy_requests ?? 0).toLocaleString()}
+                        </span>
+                      </Td>
+                      <Td align="right" mono>
+                        <span className="text-xs text-[var(--color-muted)]">
+                          {member.input_tokens.toLocaleString()} / {member.output_tokens.toLocaleString()}
+                        </span>
+                      </Td>
+                      <Td align="right" mono>
+                        <span className="font-semibold text-[var(--color-ink)]">
+                          {totalTokens.toLocaleString()}
+                        </span>
+                      </Td>
+                      <Td align="right" mono>{formatUsd(member.actual_cost_mc)}</Td>
                     </tr>
                   );
                 })}
@@ -403,7 +423,13 @@ export default function RequestsPage() {
                         colSpan={teams.length > 0 ? 11 : 10}
                         className="border-b border-[var(--color-line)] bg-[var(--color-surface2)] px-4 py-4"
                       >
-                        <DecisionTrace steps={row.explanation ?? []} />
+                        <DecisionTrace
+                          steps={row.explanation ?? []}
+                          score={row.complexity_score_milli}
+                          routingReason={row.routing_reason}
+                          servedModel={row.served_model}
+                          requestedModel={row.requested_model}
+                        />
                       </td>
                     </tr>
                   )}
@@ -442,6 +468,7 @@ function getRoutingTooltip(row: RequestLogRow): string {
 function RoutingBadge({ row }: { row: RequestLogRow }) {
   const tooltip = getRoutingTooltip(row);
   const score = row.complexity_score_milli != null ? (row.complexity_score_milli / 1000).toFixed(2) : null;
+  const tier = score ? (Number(score) < 0.3 ? "Simple" : Number(score) < 0.7 ? "Moderate" : "Complex") : null;
 
   if (row.cache_hit) {
     return (
@@ -473,10 +500,143 @@ function RoutingBadge({ row }: { row: RequestLogRow }) {
         <Stamp tone={tone}>{label}</Stamp>
       </span>
       {score && (
-        <span className="text-[10px] font-mono text-[var(--color-muted-light)] pl-0.5 cursor-help" title={`Complexity score: ${score}`}>
-          score {score}
+        <span
+          className="text-[10px] font-mono text-[var(--color-muted-light)] pl-0.5 cursor-help"
+          title={`Complexity score: ${score} (${tier} tier)`}
+        >
+          {score} · <span className="font-semibold text-[var(--color-ink)]">{tier}</span>
         </span>
       )}
+    </div>
+  );
+}
+
+function ScoreExplainerModal({ onClose }: { onClose: () => void }) {
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-xs">
+      <div className="w-full max-w-2xl rounded-xl border border-[var(--color-line)] bg-[var(--color-surface)] p-6 shadow-[4px_4px_0_0_var(--color-ink)] max-h-[90vh] overflow-y-auto">
+        <div className="flex items-start justify-between border-b border-[var(--color-line)] pb-4">
+          <div>
+            <div className="flex items-center gap-2">
+              <span className="font-serif text-xl font-bold text-[var(--color-ink)]">
+                Understanding Complexity Scores
+              </span>
+              <Stamp tone="agent">0.00 – 1.00</Stamp>
+            </div>
+            <p className="mt-1 text-xs text-[var(--color-muted)]">
+              How Aegis deterministically evaluates tasks to safely route simple work to cheap models and preserve frontier models for hard tasks.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] px-2.5 py-1 text-xs font-bold text-[var(--color-ink)] hover:bg-[var(--color-line)]"
+          >
+            ✕
+          </button>
+        </div>
+
+        {/* 3 Tiers Spectrum */}
+        <div className="mt-5">
+          <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--color-muted-light)] font-mono">
+            Complexity Capability Tiers
+          </h4>
+          <div className="mt-2 grid grid-cols-3 gap-2">
+            <div className="rounded-lg border border-[#3F6B34]/30 bg-[#DCE6CC]/50 p-3 text-left">
+              <div className="font-mono text-xs font-bold text-[#3F6B34]">&lt; 0.30 · Simple</div>
+              <p className="mt-1 text-xs font-semibold text-[var(--color-ink)]">Economy Tier</p>
+              <p className="mt-0.5 text-[11px] text-[var(--color-muted)]">
+                GPT-4o-mini, Flash, Haiku. Fast, zero-loss routing for conversational &amp; recall tasks.
+              </p>
+            </div>
+            <div className="rounded-lg border border-[#93630F]/30 bg-[#F1E0B4]/50 p-3 text-left">
+              <div className="font-mono text-xs font-bold text-[#93630F]">0.30 – 0.69 · Moderate</div>
+              <p className="mt-1 text-xs font-semibold text-[var(--color-ink)]">Balanced Tier</p>
+              <p className="mt-0.5 text-[11px] text-[var(--color-muted)]">
+                DeepSeek-V3, Qwen-Plus, Mistral. Strong coding &amp; synthesis at high savings.
+              </p>
+            </div>
+            <div className="rounded-lg border border-[#A8341E]/30 bg-[#FBD5D5]/50 p-3 text-left">
+              <div className="font-mono text-xs font-bold text-[#A8341E]">&ge; 0.70 · Complex</div>
+              <p className="mt-1 text-xs font-semibold text-[var(--color-ink)]">Frontier Tier</p>
+              <p className="mt-0.5 text-[11px] text-[var(--color-muted)]">
+                Claude 3.5 Sonnet, GPT-4o, o1. Full reasoning power preserved.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        {/* Key Signals Table */}
+        <div className="mt-5">
+          <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--color-muted-light)] font-mono">
+            Score Calculation Formula
+          </h4>
+          <div className="mt-2 rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] overflow-hidden text-xs">
+            <div className="grid grid-cols-12 border-b border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-2 font-mono font-bold text-[var(--color-ink)]">
+              <div className="col-span-4">Signal</div>
+              <div className="col-span-3">Score Impact</div>
+              <div className="col-span-5">Purpose</div>
+            </div>
+            <div className="divide-y divide-[var(--color-line)] font-mono text-[11px]">
+              <div className="grid grid-cols-12 px-3 py-2 items-center bg-[var(--color-surface)]">
+                <div className="col-span-4 font-semibold text-[var(--color-ink)]">Baseline</div>
+                <div className="col-span-3 text-[var(--color-ink)] font-bold">+0.10</div>
+                <div className="col-span-5 font-sans text-[var(--color-muted)]">Assumes baseline substance until proven trivial.</div>
+              </div>
+              <div className="grid grid-cols-12 px-3 py-2 items-center">
+                <div className="col-span-4 font-semibold text-[var(--color-accent)]">Reasoning Verbs</div>
+                <div className="col-span-3 text-[var(--color-accent)] font-bold">up to +0.48</div>
+                <div className="col-span-5 font-sans text-[var(--color-muted)]">Words like <em>analyze, prove, debug, architect</em>.</div>
+              </div>
+              <div className="grid grid-cols-12 px-3 py-2 items-center bg-[var(--color-surface)]">
+                <div className="col-span-4 font-semibold text-[var(--color-accent)]">Code Writing / Blocks</div>
+                <div className="col-span-3 text-[var(--color-accent)] font-bold">+0.22 / +0.20</div>
+                <div className="col-span-5 font-sans text-[var(--color-muted)]"><em>write, implement, refactor</em> or fenced code.</div>
+              </div>
+              <div className="grid grid-cols-12 px-3 py-2 items-center">
+                <div className="col-span-4 font-semibold text-[var(--color-accent)]">Explanatory Query</div>
+                <div className="col-span-3 text-[var(--color-accent)] font-bold">+0.28</div>
+                <div className="col-span-5 font-sans text-[var(--color-muted)]"><em>explain, compare, summarize, overview</em>.</div>
+              </div>
+              <div className="grid grid-cols-12 px-3 py-2 items-center bg-[var(--color-surface)]">
+                <div className="col-span-4 font-semibold text-[var(--color-accent)]">Chained Multi-step</div>
+                <div className="col-span-3 text-[var(--color-accent)] font-bold">up to +0.20</div>
+                <div className="col-span-5 font-sans text-[var(--color-muted)]">Chained compound instructions with connectives.</div>
+              </div>
+              <div className="grid grid-cols-12 px-3 py-2 items-center">
+                <div className="col-span-4 font-semibold text-[var(--color-accent)]">Context Length &amp; Turns</div>
+                <div className="col-span-3 text-[var(--color-accent)] font-bold">up to +0.42</div>
+                <div className="col-span-5 font-sans text-[var(--color-muted)]">Tokens &gt; 3,000 (+0.30) and conversation turns (+0.12).</div>
+              </div>
+              <div className="grid grid-cols-12 px-3 py-2 items-center bg-[var(--color-surface)]">
+                <div className="col-span-4 font-semibold text-blue-600">Short Single Question</div>
+                <div className="col-span-3 text-blue-600 font-bold">-0.16</div>
+                <div className="col-span-5 font-sans text-[var(--color-muted)]">Short concise question — safely routed to economy tier.</div>
+              </div>
+              <div className="grid grid-cols-12 px-3 py-2 items-center">
+                <div className="col-span-4 font-semibold text-blue-600">Mechanical Terms</div>
+                <div className="col-span-3 text-blue-600 font-bold">up to -0.18</div>
+                <div className="col-span-5 font-sans text-[var(--color-muted)]"><em>translate, spell, lowercase, in one word</em>.</div>
+              </div>
+              <div className="grid grid-cols-12 px-3 py-2 items-center bg-[#F1E0B4]/40">
+                <div className="col-span-4 font-semibold text-[var(--color-amber)]">Tool Calling Floor</div>
+                <div className="col-span-3 text-[var(--color-amber)] font-bold">Floor 0.75</div>
+                <div className="col-span-5 font-sans text-[var(--color-muted)]">Tool-use requests always floor at 0.75 for reliable execution.</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="mt-5 flex justify-end">
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] px-4 py-2 text-xs font-bold text-[var(--color-ink)] shadow-[2px_2px_0_0_var(--color-ink)] hover:bg-[var(--color-surface)]"
+          >
+            Close Guide
+          </button>
+        </div>
+      </div>
     </div>
   );
 }

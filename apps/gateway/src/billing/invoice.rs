@@ -221,6 +221,8 @@ mod tests {
             routing_savings_mc: savings_mc,
             compression_savings_mc: 0,
             cache_savings_mc: 0,
+            passthrough_requests: 0,
+            policy_requests: 0,
         }
     }
 

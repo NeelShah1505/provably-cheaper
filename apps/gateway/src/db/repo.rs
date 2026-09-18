@@ -271,6 +271,10 @@ pub struct UsageSummary {
     pub compression_savings_mc: i64,
     #[sqlx(default)]
     pub cache_savings_mc: i64,
+    #[sqlx(default)]
+    pub passthrough_requests: i64,
+    #[sqlx(default)]
+    pub policy_requests: i64,
 }
 
 /// One row of the request metadata log. Deliberately carries no prompt or response
@@ -2333,7 +2337,9 @@ pub async fn usage_summary(
             COALESCE(SUM(aegis_fee_mc), 0)::BIGINT AS aegis_fee_mc,
             COALESCE(SUM(routing_savings_mc), 0)::BIGINT AS routing_savings_mc,
             COALESCE(SUM(compression_savings_mc), 0)::BIGINT AS compression_savings_mc,
-            COALESCE(SUM(cache_savings_mc), 0)::BIGINT AS cache_savings_mc
+            COALESCE(SUM(cache_savings_mc), 0)::BIGINT AS cache_savings_mc,
+            COALESCE(SUM(CASE WHEN NOT cache_hit AND routing_reason = 'passthrough' THEN 1 ELSE 0 END), 0)::BIGINT AS passthrough_requests,
+            COALESCE(SUM(CASE WHEN routing_reason = 'policy' THEN 1 ELSE 0 END), 0)::BIGINT AS policy_requests
          FROM usage_records
          WHERE org_id = $1 AND created_at >= $2 AND created_at < $3",
     )
@@ -2369,7 +2375,9 @@ pub async fn usage_summary_for_team(
             COALESCE(SUM(aegis_fee_mc), 0)::BIGINT AS aegis_fee_mc,
             COALESCE(SUM(routing_savings_mc), 0)::BIGINT AS routing_savings_mc,
             COALESCE(SUM(compression_savings_mc), 0)::BIGINT AS compression_savings_mc,
-            COALESCE(SUM(cache_savings_mc), 0)::BIGINT AS cache_savings_mc
+            COALESCE(SUM(cache_savings_mc), 0)::BIGINT AS cache_savings_mc,
+            COALESCE(SUM(CASE WHEN NOT cache_hit AND routing_reason = 'passthrough' THEN 1 ELSE 0 END), 0)::BIGINT AS passthrough_requests,
+            COALESCE(SUM(CASE WHEN routing_reason = 'policy' THEN 1 ELSE 0 END), 0)::BIGINT AS policy_requests
          FROM usage_records
          WHERE org_id = $1 AND team_id = $2 AND created_at >= $3 AND created_at < $4",
     )
@@ -2404,7 +2412,9 @@ pub async fn usage_summary_for_user(
             COALESCE(SUM(aegis_fee_mc), 0)::BIGINT AS aegis_fee_mc,
             COALESCE(SUM(routing_savings_mc), 0)::BIGINT AS routing_savings_mc,
             COALESCE(SUM(compression_savings_mc), 0)::BIGINT AS compression_savings_mc,
-            COALESCE(SUM(cache_savings_mc), 0)::BIGINT AS cache_savings_mc
+            COALESCE(SUM(cache_savings_mc), 0)::BIGINT AS cache_savings_mc,
+            COALESCE(SUM(CASE WHEN NOT cache_hit AND routing_reason = 'passthrough' THEN 1 ELSE 0 END), 0)::BIGINT AS passthrough_requests,
+            COALESCE(SUM(CASE WHEN routing_reason = 'policy' THEN 1 ELSE 0 END), 0)::BIGINT AS policy_requests
          FROM usage_records
          WHERE org_id = $1 AND user_id = $2 AND created_at >= $3 AND created_at < $4",
     )
@@ -2551,6 +2561,10 @@ pub struct MemberUsageRow {
     pub baseline_cost_mc: i64,
     pub actual_cost_mc: i64,
     pub gross_savings_mc: i64,
+    #[sqlx(default)]
+    pub passthrough_requests: i64,
+    #[sqlx(default)]
+    pub policy_requests: i64,
 }
 
 /// Usage grouped by member, highest spend first, optionally narrowed to one project.
@@ -2581,7 +2595,9 @@ pub async fn usage_by_member(
             COALESCE(SUM(u.cached_input_tokens), 0)::BIGINT AS cached_input_tokens,
             COALESCE(SUM(u.baseline_cost_mc), 0)::BIGINT AS baseline_cost_mc,
             COALESCE(SUM(u.actual_cost_mc), 0)::BIGINT AS actual_cost_mc,
-            COALESCE(SUM(u.gross_savings_mc), 0)::BIGINT AS gross_savings_mc
+            COALESCE(SUM(u.gross_savings_mc), 0)::BIGINT AS gross_savings_mc,
+            COALESCE(SUM(CASE WHEN NOT u.cache_hit AND u.routing_reason = 'passthrough' THEN 1 ELSE 0 END), 0)::BIGINT AS passthrough_requests,
+            COALESCE(SUM(CASE WHEN u.routing_reason = 'policy' THEN 1 ELSE 0 END), 0)::BIGINT AS policy_requests
          FROM usage_records u
          LEFT JOIN users usr ON usr.id = u.user_id
          WHERE u.org_id = $1

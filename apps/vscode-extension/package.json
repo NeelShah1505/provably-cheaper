@@ -11,6 +11,7 @@
   },
   "categories": ["Other", "Machine Learning"],
   "activationEvents": [
+    "onCommand:aegis.openManager",
     "onCommand:aegis.setApiKey",
     "onCommand:aegis.setBaseUrl",
     "onCommand:aegis.copyContinueConfig",
@@ -21,6 +22,11 @@
   "main": "./dist/extension.js",
   "contributes": {
     "commands": [
+      {
+        "command": "aegis.openManager",
+        "title": "Aegis: Open Gateway Manager",
+        "category": "Aegis"
+      },
       {
         "command": "aegis.setApiKey",
         "title": "Aegis: Set API Key",

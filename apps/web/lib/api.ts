@@ -335,6 +335,8 @@ export interface UsageSummary {
   routing_savings_mc: number;
   compression_savings_mc: number;
   cache_savings_mc: number;
+  passthrough_requests?: number;
+  policy_requests?: number;
 }
 
 export interface UsageSummaryResponse {
@@ -344,6 +346,9 @@ export interface UsageSummaryResponse {
     savings_percent: number;
     cache_hit_rate: number;
     customer_net_mc: number;
+    total_tokens?: number;
+    passthrough_requests?: number;
+    policy_requests?: number;
     savings_breakdown_mc: { routing: number; compression: number; cache: number };
   };
 }
@@ -419,6 +424,8 @@ export interface MemberUsageRow {
   baseline_cost_mc: number;
   actual_cost_mc: number;
   gross_savings_mc: number;
+  passthrough_requests?: number;
+  policy_requests?: number;
 }
 
 /** `GET /api/analytics/members` */

@@ -1,0 +1,239 @@
+"use client";
+
+import {
+  formatCount,
+  formatPercent,
+  formatTokens,
+  formatUsd,
+} from "@/lib/format";
+import { DisclosureMeter } from "@/components/ui";
+
+export interface UsageMatrixData {
+  title?: string;
+  subtitle?: string;
+  totalRequests: number;
+  cacheHits: number;
+  passthroughRequests: number;
+  policyRequests: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens?: number;
+  budgetAllocatedMc?: number | null;
+  budgetConsumedMc?: number;
+  remainingBudgetMc?: number | null;
+  creditsBalanceMc?: number | null;
+  creditsUsedMc?: number | null;
+}
+
+export function UsageMatrix({ data }: { data: UsageMatrixData }) {
+  const total = Math.max(0, data.totalRequests);
+  const cacheCount = Math.max(0, data.cacheHits);
+  const passCount = Math.max(0, data.passthroughRequests);
+  const policyCount = Math.max(0, data.policyRequests);
+
+  const cachePct = total > 0 ? (cacheCount / total) * 100 : 0;
+  const passPct = total > 0 ? (passCount / total) * 100 : 0;
+  const policyPct = total > 0 ? (policyCount / total) * 100 : 0;
+
+  const totalTokens =
+    data.totalTokens !== undefined
+      ? data.totalTokens
+      : data.inputTokens + data.outputTokens;
+
+  const budgetAllocated = data.budgetAllocatedMc;
+  const budgetConsumed = data.budgetConsumedMc ?? 0;
+  const hasBudget =
+    budgetAllocated !== null &&
+    budgetAllocated !== undefined &&
+    budgetAllocated > 0 &&
+    budgetAllocated < Number.MAX_SAFE_INTEGER;
+
+  const remaining =
+    data.remainingBudgetMc !== undefined && data.remainingBudgetMc !== null
+      ? data.remainingBudgetMc
+      : hasBudget
+        ? Math.max(0, budgetAllocated - budgetConsumed)
+        : null;
+
+  const budgetPct =
+    hasBudget && budgetAllocated > 0
+      ? Math.min(100, (budgetConsumed / budgetAllocated) * 100)
+      : null;
+
+  return (
+    <div className="rounded-[14px] border border-[var(--color-line-dark)] bg-[var(--color-surface)] p-5 shadow-[3px_3px_0_0_var(--color-ink)]">
+      {(data.title || data.subtitle) && (
+        <div className="mb-4 border-b border-[var(--color-line)] pb-3">
+          {data.title && (
+            <h3 className="font-serif text-base font-bold text-[var(--color-ink)]">
+              {data.title}
+            </h3>
+          )}
+          {data.subtitle && (
+            <p className="mt-0.5 text-xs text-[var(--color-muted-light)]">
+              {data.subtitle}
+            </p>
+          )}
+        </div>
+      )}
+
+      {/* 3 Main Columns: Routing, Tokens, Financial & Budget */}
+      <div className="grid gap-4 lg:grid-cols-3">
+        {/* Pillar 1: Routing & Execution Methods */}
+        <div className="rounded-xl border border-[var(--color-line)] bg-[var(--color-surface2)] p-4">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-mono font-bold uppercase tracking-wider text-[var(--color-muted-light)]">
+              Request Routing
+            </span>
+            <span className="font-mono text-sm font-bold text-[var(--color-ink)]">
+              {formatCount(total)} total
+            </span>
+          </div>
+
+          <div className="mt-3 space-y-2.5">
+            {/* Cache Hits */}
+            <div className="flex items-center justify-between rounded-lg border border-[#B7CCA0] bg-[#DCE6CC]/50 px-3 py-1.5 text-xs">
+              <div className="flex items-center gap-1.5 text-[#2F5226] font-medium">
+                <span className="font-mono">⚡</span> Cache Handled
+              </div>
+              <div className="font-mono text-right">
+                <span className="font-bold text-[#2F5226]">{formatCount(cacheCount)}</span>
+                <span className="ml-1.5 text-[11px] text-[#4F6E36]">
+                  ({formatPercent(cachePct)})
+                </span>
+              </div>
+            </div>
+
+            {/* Pass-through */}
+            <div className="flex items-center justify-between rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 text-xs">
+              <div className="flex items-center gap-1.5 text-[var(--color-muted)] font-medium">
+                <span className="font-mono">⏩</span> Pass-through
+              </div>
+              <div className="font-mono text-right">
+                <span className="font-bold text-[var(--color-ink)]">{formatCount(passCount)}</span>
+                <span className="ml-1.5 text-[11px] text-[var(--color-muted-light)]">
+                  ({formatPercent(passPct)})
+                </span>
+              </div>
+            </div>
+
+            {/* Policy Governed */}
+            <div className="flex items-center justify-between rounded-lg border border-[#E8AEA2] bg-[#F7DDD7]/60 px-3 py-1.5 text-xs">
+              <div className="flex items-center gap-1.5 text-[#A8341E] font-medium">
+                <span className="font-mono">🛡️</span> Policy Governed
+              </div>
+              <div className="font-mono text-right">
+                <span className="font-bold text-[#A8341E]">{formatCount(policyCount)}</span>
+                <span className="ml-1.5 text-[11px] text-[#A8341E]/80">
+                  ({formatPercent(policyPct)})
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Pillar 2: Token Volume Dynamics */}
+        <div className="rounded-xl border border-[var(--color-line)] bg-[var(--color-surface2)] p-4">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-mono font-bold uppercase tracking-wider text-[var(--color-muted-light)]">
+              Token Volume
+            </span>
+            <span className="font-mono text-sm font-bold text-[var(--color-ink)]">
+              {formatTokens(totalTokens)} total
+            </span>
+          </div>
+
+          <div className="mt-3 space-y-2.5">
+            {/* Input Tokens */}
+            <div className="flex items-center justify-between rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 text-xs">
+              <span className="text-[var(--color-muted)] font-medium">Input Tokens Used</span>
+              <span className="font-mono font-bold text-[var(--color-ink)]">
+                {formatTokens(data.inputTokens)}
+              </span>
+            </div>
+
+            {/* Output Tokens */}
+            <div className="flex items-center justify-between rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 text-xs">
+              <span className="text-[var(--color-muted)] font-medium">Output Tokens Used</span>
+              <span className="font-mono font-bold text-[var(--color-ink)]">
+                {formatTokens(data.outputTokens)}
+              </span>
+            </div>
+
+            {/* Total Tokens & Ratio */}
+            <div className="flex items-center justify-between rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 text-xs">
+              <span className="text-[var(--color-muted)] font-medium">Total Tokens</span>
+              <span className="font-mono font-bold text-[var(--color-accent)]">
+                {formatTokens(totalTokens)}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Pillar 3: Financial & Budget Allocation */}
+        <div className="rounded-xl border border-[var(--color-line)] bg-[var(--color-surface2)] p-4">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-mono font-bold uppercase tracking-wider text-[var(--color-muted-light)]">
+              Budget & Allocation
+            </span>
+            {hasBudget && budgetPct !== null && (
+              <span className="font-mono text-xs font-bold text-[var(--color-muted)]">
+                {budgetPct.toFixed(0)}% consumed
+              </span>
+            )}
+          </div>
+
+          <div className="mt-3 space-y-2.5">
+            {/* Budget Allocated & Consumed */}
+            <div className="grid grid-cols-2 gap-2 text-xs">
+              <div className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] p-2">
+                <span className="block text-[10px] uppercase font-mono text-[var(--color-muted-light)]">
+                  Allocated
+                </span>
+                <span className="mt-0.5 block font-mono font-bold text-[var(--color-ink)]">
+                  {hasBudget ? formatUsd(budgetAllocated) : "Uncapped"}
+                </span>
+              </div>
+              <div className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] p-2">
+                <span className="block text-[10px] uppercase font-mono text-[var(--color-muted-light)]">
+                  Consumed
+                </span>
+                <span className="mt-0.5 block font-mono font-bold text-[var(--color-ink)]">
+                  {formatUsd(budgetConsumed)}
+                </span>
+              </div>
+            </div>
+
+            {/* Remaining Budget Runway */}
+            {hasBudget && remaining !== null ? (
+              <div>
+                <DisclosureMeter
+                  label={`Remaining: ${formatUsd(remaining)}`}
+                  committedPct={budgetPct ?? 0}
+                  tone={(budgetPct ?? 0) >= 90 ? "pending" : "verdict"}
+                />
+              </div>
+            ) : (
+              <div className="flex items-center justify-between rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 text-xs">
+                <span className="text-[var(--color-muted)] font-medium">Budget Status</span>
+                <span className="font-mono font-bold text-[var(--color-positive)]">Healthy (No Cap)</span>
+              </div>
+            )}
+
+            {/* Credits Info */}
+            {(data.creditsBalanceMc !== undefined && data.creditsBalanceMc !== null) && (
+              <div className="flex items-center justify-between rounded-lg border border-[#D8C7E8] bg-[#EFE8F5]/60 px-3 py-1.5 text-xs">
+                <span className="text-[#5C3B82] font-medium flex items-center gap-1">
+                  <span>🎁</span> Available Credits
+                </span>
+                <span className="font-mono font-bold text-[#5C3B82]">
+                  {formatUsd(data.creditsBalanceMc)}
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
