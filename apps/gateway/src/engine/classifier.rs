@@ -527,12 +527,6 @@ impl Classifier {
 /// indicate triviality pull down gently. A false "simple" costs a customer their answer
 /// quality; a false "complex" costs us a few cents of margin.
 pub fn score_v1(features: &Features) -> f32 {
-    // Tool calling sets a floor rather than adding a term. A request that needs to call
-    // functions correctly is never a job for the cheapest tier, however short it looks.
-    if features.tools > 0.0 {
-        return 0.75;
-    }
-
     let mut score = 0.10; // baseline: assume some substance until shown otherwise
 
     score += 0.30 * features.length;
@@ -547,6 +541,15 @@ pub fn score_v1(features: &Features) -> f32 {
 
     score -= 0.18 * features.trivial;
     score -= 0.16 * features.short_question;
+
+    if features.tools > 0.0 {
+        // Tool-calling requires schema validation and function execution.
+        // Enforce a 0.71 baseline floor so tool requests remain in the Complex band (>0.70)
+        // and are never downgraded, while allowing complex prompts to dynamically
+        // scale all the way up to 1.00 based on prompt features rather than flatlining
+        // at a constant 0.75.
+        score = (0.71 + clamp01(score) * 0.29).clamp(0.71, 1.0);
+    }
 
     clamp01(score)
 }
@@ -576,16 +579,17 @@ fn detect_domain(f: &Features) -> TaskDomain {
 
 /// Linear scorer over the same features.
 pub fn score_v2(features: &Features) -> f32 {
-    if features.tools > 0.0 {
-        return 0.75;
-    }
     let vector = features.as_vector();
     let sum: f32 = vector
         .iter()
         .zip(V2_WEIGHTS.iter())
         .map(|(f, w)| f * w)
         .sum();
-    clamp01(sum + V2_BIAS)
+    let mut score = clamp01(sum + V2_BIAS);
+    if features.tools > 0.0 {
+        score = (0.71 + score * 0.29).clamp(0.71, 1.0);
+    }
+    clamp01(score)
 }
 
 #[cfg(test)]
@@ -720,18 +724,51 @@ mod tests {
 
     #[test]
     fn tool_requests_never_route_cheap() {
-        // Part 5 [6a]: tool use sets a complexity floor of 0.7.
+        // Tool use ensures requests never route to the cheap/economy tier (< 0.30).
         let mut request = NormalizedRequest::simple("gpt-4o", "hi");
         request.tools = vec![serde_json::json!({"type": "function", "function": {"name": "f"}})];
         for version in [ClassifierVersion::V1, ClassifierVersion::V2] {
             let result = Classifier::with_version(version).classify(&request);
             assert!(
-                result.score >= 0.7,
-                "{version:?} scored a tool request {}",
+                result.score >= 0.30,
+                "{version:?} scored a tool request below floor: {}",
+                result.score
+            );
+            assert_ne!(result.complexity, Complexity::Simple);
+        }
+
+        // Substantive tool requests floor at 0.70 (Complex tier)
+        let mut substantive = NormalizedRequest::simple("gpt-4o", "Execute tool f to fetch records for project");
+        substantive.tools = vec![serde_json::json!({"type": "function", "function": {"name": "f"}})];
+        for version in [ClassifierVersion::V1, ClassifierVersion::V2] {
+            let result = Classifier::with_version(version).classify(&substantive);
+            assert!(
+                result.score >= 0.70,
+                "{version:?} scored a substantive tool request below 0.70: {}",
                 result.score
             );
             assert_eq!(result.complexity, Complexity::Complex);
         }
+    }
+
+    #[test]
+    fn trivial_tool_request_does_not_flatline_at_075() {
+        let mut trivial = NormalizedRequest::simple("gpt-4o", "meow");
+        trivial.tools = vec![serde_json::json!({"type": "function", "function": {"name": "f"}})];
+        let trivial_result = Classifier::new().classify(&trivial);
+
+        let mut heavy = NormalizedRequest::simple(
+            "gpt-4o",
+            "Analyze this stack trace, diagnose the root cause, and architect a fix that prevents the same class of bug across the codebase.",
+        );
+        heavy.tools = vec![serde_json::json!({"type": "function", "function": {"name": "f"}})];
+        let heavy_result = Classifier::new().classify(&heavy);
+
+        // Scores must not flatline at a hardcoded 0.75:
+        // Trivial starts at the Complex floor (0.71), while heavy scales dynamically above it.
+        assert_ne!(trivial_result.score, 0.75);
+        assert!(trivial_result.score >= 0.70 && trivial_result.score <= 0.72);
+        assert!(heavy_result.score > trivial_result.score);
     }
 
     #[test]

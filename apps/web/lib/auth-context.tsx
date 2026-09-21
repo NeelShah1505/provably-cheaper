@@ -76,9 +76,9 @@ export function canWriteForRole(role: string | null): boolean {
   return role === "owner" || role === "admin";
 }
 
-/** `owner`, `admin`, or `member` — everyone except `viewer`. */
+/** `owner` or `admin` only. Plain members can view assigned keys and request new keys/top-ups. */
 export function canManageKeysForRole(role: string | null): boolean {
-  return role === "owner" || role === "admin" || role === "member";
+  return role === "owner" || role === "admin";
 }
 
 /**

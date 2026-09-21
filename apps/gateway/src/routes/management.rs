@@ -44,13 +44,13 @@ pub(crate) async fn require_writer(state: &AppState, headers: &HeaderMap) -> Res
     Ok(context)
 }
 
-/// Authenticate and require key management authority (owner, admin, or member).
+/// Authenticate and require key management authority (owner or admin only).
 async fn require_key_writer(state: &AppState, headers: &HeaderMap) -> Result<AuthContext> {
     let context = auth::authenticate_management(state, headers).await?;
     let role = context.role.as_deref().unwrap_or("");
-    if !matches!(role, "owner" | "admin" | "member") {
+    if !matches!(role, "owner" | "admin") {
         return Err(AegisError::Forbidden(
-            "this action requires an owner, admin, or member role.".into(),
+            "this action requires an owner or admin role. Team members can request keys via the key request workflow.".into(),
         ));
     }
     Ok(context)
@@ -827,6 +827,13 @@ async fn do_create_key(
 
     let generated = crypto::generate_api_key();
     let encrypted_key = crypto::encrypt(&state.config.master_key, generated.plaintext.as_bytes())?;
+    let org = repo::find_org(pool, context.org_id).await?;
+    let default_rl = org
+        .as_ref()
+        .and_then(|o| o.default_rate_limit_per_minute)
+        .unwrap_or(state.config.default_rate_limit_per_minute as i32);
+    let default_budget = org.as_ref().and_then(|o| o.default_key_budget_mc);
+
     let key = repo::create_api_key(
         pool,
         context.org_id,
@@ -835,10 +842,8 @@ async fn do_create_key(
         &generated.prefix,
         &generated.hash,
         request.team_id,
-        request
-            .rate_limit_per_minute
-            .unwrap_or(state.config.default_rate_limit_per_minute as i32),
-        request.monthly_budget_mc,
+        request.rate_limit_per_minute.unwrap_or(default_rl),
+        request.monthly_budget_mc.or(default_budget),
         request.allowed_models.map(|m| serde_json::json!(m)),
         request.expires_at,
         assignee,
@@ -1186,6 +1191,10 @@ pub struct UpdateOrgRequest {
     /// [`UpdateKeyRequest::default_routing_mode`].
     #[serde(default)]
     pub default_routing_mode: Option<String>,
+    #[serde(default)]
+    pub default_rate_limit_per_minute: Option<i32>,
+    #[serde(default)]
+    pub default_key_budget_mc: Option<i64>,
 }
 
 /// `PATCH /api/org`
@@ -1212,6 +1221,8 @@ pub async fn update_org(
             request.zero_retention,
             request.content_capture,
             default_routing_mode.as_deref(),
+            request.default_rate_limit_per_minute,
+            request.default_key_budget_mc,
         )
         .await?;
 
@@ -3917,7 +3928,7 @@ pub async fn audit_log_export(
     Query(query): Query<AuditLogQuery>,
 ) -> Response {
     match async {
-        let context = require_reader(&state, &headers).await?;
+        let context = require_writer(&state, &headers).await?;
         require_plan_feature(
             &state,
             context.org_id,
@@ -3985,7 +3996,7 @@ pub async fn list_audit_log(
     Query(query): Query<AuditLogQuery>,
 ) -> Response {
     match async {
-        let context = require_reader(&state, &headers).await?;
+        let context = require_writer(&state, &headers).await?;
         require_plan_feature(
             &state,
             context.org_id,
@@ -5350,6 +5361,13 @@ pub async fn approve_key_request(
         let generated = crypto::generate_api_key();
         let encrypted_key =
             crypto::encrypt(&state.config.master_key, generated.plaintext.as_bytes())?;
+        let org = repo::find_org(pool, context.org_id).await?;
+        let default_rl = org
+            .as_ref()
+            .and_then(|o| o.default_rate_limit_per_minute)
+            .unwrap_or(state.config.default_rate_limit_per_minute as i32);
+        let default_budget = org.as_ref().and_then(|o| o.default_key_budget_mc);
+
         let key = repo::create_api_key(
             pool,
             context.org_id,
@@ -5358,8 +5376,8 @@ pub async fn approve_key_request(
             &generated.prefix,
             &generated.hash,
             req.team_id,
-            state.config.default_rate_limit_per_minute as i32,
-            req.monthly_budget_mc,
+            default_rl,
+            req.monthly_budget_mc.or(default_budget),
             None,
             None,
             Some(req.user_id),

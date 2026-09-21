@@ -103,8 +103,23 @@ export function DecisionTrace({
     return matches;
   });
 
+  const isFallback = routingReason === "fallback" || routingReason === "provider_unavailable";
+
   return (
     <div className="space-y-4">
+      {/* Failover / Fallback Alert Banner */}
+      {isFallback && (
+        <div className="rounded-xl border border-amber-600/40 bg-amber-500/10 p-3.5 text-xs text-[var(--color-ink)] shadow-[2px_2px_0_0_var(--color-ink)]">
+          <div className="flex items-center gap-2 font-bold text-amber-700 dark:text-amber-400 font-mono uppercase tracking-wider text-[11px]">
+            <span className="inline-block h-2 w-2 rounded-full bg-amber-500 animate-pulse" />
+            Failover Circuit Engaged (Model Fallback)
+          </div>
+          <p className="mt-1.5 text-xs leading-relaxed text-[var(--color-ink)]">
+            Requested model <strong className="font-mono text-[var(--color-ink)]">{requestedModel}</strong> was unreachable or had unconfigured provider credentials. Aegis failover circuit automatically routed to <strong className="font-mono text-[var(--color-accent)]">{servedModel}</strong> to prevent request failure.
+          </p>
+        </div>
+      )}
+
       {/* Score Diagnostics Section */}
       {numericScore != null && (
         <div className="rounded-xl border border-[var(--color-line)] bg-[var(--color-surface)] p-4 shadow-[2px_2px_0_0_var(--color-ink)]">
@@ -119,10 +134,12 @@ export function DecisionTrace({
                 </Stamp>
               </div>
               <p className="mt-1 text-xs text-[var(--color-muted)]">
-                Classifier evaluated this request to determine if an economy model can safely answer without quality loss.
+                {isFallback
+                  ? `Request scored at ${numericScore.toFixed(2)} (${tier} Tier). Selected for direct execution on ${requestedModel ?? "requested model"}, but failover-served due to provider unavailability.`
+                  : "Classifier evaluated this request to determine if an economy model can safely answer without quality loss."}
                 {requestedModel && servedModel && requestedModel !== servedModel && (
                   <span className="block mt-1 font-mono text-[11px] text-[var(--color-ink)]">
-                    Requested: <span className="text-[var(--color-muted)]">{requestedModel}</span> &rarr; Served: <span className="font-semibold text-[var(--color-accent)]">{servedModel}</span> ({routingReason ?? "optimized"})
+                    Requested: <span className="text-[var(--color-muted)]">{requestedModel}</span> &rarr; Served: <span className="font-semibold text-[var(--color-accent)]">{servedModel}</span> ({isFallback ? "fallback" : routingReason ?? "optimized"})
                   </span>
                 )}
               </p>

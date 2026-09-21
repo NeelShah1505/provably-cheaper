@@ -1010,8 +1010,9 @@ pub async fn execute_with_headroom(
 
     let mut explanation = decision.explanation.clone();
     if used_fallback {
+        explanation.clear();
         explanation.push(format!(
-            "the routed provider failed, so this request was served by {provider_id} instead"
+            "Primary requested model ({requested_model}) was unavailable or failed upstream; safely served by failover candidate {served_model} ({provider_id})"
         ));
     }
     if token_limit_enforced {
@@ -2242,8 +2243,12 @@ async fn stream_chat(
     let auth_for_stream = auth_context.clone();
     let estimated_input = request.estimated_input_tokens();
     let complexity = decision.complexity_score;
-    let explanation = decision.explanation.clone();
+    let mut explanation = decision.explanation.clone();
     let routing_reason = if used_fallback {
+        explanation.clear();
+        explanation.push(format!(
+            "Primary requested model ({requested_model}) was unavailable or failed upstream; safely served by failover candidate {served_model} ({provider_id})"
+        ));
         RoutingReason::Fallback
     } else {
         decision.reason

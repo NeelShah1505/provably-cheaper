@@ -598,15 +598,17 @@ export function TableShell({ children }: { children: ReactNode }) {
 export function Th({
   children,
   align = "left",
+  className = "",
 }: {
   children: ReactNode;
   align?: "left" | "right";
+  className?: string;
 }) {
   return (
     <th
       className={`border-b-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface2)] px-4 py-3.5 font-mono text-xs font-bold uppercase tracking-wider text-[var(--color-ink)] ${
         align === "right" ? "text-right" : "text-left"
-      }`}
+      } ${className}`}
     >
       {children}
     </th>
@@ -618,17 +620,19 @@ export function Td({
   align = "left",
   mono = false,
   muted = false,
+  className = "",
 }: {
   children: ReactNode;
   align?: "left" | "right";
   mono?: boolean;
   muted?: boolean;
+  className?: string;
 }) {
   return (
     <td
       className={`border-b border-[var(--color-line)] px-4 py-3.5 text-xs ${align === "right" ? "text-right" : "text-left"} ${
         mono ? "tabular font-mono font-bold" : ""
-      } ${muted ? "text-[var(--color-muted-light)]" : "text-[var(--color-ink)] font-medium"}`}
+      } ${muted ? "text-[var(--color-muted-light)]" : "text-[var(--color-ink)] font-medium"} ${className}`}
     >
       {children}
     </td>

@@ -43,6 +43,13 @@ export default function SettingsPage() {
   const [savingMode, setSavingMode] = useState(false);
   const [modeNotice, setModeNotice] = useState<string | null>(null);
 
+  // API Key Governance Defaults
+  const [defaultRateLimit, setDefaultRateLimit] = useState<string>("60");
+  const [defaultMonthlyBudget, setDefaultMonthlyBudget] = useState<string>("");
+  const [savingKeyDefaults, setSavingKeyDefaults] = useState(false);
+  const [keyDefaultsNotice, setKeyDefaultsNotice] = useState<string | null>(null);
+  const [keyDefaultsError, setKeyDefaultsError] = useState<string | null>(null);
+
   // Email Delivery Configuration
   const [emailConfig, setEmailConfig] = useState<EmailSettings | null>(null);
   const [emailProvider, setEmailProvider] = useState<"smtp" | "resend" | "none">("smtp");
@@ -71,6 +78,16 @@ export default function SettingsPage() {
         setOrg(orgResponse);
         setPlan(planResponse);
         setRoutingMode(orgResponse.organization.default_routing_mode ?? "");
+        if (orgResponse.organization.default_rate_limit_per_minute != null) {
+          setDefaultRateLimit(String(orgResponse.organization.default_rate_limit_per_minute));
+        } else {
+          setDefaultRateLimit("60");
+        }
+        if (orgResponse.organization.default_key_budget_mc != null) {
+          setDefaultMonthlyBudget(String(orgResponse.organization.default_key_budget_mc / 1_000_000));
+        } else {
+          setDefaultMonthlyBudget("");
+        }
         setLoading(false);
       })
       .catch((caught: unknown) => {
@@ -122,6 +139,36 @@ export default function SettingsPage() {
       );
     } finally {
       setSavingMode(false);
+    }
+  }
+
+  async function handleSaveKeyDefaults() {
+    setSavingKeyDefaults(true);
+    setKeyDefaultsNotice(null);
+    setKeyDefaultsError(null);
+    try {
+      const rlNum = defaultRateLimit.trim() ? Number(defaultRateLimit) : null;
+      if (rlNum !== null && (!Number.isFinite(rlNum) || rlNum <= 0)) {
+        throw new Error("Default rate limit must be a positive number.");
+      }
+      const budgetNum = defaultMonthlyBudget.trim() ? Number(defaultMonthlyBudget) : null;
+      if (budgetNum !== null && (!Number.isFinite(budgetNum) || budgetNum <= 0)) {
+        throw new Error("Default monthly budget must be a positive number in USD.");
+      }
+      const budgetMc = budgetNum !== null ? Math.round(budgetNum * 1_000_000) : null;
+
+      const updated = await api.updateOrg({
+        default_rate_limit_per_minute: rlNum,
+        default_key_budget_mc: budgetMc,
+      });
+      setOrg((current) =>
+        current ? { ...current, organization: updated } : current,
+      );
+      setKeyDefaultsNotice("Key defaults saved successfully.");
+    } catch (caught) {
+      setKeyDefaultsError(getErrorMessage(caught, "Could not save key defaults."));
+    } finally {
+      setSavingKeyDefaults(false);
     }
   }
 
@@ -363,6 +410,90 @@ export default function SettingsPage() {
             {modeNotice && (
               <span className="text-xs font-bold text-[var(--color-positive)]">
                 {modeNotice}
+              </span>
+            )}
+          </div>
+        </Card>
+
+        <Card className="p-6">
+          <h3 className="text-sm font-medium text-[var(--color-ink)]">API Key Defaults</h3>
+          <p className="mt-1 text-xs text-[var(--color-muted-light)]">
+            Baseline governance thresholds applied automatically to all newly created or approved keys.
+          </p>
+
+          <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-4 max-w-xl">
+            <div>
+              <label
+                htmlFor="org-default-rate-limit"
+                className="block text-sm font-medium text-[var(--color-muted)]"
+              >
+                Default rate limit (req/min)
+              </label>
+              <input
+                id="org-default-rate-limit"
+                type="number"
+                min="1"
+                step="1"
+                placeholder="60"
+                value={defaultRateLimit}
+                disabled={!canWrite}
+                onChange={(e) => {
+                  setDefaultRateLimit(e.target.value);
+                  setKeyDefaultsNotice(null);
+                  setKeyDefaultsError(null);
+                }}
+                className="mt-1.5 w-full rounded-[12px] border border-[var(--color-line)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)] disabled:opacity-50"
+              />
+              <p className="mt-1 text-[11px] text-[var(--color-muted-light)]">
+                Fallback if key does not specify a rate limit.
+              </p>
+            </div>
+
+            <div>
+              <label
+                htmlFor="org-default-budget"
+                className="block text-sm font-medium text-[var(--color-muted)]"
+              >
+                Default monthly budget (USD)
+              </label>
+              <input
+                id="org-default-budget"
+                type="number"
+                min="0.01"
+                step="0.01"
+                placeholder="Leave blank for unlimited"
+                value={defaultMonthlyBudget}
+                disabled={!canWrite}
+                onChange={(e) => {
+                  setDefaultMonthlyBudget(e.target.value);
+                  setKeyDefaultsNotice(null);
+                  setKeyDefaultsError(null);
+                }}
+                className="mt-1.5 w-full rounded-[12px] border border-[var(--color-line)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)] disabled:opacity-50"
+              />
+              <p className="mt-1 text-[11px] text-[var(--color-muted-light)]">
+                Default spend cap applied to new keys.
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-4 flex items-center gap-3">
+            {canWrite && (
+              <Button
+                onClick={handleSaveKeyDefaults}
+                disabled={savingKeyDefaults}
+              >
+                {savingKeyDefaults ? "Saving…" : "Save key defaults"}
+              </Button>
+            )}
+            {keyDefaultsNotice && (
+              <span className="text-xs font-bold text-[var(--color-positive)]">
+                {keyDefaultsNotice}
+              </span>
+            )}
+            {keyDefaultsError && (
+              <span className="text-xs font-bold text-[var(--color-negative)]">
+                {keyDefaultsError}
               </span>
             )}
           </div>

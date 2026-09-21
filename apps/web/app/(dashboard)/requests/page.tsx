@@ -449,8 +449,8 @@ function getRoutingTooltip(row: RequestLogRow): string {
     return `Cached (${row.cache_type ?? "exact"} match): Instant zero-cost response returned directly from Aegis KV-Cache.`;
   }
   const score = row.complexity_score_milli != null ? (row.complexity_score_milli / 1000).toFixed(2) : null;
-  if (row.routing_reason === "fallback") {
-    return `Fallback executed: Primary routed model failed or lacked configured API keys; automatically failover-served by ${row.provider} (${row.served_model}).`;
+  if (row.routing_reason === "fallback" || row.routing_reason === "provider_unavailable") {
+    return `Fallback executed: Primary requested model failed or was unavailable; automatically failover-served by ${row.provider} (${row.served_model}) to prevent downtime.`;
   }
   if (row.routing_reason === "complexity") {
     const tier = score && Number(score) < 0.35 ? "Simple" : score && Number(score) < 0.7 ? "Moderate" : "Complex";
@@ -481,6 +481,7 @@ function RoutingBadge({ row }: { row: RequestLogRow }) {
     complexity: "muted",
     policy: "other",
     fallback: "pending",
+    provider_unavailable: "pending",
     user_override: "agent",
     passthrough: "muted",
   };
@@ -488,6 +489,7 @@ function RoutingBadge({ row }: { row: RequestLogRow }) {
     complexity: "routed",
     policy: "policy",
     fallback: "fallback",
+    provider_unavailable: "fallback",
     user_override: "override",
     passthrough: "passthrough",
   };

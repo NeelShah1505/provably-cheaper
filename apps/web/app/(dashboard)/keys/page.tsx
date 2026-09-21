@@ -9,6 +9,7 @@ import {
   type CreatedKey,
   type KeyRequest,
   type Member,
+  type OrgResponse,
   type ProviderCredential,
   type RoutingMode,
   type Team,
@@ -152,8 +153,11 @@ export default function KeysPage() {
   const [revealing, setRevealing] = useState<string | null>(null);
 
   // ---- Key Request state (member: submit, admin: review) ------------------
+  const [org, setOrg] = useState<OrgResponse | null>(null);
   const [keyRequests, setKeyRequests] = useState<KeyRequest[]>([]);
   const [showRequestForm, setShowRequestForm] = useState(false);
+  const [requestType, setRequestType] = useState<"new" | "topup">("new");
+  const [selectedKeyForTopup, setSelectedKeyForTopup] = useState("");
   const [reqName, setReqName] = useState("");
   const [reqReason, setReqReason] = useState("");
   const [reqTeam, setReqTeam] = useState("");
@@ -165,15 +169,17 @@ export default function KeysPage() {
 
   async function load() {
     try {
-      const [keysResponse, teamsResponse, membersResponse, provsResponse] = await Promise.all([
+      const [keysResponse, teamsResponse, membersResponse, provsResponse, orgResponse] = await Promise.all([
         api.listKeys(),
         api.listTeams().catch(() => ({ teams: [] as Team[] })),
         api.listMembers().catch(() => ({ members: [] as Member[] })),
         api.listProviders().catch(() => ({ providers: [] as ProviderCredential[] })),
+        api.org().catch(() => null),
       ]);
       setKeys(keysResponse.keys);
       setTeams(teamsResponse.teams);
       setMembers(membersResponse.members);
+      setOrg(orgResponse);
       if (provsResponse?.providers && provsResponse.providers.length > 0) {
         const provs = Array.from(new Set(provsResponse.providers.map((p) => p.provider)));
         setConfiguredProviders(provs);
@@ -197,6 +203,11 @@ export default function KeysPage() {
     teamId ? (teams.find((t) => t.id === teamId)?.name ?? "Unknown project") : null;
 
   const memberMap = new Map(members.map((m) => [m.user_id, m]));
+
+  const defaultRateLimit = org?.organization.default_rate_limit_per_minute ?? 60;
+  const defaultBudgetFormatted = org?.organization.default_key_budget_mc
+    ? `$${(org.organization.default_key_budget_mc / 1_000_000).toFixed(2)}`
+    : null;
 
   const visibleKeys = canWrite
     ? keys
@@ -291,13 +302,26 @@ export default function KeysPage() {
         : undefined;
     setSubmittingRequest(true);
     try {
+      let finalName = reqName.trim();
+      let finalReason = reqReason.trim() || undefined;
+      let finalTeamId = reqTeam || undefined;
+
+      if (requestType === "topup") {
+        const chosenKey = visibleKeys.find((k) => k.id === selectedKeyForTopup);
+        if (chosenKey) {
+          finalName = `Top-up: ${chosenKey.name}`;
+          finalTeamId = chosenKey.team_id ?? undefined;
+          finalReason = `Top-up request for key "${chosenKey.name}" (${chosenKey.key_prefix}…): ${reqReason.trim() || "Requesting monthly budget top-up."}`;
+        }
+      }
+
       await api.createKeyRequest({
-        name: reqName.trim(),
-        reason: reqReason.trim() || undefined,
-        team_id: reqTeam || undefined,
+        name: finalName,
+        reason: finalReason,
+        team_id: finalTeamId,
         monthly_budget_mc: monthlyBudgetMc,
       });
-      setReqName(""); setReqReason(""); setReqTeam(""); setReqBudget("");
+      setReqName(""); setReqReason(""); setReqTeam(""); setReqBudget(""); setSelectedKeyForTopup("");
       setShowRequestForm(false);
       await load();
     } catch (caught) {
@@ -544,7 +568,7 @@ export default function KeysPage() {
                     min={1}
                     value={newKeyRateLimit}
                     onChange={(event) => setNewKeyRateLimit(event.target.value)}
-                    placeholder="Org default"
+                    placeholder={`Org default (${defaultRateLimit} req/min)`}
                     className="w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 pr-16 text-sm text-[var(--color-ink)] placeholder:text-[var(--color-muted-light)]"
                   />
                   <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs font-bold text-[var(--color-muted-light)]">
@@ -565,7 +589,7 @@ export default function KeysPage() {
                     type="text"
                     value={newKeyBudget}
                     onChange={(event) => setNewKeyBudget(event.target.value)}
-                    placeholder="Optional (e.g. 50)"
+                    placeholder={defaultBudgetFormatted ? `Org default (${defaultBudgetFormatted}/mo)` : "Optional (e.g. 50)"}
                     className="w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)] placeholder:text-[var(--color-muted-light)]"
                   />
                 </div>
@@ -609,58 +633,123 @@ export default function KeysPage() {
         </Card>
       ) : (
         <Card className="mb-6 p-5">
-          <div className="flex items-center justify-between">
-            <p className="text-xs font-medium text-[var(--color-muted-light)]">
-              Viewers can see keys but not create, edit, or revoke them. Ask an owner, admin,
-              or member to make changes.
-            </p>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <p className="text-xs font-semibold text-[var(--color-ink)]">
+                API Key Management & Governance
+              </p>
+              <p className="text-xs text-[var(--color-muted-light)] mt-0.5">
+                Only Organisation Owners and Admins can create and configure API keys. You can reveal your assigned keys or submit a request for a new key or budget top-up below.
+              </p>
+            </div>
             <Button
               variant="secondary"
               onClick={() => setShowRequestForm((v) => !v)}
-              className="text-xs"
+              className="text-xs shrink-0"
             >
-              {showRequestForm ? "Cancel request" : "Request API Key"}
+              {showRequestForm ? "Cancel request" : "Request Key / Top-Up"}
             </Button>
           </div>
           {showRequestForm && (
-            <form onSubmit={handleSubmitRequest} className="mt-4 grid gap-4 sm:grid-cols-2">
-              <Field
-                label="Key name"
-                id="req-name"
-                value={reqName}
-                onChange={setReqName}
-                placeholder="e.g. my-coding-agent"
-                required
-              />
-              <div>
-                <label htmlFor="req-team" className="block text-sm font-medium text-[var(--color-muted)]">
-                  Project
-                </label>
-                <select
-                  id="req-team"
-                  value={reqTeam}
-                  onChange={(e) => setReqTeam(e.target.value)}
-                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)]"
-                >
-                  <option value="">Org-wide / no project</option>
-                  {teams.map((t) => (
-                    <option key={t.id} value={t.id}>{t.name}</option>
-                  ))}
-                </select>
+            <form onSubmit={handleSubmitRequest} className="mt-4 grid gap-4 sm:grid-cols-2 border-t border-[var(--color-line)] pt-4">
+              <div className="sm:col-span-2 flex items-center gap-3">
+                <label className="text-xs font-medium text-[var(--color-muted)]">Request Type:</label>
+                <div className="flex rounded-lg border border-[var(--color-line)] p-0.5 bg-[var(--color-surface2)]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRequestType("new");
+                      setReqName("");
+                    }}
+                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
+                      requestType === "new"
+                        ? "bg-[var(--color-accent)] text-white font-bold"
+                        : "text-[var(--color-muted-light)] hover:text-[var(--color-ink)]"
+                    }`}
+                  >
+                    New API Key
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRequestType("topup")}
+                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
+                      requestType === "topup"
+                        ? "bg-[var(--color-accent)] text-white font-bold"
+                        : "text-[var(--color-muted-light)] hover:text-[var(--color-ink)]"
+                    }`}
+                  >
+                    Budget Top-Up
+                  </button>
+                </div>
               </div>
+
+              {requestType === "new" ? (
+                <>
+                  <Field
+                    label="Key name"
+                    id="req-name"
+                    value={reqName}
+                    onChange={setReqName}
+                    placeholder="e.g. my-coding-agent"
+                    required
+                  />
+                  <div>
+                    <label htmlFor="req-team" className="block text-sm font-medium text-[var(--color-muted)]">
+                      Project
+                    </label>
+                    <select
+                      id="req-team"
+                      value={reqTeam}
+                      onChange={(e) => setReqTeam(e.target.value)}
+                      className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)]"
+                    >
+                      <option value="">Org-wide / no project</option>
+                      {teams.map((t) => (
+                        <option key={t.id} value={t.id}>{t.name}</option>
+                      ))}
+                    </select>
+                  </div>
+                </>
+              ) : (
+                <div className="sm:col-span-2">
+                  <label htmlFor="req-topup-key" className="block text-sm font-medium text-[var(--color-muted)]">
+                    Select Your Key to Top-Up
+                  </label>
+                  <select
+                    id="req-topup-key"
+                    value={selectedKeyForTopup}
+                    onChange={(e) => {
+                      setSelectedKeyForTopup(e.target.value);
+                      const chosen = visibleKeys.find((k) => k.id === e.target.value);
+                      if (chosen) setReqName(`Top-up: ${chosen.name}`);
+                    }}
+                    className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)]"
+                    required
+                  >
+                    <option value="">Select a key…</option>
+                    {visibleKeys.map((k) => (
+                      <option key={k.id} value={k.id}>
+                        {k.name} ({k.key_prefix}…) — Current budget: {k.monthly_budget_mc ? formatUsd(k.monthly_budget_mc) : "Unlimited"}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               <div className="sm:col-span-2">
                 <label htmlFor="req-reason" className="block text-sm font-medium text-[var(--color-muted)]">
-                  Reason / use-case
+                  Reason / justification
                 </label>
                 <textarea
                   id="req-reason"
                   value={reqReason}
                   onChange={(e) => setReqReason(e.target.value)}
                   rows={2}
-                  placeholder="What will you use this key for?"
+                  placeholder={requestType === "topup" ? "e.g. Budget exhausted during evaluation tests; requesting $50 increase." : "What will you use this key for?"}
                   className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)] placeholder:text-[var(--color-muted-light)]"
                 />
               </div>
+
               <div>
                 <label htmlFor="req-budget" className="block text-sm font-medium text-[var(--color-muted)]">
                   Requested monthly budget ($)
@@ -670,13 +759,17 @@ export default function KeysPage() {
                   type="text"
                   value={reqBudget}
                   onChange={(e) => setReqBudget(e.target.value)}
-                  placeholder="Optional (e.g. 20)"
+                  placeholder="Optional (e.g. 50)"
                   className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)] placeholder:text-[var(--color-muted-light)]"
                 />
               </div>
+
               <div className="sm:col-span-2 flex justify-end">
-                <Button type="submit" disabled={submittingRequest || !reqName.trim()}>
-                  {submittingRequest ? "Submitting…" : "Submit request"}
+                <Button
+                  type="submit"
+                  disabled={submittingRequest || (requestType === "new" ? !reqName.trim() : !selectedKeyForTopup)}
+                >
+                  {submittingRequest ? "Submitting…" : requestType === "topup" ? "Submit top-up request" : "Submit key request"}
                 </Button>
               </div>
             </form>

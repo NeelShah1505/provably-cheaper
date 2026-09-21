@@ -79,6 +79,12 @@ pub struct Organization {
     #[sqlx(default)]
     #[serde(default)]
     pub default_routing_mode: Option<String>,
+    #[sqlx(default)]
+    #[serde(default)]
+    pub default_rate_limit_per_minute: Option<i32>,
+    #[sqlx(default)]
+    #[serde(default)]
+    pub default_key_budget_mc: Option<i64>,
 }
 
 impl Organization {
@@ -779,7 +785,8 @@ pub async fn find_org_for_user(
 pub async fn find_org(pool: &PgPool, org_id: Uuid) -> Result<Option<Organization>> {
     sqlx::query_as::<_, Organization>(
         "SELECT id, name, slug, plan, savings_share_bp, billing_email, zero_retention,
-                content_capture, region, stripe_customer_id, created_at
+                content_capture, region, stripe_customer_id, created_at,
+                default_routing_mode, default_rate_limit_per_minute, default_key_budget_mc
          FROM organizations WHERE id = $1",
     )
     .bind(org_id)
@@ -933,6 +940,8 @@ pub async fn update_org_settings(
     zero_retention: Option<bool>,
     content_capture: Option<bool>,
     default_routing_mode: Option<&str>,
+    default_rate_limit_per_minute: Option<i32>,
+    default_key_budget_mc: Option<i64>,
 ) -> Result<Organization> {
     sqlx::query_as::<_, Organization>(
         "UPDATE organizations SET
@@ -946,11 +955,13 @@ pub async fn update_org_settings(
                 ELSE COALESCE($5, content_capture)
             END,
             default_routing_mode = COALESCE($6, default_routing_mode),
+            default_rate_limit_per_minute = COALESCE($7, default_rate_limit_per_minute),
+            default_key_budget_mc = COALESCE($8, default_key_budget_mc),
             updated_at = NOW()
          WHERE id = $1
          RETURNING id, name, slug, plan, savings_share_bp, billing_email, zero_retention,
                    content_capture, region, stripe_customer_id, created_at,
-                   default_routing_mode",
+                   default_routing_mode, default_rate_limit_per_minute, default_key_budget_mc",
     )
     .bind(org_id)
     .bind(name)
@@ -958,6 +969,8 @@ pub async fn update_org_settings(
     .bind(zero_retention)
     .bind(content_capture)
     .bind(default_routing_mode)
+    .bind(default_rate_limit_per_minute)
+    .bind(default_key_budget_mc)
     .fetch_one(pool)
     .await
     .map_err(AegisError::Database)
@@ -1014,7 +1027,8 @@ pub async fn find_org_by_stripe_customer_id(
 ) -> Result<Option<Organization>> {
     sqlx::query_as::<_, Organization>(
         "SELECT id, name, slug, plan, savings_share_bp, billing_email, zero_retention,
-                content_capture, region, stripe_customer_id, created_at, default_routing_mode
+                content_capture, region, stripe_customer_id, created_at, default_routing_mode,
+                default_rate_limit_per_minute, default_key_budget_mc
          FROM organizations WHERE stripe_customer_id = $1",
     )
     .bind(stripe_customer_id)
@@ -2771,6 +2785,8 @@ pub struct AuditEntry {
     pub id: i64,
     pub org_id: Uuid,
     pub user_id: Option<Uuid>,
+    pub actor_name: Option<String>,
+    pub actor_email: Option<String>,
     pub action: String,
     pub resource_type: String,
     pub resource_id: Option<Uuid>,
@@ -2786,8 +2802,12 @@ pub async fn list_audit_logs(
     offset: i64,
 ) -> Result<Vec<AuditEntry>> {
     sqlx::query_as::<_, AuditEntry>(
-        "SELECT id, org_id, user_id, action, resource_type, resource_id, metadata, created_at
-         FROM audit_logs WHERE org_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
+        "SELECT a.id, a.org_id, a.user_id, u.name AS actor_name, u.email AS actor_email,
+                a.action, a.resource_type, a.resource_id, a.metadata, a.created_at
+         FROM audit_logs a
+         LEFT JOIN users u ON a.user_id = u.id
+         WHERE a.org_id = $1
+         ORDER BY a.created_at DESC LIMIT $2 OFFSET $3",
     )
     .bind(org_id)
     .bind(limit.clamp(1, 10_000))
@@ -2807,8 +2827,11 @@ pub async fn list_audit_logs_all_orgs(
     offset: i64,
 ) -> Result<Vec<AuditEntry>> {
     sqlx::query_as::<_, AuditEntry>(
-        "SELECT id, org_id, user_id, action, resource_type, resource_id, metadata, created_at
-         FROM audit_logs ORDER BY created_at DESC LIMIT $1 OFFSET $2",
+        "SELECT a.id, a.org_id, a.user_id, u.name AS actor_name, u.email AS actor_email,
+                a.action, a.resource_type, a.resource_id, a.metadata, a.created_at
+         FROM audit_logs a
+         LEFT JOIN users u ON a.user_id = u.id
+         ORDER BY a.created_at DESC LIMIT $1 OFFSET $2",
     )
     .bind(limit.clamp(1, 10_000))
     .bind(offset.max(0))
@@ -3052,7 +3075,8 @@ pub async fn orgs_with_recent_usage(pool: &PgPool, days: i64) -> Result<Vec<Orga
 pub async fn find_org_by_slug(pool: &PgPool, slug: &str) -> Result<Option<Organization>> {
     sqlx::query_as::<_, Organization>(
         "SELECT id, name, slug, plan, savings_share_bp, billing_email, zero_retention,
-                content_capture, region, stripe_customer_id, created_at
+                content_capture, region, stripe_customer_id, created_at,
+                default_routing_mode, default_rate_limit_per_minute, default_key_budget_mc
          FROM organizations WHERE LOWER(slug) = LOWER($1)",
     )
     .bind(slug)
@@ -3714,6 +3738,8 @@ mod tests {
             stripe_customer_id: None,
             created_at: Utc::now(),
             default_routing_mode: None,
+            default_rate_limit_per_minute: None,
+            default_key_budget_mc: None,
         };
         assert_eq!(org.savings_share_basis_points(), 0);
         assert!(org.caching_allowed());
@@ -3734,6 +3760,8 @@ mod tests {
             stripe_customer_id: None,
             created_at: Utc::now(),
             default_routing_mode: None,
+            default_rate_limit_per_minute: None,
+            default_key_budget_mc: None,
         };
         assert!(!org.caching_allowed());
     }

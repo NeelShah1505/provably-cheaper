@@ -559,6 +559,10 @@ pub struct AdminUpdateOrgRequest {
     pub content_capture: Option<bool>,
     #[serde(default)]
     pub default_routing_mode: Option<String>,
+    #[serde(default)]
+    pub default_rate_limit_per_minute: Option<i32>,
+    #[serde(default)]
+    pub default_key_budget_mc: Option<i64>,
 }
 
 /// `PATCH /api/admin/orgs/{id}` — change a tenant's plan and/or settings as staff.
@@ -606,7 +610,9 @@ pub async fn update_org(
             || request.billing_email.is_some()
             || request.zero_retention.is_some()
             || request.content_capture.is_some()
-            || default_routing_mode.is_some();
+            || default_routing_mode.is_some()
+            || request.default_rate_limit_per_minute.is_some()
+            || request.default_key_budget_mc.is_some();
 
         let organization = if has_settings_change {
             let updated = repo::update_org_settings(
@@ -617,6 +623,8 @@ pub async fn update_org(
                 request.zero_retention,
                 request.content_capture,
                 default_routing_mode.as_deref(),
+                request.default_rate_limit_per_minute,
+                request.default_key_budget_mc,
             )
             .await?;
             admin_audit(
@@ -716,6 +724,8 @@ mod tests {
                     zero_retention: None,
                     content_capture: None,
                     default_routing_mode: None,
+                    default_rate_limit_per_minute: None,
+                    default_key_budget_mc: None,
                 }),
             )
             .await,

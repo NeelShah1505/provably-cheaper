@@ -179,6 +179,10 @@ export interface Organization {
   created_at: string;
   /** Org-wide default routing mode — the last rung before "auto". `null` if unset. */
   default_routing_mode: RoutingMode | null;
+  /** Org-wide default rate limit per minute for newly minted keys. */
+  default_rate_limit_per_minute?: number | null;
+  /** Org-wide default monthly budget in micro-cents for newly minted keys. */
+  default_key_budget_mc?: number | null;
 }
 
 /** `GET /api/admin/orgs` — every tenant, staff-only, with a lightweight rollup so a
@@ -212,6 +216,8 @@ export interface AuditEntry {
   id: number;
   org_id: string;
   user_id: string | null;
+  actor_name?: string | null;
+  actor_email?: string | null;
   action: string;
   resource_type: string;
   resource_id: string | null;
@@ -771,6 +777,8 @@ export const api = {
     zero_retention?: boolean;
     content_capture?: boolean;
     default_routing_mode?: RoutingMode;
+    default_rate_limit_per_minute?: number | null;
+    default_key_budget_mc?: number | null;
   }) => apiRequest<Organization>("/api/org", { method: "PATCH", body: input }),
 
   getEmailSettings: () => apiRequest<EmailSettings>("/api/org/settings/email"),
@@ -1237,6 +1245,8 @@ export const api = {
         zero_retention?: boolean;
         content_capture?: boolean;
         default_routing_mode?: RoutingMode;
+        default_rate_limit_per_minute?: number | null;
+        default_key_budget_mc?: number | null;
       },
     ) =>
       apiRequest<Organization>(`/api/admin/orgs/${orgId}`, {
