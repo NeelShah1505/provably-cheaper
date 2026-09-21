@@ -1997,12 +1997,6 @@ pub struct CreateCredentialRequest {
 pub async fn list_providers(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match async {
         let context = require_reader(&state, &headers).await?;
-        if !context.can_write() {
-            return Ok::<_, AegisError>(respond(
-                StatusCode::OK,
-                serde_json::json!({"providers": []}),
-            ));
-        }
         let credentials = repo::list_credentials(state.db()?, context.org_id).await?;
         Ok::<_, AegisError>(respond(
             StatusCode::OK,

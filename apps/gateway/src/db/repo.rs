@@ -1215,19 +1215,10 @@ pub async fn list_api_keys_for_member(
         "SELECT id, org_id, team_id, assigned_to_user_id, name, key_prefix, key_hash,
                 rate_limit_per_minute, monthly_budget_mc, allowed_models, last_used_at,
                 expires_at, revoked_at, created_at, default_routing_mode, encrypted_key,
-                (encrypted_key IS NOT NULL) AS can_reveal
+                (encrypted_key IS NOT NULL AND assigned_to_user_id = $2) AS can_reveal
          FROM api_keys
          WHERE org_id = $1
-           AND (
-               assigned_to_user_id = $2
-               OR created_by = $2
-               OR (
-                   team_id IS NOT NULL
-                   AND team_id IN (SELECT team_id FROM team_memberships WHERE user_id = $2)
-                   AND (assigned_to_user_id IS NULL OR assigned_to_user_id = $2)
-               )
-               OR (team_id IS NULL AND assigned_to_user_id IS NULL)
-           )
+           AND assigned_to_user_id = $2
          ORDER BY created_at DESC",
     )
     .bind(org_id)

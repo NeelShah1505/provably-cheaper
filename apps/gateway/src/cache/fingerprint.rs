@@ -23,7 +23,7 @@ use uuid::Uuid;
 ///
 /// From `MASTER_BUILD.md` Part 5 [5]. Above it, the caller is explicitly asking for
 /// variety, and serving them a stored answer defeats what they asked for.
-pub const CACHE_TEMPERATURE_CEILING: f64 = 0.7;
+pub const CACHE_TEMPERATURE_CEILING: f64 = 0.85;
 
 /// A tenant-scoped request fingerprint.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

@@ -9,6 +9,7 @@ import {
   type CreatedKey,
   type KeyRequest,
   type Member,
+  type ProviderCredential,
   type RoutingMode,
   type Team,
 } from "@/lib/api";
@@ -70,14 +71,21 @@ function ScopeChips({
   selected,
   onToggle,
   disabled,
+  allowedProviders,
 }: {
   selected: Set<string>;
   onToggle: (provider: string) => void;
   disabled?: boolean;
+  allowedProviders?: string[];
 }) {
+  const providerOptions =
+    allowedProviders && allowedProviders.length > 0
+      ? Array.from(new Set([...allowedProviders, ...Array.from(selected)]))
+      : SCOPE_PROVIDERS;
+
   return (
     <div className="flex flex-wrap gap-1.5">
-      {SCOPE_PROVIDERS.map((provider) => {
+      {providerOptions.map((provider) => {
         const active = selected.has(provider);
         return (
           <button
@@ -114,10 +122,11 @@ function ScopeChips({
  * oversight, so it is labelled as a real choice rather than left blank.
  */
 export default function KeysPage() {
-  const { canManageKeys } = useAuth();
+  const { canManageKeys, canWrite, user } = useAuth();
   const [keys, setKeys] = useState<ApiKey[]>([]);
   const [teams, setTeams] = useState<Team[]>([]);
   const [members, setMembers] = useState<Member[]>([]);
+  const [configuredProviders, setConfiguredProviders] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -156,14 +165,19 @@ export default function KeysPage() {
 
   async function load() {
     try {
-      const [keysResponse, teamsResponse, membersResponse] = await Promise.all([
+      const [keysResponse, teamsResponse, membersResponse, provsResponse] = await Promise.all([
         api.listKeys(),
         api.listTeams().catch(() => ({ teams: [] as Team[] })),
         api.listMembers().catch(() => ({ members: [] as Member[] })),
+        api.listProviders().catch(() => ({ providers: [] as ProviderCredential[] })),
       ]);
       setKeys(keysResponse.keys);
       setTeams(teamsResponse.teams);
       setMembers(membersResponse.members);
+      if (provsResponse?.providers && provsResponse.providers.length > 0) {
+        const provs = Array.from(new Set(provsResponse.providers.map((p) => p.provider)));
+        setConfiguredProviders(provs);
+      }
       // Load key requests for admin review or member status
       const reqRes = await api.listKeyRequests().catch(() => ({ requests: [] as KeyRequest[] }));
       setKeyRequests(reqRes.requests);
@@ -183,6 +197,10 @@ export default function KeysPage() {
     teamId ? (teams.find((t) => t.id === teamId)?.name ?? "Unknown project") : null;
 
   const memberMap = new Map(members.map((m) => [m.user_id, m]));
+
+  const visibleKeys = canWrite
+    ? keys
+    : keys.filter((k) => k.assigned_to_user_id === user?.id);
 
   async function handleCreate(event: React.FormEvent) {
     event.preventDefault();
@@ -559,6 +577,7 @@ export default function KeysPage() {
               </label>
               <ScopeChips
                 selected={newKeyScope}
+                allowedProviders={configuredProviders}
                 onToggle={(provider) =>
                   setNewKeyScope((current) => {
                     const next = new Set(current);
@@ -670,10 +689,14 @@ export default function KeysPage() {
           <p className="px-6 py-10 text-center text-sm text-[var(--color-muted-light)]">
             Loading…
           </p>
-        ) : keys.length === 0 ? (
+        ) : visibleKeys.length === 0 ? (
           <EmptyState
-            title="No API keys yet"
-            description="Create one above to start sending requests through the gateway."
+            title={canWrite ? "No API keys yet" : "No API keys assigned to you yet"}
+            description={
+              canWrite
+                ? "Create one above to start sending requests through the gateway."
+                : "Ask an organization admin to assign an API key to your account, or submit a request above."
+            }
           />
         ) : (
           <TableShell>
@@ -692,7 +715,7 @@ export default function KeysPage() {
               </tr>
             </thead>
             <tbody>
-              {keys.map((key) => {
+              {visibleKeys.map((key) => {
                 const revoked = key.revoked_at !== null;
                 const isEditingScope = editingScopeFor === key.id;
                 const isEditingRate = editingRateFor === key.id;
@@ -905,6 +928,7 @@ export default function KeysPage() {
                             </p>
                             <ScopeChips
                               selected={draftScope}
+                              allowedProviders={configuredProviders}
                               onToggle={toggleDraftScope}
                               disabled={savingScope}
                             />
