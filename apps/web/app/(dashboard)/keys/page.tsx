@@ -220,6 +220,18 @@ export default function KeysPage() {
     return keys.filter((k) => k.assigned_to_user_id === user.id && !k.revoked_at);
   }, [keys, user?.id]);
 
+  const chosenTopupKey = useMemo(
+    () => myAssignedKeys.find((k) => k.id === selectedKeyForTopup),
+    [myAssignedKeys, selectedKeyForTopup]
+  );
+  const topupAmountClean = reqBudget.replace(/[$,_\s]/g, "");
+  const topupAmountVal = topupAmountClean ? Number(topupAmountClean) : null;
+  const topupAmountMc =
+    topupAmountVal !== null && Number.isFinite(topupAmountVal) && topupAmountVal > 0
+      ? Math.round(topupAmountVal * 1_000_000)
+      : 0;
+
+
   async function handleCreate(event: React.FormEvent) {
     event.preventDefault();
     if (!newKeyName.trim()) return;
@@ -785,22 +797,60 @@ export default function KeysPage() {
 
               <div>
                 <label htmlFor="req-budget" className="block text-sm font-medium text-[var(--color-muted)]">
-                  Requested monthly budget ($)
+                  {requestType === "topup" ? "Top-up amount to add ($)" : "Requested monthly budget ($)"}
                 </label>
                 <input
                   id="req-budget"
                   type="text"
                   value={reqBudget}
                   onChange={(e) => setReqBudget(e.target.value)}
-                  placeholder="Optional (e.g. 50)"
+                  placeholder={requestType === "topup" ? "e.g. 50 (will be added to current budget)" : "Optional (e.g. 50)"}
                   className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)] placeholder:text-[var(--color-muted-light)]"
+                  required={requestType === "topup"}
                 />
               </div>
+
+              {requestType === "topup" && chosenTopupKey && (
+                <div className="sm:col-span-2 rounded-[12px] border border-[var(--color-line)] bg-[var(--color-surface)] p-3.5 text-xs">
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="font-semibold text-[var(--color-ink)]">
+                      Budget Top-Up Breakdown for &ldquo;{chosenTopupKey.name}&rdquo;
+                    </span>
+                    <span className="text-[10px] font-mono font-medium text-[var(--color-accent)] bg-[var(--color-accent-bg)] px-2 py-0.5 rounded-full border border-[var(--color-accent-dark)]">
+                      Updates Existing Key
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-sm font-mono">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs text-[var(--color-muted)] font-sans">Current Budget:</span>
+                      <span className="font-bold text-[var(--color-ink)]">{formatUsd(chosenTopupKey.monthly_budget_mc ?? 0)}</span>
+                    </div>
+                    <span className="text-[var(--color-accent)] font-bold text-base">+</span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs text-[var(--color-muted)] font-sans">Top-Up:</span>
+                      <span className="font-bold text-[var(--color-accent)]">{topupAmountMc > 0 ? `+${formatUsd(topupAmountMc)}` : "$0.00"}</span>
+                    </div>
+                    <span className="text-[var(--color-muted)] font-bold text-base">=</span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs text-[var(--color-muted)] font-sans">New Total:</span>
+                      <span className="font-bold text-[var(--color-ink)] underline">{formatUsd((chosenTopupKey.monthly_budget_mc ?? 0) + topupAmountMc)}/mo</span>
+                    </div>
+                  </div>
+                  <p className="mt-2 text-[11px] text-[var(--color-muted-light)] font-sans">
+                    When approved by an administrator, the top-up is applied directly to this existing key&apos;s budget without issuing a new credential.
+                  </p>
+                </div>
+              )}
 
               <div className="sm:col-span-2 flex justify-end">
                 <Button
                   type="submit"
-                  disabled={submittingRequest || (requestType === "new" ? !reqName.trim() : !selectedKeyForTopup || myAssignedKeys.length === 0)}
+                  disabled={
+                    submittingRequest ||
+                    (requestType === "new"
+                      ? !reqName.trim()
+                      : !selectedKeyForTopup || myAssignedKeys.length === 0 || topupAmountMc <= 0)
+                  }
                 >
                   {submittingRequest ? "Submitting…" : requestType === "topup" ? "Submit top-up request" : "Submit key request"}
                 </Button>
@@ -849,6 +899,16 @@ export default function KeysPage() {
                 const assignee = key.assigned_to_user_id
                   ? memberMap.get(key.assigned_to_user_id)
                   : null;
+                const keyApprovedTopups = keyRequests.filter(
+                  (r) => r.api_key_id === key.id && r.status === "approved"
+                );
+                const totalApprovedTopupMc = keyApprovedTopups.reduce(
+                  (sum, r) => sum + (r.monthly_budget_mc ?? 0),
+                  0
+                );
+                const keyPendingTopup = keyRequests.find(
+                  (r) => r.api_key_id === key.id && r.status === "pending"
+                );
                 return (
                   <Fragment key={key.id}>
                   <tr className={revoked ? "opacity-50" : undefined}>
@@ -941,9 +1001,28 @@ export default function KeysPage() {
                       </div>
                     </Td>
                     <Td mono>
-                      {key.monthly_budget_mc === null
-                        ? "-"
-                        : formatUsd(key.monthly_budget_mc)}
+                      {key.monthly_budget_mc === null ? (
+                        "-"
+                      ) : (
+                        <div className="flex flex-col">
+                          <span className="font-semibold text-[var(--color-ink)]">
+                            {formatUsd(key.monthly_budget_mc)}
+                          </span>
+                          {totalApprovedTopupMc > 0 && (
+                            <span
+                              className="text-[10px] text-[var(--color-accent)] font-sans font-medium whitespace-nowrap"
+                              title={`Original: ${formatUsd(Math.max(0, key.monthly_budget_mc - totalApprovedTopupMc))} + Approved Top-up: ${formatUsd(totalApprovedTopupMc)}`}
+                            >
+                              {formatUsd(Math.max(0, key.monthly_budget_mc - totalApprovedTopupMc))} + {formatUsd(totalApprovedTopupMc)} top-up
+                            </span>
+                          )}
+                          {keyPendingTopup?.monthly_budget_mc && (
+                            <span className="text-[10px] text-yellow-600 dark:text-yellow-400 font-sans whitespace-nowrap">
+                              +{formatUsd(keyPendingTopup.monthly_budget_mc)} top-up pending
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </Td>
                     <Td>
                       <select
@@ -978,22 +1057,24 @@ export default function KeysPage() {
                             {revealing === key.id ? "…" : "Reveal"}
                           </button>
                         )}
-                        {!revoked && canManageKeys ? (
-                          <button
-                            type="button"
-                            onClick={() => handleRevoke(key)}
-                            className="text-sm text-[var(--color-muted-light)] transition-colors hover:text-[var(--color-red)]"
-                          >
-                            Revoke
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => handleDelete(key)}
-                            className="text-sm font-medium text-[var(--color-red)] transition-colors hover:underline"
-                          >
-                            Delete
-                          </button>
+                        {canManageKeys && (
+                          !revoked ? (
+                            <button
+                              type="button"
+                              onClick={() => handleRevoke(key)}
+                              className="text-sm text-[var(--color-muted-light)] transition-colors hover:text-[var(--color-red)]"
+                            >
+                              Revoke
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => handleDelete(key)}
+                              className="text-sm font-medium text-[var(--color-red)] transition-colors hover:underline"
+                            >
+                              Delete
+                            </button>
+                          )
                         )}
                       </div>
                     </Td>
@@ -1130,62 +1211,93 @@ export default function KeysPage() {
             <p className="text-xs text-[var(--color-muted)]">Pending and recent requests from team members.</p>
           </div>
           <div className="divide-y divide-[var(--color-line)]">
-            {keyRequests.map((req) => (
-              <div key={req.id} className="px-5 py-4 flex flex-col gap-1 sm:flex-row sm:items-start sm:gap-4">
-                <div className="flex-1">
-                  <div className="flex items-center gap-2">
-                    <span className="font-semibold text-sm text-[var(--color-ink)]">{req.name}</span>
-                    <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
-                      req.status === "pending" ? "bg-yellow-500/20 text-yellow-400"
-                      : req.status === "approved" ? "bg-green-500/20 text-green-400"
-                      : "bg-red-500/20 text-red-400"
-                    }`}>{req.status}</span>
+            {keyRequests.map((req) => {
+              const targetKey = keys.find((k) => k.id === req.api_key_id);
+              const isTopup = Boolean(req.api_key_id);
+              const currentKeyBudgetMc = targetKey?.monthly_budget_mc ?? 0;
+              const topupAmountMc = req.monthly_budget_mc ?? 0;
+              const resultingBudgetMc = currentKeyBudgetMc + topupAmountMc;
+
+              return (
+                <div key={req.id} className="px-5 py-4 flex flex-col gap-1 sm:flex-row sm:items-start sm:gap-4">
+                  <div className="flex-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {isTopup && (
+                        <Badge tone="accent" size="sm">Top-Up Request</Badge>
+                      )}
+                      <span className="font-semibold text-sm text-[var(--color-ink)]">
+                        {targetKey ? targetKey.name : req.name}
+                      </span>
+                      {targetKey && (
+                        <span className="text-xs font-mono text-[var(--color-muted-light)]">
+                          ({targetKey.key_prefix}…)
+                        </span>
+                      )}
+                      <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
+                        req.status === "pending" ? "bg-yellow-500/20 text-yellow-400"
+                        : req.status === "approved" ? "bg-green-500/20 text-green-400"
+                        : "bg-red-500/20 text-red-400"
+                      }`}>{req.status}</span>
+                    </div>
+                    {req.requester_email && (
+                      <p className="text-xs text-[var(--color-muted)]">From: {req.requester_email}</p>
+                    )}
+                    {req.reason && (
+                      <p className="text-xs text-[var(--color-muted)] mt-0.5">{req.reason}</p>
+                    )}
+                    {req.monthly_budget_mc !== null && (
+                      isTopup ? (
+                        <div className="mt-1 flex flex-wrap items-center gap-2 text-xs font-mono text-[var(--color-ink)]">
+                          <span className="font-bold text-[var(--color-accent)]">
+                            +{formatUsd(topupAmountMc)} top-up
+                          </span>
+                          {targetKey && (
+                            <span className="text-[var(--color-muted)] font-sans">
+                              (Current: {targetKey.monthly_budget_mc !== null ? formatUsd(targetKey.monthly_budget_mc) : "$0.00"} &rarr; New Total: <strong className="text-[var(--color-ink)] font-mono">{formatUsd(resultingBudgetMc)}/mo</strong>)
+                            </span>
+                          )}
+                        </div>
+                      ) : (
+                        <p className="text-xs text-[var(--color-muted-light)] mt-0.5">Budget: ${(req.monthly_budget_mc / 1_000_000).toFixed(2)}/mo</p>
+                      )
+                    )}
+                    {req.rejection_reason && (
+                      <p className="text-xs text-red-400 mt-0.5">Rejected: {req.rejection_reason}</p>
+                    )}
                   </div>
-                  {req.requester_email && (
-                    <p className="text-xs text-[var(--color-muted)]">From: {req.requester_email}</p>
-                  )}
-                  {req.reason && (
-                    <p className="text-xs text-[var(--color-muted)] mt-0.5">{req.reason}</p>
-                  )}
-                  {req.monthly_budget_mc !== null && (
-                    <p className="text-xs text-[var(--color-muted-light)]">Budget: ${(req.monthly_budget_mc / 1_000_000).toFixed(2)}/mo</p>
-                  )}
-                  {req.rejection_reason && (
-                    <p className="text-xs text-red-400 mt-0.5">Rejected: {req.rejection_reason}</p>
+                  {canManageKeys && req.status === "pending" && (
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <Button
+                        variant="secondary"
+                        disabled={approvingId === req.id}
+                        onClick={() => handleApproveRequest(req.id)}
+                        className="text-xs"
+                      >
+                        {approvingId === req.id ? "Approving…" : isTopup ? "Approve Top-Up" : "Approve"}
+                      </Button>
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="text"
+                          value={rejectingId === req.id ? rejectReason : ""}
+                          placeholder="Reason (optional)"
+                          onFocus={() => setRejectingId(req.id)}
+                          onChange={(e) => setRejectReason(e.target.value)}
+                          className="w-36 rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] px-2 py-1 text-xs text-[var(--color-ink)] placeholder:text-[var(--color-muted-light)]"
+                        />
+                        <button
+                          type="button"
+                          disabled={rejectingId !== req.id}
+                          onClick={() => handleRejectRequest(req.id)}
+                          className="text-xs font-bold text-[var(--color-red)] hover:underline disabled:opacity-40"
+                        >
+                          Reject
+                        </button>
+                      </div>
+                    </div>
                   )}
                 </div>
-                {canManageKeys && req.status === "pending" && (
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <Button
-                      variant="secondary"
-                      disabled={approvingId === req.id}
-                      onClick={() => handleApproveRequest(req.id)}
-                      className="text-xs"
-                    >
-                      {approvingId === req.id ? "Approving…" : "Approve"}
-                    </Button>
-                    <div className="flex items-center gap-1">
-                      <input
-                        type="text"
-                        value={rejectingId === req.id ? rejectReason : ""}
-                        placeholder="Reason (optional)"
-                        onFocus={() => setRejectingId(req.id)}
-                        onChange={(e) => setRejectReason(e.target.value)}
-                        className="w-36 rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] px-2 py-1 text-xs text-[var(--color-ink)] placeholder:text-[var(--color-muted-light)]"
-                      />
-                      <button
-                        type="button"
-                        disabled={rejectingId !== req.id}
-                        onClick={() => handleRejectRequest(req.id)}
-                        className="text-xs font-bold text-[var(--color-red)] hover:underline disabled:opacity-40"
-                      >
-                        Reject
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
         </Card>
       )}

@@ -95,6 +95,11 @@ pub async fn process_batch(state: &AppState) -> Result<BatchResult> {
                         if let Err(e) = repo::upsert_daily_aggregate(pool, &event).await {
                             tracing::warn!(error = %e, "daily rollup failed");
                         }
+                        if let Some(key_id) = event.api_key_id {
+                            if let Err(e) = repo::touch_api_key(pool, key_id).await {
+                                tracing::warn!(error = %e, key_id = %key_id, "failed to update api_key last_used_at");
+                            }
+                        }
                     }
                     Ok(false) => result.duplicates += 1,
                     Err(e) => {

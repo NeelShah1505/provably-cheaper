@@ -5457,14 +5457,16 @@ pub async fn approve_key_request(
                 .await?
                 .ok_or_else(|| AegisError::NotFound("targeted API key not found".into()))?;
 
-            let new_budget = req.monthly_budget_mc.or(default_budget);
+            let original_budget = existing_key.monthly_budget_mc.unwrap_or(0);
+            let topup_amount = req.monthly_budget_mc.unwrap_or(0);
+            let new_budget = original_budget + topup_amount;
             let updated = repo::update_api_key(
                 pool,
                 context.org_id,
                 target_key_id,
                 None,
                 None,
-                new_budget,
+                Some(new_budget),
                 None,
                 false,
                 None,
@@ -5521,6 +5523,7 @@ pub async fn approve_key_request(
                 "name": key.name,
                 "assigned_to": req.user_id,
                 "is_topup": req.api_key_id.is_some(),
+                "budget_mc": key.monthly_budget_mc,
             })),
         )
         .await;
