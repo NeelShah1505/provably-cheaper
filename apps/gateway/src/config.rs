@@ -218,6 +218,9 @@ pub struct Config {
 
     /// Default plan for newly created organisations (e.g. "enterprise" in self-hosted mode).
     pub default_org_plan: String,
+
+    /// Evaluate semantic caching across all prompt complexities (including Simple queries).
+    pub semantic_cache_evaluate_all: bool,
 }
 
 impl Config {
@@ -231,7 +234,9 @@ impl Config {
 
         let master_key = load_master_key(environment)?;
 
-        let default_org_plan = opt("AEGIS_DEFAULT_PLAN").unwrap_or_else(|| "free".to_string());
+        let default_org_plan = opt("AEGIS_DEFAULT_PLAN")
+            .or_else(|| opt("AEGIS_DEFAULT_ORG_PLAN"))
+            .unwrap_or_else(|| "enterprise".to_string());
 
         let config = Config {
             environment,
@@ -297,8 +302,8 @@ impl Config {
             semantic_cache_allow_remote_embedding: opt(
                 "AEGIS_SEMANTIC_CACHE_ALLOW_REMOTE_EMBEDDING",
             )
-            .as_deref()
-                == Some("true"),
+            .map(|v| !v.eq_ignore_ascii_case("false") && v != "0")
+            .unwrap_or(true),
             semantic_cache_ttl: Duration::from_secs(num(
                 "AEGIS_SEMANTIC_CACHE_TTL_SECS",
                 7 * 24 * 3600,
@@ -307,6 +312,9 @@ impl Config {
             max_tokens_per_request: num("AEGIS_MAX_TOKENS_PER_REQUEST", 16_384)?,
 
             free_tier_monthly_requests: num("AEGIS_FREE_TIER_MONTHLY_REQUESTS", 10_000)?,
+            semantic_cache_evaluate_all: opt("AEGIS_SEMANTIC_CACHE_EVALUATE_ALL")
+                .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+                .unwrap_or(false),
         };
 
         config.validate()?;
@@ -358,6 +366,7 @@ impl Config {
             max_tokens_per_request: 16_384,
             free_tier_monthly_requests: 10_000,
             default_org_plan: "enterprise".to_string(),
+            semantic_cache_evaluate_all: false,
         }
     }
 

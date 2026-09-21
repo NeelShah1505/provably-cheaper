@@ -723,11 +723,12 @@ pub async fn execute_with_headroom(
         && !auth.zero_retention
         && fingerprint::cacheability(&request, auth.zero_retention).is_cacheable()
         && request.messages.len() <= SEMANTIC_MAX_CONVERSATION_MESSAGES
-        && semantic_lookup_worth_it(
-            state.embedder.is_local(),
-            state.config.semantic_cache_allow_remote_embedding,
-            semantic_classification.complexity,
-        )
+        && (state.config.semantic_cache_evaluate_all
+            || semantic_lookup_worth_it(
+                state.embedder.is_local(),
+                state.config.semantic_cache_allow_remote_embedding,
+                semantic_classification.complexity,
+            ))
     {
         let text = semantic::embedding_text(&request);
         if let Some(embedding) = state.embedder.embed(&text).await {
@@ -2061,6 +2062,101 @@ async fn stream_chat(
     } else {
         None
     };
+
+    // ---- [5b-Streaming] Semantic cache: lookup replayed as SSE ----------------------
+    let semantic_classification = Classifier::new().classify(&request);
+    if smart_caching_enabled
+        && !auth_context.zero_retention
+        && fingerprint::cacheability(&request, auth_context.zero_retention).is_cacheable()
+        && request.messages.len() <= SEMANTIC_MAX_CONVERSATION_MESSAGES
+        && (state.config.semantic_cache_evaluate_all
+            || semantic_lookup_worth_it(
+                state.embedder.is_local(),
+                state.config.semantic_cache_allow_remote_embedding,
+                semantic_classification.complexity,
+            ))
+    {
+        let text = semantic::embedding_text(&request);
+        if let Some(embedding) = state.embedder.embed(&text).await {
+            let domain = semantic_classification.domain;
+            let semantic_cache = SemanticCache::with_domain(
+                state.semantic_store.as_ref(),
+                state.config.semantic_similarity_threshold,
+                domain,
+            );
+            let semantic_context = semantic::SemanticContext::of(&request, affinity_key.clone());
+            if let Ok(Some(hit)) = semantic_cache
+                .get(
+                    &embedding,
+                    auth_context.org_id,
+                    auth_context.zero_retention,
+                    &semantic_context,
+                    state.config.semantic_cache_ttl,
+                )
+                .await
+            {
+                tiered_exact_store(
+                    state,
+                    auth_context,
+                    &request,
+                    &request_fingerprint,
+                    &hit.entry.response,
+                    &hit.entry.served_model,
+                )
+                .await;
+
+                let clock = OverheadClock::start();
+                let outcome = cache_hit_outcome(
+                    state,
+                    request_id,
+                    requested_model.clone(),
+                    hit.entry.response.clone(),
+                    hit.entry.served_model.clone(),
+                    auth_context.savings_share_bp,
+                    CacheOutcome::Semantic,
+                    format!(
+                        "served from Aegis's semantic cache — a differently-worded version \
+                         was answered earlier (cosine similarity {:.3})",
+                        hit.similarity
+                    ),
+                    &clock,
+                );
+
+                let mut event = outcome.usage_event(auth_context, 200, &state.config.region);
+                event.reserved_tokens = reservation.reserved_tokens();
+                event.reserved_mc = reservation.commit();
+                let _ = usage::emit(state.store.as_ref(), &event).await;
+
+                state.metrics.record_request("/v1/chat/completions", 200);
+                state.metrics.record_overhead_ms(outcome.gateway_overhead_ms);
+                state.metrics.record_latency_ms(outcome.total_latency_ms as f64);
+
+                let sse_chunks = crate::cache::streaming::StreamReplayer::to_sse_chunks(
+                    &hit.entry.response,
+                    &request_id,
+                    &hit.entry.served_model,
+                );
+
+                let sse_stream = async_stream::stream! {
+                    for chunk in sse_chunks {
+                        yield Ok::<_, std::convert::Infallible>(chunk);
+                    }
+                };
+
+                let body = Body::from_stream(sse_stream);
+                let mut response = (StatusCode::OK, body).into_response();
+                response.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/event-stream; charset=utf-8"),
+                );
+                response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                for (name, value) in outcome.headers() {
+                    response.headers_mut().insert(name, value);
+                }
+                return Ok(response);
+            }
+        }
+    }
 
     let configured_providers = get_configured_providers(state, auth_context.org_id).await;
     let policy = load_policy(state, auth_context).await;
