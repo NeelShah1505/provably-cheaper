@@ -291,7 +291,8 @@ impl PricingTable {
         self.add_alias("mistral-7b-instruct-v0.3", "mistral/mistral-small-latest");
         self.add_alias("mistral-7b", "mistral/mistral-small-latest");
         self.add_alias("mistral-small", "mistral/mistral-small-latest");
-        self.add_alias("deepseek-chat", "deepseek/deepseek-v4-flash");
+        self.add_alias("deepseek-chat", "deepseek/deepseek-v4.1-flash");
+        self.add_alias("deepseek-v4-flash", "deepseek/deepseek-v4.1-flash");
         self.add_alias("deepseek-reasoner", "deepseek/deepseek-v4-pro");
     }
 
@@ -943,30 +944,49 @@ impl PricingTable {
                 s("Google (Vertex parity)", "2026-09-21"),
             ),
             // ---------------- DeepSeek ----------------
-            // api-docs.deepseek.com — PEAK rates, see the note above.
+            // api-docs.deepseek.com — PEAK rates (Mon–Fri 01:00–04:00 UTC and 06:00–10:00
+            // UTC). Off-peak is exactly half. We bill peak because it is the conservative
+            // choice: using off-peak rates for a peak-hour request under-states cost.
+            // Re-verified 2026-09-21: V4.1-Flash replaced V4-Flash as of 2026-09-10;
+            // V4-Flash alias kept for backwards compatibility with existing API keys.
+            m(
+                "deepseek/deepseek-v4.1-flash",
+                "deepseek",
+                "DeepSeek V4.1 Flash",
+                ModelTier::Cheap,
+                0.30,
+                1.20,
+                1_000_000,
+                true,
+                false,
+                s("DeepSeek", "2026-09-21"),
+            ),
             m(
                 "deepseek/deepseek-v4-flash",
                 "deepseek",
                 "DeepSeek V4 Flash",
                 ModelTier::Cheap,
-                0.44,
-                1.32,
+                // Corrected 2026-09-21: was $0.44/$1.32 (wrong — those were V3 rates).
+                // Published peak rates for V4-Flash are $0.30/$1.20 per Mtok.
+                0.30,
+                1.20,
                 1_000_000,
                 true,
                 false,
-                s("DeepSeek", "2026-08-21"),
+                s("DeepSeek", "2026-09-21"),
             ),
             m(
                 "deepseek/deepseek-v4-pro",
                 "deepseek",
                 "DeepSeek V4 Pro",
                 ModelTier::Mid,
+                // Re-verified 2026-09-21: $1.32/$3.96 confirmed.
                 1.32,
                 3.96,
                 1_000_000,
                 true,
                 false,
-                s("DeepSeek", "2026-08-21"),
+                s("DeepSeek", "2026-09-21"),
             ),
             // ---------------- Mistral / Groq / Moonshot ----------------
             // Verified 2026-09-01 against official published pricing pages.

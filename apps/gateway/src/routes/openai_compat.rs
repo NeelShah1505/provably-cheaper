@@ -910,7 +910,19 @@ pub async fn execute_with_headroom(
     let baseline_cost = state
         .pricing()
         .cost_of(&requested_model, &uncompressed_tokens)
-        .unwrap_or(actual_cost);
+        .unwrap_or_else(|| {
+            // Model not found in the pricing table. Falling back to actual_cost
+            // silently zeros out gross_savings (baseline == actual → saved $0.00),
+            // which was the original bug: real savings were hidden. Falling back to
+            // ZERO instead surfaces the gap in the dashboard so the missing model is
+            // visible and gets added to the pricing table.
+            tracing::warn!(
+                requested = %requested_model,
+                "requested model not found in pricing table; baseline set to zero — \
+                 add this model to pricing.rs to show accurate savings"
+            );
+            MicroCents::ZERO
+        });
 
     let savings = SavingsBreakdown::compute(baseline_cost, actual_cost, auth.savings_share_bp);
     state.metrics.record_savings(savings.gross_savings.as_i64());
@@ -2378,7 +2390,14 @@ async fn stream_chat(
         let baseline_cost = state_for_stream
             .pricing()
             .cost_of(&requested_model, &tokens)
-            .unwrap_or(actual_cost);
+            .unwrap_or_else(|| {
+                tracing::warn!(
+                    requested = %requested_model,
+                    "requested model not found in pricing table (stream); \
+                     baseline set to zero — add to pricing.rs"
+                );
+                MicroCents::ZERO
+            });
         let savings = SavingsBreakdown::compute(
             baseline_cost,
             actual_cost,

@@ -484,18 +484,22 @@ export default function UsagePage() {
                         {formatUsd(entry.actual)}
                       </td>
                       <td className="tabular hairline px-3 py-2 text-right">
-                        {entry.baseline >= entry.actual ? (
+                        {entry.baseline > 0 && entry.baseline >= entry.actual ? (
                           <span className="text-[var(--color-accent)] font-medium">
                             {formatUsd(entry.grossSavings)}
                           </span>
+                        ) : entry.baseline === 0 && entry.actual === 0 ? (
+                          <span className="font-mono text-xs text-[var(--color-muted-light)]">
+                            $0.00
+                          </span>
                         ) : (
                           <span
-                            className="inline-flex items-center gap-1 font-mono text-xs text-[var(--color-muted-light)]"
-                            title="Request was upgraded to a higher-capability model by policy or complexity routing. Overspend is absorbed by Aegis, not billed."
+                            className="inline-flex items-center gap-1 font-mono text-xs text-amber-600 dark:text-amber-400"
+                            title="Routing chose a model that cost more than the one you requested. Aegis absorbs this overspend — you are not charged the difference."
                           >
                             $0.00
-                            <span className="rounded bg-[var(--color-surface2)] px-1 py-0.5 text-[9px] text-[var(--color-muted)]">
-                              Upgraded
+                            <span className="rounded bg-amber-100 dark:bg-amber-900/40 px-1 py-0.5 text-[9px] text-amber-700 dark:text-amber-300 font-semibold">
+                              Overspend
                             </span>
                           </span>
                         )}

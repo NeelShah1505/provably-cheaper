@@ -222,6 +222,19 @@ impl UsageEvent {
     ///
     /// Still metered: it consumed our capacity and may have consumed provider quota, and
     /// Principle 2 admits no exceptions.
+    ///
+    /// # Baseline is correctly zero here
+    ///
+    /// A rejected request consumed zero tokens (it never completed a provider call), so
+    /// `baseline_cost_mc` is zero by correct arithmetic — not an oversight. The formula is
+    /// `baseline = requested_model_price × tokens_sent`; with zero tokens the result is
+    /// zero regardless of which model was requested.
+    ///
+    /// If a request was partially executed (e.g. the provider returned an error after
+    /// consuming input tokens), use `UsageEvent::new()` with the actual token counts and
+    /// a non-zero `actual_cost_mc`. The `rejected()` constructor is only for requests
+    /// rejected by the gateway itself before any provider I/O (auth failure, rate limit,
+    /// policy block, malformed request).
     pub fn rejected(
         request_id: Uuid,
         org_id: Uuid,
@@ -245,6 +258,7 @@ impl UsageEvent {
             cached_input_tokens: 0,
             cache_write_tokens: 0,
             tokens_estimated: false,
+            // Zero tokens → zero baseline. See doc comment above.
             baseline_cost_mc: 0,
             actual_cost_mc: 0,
             input_cost_mc: 0,
