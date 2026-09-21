@@ -2173,10 +2173,20 @@ mod tests {
     fn renamed_provider_models_still_resolve_through_aliases() {
         // DeepSeek renamed its entire lineup. An existing integration sending the old
         // name must keep working rather than failing with an unknown model.
+        //
+        // 2026-09-10: V4.1-Flash replaced V4-Flash as the default DeepSeek chat model.
+        // deepseek-chat now resolves to v4.1-flash; the old v4-flash bare name also
+        // redirects there so integrations sending either name get the current model.
         let t = table();
         assert_eq!(
             t.resolve("deepseek-chat"),
-            Some("deepseek/deepseek-v4-flash")
+            Some("deepseek/deepseek-v4.1-flash"),
+            "deepseek-chat should resolve to the current v4.1-flash"
+        );
+        assert_eq!(
+            t.resolve("deepseek-v4-flash"),
+            Some("deepseek/deepseek-v4.1-flash"),
+            "old v4-flash bare alias should redirect to v4.1-flash"
         );
         assert_eq!(
             t.resolve("deepseek-reasoner"),
