@@ -852,6 +852,7 @@ export const api = {
     reason?: string;
     team_id?: string;
     monthly_budget_mc?: number;
+    api_key_id?: string;
   }) =>
     apiRequest<{ request: KeyRequest }>("/api/key-requests", {
       method: "POST",

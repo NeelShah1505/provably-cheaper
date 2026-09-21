@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useEffect, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import {
   api,
   ApiError,
@@ -211,7 +211,14 @@ export default function KeysPage() {
 
   const visibleKeys = canWrite
     ? keys
-    : keys.filter((k) => k.assigned_to_user_id === user?.id);
+    : user?.id
+      ? keys.filter((k) => k.assigned_to_user_id === user.id)
+      : [];
+
+  const myAssignedKeys = useMemo(() => {
+    if (!user?.id) return [];
+    return keys.filter((k) => k.assigned_to_user_id === user.id && !k.revoked_at);
+  }, [keys, user?.id]);
 
   async function handleCreate(event: React.FormEvent) {
     event.preventDefault();
@@ -305,14 +312,19 @@ export default function KeysPage() {
       let finalName = reqName.trim();
       let finalReason = reqReason.trim() || undefined;
       let finalTeamId = reqTeam || undefined;
+      let chosenKeyId: string | undefined = undefined;
 
       if (requestType === "topup") {
-        const chosenKey = visibleKeys.find((k) => k.id === selectedKeyForTopup);
-        if (chosenKey) {
-          finalName = `Top-up: ${chosenKey.name}`;
-          finalTeamId = chosenKey.team_id ?? undefined;
-          finalReason = `Top-up request for key "${chosenKey.name}" (${chosenKey.key_prefix}…): ${reqReason.trim() || "Requesting monthly budget top-up."}`;
+        const chosenKey = myAssignedKeys.find((k) => k.id === selectedKeyForTopup);
+        if (!chosenKey) {
+          setError("Please select one of your assigned API keys to request a top-up.");
+          setSubmittingRequest(false);
+          return;
         }
+        chosenKeyId = chosenKey.id;
+        finalName = `Top-up: ${chosenKey.name}`;
+        finalTeamId = chosenKey.team_id ?? undefined;
+        finalReason = `Top-up request for key "${chosenKey.name}" (${chosenKey.key_prefix}…): ${reqReason.trim() || "Requesting monthly budget top-up."}`;
       }
 
       await api.createKeyRequest({
@@ -320,6 +332,7 @@ export default function KeysPage() {
         reason: finalReason,
         team_id: finalTeamId,
         monthly_budget_mc: monthlyBudgetMc,
+        api_key_id: chosenKeyId,
       });
       setReqName(""); setReqReason(""); setReqTeam(""); setReqBudget(""); setSelectedKeyForTopup("");
       setShowRequestForm(false);
@@ -715,24 +728,44 @@ export default function KeysPage() {
                   <label htmlFor="req-topup-key" className="block text-sm font-medium text-[var(--color-muted)]">
                     Select Your Key to Top-Up
                   </label>
-                  <select
-                    id="req-topup-key"
-                    value={selectedKeyForTopup}
-                    onChange={(e) => {
-                      setSelectedKeyForTopup(e.target.value);
-                      const chosen = visibleKeys.find((k) => k.id === e.target.value);
-                      if (chosen) setReqName(`Top-up: ${chosen.name}`);
-                    }}
-                    className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)]"
-                    required
-                  >
-                    <option value="">Select a key…</option>
-                    {visibleKeys.map((k) => (
-                      <option key={k.id} value={k.id}>
-                        {k.name} ({k.key_prefix}…) — Current budget: {k.monthly_budget_mc ? formatUsd(k.monthly_budget_mc) : "Unlimited"}
-                      </option>
-                    ))}
-                  </select>
+                  {myAssignedKeys.length > 0 ? (
+                    <select
+                      id="req-topup-key"
+                      value={selectedKeyForTopup}
+                      onChange={(e) => {
+                        setSelectedKeyForTopup(e.target.value);
+                        const chosen = myAssignedKeys.find((k) => k.id === e.target.value);
+                        if (chosen) setReqName(`Top-up: ${chosen.name}`);
+                      }}
+                      className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)]"
+                      required
+                    >
+                      <option value="">Select your key…</option>
+                      {myAssignedKeys.map((k) => (
+                        <option key={k.id} value={k.id}>
+                          {k.name} ({k.key_prefix}…) — Current budget: {k.monthly_budget_mc ? formatUsd(k.monthly_budget_mc) : "Unlimited"}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <div className="mt-1.5 rounded-[12px] border border-[var(--color-line)] bg-[var(--color-surface2)] p-3 text-xs text-[var(--color-muted)]">
+                      You do not have any active personal API keys assigned to you yet. Budget top-ups can only be requested for keys assigned to your account. Please switch to{" "}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRequestType("new");
+                          setReqName("");
+                        }}
+                        className="font-bold text-[var(--color-accent)] underline hover:text-[var(--color-accent-dark)]"
+                      >
+                        New API Key
+                      </button>{" "}
+                      above to request a key.
+                    </div>
+                  )}
+                  <p className="mt-1.5 text-xs text-[var(--color-muted-light)]">
+                    Members may only request budget top-ups for credentials assigned directly to their account.
+                  </p>
                 </div>
               )}
 
@@ -767,7 +800,7 @@ export default function KeysPage() {
               <div className="sm:col-span-2 flex justify-end">
                 <Button
                   type="submit"
-                  disabled={submittingRequest || (requestType === "new" ? !reqName.trim() : !selectedKeyForTopup)}
+                  disabled={submittingRequest || (requestType === "new" ? !reqName.trim() : !selectedKeyForTopup || myAssignedKeys.length === 0)}
                 >
                   {submittingRequest ? "Submitting…" : requestType === "topup" ? "Submit top-up request" : "Submit key request"}
                 </Button>

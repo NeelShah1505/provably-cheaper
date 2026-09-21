@@ -5307,6 +5307,8 @@ pub struct CreateKeyRequestBody {
     pub team_id: Option<Uuid>,
     #[serde(default)]
     pub monthly_budget_mc: Option<i64>,
+    #[serde(default)]
+    pub api_key_id: Option<Uuid>,
 }
 
 /// `POST /api/key-requests`
@@ -5336,6 +5338,26 @@ pub async fn create_key_request(
             return Err(AegisError::BadRequest("a key name is required".into()));
         }
 
+        // If this is a top-up request for an existing key:
+        // A member must ONLY be able to request a budget top-up for their own assigned key!
+        if let Some(target_key_id) = request.api_key_id {
+            let target_key = repo::find_api_key(pool, context.org_id, target_key_id)
+                .await?
+                .ok_or_else(|| AegisError::NotFound("API key not found".into()))?;
+
+            if target_key.revoked_at.is_some() {
+                return Err(AegisError::BadRequest(
+                    "cannot request a budget top-up for a revoked key".into(),
+                ));
+            }
+
+            if !context.can_write() && target_key.assigned_to_user_id != Some(user_id) {
+                return Err(AegisError::Forbidden(
+                    "you may only request a budget top-up for your own assigned key".into(),
+                ));
+            }
+        }
+
         let created = repo::create_key_request(
             pool,
             context.org_id,
@@ -5344,6 +5366,7 @@ pub async fn create_key_request(
             request.name.trim(),
             request.reason.as_deref().map(str::trim),
             request.monthly_budget_mc,
+            request.api_key_id,
         )
         .await?;
 
@@ -5429,22 +5452,51 @@ pub async fn approve_key_request(
             .unwrap_or(state.config.default_rate_limit_per_minute as i32);
         let default_budget = org.as_ref().and_then(|o| o.default_key_budget_mc);
 
-        let key = repo::create_api_key(
-            pool,
-            context.org_id,
-            context.user_id,
-            &req.name,
-            &generated.prefix,
-            &generated.hash,
-            req.team_id,
-            default_rl,
-            req.monthly_budget_mc.or(default_budget),
-            None,
-            None,
-            Some(req.user_id),
-            Some(&encrypted_key),
-        )
-        .await?;
+        let (key, plaintext) = if let Some(target_key_id) = req.api_key_id {
+            let existing_key = repo::find_api_key(pool, context.org_id, target_key_id)
+                .await?
+                .ok_or_else(|| AegisError::NotFound("targeted API key not found".into()))?;
+
+            let new_budget = req.monthly_budget_mc.or(default_budget);
+            let updated = repo::update_api_key(
+                pool,
+                context.org_id,
+                target_key_id,
+                None,
+                None,
+                new_budget,
+                None,
+                false,
+                None,
+            )
+            .await?
+            .ok_or_else(|| AegisError::NotFound("API key not found during top-up update".into()))?;
+
+            auth::invalidate_key(state.store.as_ref(), &state.key_cache, &existing_key.key_hash).await?;
+            (updated, None)
+        } else {
+            let generated = crypto::generate_api_key();
+            let encrypted_key =
+                crypto::encrypt(&state.config.master_key, generated.plaintext.as_bytes())?;
+
+            let created_key = repo::create_api_key(
+                pool,
+                context.org_id,
+                context.user_id,
+                &req.name,
+                &generated.prefix,
+                &generated.hash,
+                req.team_id,
+                default_rl,
+                req.monthly_budget_mc.or(default_budget),
+                None,
+                None,
+                Some(req.user_id),
+                Some(&encrypted_key),
+            )
+            .await?;
+            (created_key, Some(generated.plaintext))
+        };
 
         let updated = repo::update_key_request_status(
             pool,
@@ -5468,6 +5520,7 @@ pub async fn approve_key_request(
                 "key_id": key.id,
                 "name": key.name,
                 "assigned_to": req.user_id,
+                "is_topup": req.api_key_id.is_some(),
             })),
         )
         .await;
@@ -5477,7 +5530,7 @@ pub async fn approve_key_request(
             serde_json::json!({
                 "request": updated,
                 "key": key,
-                "api_key": generated.plaintext,
+                "api_key": plaintext,
             }),
         ))
     }

@@ -1355,11 +1355,12 @@ pub async fn create_key_request(
     name: &str,
     reason: Option<&str>,
     monthly_budget_mc: Option<i64>,
+    api_key_id: Option<Uuid>,
 ) -> Result<KeyRequest> {
     sqlx::query_as::<_, KeyRequest>(
         "INSERT INTO key_requests
-            (org_id, user_id, team_id, name, reason, monthly_budget_mc)
-         VALUES ($1, $2, $3, $4, $5, $6)
+            (org_id, user_id, team_id, name, reason, monthly_budget_mc, api_key_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
          RETURNING id, org_id, user_id, team_id, name, reason, monthly_budget_mc,
                    status, api_key_id, reviewed_by, reviewed_at, rejection_reason, created_at,
                    NULL::TEXT AS requester_email, NULL::TEXT AS team_name",
@@ -1370,6 +1371,7 @@ pub async fn create_key_request(
     .bind(name)
     .bind(reason)
     .bind(monthly_budget_mc)
+    .bind(api_key_id)
     .fetch_one(pool)
     .await
     .map_err(AegisError::Database)
