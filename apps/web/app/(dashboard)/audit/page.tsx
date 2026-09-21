@@ -10,8 +10,10 @@ import {
   TableShell,
   Td,
   Th,
+  UpgradeRequired,
 } from "@/components/ui";
 import { formatTimestamp } from "@/lib/format";
+import { useAuth } from "@/lib/auth-context";
 
 function renderAuditDetails(entry: AuditEntry) {
   if (!entry.metadata || Object.keys(entry.metadata).length === 0) {
@@ -77,12 +79,19 @@ function renderAuditDetails(entry: AuditEntry) {
 }
 
 export default function OrganizationAuditPage() {
+  const { planFeatures } = useAuth();
+  const hasEnterprise = planFeatures.enterprise === true;
+
   const [entries, setEntries] = useState<AuditEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
 
   useEffect(() => {
+    if (!hasEnterprise) {
+      setLoading(false);
+      return;
+    }
     let cancelled = false;
     setLoading(true);
     api
@@ -102,7 +111,7 @@ export default function OrganizationAuditPage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [hasEnterprise]);
 
   const filteredEntries = filter
     ? entries.filter(
@@ -112,6 +121,19 @@ export default function OrganizationAuditPage() {
           JSON.stringify(e.metadata ?? {}).toLowerCase().includes(filter.toLowerCase()),
       )
     : entries;
+
+  if (!hasEnterprise) {
+    return (
+      <>
+        <SectionHeader
+          eyebrow="Governance"
+          title="Audit Logs"
+          description="Immutable record of every server-side administrative action performed in this organization with timestamps in Indian Standard Time (IST)."
+        />
+        <UpgradeRequired feature="Audit Logs" requiredPlan="Enterprise" />
+      </>
+    );
+  }
 
   return (
     <>

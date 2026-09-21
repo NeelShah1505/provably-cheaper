@@ -366,9 +366,9 @@ function GuideItem({
     <details className="group rounded-2xl border border-[var(--color-ink)] bg-[var(--color-surface)] open:bg-[var(--color-surface)] shadow-[3px_3px_0_var(--shadow-color)]">
       <summary className="flex cursor-pointer list-none items-center justify-between px-5 py-4 font-bold text-[var(--color-ink)] text-sm marker:hidden">
         <span>{title}</span>
-        <span className="text-[var(--color-ink)] font-bold transition-transform group-open:rotate-90">
-          ▶
-        </span>
+        <svg className="w-3.5 h-3.5 text-[var(--color-ink)] transition-transform group-open:rotate-90 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 5l7 7-7 7" />
+        </svg>
       </summary>
       <div className="border-t border-[var(--color-ink)] px-5 py-4">
         <p className="mb-3 text-xs sm:text-sm text-[var(--color-muted)] font-medium leading-relaxed">

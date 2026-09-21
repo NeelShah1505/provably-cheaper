@@ -31,10 +31,13 @@ export default function MarketingLayout({
           <div className="flex items-center gap-x-4 gap-y-2 text-sm sm:gap-x-6">
             <div className="hidden items-center gap-x-6 md:flex font-bold text-xs uppercase tracking-wide">
               <Link
-                className="text-[var(--color-accent)] hover:text-[var(--color-accent-dark)] transition-colors"
+                className="inline-flex items-center gap-1 text-[var(--color-accent)] hover:text-[var(--color-accent-dark)] transition-colors"
                 href="/experience"
               >
-                Experience ✦
+                <span>Experience</span>
+                <svg className="w-3 h-3 text-[var(--color-accent)]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M5 3v4M3 5h4M6 17v4m-2-2h4m5-16l2.286 6.857L21 12l-5.714 2.143L13 21l-2.286-6.857L5 12l5.714-2.143L13 3z" />
+                </svg>
               </Link>
               <Link
                 className="text-[var(--color-muted-on-desk)] hover:text-[var(--color-paper-on-desk)] transition-colors"

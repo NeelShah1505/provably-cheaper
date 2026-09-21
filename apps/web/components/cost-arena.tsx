@@ -306,7 +306,16 @@ export function CostArena() {
                 : "bg-[var(--color-accent)] text-[var(--color-surface)] border-[var(--color-accent-dark)] shadow-[3px_3px_0_var(--shadow-color)] hover:shadow-[4px_4px_0_var(--shadow-color)] hover:translate-x-[-1px] hover:translate-y-[-1px] active:translate-x-[1px] active:translate-y-[1px] active:shadow-[1px_1px_0_var(--shadow-color)]"
             }`}
           >
-            {isFlowing ? `Flowing ${flowedRequests.toLocaleString()} requests...` : "▶ Simulate request flow"}
+            {isFlowing ? (
+              `Flowing ${flowedRequests.toLocaleString()} requests...`
+            ) : (
+              <span className="inline-flex items-center gap-2">
+                <svg className="w-3.5 h-3.5 fill-current shrink-0" viewBox="0 0 24 24">
+                  <path d="M8 5v14l11-7z" />
+                </svg>
+                <span>Simulate request flow</span>
+              </span>
+            )}
           </button>
         </div>
 

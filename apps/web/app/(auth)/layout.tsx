@@ -12,7 +12,7 @@ export default function AuthLayout({ children }: { children: React.ReactNode }) 
         <span className="font-serif text-xl font-semibold tracking-tight text-[var(--color-paper-on-desk)]">Aegis</span>
       </Link>
 
-      <div className="w-full max-w-sm">{children}</div>
+      <div className="w-full max-w-xl">{children}</div>
     </div>
   );
 }

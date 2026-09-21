@@ -715,7 +715,7 @@ function getManagerWebviewHtml(baseUrl: string, apiKey: string): string {
       <label class="label" for="gateway-url">Gateway URL</label>
       <div class="input-row">
         <input type="text" id="gateway-url" class="input" value="${baseUrl}" placeholder="${DEFAULT_GATEWAY_URL}">
-        <button class="btn btn-secondary" id="btn-ping">📡 Test Ping</button>
+        <button class="btn btn-secondary" id="btn-ping">Test Ping</button>
       </div>
       <div class="presets">
         <span class="preset-chip" onclick="setPresetUrl('${DEFAULT_GATEWAY_URL}')">Live VPS Gateway</span>
@@ -729,14 +729,14 @@ function getManagerWebviewHtml(baseUrl: string, apiKey: string): string {
       <label class="label" for="api-key">Aegis API Key</label>
       <div class="input-row">
         <input type="password" id="api-key" class="input" value="${apiKey}" placeholder="aegis_sk_...">
-        <button class="btn btn-secondary" id="btn-toggle-key">👁️ Show</button>
+        <button class="btn btn-secondary" id="btn-toggle-key">Show</button>
         <button class="btn btn-secondary" id="btn-clear-key">Clear</button>
       </div>
     </div>
 
     <div style="margin-top: 16px; display: flex; gap: 8px;">
-      <button class="btn btn-primary" id="btn-save">💾 Save Connection</button>
-      <button class="btn btn-secondary" id="btn-dashboard">↗ Open Web Dashboard</button>
+      <button class="btn btn-primary" id="btn-save">Save Connection</button>
+      <button class="btn btn-secondary" id="btn-dashboard">Open Web Dashboard</button>
     </div>
   </section>
 
@@ -756,7 +756,7 @@ function getManagerWebviewHtml(baseUrl: string, apiKey: string): string {
         Add this block under <code style="font-family: monospace; font-weight: bold;">models:</code> in <code style="font-family: monospace;">~/.continue/config.yaml</code>:
       </p>
       <div class="code-block">
-        <button class="btn btn-secondary btn-sm copy-corner-btn" id="btn-copy-continue">📋 Copy YAML</button>
+        <button class="btn btn-secondary btn-sm copy-corner-btn" id="btn-copy-continue">Copy YAML</button>
         <code id="continue-code">${continueSnippet}</code>
       </div>
     </div>
@@ -767,7 +767,7 @@ function getManagerWebviewHtml(baseUrl: string, apiKey: string): string {
         In Cline Settings (Gear icon → API Provider → select <strong>OpenAI Compatible</strong>):
       </p>
       <div class="code-block">
-        <button class="btn btn-secondary btn-sm copy-corner-btn" id="btn-copy-cline">📋 Copy All</button>
+        <button class="btn btn-secondary btn-sm copy-corner-btn" id="btn-copy-cline">Copy All</button>
         <code id="cline-code">${clineSnippet}</code>
       </div>
     </div>
@@ -823,10 +823,10 @@ function getManagerWebviewHtml(baseUrl: string, apiKey: string): string {
     document.getElementById("btn-toggle-key").addEventListener("click", () => {
       if (keyInput.type === "password") {
         keyInput.type = "text";
-        document.getElementById("btn-toggle-key").textContent = "🔒 Hide";
+        document.getElementById("btn-toggle-key").textContent = "Hide";
       } else {
         keyInput.type = "password";
-        document.getElementById("btn-toggle-key").textContent = "👁️ Show";
+        document.getElementById("btn-toggle-key").textContent = "Show";
       }
     });
 
@@ -900,10 +900,10 @@ function getManagerWebviewHtml(baseUrl: string, apiKey: string): string {
       if (msg.command === "pingResult") {
         if (msg.success) {
           pingFeedback.className = "feedback-box feedback-success";
-          pingFeedback.textContent = "✓ " + msg.message;
+          pingFeedback.textContent = "[OK] " + msg.message;
         } else {
           pingFeedback.className = "feedback-box feedback-error";
-          pingFeedback.textContent = "✗ " + msg.message;
+          pingFeedback.textContent = "[FAIL] " + msg.message;
         }
       } else if (msg.command === "settingsSaved") {
         document.getElementById("badge-text").textContent = "Configured";

@@ -82,8 +82,11 @@ export default function HomePage() {
           }}
         />
         <div className="relative mx-auto max-w-3xl text-center">
-          <div className="font-mono text-[11px] font-bold uppercase tracking-[0.2em] text-[var(--color-accent)]">
-            ✦ New - Interactive Experience
+          <div className="inline-flex items-center gap-1.5 font-mono text-[11px] font-bold uppercase tracking-[0.2em] text-[var(--color-accent)]">
+            <svg className="w-3.5 h-3.5 text-[var(--color-accent)]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+              <path strokeLinecap="round" strokeLinejoin="round" d="M5 3v4M3 5h4M6 17v4m-2-2h4m5-16l2.286 6.857L21 12l-5.714 2.143L13 21l-2.286-6.857L5 12l5.714-2.143L13 3z" />
+            </svg>
+            <span>New - Interactive Experience</span>
           </div>
           <h2 className="mt-3 text-2xl sm:text-3xl font-bold tracking-tight text-[var(--color-ink)]">
             Watch every request get classified, routed, and saved - live
@@ -301,32 +304,56 @@ export default function HomePage() {
         <div className="mt-5">
           <div className="grid gap-4 sm:grid-cols-2">
             <OutcomeCard
-              icon="↓"
+              icon={
+                <svg className="w-4 h-4 text-[var(--color-ink)]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 14l-7 7m0 0l-7-7m7 7V3" />
+                </svg>
+              }
               title="Dramatically lower AI spend"
               description="In our testing across benchmark enterprise workloads, requests cost 74–89% less than the premium baseline - with no drop in quality."
             />
             <OutcomeCard
-              icon="⛨"
+              icon={
+                <svg className="w-4 h-4 text-[var(--color-ink)]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
+                </svg>
+              }
               title="Spend that can't run away"
               description="Hard budgets, rate limits, and per-client controls stop overspend before it happens - not after the monthly invoice lands."
             />
             <OutcomeCard
-              icon="✓"
+              icon={
+                <svg className="w-4 h-4 text-[var(--color-ink)]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+                </svg>
+              }
               title="Savings you can prove"
               description="A live dashboard shows exactly how much you saved versus premium-only, and confirms the cheaper path kept quality intact."
             />
             <OutcomeCard
-              icon="⚿"
+              icon={
+                <svg className="w-4 h-4 text-[var(--color-ink)]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v2h8z" />
+                </svg>
+              }
               title="Private, secure, compliant"
               description="Per-tenant zero-retention means prompts and outputs are never stored. Complete audit trail, DPA, and VPC options."
             />
             <OutcomeCard
-              icon="⤢"
+              icon={
+                <svg className="w-4 h-4 text-[var(--color-ink)]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 10V3L4 14h7v7l9-11h-7z" />
+                </svg>
+              }
               title="Adopt in an afternoon"
               description="It speaks the standard AI-API format, so existing apps and tools work by changing one setting. No rebuild, no lock-in."
             />
             <OutcomeCard
-              icon="◉"
+              icon={
+                <svg className="w-4 h-4 text-[var(--color-ink)]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M5 13l4 4L19 7" />
+                </svg>
+              }
               title="Reliable & safe by default"
               description="You keep running even through upstream provider outages, with automatic fast failover."
             />
@@ -489,7 +516,7 @@ function ProblemCard({ title, description }: { title: string; description: strin
   );
 }
 
-function OutcomeCard({ icon, title, description }: { icon: string; title: string; description: string }) {
+function OutcomeCard({ icon, title, description }: { icon: React.ReactNode; title: string; description: string }) {
   return (
     <div className="rounded-2xl border border-[var(--color-ink)] bg-[var(--color-surface)] p-5 shadow-[3px_3px_0_var(--shadow-color)]">
       <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--color-surface2)] font-bold text-[var(--color-ink)] border border-[var(--color-ink)]">

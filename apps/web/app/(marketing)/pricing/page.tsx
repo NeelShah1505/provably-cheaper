@@ -158,9 +158,11 @@ export default function PricingPage() {
                       >
                         <span
                           aria-hidden="true"
-                          className="mt-0.5 text-[var(--color-ink)] font-bold shrink-0"
+                          className="mt-0.5 text-[var(--color-positive)] shrink-0"
                         >
-                          ✓
+                          <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2.5">
+                            <polyline points="20 6 9 17 4 12" />
+                          </svg>
                         </span>
                         <span>{feature}</span>
                       </li>

@@ -3,18 +3,24 @@
  */
 
 chrome.runtime.onInstalled.addListener(() => {
-  console.log("Aegis AI Gateway Tester extension installed.");
+  console.log("Aegis AI Assistant extension installed.");
+
+  // Enable opening side panel when clicking the action icon
+  if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
+    chrome.sidePanel
+      .setPanelBehavior({ openPanelOnActionClick: true })
+      .catch((error) => console.error("Error setting side panel behavior:", error));
+  }
   
   // Set default state if not already present
-  chrome.storage.local.get(["aegisState"], (res) => {
-    if (!res.aegisState) {
+  chrome.storage.local.get(["aegisChatState"], (res) => {
+    if (!res.aegisChatState) {
       chrome.storage.local.set({
-        aegisState: {
+        aegisChatState: {
           gatewayUrl: "http://129.121.135.39:3000",
           apiKey: "",
-          temperature: 0.7,
-          maxTokens: 2048,
-          history: [],
+          selectedModel: "aegis/smart-routing",
+          messages: [],
         },
       });
     }

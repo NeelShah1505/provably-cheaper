@@ -1,4 +1,4 @@
-# 🛡️ Aegis: High-Performance AI Cost Optimization Gateway
+# Aegis: High-Performance AI Cost Optimization Gateway
 
 <p align="center">
   <strong>Cut your enterprise AI bills by 40% to 70% without sacrificing response quality.</strong><br>
@@ -16,7 +16,7 @@
 
 ---
 
-## ⚡ Executive Summary
+## Executive Summary
 
 Enterprises and AI scale-ups are bleeding capital on unoptimized LLM infrastructure. Over **60% of all enterprise LLM spend is pure waste**:
 - Overpowered frontier models (`GPT-4o`, `Claude 3.5 Sonnet`) assigned to mechanical tasks like summarization, JSON parsing, or factual Q&A.
@@ -28,13 +28,13 @@ Enterprises and AI scale-ups are bleeding capital on unoptimized LLM infrastruct
 
 ---
 
-## 🏗️ System Architecture
+## System Architecture
 
 ```mermaid
 flowchart TD
     Client["Client Applications<br/>(OpenAI / Anthropic SDKs)"]
     
-    subgraph Aegis["🛡️ Aegis Gateway (Rust Tokio / Axum Core)"]
+    subgraph Aegis["Aegis Gateway (Rust Tokio / Axum Core)"]
         Ingress["Unified Ingress Proxy<br/>(/v1/chat/completions)"]
         Auth["[1] Auth & RBAC Guard<br/>Scoped by org_id"]
         Budget["[2] Budget Circuit Breaker<br/>Hard spend limits & token caps"]
@@ -74,39 +74,39 @@ flowchart TD
 
 ---
 
-## 🚀 Key Technological Pillars
+## Key Technological Pillars
 
-### 1. 🧠 Complexity-Aware Smart Routing
+### 1. Complexity-Aware Smart Routing
 Aegis evaluates prompt difficulty on-the-fly using an in-process heuristic classifier. It scores syntax density, multi-step chain logic, reasoning verbs, and code markers between `0.0` (trivial) and `1.0` (complex reasoning).
 - **Simple / Medium queries (score ≤ 0.50)** are intelligently routed from expensive `$2.50/Mtok` models to high-speed `$0.15/Mtok` models (`GPT-4o-mini`, `Gemini 2.5 Flash`).
 - **Complex queries (> 0.50)** remain on the requested frontier model.
 - **Strict Quality Guarantee**: The router resolves every edge-case ambiguity toward the requested model. Savings are extracted exclusively from the long tail of easy requests, never by degrading complex tasks.
 
-### 2. ⚡ Triple-Tier Dual Caching Engine
+### 2. Triple-Tier Dual Caching Engine
 Aegis implements three complementary cache tiers:
 1. **Hot Tier (Redis)**: Sub-millisecond exact fingerprint match with automatic sliding TTL.
 2. **Durable Tier (PostgreSQL)**: AES-GCM encrypted persistence for repeat historical queries promoted from the hot tier.
 3. **Semantic Vector Tier (Qdrant + ONNX Runtime)**: Powered by an in-process local neural embedding model (`bge-small-en-v1.5`, 384 dimensions). When a user asks an already-answered query using different vocabulary (e.g. *"What is the capital of Australia?"* vs *"Can you tell me Australia's capital city?"*), Aegis detects the **> 85% cosine similarity match** and responds in **~30ms with $0.00 provider cost**.
 
-### 3. 📉 Context Compression Engine
+### 3. Context Compression Engine
 Redundant system messages, repeated multi-agent corporate directives, and excessive whitespace are compressed before the payload hits the upstream network:
 - Safely strips token bloat while protecting code blocks, JSON schemas, and technical identifiers.
 - Delivers **20% to 50% input token savings** on multi-turn conversations.
 
-### 4. 💰 Financial Precision & Integer Micro-Cent Math
+### 4. Financial Precision & Integer Micro-Cent Math
 Aegis treats AI compute like financial transactions:
 - **No Floating-Point Drift**: All pricing, billing, and savings are computed strictly in **64-bit integer Micro-Cents** (`1 USD = 100,000,000 micro-cents`). Invoices, export CSVs, and audit logs reconcile to the exact micro-cent.
 - **Continuous Double-Entry Reconciliation**: A background worker continuously audits Redis usage streams against PostgreSQL partitioned tables, ensuring zero missing or duplicated usage events.
 - **Automated Hard Circuit Breakers**: Configurable monthly budget caps immediately clamp or gracefully downgrade traffic before cost overruns occur.
 
-### 5. 🔒 Enterprise Security & Data Sovereignty
+### 5. Enterprise Security & Data Sovereignty
 - **Multi-Tenant Cryptographic Isolation**: Every database query, vector collection, and cache key is physically partitioned and scoped by `org_id`.
 - **Zero Data Retention (ZDR) Mode**: When enabled, prompts and completions are processed strictly in volatile RAM and immediately discarded—essential for BFSI, healthcare, and GDPR compliance.
 - **Credential Redaction**: Built-in regex filters strip 9 distinct API key formats and sensitive credentials from all system logs and distributed traces.
 
 ---
 
-## 🔌 1-Line Drop-in Integration
+## 1-Line Drop-in Integration
 
 Aegis conforms 100% to the standard OpenAI and Anthropic REST specifications. Developers only swap their client configuration:
 
@@ -142,7 +142,7 @@ const completion = await openai.chat.completions.create({
 
 ---
 
-## 🧾 Verifiable Per-Request Receipt Headers
+## Verifiable Per-Request Receipt Headers
 
 Every HTTP response returned by Aegis includes transparent metadata and financial accounting:
 
@@ -165,7 +165,7 @@ x-aegis-latency: 1744ms (overhead: 0.381ms)
 
 ---
 
-## 📊 Live Benchmarks
+## Live Benchmarks
 
 | Metric | Direct Provider Call | Aegis Gateway Proxy | Improvement |
 |---|---|---|---|
@@ -177,7 +177,7 @@ x-aegis-latency: 1744ms (overhead: 0.381ms)
 
 ---
 
-## 💼 Business Model & GTM
+## Business Model & GTM
 
 Aegis aligns incentives completely with customers through a **Value-Share Monetization Model**:
 
@@ -193,7 +193,7 @@ Aegis aligns incentives completely with customers through a **Value-Share Moneti
 
 ---
 
-## 🛠️ Quickstart: Running Locally
+## Quickstart: Running Locally
 
 ### Prerequisites
 - [Rust](https://www.rust-lang.org/) (version 1.80+)
@@ -223,7 +223,7 @@ npm run dev
 
 ---
 
-## 🧪 Rigorous Verification & Code Quality
+## Rigorous Verification & Code Quality
 
 Aegis is held together by an exhaustive automated test matrix:
 - **843 Passing Unit Tests** executed in **~1.2 seconds**.
@@ -237,5 +237,5 @@ cargo test --lib
 
 ---
 
-## 👥 Team & Acknowledgements
+## Team & Acknowledgements
 Crafted with passion for the **Razorpay Buildathon 2026**. Designed to turn AI cost optimization from an afterthought into an exact financial engineering science.

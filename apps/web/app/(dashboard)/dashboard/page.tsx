@@ -162,7 +162,11 @@ export default function DashboardPage() {
               >
                 <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-positive)]" />
                 {providerLabels[p.provider] || p.provider}
-                {p.last_test_ok && <span className="text-[10px] text-[var(--color-positive)] font-bold">✓</span>}
+                {p.last_test_ok && (
+                  <svg className="w-2.5 h-2.5 text-[var(--color-positive)]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="3">
+                    <polyline points="20 6 9 17 4 12" />
+                  </svg>
+                )}
               </span>
             ))
           )}
@@ -193,9 +197,16 @@ export default function DashboardPage() {
                       · {formatUsd(m.blended_per_mtok_mc)}/M
                     </span>
                     {isCopied ? (
-                      <span className="text-[10px] text-[var(--color-positive)] font-bold">✓ copied</span>
+                      <span className="inline-flex items-center gap-1 text-[10px] text-[var(--color-positive)] font-bold">
+                        <svg className="w-2.5 h-2.5 text-[var(--color-positive)]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="3">
+                          <polyline points="20 6 9 17 4 12" />
+                        </svg>
+                        copied
+                      </span>
                     ) : (
-                      <span className="text-[10px] text-[var(--color-muted-light)]">📋</span>
+                      <svg className="w-3 h-3 text-[var(--color-muted-light)]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
+                      </svg>
                     )}
                   </button>
                 );

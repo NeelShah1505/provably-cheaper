@@ -471,8 +471,13 @@ export default function PoliciesPage() {
                             : "border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-muted)] hover:bg-[var(--color-surface)]"
                         }`}
                       >
-                        ⚡ Passthrough
-                        <span className="block text-[10px] font-normal text-[var(--color-muted-light)]">
+                        <span className="flex items-center gap-1.5">
+                          <svg className="w-3.5 h-3.5 text-[var(--color-accent)] shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 10V3L4 14h7v7l9-11h-7z" />
+                          </svg>
+                          <span>Passthrough</span>
+                        </span>
+                        <span className="block text-[10px] font-normal text-[var(--color-muted-light)] mt-0.5">
                           Preserve requested model
                         </span>
                       </button>
@@ -489,8 +494,13 @@ export default function PoliciesPage() {
                             : "border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-muted)] hover:bg-[var(--color-surface)]"
                         }`}
                       >
-                        📊 Force Tier
-                        <span className="block text-[10px] font-normal text-[var(--color-muted-light)]">
+                        <span className="flex items-center gap-1.5">
+                          <svg className="w-3.5 h-3.5 text-[var(--color-ochre)] shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" />
+                          </svg>
+                          <span>Force Tier</span>
+                        </span>
+                        <span className="block text-[10px] font-normal text-[var(--color-muted-light)] mt-0.5">
                           Direct to cheap/mid/quality
                         </span>
                       </button>
@@ -507,8 +517,13 @@ export default function PoliciesPage() {
                             : "border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-muted)] hover:bg-[var(--color-surface)]"
                         }`}
                       >
-                        📌 Pin Model
-                        <span className="block text-[10px] font-normal text-[var(--color-muted-light)]">
+                        <span className="flex items-center gap-1.5">
+                          <svg className="w-3.5 h-3.5 text-[var(--color-positive)] shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M5 5a2 2 0 012-2h10a2 2 0 012 2v16l-7-3.5L5 21V5z" />
+                          </svg>
+                          <span>Pin Model</span>
+                        </span>
+                        <span className="block text-[10px] font-normal text-[var(--color-muted-light)] mt-0.5">
                           Always route to one model
                         </span>
                       </button>
@@ -525,8 +540,13 @@ export default function PoliciesPage() {
                             : "border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-muted)] hover:bg-[var(--color-surface)]"
                         }`}
                       >
-                        🚫 Block Request
-                        <span className="block text-[10px] font-normal text-[var(--color-muted-light)]">
+                        <span className="flex items-center gap-1.5">
+                          <svg className="w-3.5 h-3.5 text-red-600 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M18.364 18.364A9 9 0 005.636 5.636m12.728 12.728A9 9 0 015.636 5.636m12.728 12.728L5.636 5.636" />
+                          </svg>
+                          <span>Block Request</span>
+                        </span>
+                        <span className="block text-[10px] font-normal text-[var(--color-muted-light)] mt-0.5">
                           Deny with 403 Forbidden
                         </span>
                       </button>
@@ -594,7 +614,14 @@ export default function PoliciesPage() {
                 onClick={() => setShowAdvancedJson((prev) => !prev)}
                 className="flex items-center gap-2 text-xs font-bold text-[var(--color-muted)] hover:text-[var(--color-ink)]"
               >
-                <span>{showAdvancedJson ? "▼" : "▶"}</span>
+                <svg
+                  className={`w-3 h-3 transition-transform ${showAdvancedJson ? "rotate-90" : ""}`}
+                  fill="none"
+                  viewBox="0 0 24 24"
+                  stroke="currentColor"
+                >
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 5l7 7-7 7" />
+                </svg>
                 <span>Advanced: Raw Policy JSON DSL</span>
               </button>
 

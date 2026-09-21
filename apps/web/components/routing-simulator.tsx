@@ -297,8 +297,11 @@ export function RoutingSimulator() {
             <span className="text-[11px] text-[#B8AC8E]">
               Total Latency: <strong className="text-[#F7F1E4]">{current.latency}</strong>
             </span>
-            <span className="text-[10px] font-bold uppercase tracking-wider text-[#F7F1E4] bg-[#A8341E] px-2.5 py-1 rounded-full">
-              ✓ Audited Micro-Cents
+            <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-[#F7F1E4] bg-[#A8341E] px-2.5 py-1 rounded-full">
+              <svg className="w-2.5 h-2.5 text-[#F7F1E4]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="3">
+                <polyline points="20 6 9 17 4 12" />
+              </svg>
+              Audited Micro-Cents
             </span>
           </div>
         </div>

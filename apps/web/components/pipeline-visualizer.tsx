@@ -477,7 +477,17 @@ function StageSmartRouting({ requested, routed, reason }: { requested: string; r
           <div className="text-[9px] text-[var(--color-muted-light)] uppercase">Requested</div>
           <div className="text-xs font-bold font-mono text-[var(--color-ink)]">{requested}</div>
         </div>
-        <span className="text-lg font-bold text-[var(--color-accent)]">{isDownscaled ? "↘" : "→"}</span>
+        <span className="text-[var(--color-accent)] flex items-center justify-center">
+          {isDownscaled ? (
+            <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 19H9m10 0V9m0 10L5 5" />
+            </svg>
+          ) : (
+            <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M14 5l7 7m0 0l-7 7m7-7H3" />
+            </svg>
+          )}
+        </span>
         <div
           className={`rounded-lg border px-3 py-2 text-center ${
             isDownscaled

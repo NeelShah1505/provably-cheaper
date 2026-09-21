@@ -1,10 +1,11 @@
 {
   "manifest_version": 3,
-  "name": "Aegis AI Gateway Tester",
-  "version": "1.0.0",
-  "description": "Test, benchmark, and monitor LLM completions, Smart Routing, and Semantic Caching directly via Aegis AI Gateway.",
+  "name": "Aegis AI Assistant",
+  "version": "1.1.0",
+  "description": "Sidebar AI assistant powered by Aegis Gateway with Smart Routing, Semantic Caching, and instant cost transparency.",
   "permissions": [
-    "storage"
+    "storage",
+    "sidePanel"
   ],
   "host_permissions": [
     "*://*/*"
@@ -16,6 +17,9 @@
       "48": "icons/icon48.png",
       "128": "icons/icon128.png"
     }
+  },
+  "side_panel": {
+    "default_path": "popup.html"
   },
   "background": {
     "service_worker": "background.js"

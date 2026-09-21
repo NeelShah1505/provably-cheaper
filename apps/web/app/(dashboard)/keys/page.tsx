@@ -953,7 +953,16 @@ export default function KeysPage() {
             </div>
             <div className="mt-4 flex gap-2 justify-end">
               <Button variant="secondary" onClick={copyRevealedKey}>
-                {revealCopied ? "Copied ✓" : "Copy"}
+                {revealCopied ? (
+                  <span className="inline-flex items-center gap-1">
+                    <svg className="w-3 h-3 text-[var(--color-positive)]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2.5">
+                      <polyline points="20 6 9 17 4 12" />
+                    </svg>
+                    Copied
+                  </span>
+                ) : (
+                  "Copy"
+                )}
               </Button>
               <Button variant="ghost" onClick={() => { setRevealedKey(null); setRevealCopied(false); }}>
                 Done

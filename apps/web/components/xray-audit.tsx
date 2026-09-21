@@ -283,8 +283,10 @@ export function XrayAudit() {
               Auditable micro-cents arithmetic
             </span>
           </div>
-          <span className="text-[var(--color-muted)] font-bold transition-transform" style={{ transform: showMath ? "rotate(180deg)" : "rotate(0)" }}>
-            ▼
+          <span className="text-[var(--color-muted)] font-bold transition-transform flex items-center" style={{ transform: showMath ? "rotate(180deg)" : "rotate(0)" }}>
+            <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2.5">
+              <polyline points="6 9 12 15 18 9" />
+            </svg>
           </span>
         </button>
 
@@ -329,7 +331,16 @@ export function XrayAudit() {
             onClick={handleCopy}
             className="rounded-lg px-3 py-1 text-xs font-bold border border-[var(--color-ink)] bg-[var(--color-surface2)] text-[var(--color-ink)] hover:bg-[var(--color-line)] transition-colors"
           >
-            {copied ? "✓ Copied" : "Copy"}
+            {copied ? (
+              <span className="inline-flex items-center gap-1 text-[var(--color-positive)]">
+                <svg className="w-3 h-3 text-[var(--color-positive)]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2.5">
+                  <polyline points="20 6 9 17 4 12" />
+                </svg>
+                Copied
+              </span>
+            ) : (
+              "Copy"
+            )}
           </button>
         </div>
         <pre className="p-4 overflow-x-auto text-xs font-mono text-[var(--color-ink)] leading-relaxed">

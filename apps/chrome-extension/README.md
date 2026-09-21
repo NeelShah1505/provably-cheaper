@@ -1,20 +1,17 @@
-# Aegis AI Gateway Tester — Chrome Extension
+# Aegis AI Assistant — Chrome Sidebar Extension
 
-A developer and user testing extension for the **Aegis AI Gateway**. Test smart routing, semantic cache hits, context compression, and multi-provider failover directly from your browser.
+A sleek sidebar AI chat assistant powered by the **Aegis AI Gateway**. Chat with models via smart routing, benefit from semantic caching, and monitor cost-saving telemetry directly from your browser sidebar.
 
 ---
 
 ## Features
 
-- **⚡ Live Playground**: Prompt any supported model or let Aegis Smart Routing automatically select the optimal model based on prompt complexity.
-- **🧠 Semantic Cache Inspector**: Experience sub-30ms zero-cost responses when asking semantically equivalent prompts.
-- **📊 Real-Time Telemetry**: Inspect latency breakdowns (Gateway overhead vs. Upstream latency), token usage (input/output/cached), and estimated cost savings.
-- **🌐 16 Supported Providers**:
-  - OpenAI, Anthropic, Google Gemini, Google Vertex AI
-  - AWS Bedrock, NVIDIA NIM, xAI Grok, Alibaba Qwen
-  - Zhipu AI (Z.ai), MiniMax, DeepSeek, Groq, Mistral, Moonshot, OpenRouter, Custom
-- **⚙️ Configurable Endpoint**: Default connects to your VPS instance (`http://129.121.135.39:3000`) or local gateway (`http://localhost:3000`).
-- **🕒 Request History**: Stores recent queries, latencies, and cache status locally.
+- **Side Panel & Sidebar**: Seamlessly docks as a Chrome Side Panel alongside any web page.
+- **Smart Routing**: Prompts are dynamically classified and routed to the most cost-effective capable model.
+- **Semantic Caching**: Sub-30ms, zero-cost responses when asking semantically equivalent questions.
+- **Inline Telemetry Receipts**: Every assistant response displays a compact receipt with routed model name, round-trip latency, and cost savings.
+- **Configurable Endpoint**: Connect to your live instance (`http://129.121.135.39:3000`) or local gateway (`http://localhost:3000`) with custom API keys.
+- **Deskwork Editorial Design**: Clean typography, crisp ink lines, hard offset shadows, and 100% vector SVG icons with zero emojis.
 
 ---
 
@@ -32,24 +29,19 @@ A developer and user testing extension for the **Aegis AI Gateway**. Test smart 
    d:\Projects\tokenator\apps\chrome-extension
    ```
    *(or the path where your repository is located)*
-3. The **Aegis AI Gateway Tester** extension icon will appear in your Chrome toolbar.
+3. The **Aegis AI Assistant** icon will appear in your Chrome toolbar.
+4. Click the icon or open Chrome's Side Panel to chat with Aegis!
 
 ---
 
-## Testing Workflow
+## Usage Workflow
 
 1. **Check Connection**:
-   - Click on the Aegis extension icon in your browser toolbar.
-   - Look at the status indicator in the top-right: green dot indicates **Online**.
-   - If needed, go to **Settings** and verify the Gateway URL (`http://129.121.135.39:3000`) and paste your Aegis API key (`aegis_live_...`).
-2. **Run a Test Completion**:
-   - In the **Playground** tab, pick a preset (e.g., *🐍 Python Alg* or *⚡ Cache Probe*).
-   - Click **Send via Aegis Gateway** (or press `Ctrl+Enter`).
-3. **Inspect Telemetry**:
-   - The extension will automatically switch to the **Telemetry** tab.
-   - Observe the routed model, latency breakdown, tokens used, and cost savings.
-4. **Verify Semantic Cache**:
-   - Click the *⚡ Cache Probe* preset and click send.
-   - Notice `MISS` on first attempt.
-   - Now send a slight paraphrase of the question (e.g., *"How does an AI gateway reduce LLM costs with semantic caching?"*).
-   - Notice `SEMANTIC HIT` (~30ms, $0.00 provider cost)!
+   - Open the sidebar assistant.
+   - The status indicator in the top header indicates **Online** with latency ping.
+   - Click the **Gear** icon to open Settings and configure your Gateway Endpoint or Aegis API Key.
+2. **Chat with Models**:
+   - Type your prompt in the chat input at the bottom and press `Enter` (or `Shift+Enter` for newlines).
+   - Aegis will route the prompt to the optimal model and stream the reply.
+3. **Inspect Savings**:
+   - Under each assistant message, view the compact receipt showing the routed provider, latency in ms, and percentage of cost saved.

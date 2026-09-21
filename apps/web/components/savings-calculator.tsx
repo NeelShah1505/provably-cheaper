@@ -283,8 +283,11 @@ export function SavingsCalculator() {
           </div>
 
           <div className="mt-6 pt-4 border-t border-[var(--color-ink)] text-[11px] text-[var(--color-muted)] leading-relaxed">
-            <p>
-              🔒 <strong>Incentive Aligned:</strong> If routing or caching produces zero savings in a month, no performance share is billed. Every dollar is tracked in integer micro-cents.
+            <p className="flex items-start gap-1.5">
+              <svg className="w-3.5 h-3.5 mt-0.5 text-[var(--color-ink)] shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v2h8z" />
+              </svg>
+              <span><strong>Incentive Aligned:</strong> If routing or caching produces zero savings in a month, no performance share is billed. Every dollar is tracked in integer micro-cents.</span>
             </p>
           </div>
         </div>

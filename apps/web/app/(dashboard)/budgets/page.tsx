@@ -426,129 +426,138 @@ export default function BudgetsPage() {
         </Card>
       )}
 
-      {canWrite && (
-      <Card className="mb-8 p-5">
-        <form onSubmit={handleCreate} className="space-y-4">
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            <div>
-              <label
-                htmlFor="scope"
-                className="block text-sm font-medium text-[var(--color-muted)]"
-              >
-                Applies to
-              </label>
-              <select
-                id="scope"
-                value={scope}
-                onChange={(event) => setScope(event.target.value)}
-                className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)]"
-              >
-                <option value="org">Whole organisation</option>
-                <optgroup label="Project">
-                  {teams.map((team) => (
-                    <option key={team.id} value={`team:${team.id}`}>
-                      {team.name}
+      {canWrite ? (
+        <Card className="mb-8 p-5">
+          <form onSubmit={handleCreate} className="space-y-4">
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              <div>
+                <label
+                  htmlFor="scope"
+                  className="block text-sm font-medium text-[var(--color-muted)]"
+                >
+                  Applies to
+                </label>
+                <select
+                  id="scope"
+                  value={scope}
+                  onChange={(event) => setScope(event.target.value)}
+                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)]"
+                >
+                  <option value="org">Whole organisation</option>
+                  <optgroup label="Project">
+                    {teams.map((team) => (
+                      <option key={team.id} value={`team:${team.id}`}>
+                        {team.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                  <optgroup label="Person (org-wide)">
+                    {members.map((member) => (
+                      <option key={member.user_id} value={`person:${member.user_id}`}>
+                        {member.name ?? member.email}
+                      </option>
+                    ))}
+                  </optgroup>
+                </select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="period"
+                  className="block text-sm font-medium text-[var(--color-muted)]"
+                >
+                  Period
+                </label>
+                <select
+                  id="period"
+                  value={period}
+                  onChange={(event) => setPeriod(event.target.value)}
+                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)] capitalize"
+                >
+                  {PERIODS.map((option) => (
+                    <option key={option} value={option}>
+                      {option}
                     </option>
                   ))}
-                </optgroup>
-                <optgroup label="Person (org-wide)">
-                  {members.map((member) => (
-                    <option key={member.user_id} value={`person:${member.user_id}`}>
-                      {member.name ?? member.email}
-                    </option>
-                  ))}
-                </optgroup>
-              </select>
-            </div>
+                </select>
+              </div>
 
-            <div>
-              <label
-                htmlFor="period"
-                className="block text-sm font-medium text-[var(--color-muted)]"
-              >
-                Period
-              </label>
-              <select
-                id="period"
-                value={period}
-                onChange={(event) => setPeriod(event.target.value)}
-                className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)] capitalize"
-              >
-                {PERIODS.map((option) => (
-                  <option key={option} value={option}>
-                    {option}
-                  </option>
-                ))}
-              </select>
-            </div>
+              <div>
+                <label
+                  htmlFor="limit"
+                  className="block text-sm font-medium text-[var(--color-muted)]"
+                >
+                  Limit (USD)
+                </label>
+                <input
+                  id="limit"
+                  type="number"
+                  min="1"
+                  step="1"
+                  value={limitUsd}
+                  onChange={(event) => setLimitUsd(event.target.value)}
+                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 font-mono text-sm text-[var(--color-ink)]"
+                />
+              </div>
 
-            <div>
-              <label
-                htmlFor="limit"
-                className="block text-sm font-medium text-[var(--color-muted)]"
-              >
-                Limit (USD)
-              </label>
+              <div>
+                <label
+                  htmlFor="limit-tokens"
+                  className="block text-sm font-medium text-[var(--color-muted)]"
+                >
+                  Token ceiling <span className="font-normal text-[var(--color-muted-light)]">(optional)</span>
+                </label>
+                <input
+                  id="limit-tokens"
+                  type="number"
+                  min="1"
+                  step="1"
+                  placeholder="Uncapped"
+                  value={limitTokens}
+                  onChange={(event) => setLimitTokens(event.target.value)}
+                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 font-mono text-sm text-[var(--color-ink)]"
+                />
+              </div>
+            </div>
+            <p className="-mt-1 text-[11px] font-medium text-[var(--color-muted-light)]">
+              A token ceiling is enforced independently of the dollar limit, on the same
+              scope - a promotional rate or a very cheap model can be well under budget in
+              dollars and still unbounded in tokens without one. To cap one person&rsquo;s
+              share inside one project specifically, set it from that project&rsquo;s roster
+              on Projects &amp; People.
+            </p>
+
+            <label className="flex items-start gap-2.5">
               <input
-                id="limit"
-                type="number"
-                min="1"
-                step="1"
-                value={limitUsd}
-                onChange={(event) => setLimitUsd(event.target.value)}
-                className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 font-mono text-sm text-[var(--color-ink)]"
+                type="checkbox"
+                checked={hardLimit}
+                onChange={(event) => setHardLimit(event.target.checked)}
+                className="mt-0.5 h-3.5 w-3.5 accent-[var(--color-accent)]"
               />
+              <span className="text-xs font-medium leading-relaxed text-[var(--color-muted)]">
+                <span className="font-bold text-[var(--color-ink)]">Hard limit.</span> Reject requests
+                with HTTP 402 once the limit is reached. Leave this off to keep serving and
+                only record the breach - safer for production traffic, more expensive when
+                something goes wrong.
+              </span>
+            </label>
+
+            <div className="flex justify-end">
+              <Button type="submit" disabled={saving}>
+                {saving ? "Creating…" : "Create budget"}
+              </Button>
             </div>
-
-            <div>
-              <label
-                htmlFor="limit-tokens"
-                className="block text-sm font-medium text-[var(--color-muted)]"
-              >
-                Token ceiling <span className="font-normal text-[var(--color-muted-light)]">(optional)</span>
-              </label>
-              <input
-                id="limit-tokens"
-                type="number"
-                min="1"
-                step="1"
-                placeholder="Uncapped"
-                value={limitTokens}
-                onChange={(event) => setLimitTokens(event.target.value)}
-                className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 font-mono text-sm text-[var(--color-ink)]"
-              />
-            </div>
+          </form>
+        </Card>
+      ) : (
+        <Card className="mb-8 p-4 bg-[var(--color-surface2)] border-[var(--color-line-dark)]">
+          <div className="flex items-center gap-2.5 text-xs text-[var(--color-muted)] font-medium">
+            <svg className="w-4 h-4 shrink-0 text-[var(--color-muted-light)]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v2h8z" />
+            </svg>
+            <span>Read-only view: Only organization owners and admins can configure budgets and spending ceilings.</span>
           </div>
-          <p className="-mt-1 text-[11px] font-medium text-[var(--color-muted-light)]">
-            A token ceiling is enforced independently of the dollar limit, on the same
-            scope - a promotional rate or a very cheap model can be well under budget in
-            dollars and still unbounded in tokens without one. To cap one person&rsquo;s
-            share inside one project specifically, set it from that project&rsquo;s roster
-            on Projects &amp; People.
-          </p>
-
-          <label className="flex items-start gap-2.5">
-            <input
-              type="checkbox"
-              checked={hardLimit}
-              onChange={(event) => setHardLimit(event.target.checked)}
-              className="mt-0.5 h-3.5 w-3.5 accent-[var(--color-accent)]"
-            />
-            <span className="text-xs font-medium leading-relaxed text-[var(--color-muted)]">
-              <span className="font-bold text-[var(--color-ink)]">Hard limit.</span> Reject requests
-              with HTTP 402 once the limit is reached. Leave this off to keep serving and
-              only record the breach - safer for production traffic, more expensive when
-              something goes wrong.
-            </span>
-          </label>
-
-          <div className="flex justify-end">
-            <Button type="submit" disabled={saving}>
-              {saving ? "Creating…" : "Create budget"}
-            </Button>
-          </div>
-        </form>
-      </Card>
+        </Card>
       )}
 
       {loading ? (

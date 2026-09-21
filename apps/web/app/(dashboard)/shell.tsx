@@ -40,7 +40,7 @@ const NAV: { section: string; items: NavItem[] }[] = [
       { href: "/usage", label: "Usage & Tokens", icon: "M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" },
       { href: "/analytics", label: "Analytics", icon: "M7 12l3-3 3 3 4-4M8 21l4-4 4 4M3 4h18M4 4h16v12a1 1 0 01-1 1H5a1 1 0 01-1-1V4z" },
       { href: "/requests", label: "Request Logs", icon: "M4 6h16M4 10h16M4 14h16M4 18h16" },
-      { href: "/audit", label: "Audit Logs", icon: "M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" },
+      { href: "/audit", label: "Audit Logs", icon: "M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z", feature: "enterprise" },
     ],
   },
   {
@@ -258,29 +258,53 @@ export default function DashboardShell({
 
           <div className="border-t border-[var(--color-desk-line)] pt-3">
             {org && (
-              <div className="rounded-xl bg-[var(--color-surface)] p-2.5 mb-2 border-[1.5px] border-[var(--color-ink)]">
-                <div className="truncate text-xs font-bold text-[var(--color-ink)]">
-                  {org.name}
+              <div className="rounded-xl bg-[var(--color-surface)] p-2.5 mb-2 border-[1.5px] border-[var(--color-ink)] shadow-[2px_2px_0_var(--shadow-color)]">
+                <div className="flex items-center justify-between gap-1.5">
+                  <div className="truncate text-xs font-bold text-[var(--color-ink)]" title={org.name}>
+                    {org.name}
+                  </div>
+                  <span
+                    className={`shrink-0 font-mono text-[9px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full border ${
+                      org.plan === "enterprise"
+                        ? "bg-[var(--color-accent)] text-white border-[var(--color-accent-dark)]"
+                        : org.plan === "team"
+                          ? "bg-[var(--color-amber-bg)] text-[var(--color-amber)] border-[var(--color-amber)]"
+                          : org.plan === "pro"
+                            ? "bg-[var(--color-positive-bg)] text-[var(--color-positive)] border-[var(--color-positive)]"
+                            : "bg-[var(--color-surface2)] text-[var(--color-ink)] border-[var(--color-ink)]"
+                    }`}
+                  >
+                    {org.plan}
+                  </span>
                 </div>
-                <div className="text-[10px] capitalize text-[var(--color-accent)] font-bold">
-                  {org.plan} tier
-                </div>
-                {/* Whoever ends up on this dashboard should never have to wonder whose
-                    account they're looking at - the identity and role are always visible,
-                    right next to the one control that leaves it. */}
+
                 {user && (
-                  <div className="mt-2 border-t border-[var(--color-desk-line)] pt-2">
-                    <div className="truncate text-[10px] text-[var(--color-muted-light)]">
-                      Signed in as
-                    </div>
-                    <div className="truncate text-[11px] font-bold text-[var(--color-ink)]">
-                      {user.name ?? user.email}
-                    </div>
-                    {role && (
-                      <div className="text-[10px] capitalize text-[var(--color-muted-light)]">
-                        {role}
+                  <div className="mt-2 border-t border-[var(--color-desk-line)] pt-2 space-y-1">
+                    <div className="flex items-center gap-1.5">
+                      <svg className="w-3.5 h-3.5 shrink-0 text-[var(--color-muted-light)]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
+                      </svg>
+                      <div className="truncate text-[11px] font-bold text-[var(--color-ink)]" title={user.name ?? user.email}>
+                        {user.name ?? user.email}
                       </div>
-                    )}
+                    </div>
+
+                    <div className="flex items-center justify-between gap-1 pt-0.5">
+                      <span className="font-mono text-[9px] font-bold uppercase tracking-wide px-1.5 py-0.5 rounded bg-[var(--color-surface2)] text-[var(--color-ink)] border border-[var(--color-line-dark)]">
+                        {isAdmin ? "Staff" : role ?? "Member"}
+                      </span>
+                      <span className="truncate text-[9px] font-medium text-[var(--color-muted)]">
+                        {isAdmin
+                          ? "SuperAdmin"
+                          : role === "owner"
+                            ? "Full Admin"
+                            : role === "admin"
+                              ? "Org & Policies"
+                              : role === "member"
+                                ? "Key & Inference"
+                                : "Read-Only"}
+                      </span>
+                    </div>
                   </div>
                 )}
               </div>

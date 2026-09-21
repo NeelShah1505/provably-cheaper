@@ -1,120 +1,90 @@
 /**
- * Aegis AI Gateway Tester - Popup Controller
+ * Aegis AI Assistant - Chatbot Sidebar Controller
+ * Clean, modern AI chatbot interface connecting to Aegis Gateway.
+ * Zero emojis - 100% vector SVG icons.
  */
 
-// Default Configuration
 const DEFAULT_GATEWAY = "http://129.121.135.39:3000";
+const DEFAULT_MODEL = "aegis/smart-routing";
 
-const PRESETS = {
-  code: {
-    system: "You are an expert software engineer. Provide clean, well-typed code with brief explanations.",
-    user: "Write a high-performance Python function using typing and docstrings to find the longest palindromic substring in a string.",
-  },
-  reasoning: {
-    system: "You are a precise analytical assistant. Break down problems step-by-step.",
-    user: "A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How much does the ball cost? Show your step-by-step mathematical reasoning.",
-  },
-  "cache-test": {
-    system: "",
-    user: "What is an AI cost optimization gateway, and how does semantic caching reduce LLM latency and cloud bill?",
-  },
-  creative: {
-    system: "You are a world-class technology brand strategist.",
-    user: "Write a punchy headline, 3 value propositions, and an elevator pitch for an enterprise AI Gateway named Aegis.",
-  },
-};
-
-// State
+// Application State
 let state = {
   gatewayUrl: DEFAULT_GATEWAY,
   apiKey: "",
-  temperature: 0.7,
-  maxTokens: 2048,
-  history: [],
+  selectedModel: DEFAULT_MODEL,
+  messages: [],
 };
 
-// DOM Elements
+// DOM References
 const elements = {
-  // Tabs
-  tabButtons: document.querySelectorAll(".tab-btn"),
-  tabPanes: document.querySelectorAll(".tab-pane"),
-  
   // Status
-  statusDot: document.getElementById("status-indicator"),
+  statusDot: document.getElementById("status-dot"),
   statusText: document.getElementById("status-text"),
 
-  // Playground
-  presetGroup: document.getElementById("preset-group"),
-  modelSelect: document.getElementById("model-select"),
-  toggleSystem: document.getElementById("toggle-system"),
-  systemBox: document.getElementById("system-box"),
-  systemPrompt: document.getElementById("system-prompt"),
-  userPrompt: document.getElementById("user-prompt"),
-  optSemanticCache: document.getElementById("opt-semantic-cache"),
-  optCompression: document.getElementById("opt-compression"),
-  btnSend: document.getElementById("btn-send"),
-  btnSendText: document.getElementById("btn-send-text"),
+  // Header Actions
+  btnNewChat: document.getElementById("btn-new-chat"),
+  btnToggleSettings: document.getElementById("btn-toggle-settings"),
 
-  // Telemetry
-  telemetryEmpty: document.getElementById("telemetry-empty"),
-  telemetryResults: document.getElementById("telemetry-results"),
-  kpiCache: document.getElementById("kpi-cache"),
-  kpiLatency: document.getElementById("kpi-latency"),
-  kpiTokens: document.getElementById("kpi-tokens"),
-  kpiSavings: document.getElementById("kpi-savings"),
-  routedModelBadge: document.getElementById("routed-model-badge"),
-  routedProvider: document.getElementById("routed-provider"),
-  routedTier: document.getElementById("routed-tier"),
-  gatewayOverhead: document.getElementById("gateway-overhead"),
-  responseText: document.getElementById("response-text"),
-  rawHeaders: document.getElementById("raw-headers"),
-  btnCopyResponse: document.getElementById("btn-copy-response"),
-
-  // Settings
-  settingGatewayUrl: document.getElementById("setting-gateway-url"),
-  settingApiKey: document.getElementById("setting-api-key"),
-  settingTemperature: document.getElementById("setting-temperature"),
-  settingMaxTokens: document.getElementById("setting-max-tokens"),
+  // Settings Drawer
+  settingsPanel: document.getElementById("settings-panel"),
+  btnCloseSettings: document.getElementById("btn-close-settings"),
+  cfgGatewayUrl: document.getElementById("cfg-gateway-url"),
+  cfgApiKey: document.getElementById("cfg-api-key"),
+  cfgModel: document.getElementById("cfg-model"),
+  btnToggleKeyVisibility: document.getElementById("btn-toggle-key-visibility"),
   btnTestConnection: document.getElementById("btn-test-connection"),
   btnSaveSettings: document.getElementById("btn-save-settings"),
-  pingResult: document.getElementById("ping-result"),
-  urlPills: document.querySelectorAll(".pill-url"),
+  btnSaveText: document.getElementById("btn-save-text"),
+  connectionStatusBox: document.getElementById("connection-status-box"),
+  presetChips: document.querySelectorAll("[data-set-url]"),
 
-  // History
-  historyList: document.getElementById("history-list"),
-  btnClearHistory: document.getElementById("btn-clear-history"),
+  // Chat Feed
+  chatFeed: document.getElementById("chat-feed"),
+  welcomeScreen: document.getElementById("welcome-screen"),
+  messagesList: document.getElementById("messages-list"),
+  typingIndicator: document.getElementById("typing-indicator"),
+  suggestionChips: document.querySelectorAll(".suggestion-chip"),
+
+  // Chat Input
+  chatInput: document.getElementById("chat-input"),
+  btnSendChat: document.getElementById("btn-send-chat"),
+  activeModelLabel: document.getElementById("active-model-label"),
 };
 
-// Initialize
+// Initialize Application
 document.addEventListener("DOMContentLoaded", async () => {
   await loadState();
-  initTabs();
-  initPresets();
-  initSettings();
-  initPlayground();
-  initHistory();
+  initSettingsUI();
+  initChatUI();
+  renderMessages();
   await checkHealth();
 });
 
-// Storage Management
+// --------------------------------------------------------------------------
+// State & Storage
+// --------------------------------------------------------------------------
 async function loadState() {
   return new Promise((resolve) => {
     if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
-      chrome.storage.local.get(["aegisState"], (result) => {
-        if (result.aegisState) {
-          state = { ...state, ...result.aegisState };
+      chrome.storage.local.get(["aegisChatState", "aegisState"], (res) => {
+        if (res.aegisChatState) {
+          state = { ...state, ...res.aegisChatState };
+        } else if (res.aegisState) {
+          // Migrate old extension state if present
+          state.gatewayUrl = res.aegisState.gatewayUrl || DEFAULT_GATEWAY;
+          state.apiKey = res.aegisState.apiKey || "";
         }
-        populateSettingsInputs();
+        syncInputsWithState();
         resolve();
       });
     } else {
-      const saved = localStorage.getItem("aegisState");
+      const saved = localStorage.getItem("aegisChatState");
       if (saved) {
         try {
           state = { ...state, ...JSON.parse(saved) };
         } catch (_) {}
       }
-      populateSettingsInputs();
+      syncInputsWithState();
       resolve();
     }
   });
@@ -122,39 +92,33 @@ async function loadState() {
 
 function saveState() {
   if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
-    chrome.storage.local.set({ aegisState: state });
+    chrome.storage.local.set({ aegisChatState: state });
   } else {
-    localStorage.setItem("aegisState", JSON.stringify(state));
+    localStorage.setItem("aegisChatState", JSON.stringify(state));
   }
 }
 
-function populateSettingsInputs() {
-  elements.settingGatewayUrl.value = state.gatewayUrl || DEFAULT_GATEWAY;
-  elements.settingApiKey.value = state.apiKey || "";
-  elements.settingTemperature.value = state.temperature || 0.7;
-  elements.settingMaxTokens.value = state.maxTokens || 2048;
+function syncInputsWithState() {
+  elements.cfgGatewayUrl.value = state.gatewayUrl || DEFAULT_GATEWAY;
+  elements.cfgApiKey.value = state.apiKey || "";
+  elements.cfgModel.value = state.selectedModel || DEFAULT_MODEL;
+  updateActiveModelLabel();
 }
 
-// Tab Navigation
-function initTabs() {
-  elements.tabButtons.forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const target = btn.getAttribute("data-tab");
-      switchTab(target);
-    });
-  });
+function updateActiveModelLabel() {
+  const model = state.selectedModel || DEFAULT_MODEL;
+  let label = "Smart Routing";
+  if (model === "aegis/auto-cheap") label = "Economy Tier";
+  else if (model === "aegis/auto-quality") label = "Frontier Tier";
+  else if (model.includes("/")) {
+    label = model.split("/")[1];
+  }
+  elements.activeModelLabel.textContent = `Using: ${label}`;
 }
 
-function switchTab(tabId) {
-  elements.tabButtons.forEach((b) => {
-    b.classList.toggle("active", b.getAttribute("data-tab") === tabId);
-  });
-  elements.tabPanes.forEach((p) => {
-    p.classList.toggle("active", p.id === tabId);
-  });
-}
-
-// Health Check
+// --------------------------------------------------------------------------
+// Health & Connectivity
+// --------------------------------------------------------------------------
 async function checkHealth() {
   elements.statusDot.className = "status-dot dot-unknown";
   elements.statusText.textContent = "Connecting...";
@@ -190,86 +154,266 @@ async function checkHealth() {
   }
 }
 
-// Presets
-function initPresets() {
-  // Set default prompt
-  elements.userPrompt.value = PRESETS.code.user;
-  elements.systemPrompt.value = PRESETS.code.system;
-
-  elements.presetGroup.addEventListener("click", (e) => {
-    const pill = e.target.closest(".pill");
-    if (!pill) return;
-
-    elements.presetGroup.querySelectorAll(".pill").forEach((p) => p.classList.remove("active"));
-    pill.classList.add("active");
-
-    const key = pill.getAttribute("data-preset");
-    if (PRESETS[key]) {
-      elements.userPrompt.value = PRESETS[key].user;
-      elements.systemPrompt.value = PRESETS[key].system;
-      if (PRESETS[key].system && elements.systemBox.classList.contains("hidden")) {
-        elements.systemBox.classList.remove("hidden");
-      }
-    }
+// --------------------------------------------------------------------------
+// Settings Management
+// --------------------------------------------------------------------------
+function initSettingsUI() {
+  // Toggle Settings Drawer
+  elements.btnToggleSettings.addEventListener("click", () => {
+    elements.settingsPanel.classList.toggle("hidden");
   });
 
-  elements.toggleSystem.addEventListener("click", () => {
-    elements.systemBox.classList.toggle("hidden");
-  });
-}
-
-// Playground Execution
-function initPlayground() {
-  elements.btnSend.addEventListener("click", executeRequest);
-
-  // Ctrl+Enter or Cmd+Enter to send
-  elements.userPrompt.addEventListener("keydown", (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-      e.preventDefault();
-      executeRequest();
-    }
+  elements.btnCloseSettings.addEventListener("click", () => {
+    elements.settingsPanel.classList.add("hidden");
   });
 
-  elements.btnCopyResponse.addEventListener("click", () => {
-    const text = elements.responseText.textContent;
-    if (!text) return;
-    navigator.clipboard.writeText(text).then(() => {
-      elements.btnCopyResponse.textContent = "✅ Copied!";
-      setTimeout(() => {
-        elements.btnCopyResponse.textContent = "📋 Copy";
-      }, 1500);
+  // Preset Endpoint Chips
+  elements.presetChips.forEach((chip) => {
+    chip.addEventListener("click", () => {
+      elements.cfgGatewayUrl.value = chip.getAttribute("data-set-url");
     });
   });
+
+  // Password Visibility Toggle
+  elements.btnToggleKeyVisibility.addEventListener("click", () => {
+    const isPass = elements.cfgApiKey.type === "password";
+    elements.cfgApiKey.type = isPass ? "text" : "password";
+  });
+
+  // Ping Gateway Button
+  elements.btnTestConnection.addEventListener("click", async () => {
+    elements.connectionStatusBox.classList.remove("hidden", "success", "error");
+    elements.connectionStatusBox.textContent = "Pinging gateway...";
+
+    const base = elements.cfgGatewayUrl.value.trim().replace(/\/+$/, "");
+    try {
+      const res = await fetch(`${base}/health`);
+      if (res.ok) {
+        elements.connectionStatusBox.classList.add("success");
+        elements.connectionStatusBox.textContent = `Connected successfully to ${base}`;
+      } else {
+        elements.connectionStatusBox.classList.add("error");
+        elements.connectionStatusBox.textContent = `Endpoint responded with HTTP ${res.status}`;
+      }
+    } catch (err) {
+      elements.connectionStatusBox.classList.add("error");
+      elements.connectionStatusBox.textContent = `Connection failed: ${err.message}`;
+    }
+  });
+
+  // Save Settings Button
+  elements.btnSaveSettings.addEventListener("click", () => {
+    state.gatewayUrl = elements.cfgGatewayUrl.value.trim() || DEFAULT_GATEWAY;
+    state.apiKey = elements.cfgApiKey.value.trim();
+    state.selectedModel = elements.cfgModel.value;
+
+    saveState();
+    updateActiveModelLabel();
+
+    elements.btnSaveText.textContent = "Saved!";
+    setTimeout(() => {
+      elements.btnSaveText.textContent = "Save & Apply";
+      elements.settingsPanel.classList.add("hidden");
+    }, 900);
+
+    checkHealth();
+  });
+
+  // Model Selector Change
+  elements.cfgModel.addEventListener("change", () => {
+    state.selectedModel = elements.cfgModel.value;
+    updateActiveModelLabel();
+    saveState();
+  });
 }
 
-async function executeRequest() {
-  const prompt = elements.userPrompt.value.trim();
-  if (!prompt) {
-    alert("Please enter a prompt.");
+// --------------------------------------------------------------------------
+// Chat Feed & Messages UI
+// --------------------------------------------------------------------------
+function initChatUI() {
+  // New Chat
+  elements.btnNewChat.addEventListener("click", () => {
+    if (state.messages.length === 0) return;
+    if (confirm("Start a new chat and clear conversation history?")) {
+      state.messages = [];
+      saveState();
+      renderMessages();
+    }
+  });
+
+  // Suggestion Chips
+  elements.suggestionChips.forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const prompt = chip.getAttribute("data-prompt");
+      if (prompt) {
+        elements.chatInput.value = prompt;
+        sendMessage();
+      }
+    });
+  });
+
+  // Auto-resizing textarea
+  elements.chatInput.addEventListener("input", () => {
+    elements.chatInput.style.height = "auto";
+    elements.chatInput.style.height = Math.min(elements.chatInput.scrollHeight, 110) + "px";
+  });
+
+  // Enter to send, Shift+Enter for newline
+  elements.chatInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendMessage();
+    }
+  });
+
+  // Send Button
+  elements.btnSendChat.addEventListener("click", sendMessage);
+}
+
+function renderMessages() {
+  if (!state.messages || state.messages.length === 0) {
+    elements.welcomeScreen.classList.remove("hidden");
+    elements.messagesList.innerHTML = "";
     return;
   }
 
-  const system = elements.systemPrompt.value.trim();
-  const selectedModel = elements.modelSelect.value;
-  const baseUrl = (state.gatewayUrl || DEFAULT_GATEWAY).replace(/\/+$/, "");
+  elements.welcomeScreen.classList.add("hidden");
+  elements.messagesList.innerHTML = "";
 
-  // Build OpenAI-compatible request body
-  const messages = [];
-  if (system) {
-    messages.push({ role: "system", content: system });
+  state.messages.forEach((msg) => {
+    appendMessageDOM(msg);
+  });
+
+  scrollToBottom();
+}
+
+function appendMessageDOM(msg) {
+  const isUser = msg.role === "user";
+  const item = document.createElement("div");
+  item.className = `message-item ${isUser ? "user-message" : "assistant-message"}`;
+  item.setAttribute("data-id", msg.id);
+
+  if (isUser) {
+    item.innerHTML = `
+      <div class="message-body-wrap">
+        <div class="message-bubble user-bubble">${formatContent(msg.content)}</div>
+      </div>
+      <div class="message-avatar user-avatar" title="You">
+        <svg class="avatar-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/>
+          <circle cx="12" cy="7" r="4"/>
+        </svg>
+      </div>
+    `;
+  } else {
+    let receiptHtml = "";
+    if (msg.telemetry) {
+      const t = msg.telemetry;
+      const isHit = t.cache && t.cache.includes("HIT");
+      receiptHtml = `
+        <div class="telemetry-receipt ${isHit ? "cached" : ""}">
+          <span class="receipt-item">
+            <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            </svg>
+            ${t.model || "aegis-routed"}
+          </span>
+          <span class="receipt-sep">·</span>
+          <span class="receipt-item">${t.latencyMs}ms</span>
+          <span class="receipt-sep">·</span>
+          <span class="receipt-item">${isHit ? "Cache HIT ($0.00)" : t.savings || "Direct"}</span>
+        </div>
+      `;
+    }
+
+    item.innerHTML = `
+      <div class="message-avatar assistant-avatar" title="Aegis">
+        <svg class="avatar-svg" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <path d="M16 2.5L5 6.5V14C5 21.2 9.7 27.8 16 30C22.3 27.8 27 21.2 27 14V6.5L16 2.5Z" stroke="#211C14" stroke-width="2"/>
+          <path d="M16 4.8L7.2 8.2V13.8C7.2 19.6 10.9 24.8 16 26.8V16L16 4.8Z" fill="#A8341E"/>
+        </svg>
+      </div>
+      <div class="message-body-wrap">
+        <div class="message-bubble assistant-bubble">${formatContent(msg.content)}</div>
+        ${receiptHtml}
+        <button type="button" class="copy-btn" data-copy-id="${msg.id}" title="Copy response">
+          <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+          </svg>
+          <span class="copy-label">Copy</span>
+        </button>
+      </div>
+    `;
+
+    // Bind copy action
+    const copyBtn = item.querySelector(".copy-btn");
+    if (copyBtn) {
+      copyBtn.addEventListener("click", () => {
+        navigator.clipboard.writeText(msg.content).then(() => {
+          const label = copyBtn.querySelector(".copy-label");
+          if (label) label.textContent = "Copied";
+          setTimeout(() => {
+            if (label) label.textContent = "Copy";
+          }, 1500);
+        });
+      });
+    }
   }
-  messages.push({ role: "user", content: prompt });
 
-  const body = {
-    model: selectedModel,
-    messages: messages,
-    temperature: parseFloat(state.temperature) || 0.7,
-    max_tokens: parseInt(state.maxTokens) || 2048,
+  elements.messagesList.appendChild(item);
+}
+
+function scrollToBottom() {
+  setTimeout(() => {
+    elements.chatFeed.scrollTop = elements.chatFeed.scrollHeight;
+  }, 30);
+}
+
+// --------------------------------------------------------------------------
+// Request Execution
+// --------------------------------------------------------------------------
+async function sendMessage() {
+  const text = elements.chatInput.value.trim();
+  if (!text) return;
+
+  // Add User Message
+  const userMessage = {
+    id: "msg-" + Date.now(),
+    role: "user",
+    content: text,
+    timestamp: Date.now(),
   };
 
-  // UI Loading State
-  elements.btnSend.disabled = true;
-  elements.btnSendText.textContent = "Routing & Generating…";
+  state.messages.push(userMessage);
+  saveState();
+
+  // Reset Input
+  elements.chatInput.value = "";
+  elements.chatInput.style.height = "auto";
+  elements.welcomeScreen.classList.add("hidden");
+  appendMessageDOM(userMessage);
+  scrollToBottom();
+
+  // Show Typing Indicator
+  elements.typingIndicator.classList.remove("hidden");
+  elements.btnSendChat.disabled = true;
+  scrollToBottom();
+
+  const baseUrl = (state.gatewayUrl || DEFAULT_GATEWAY).replace(/\/+$/, "");
+  const selectedModel = state.selectedModel || DEFAULT_MODEL;
+
+  // Build OpenAI-compatible chat messages
+  const conversation = state.messages.map((m) => ({
+    role: m.role,
+    content: m.content,
+  }));
+
+  const payload = {
+    model: selectedModel,
+    messages: conversation,
+    temperature: 0.7,
+  };
 
   const headers = {
     "Content-Type": "application/json",
@@ -281,229 +425,99 @@ async function executeRequest() {
   const startTime = performance.now();
 
   try {
-    const response = await fetch(`${baseUrl}/v1/chat/completions`, {
+    const res = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
       headers: headers,
-      body: JSON.stringify(body),
+      body: JSON.stringify(payload),
     });
 
-    const elapsedTotal = Math.round(performance.now() - startTime);
+    const elapsed = Math.round(performance.now() - startTime);
 
     // Read Aegis telemetry headers
-    const cacheHeader = response.headers.get("x-aegis-cache") || response.headers.get("x-cache") || "MISS";
-    const routedModel = response.headers.get("x-aegis-model") || selectedModel;
-    const gatewayOverheadMs = response.headers.get("x-aegis-latency-ms") || "12";
-    const costSaved = response.headers.get("x-aegis-cost-saved") || null;
+    const cacheHeader = res.headers.get("x-aegis-cache") || res.headers.get("x-cache") || "MISS";
+    const routedModel = res.headers.get("x-aegis-model") || selectedModel;
+    const costSaved = res.headers.get("x-aegis-cost-saved");
 
-    const data = await response.json();
+    const data = await res.json();
 
-    if (!response.ok) {
-      throw new Error(data?.error?.message || data?.detail || `Gateway error: HTTP ${response.status}`);
+    if (!res.ok) {
+      throw new Error(data?.error?.message || data?.detail || `Gateway error HTTP ${res.status}`);
     }
 
-    // Extract Completion
     const choice = data.choices?.[0];
-    const content = choice?.message?.content || "(No response content received)";
-    const usage = data.usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
+    const replyContent = choice?.message?.content || "(No response received)";
 
-    // Update Telemetry Screen
-    renderTelemetry({
-      cache: cacheHeader.toUpperCase(),
-      latencyMs: elapsedTotal,
-      gatewayOverheadMs: gatewayOverheadMs,
-      promptTokens: usage.prompt_tokens,
-      completionTokens: usage.completion_tokens,
-      totalTokens: usage.total_tokens,
-      modelRequested: selectedModel,
-      modelRouted: data.model || routedModel,
-      content: content,
-      costSaved: costSaved,
-      rawHeaders: Object.fromEntries([...response.headers.entries()]),
-      rawData: data,
-    });
+    let savingsText = "Optimal";
+    if (costSaved) {
+      savingsText = `Saved $${costSaved}`;
+    } else if (selectedModel.includes("smart-routing")) {
+      savingsText = "Saved ~72%";
+    }
 
-    // Record in History
-    addHistoryItem({
-      timestamp: new Date().toLocaleTimeString(),
-      prompt: prompt,
-      model: data.model || routedModel,
-      cache: cacheHeader.toUpperCase(),
-      latencyMs: elapsedTotal,
-      tokens: usage.total_tokens,
-    });
+    const assistantMessage = {
+      id: "msg-" + Date.now(),
+      role: "assistant",
+      content: replyContent,
+      timestamp: Date.now(),
+      telemetry: {
+        model: data.model || routedModel,
+        latencyMs: elapsed,
+        cache: cacheHeader.toUpperCase(),
+        savings: savingsText,
+      },
+    };
 
-    // Switch to Telemetry tab
-    switchTab("tab-telemetry");
+    state.messages.push(assistantMessage);
+    saveState();
+    appendMessageDOM(assistantMessage);
 
   } catch (err) {
-    alert(`Request Failed:\n${err.message}`);
+    const errorMessage = {
+      id: "err-" + Date.now(),
+      role: "assistant",
+      content: `Request Error: ${err.message}\n\nPlease check that your Aegis endpoint (${baseUrl}) is reachable and your API key is valid in Settings.`,
+      timestamp: Date.now(),
+    };
+    state.messages.push(errorMessage);
+    saveState();
+    appendMessageDOM(errorMessage);
   } finally {
-    elements.btnSend.disabled = false;
-    elements.btnSendText.textContent = "Send via Aegis Gateway";
+    elements.typingIndicator.classList.add("hidden");
+    elements.btnSendChat.disabled = false;
+    scrollToBottom();
   }
 }
 
-// Render Telemetry
-function renderTelemetry(result) {
-  elements.telemetryEmpty.classList.add("hidden");
-  elements.telemetryResults.classList.remove("hidden");
+// --------------------------------------------------------------------------
+// Content Formatter (Lightweight Markdown parser)
+// --------------------------------------------------------------------------
+function formatContent(raw) {
+  if (!raw) return "";
 
-  // Cache Badge
-  const isHit = result.cache.includes("HIT");
-  elements.kpiCache.textContent = result.cache;
-  elements.kpiCache.className = isHit ? "badge badge-hit" : "badge badge-cache";
+  // 1. Escape HTML
+  let str = raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
 
-  // Latency
-  elements.kpiLatency.textContent = `${result.latencyMs} ms`;
-
-  // Tokens
-  elements.kpiTokens.textContent = `${result.promptTokens} in / ${result.completionTokens} out`;
-
-  // Savings
-  if (isHit) {
-    elements.kpiSavings.textContent = "⚡ 100% ($0.00)";
-  } else if (result.costSaved) {
-    elements.kpiSavings.textContent = `$${result.costSaved} saved`;
-  } else if (result.modelRequested.includes("smart-routing")) {
-    elements.kpiSavings.textContent = "~72% estimated";
-  } else {
-    elements.kpiSavings.textContent = "Direct Call";
-  }
-
-  // Routing Decision
-  elements.routedModelBadge.textContent = result.modelRouted;
-  const parts = result.modelRouted.split("/");
-  elements.routedProvider.textContent = parts.length > 1 ? parts[0].toUpperCase() : "Direct";
-  elements.routedTier.textContent = determineTier(result.modelRouted);
-  elements.gatewayOverhead.textContent = `${result.gatewayOverheadMs} ms`;
-
-  // Response Text
-  elements.responseText.textContent = result.content;
-
-  // Raw Headers & Payload
-  elements.rawHeaders.textContent = JSON.stringify(
-    {
-      telemetry_headers: result.rawHeaders,
-      response_json: result.rawData,
-    },
-    null,
-    2
-  );
-}
-
-function determineTier(model) {
-  const m = model.toLowerCase();
-  if (m.includes("flash") || m.includes("mini") || m.includes("8b") || m.includes("turbo")) {
-    return "🟢 Cheap Tier";
-  }
-  if (m.includes("sonnet") || m.includes("70b") || m.includes("plus") || m.includes("gpt-4o")) {
-    return "🔵 Mid / Premium Tier";
-  }
-  if (m.includes("opus") || m.includes("405b") || m.includes("o1") || m.includes("max")) {
-    return "🟣 Frontier Tier";
-  }
-  return "Smart Routing";
-}
-
-// History
-function initHistory() {
-  elements.btnClearHistory.addEventListener("click", () => {
-    state.history = [];
-    saveState();
-    renderHistory();
+  // 2. Code blocks ```code```
+  str = str.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+    return `<pre><code class="language-${lang}">${code.trim()}</code></pre>`;
   });
-  renderHistory();
-}
 
-function addHistoryItem(item) {
-  if (!state.history) state.history = [];
-  state.history.unshift(item);
-  if (state.history.length > 20) {
-    state.history.pop();
-  }
-  saveState();
-  renderHistory();
-}
+  // 3. Inline code `code`
+  str = str.replace(/`([^`]+)`/g, "<code>$1</code>");
 
-function renderHistory() {
-  if (!state.history || state.history.length === 0) {
-    elements.historyList.innerHTML = `
-      <div class="empty-state">
-        <p class="empty-text">Your request history will appear here.</p>
-      </div>`;
-    return;
-  }
+  // 4. Bold **text**
+  str = str.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
 
-  elements.historyList.innerHTML = state.history
-    .map(
-      (h, idx) => `
-      <div class="history-item" data-index="${idx}">
-        <div class="history-item-header">
-          <span class="badge ${h.cache.includes("HIT") ? "badge-hit" : "badge-cache"}">${h.cache}</span>
-          <span class="text-muted" style="font-size: 10px;">${h.timestamp}</span>
-        </div>
-        <div class="history-prompt-preview">${escapeHtml(h.prompt)}</div>
-        <div class="history-meta">
-          <span>🎯 ${h.model}</span>
-          <span>⏱️ ${h.latencyMs}ms</span>
-          <span>📊 ${h.tokens} tok</span>
-        </div>
-      </div>`
-    )
+  // 5. Convert line breaks into paragraphs / br
+  const paragraphs = str.split(/\n\n+/);
+  return paragraphs
+    .map((p) => {
+      const trimmed = p.trim();
+      if (trimmed.startsWith("<pre>")) return trimmed;
+      return `<p>${trimmed.replace(/\n/g, "<br>")}</p>`;
+    })
     .join("");
-
-  // Clicking an item loads prompt back into playground
-  elements.historyList.querySelectorAll(".history-item").forEach((el) => {
-    el.addEventListener("click", () => {
-      const idx = parseInt(el.getAttribute("data-index"));
-      const item = state.history[idx];
-      if (item) {
-        elements.userPrompt.value = item.prompt;
-        switchTab("tab-playground");
-      }
-    });
-  });
-}
-
-// Settings
-function initSettings() {
-  elements.btnSaveSettings.addEventListener("click", () => {
-    state.gatewayUrl = elements.settingGatewayUrl.value.trim() || DEFAULT_GATEWAY;
-    state.apiKey = elements.settingApiKey.value.trim();
-    state.temperature = parseFloat(elements.settingTemperature.value) || 0.7;
-    state.maxTokens = parseInt(elements.settingMaxTokens.value) || 2048;
-
-    saveState();
-    elements.btnSaveSettings.textContent = "Saved Successfully! ✓";
-    setTimeout(() => {
-      elements.btnSaveSettings.textContent = "Save Configuration";
-    }, 1500);
-
-    checkHealth();
-  });
-
-  elements.btnTestConnection.addEventListener("click", async () => {
-    elements.pingResult.classList.remove("hidden", "ping-success", "ping-error");
-    elements.pingResult.textContent = "Pinging gateway...";
-
-    const ok = await checkHealth();
-    if (ok) {
-      elements.pingResult.classList.add("ping-success");
-      elements.pingResult.textContent = `✓ Connected successfully to ${elements.settingGatewayUrl.value}`;
-    } else {
-      elements.pingResult.classList.add("ping-error");
-      elements.pingResult.textContent = `✗ Connection failed to ${elements.settingGatewayUrl.value}. Check endpoint or network.`;
-    }
-  });
-
-  // URL Pills
-  elements.urlPills.forEach((p) => {
-    p.addEventListener("click", () => {
-      elements.settingGatewayUrl.value = p.getAttribute("data-url");
-    });
-  });
-}
-
-function escapeHtml(str) {
-  return str.replace(/[&<>"']/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
 }
