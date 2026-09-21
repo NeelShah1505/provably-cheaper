@@ -10,7 +10,7 @@ import urllib.request
 import urllib.error
 
 GATEWAY_URL = "http://129.121.135.39:8080"
-API_KEY = "aegis_sk_WxINXouRFIP2SQAZd3M3L2AcaGDdalhjdBtbAN27n0E"
+API_KEY = "aegis_sk_HMDSKo26HhdVPjTaNGETZUlD9V5XNdGWNNCflRrr8XV"
 
 # Sensitive test prompt with dummy identifiers
 TEST_PROMPT = (
