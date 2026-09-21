@@ -10,7 +10,7 @@ A sleek sidebar AI chat assistant powered by the **Aegis AI Gateway**. Chat with
 - **Smart Routing**: Prompts are dynamically classified and routed to the most cost-effective capable model.
 - **Semantic Caching**: Sub-30ms, zero-cost responses when asking semantically equivalent questions.
 - **Inline Telemetry Receipts**: Every assistant response displays a compact receipt with routed model name, round-trip latency, and cost savings.
-- **Configurable Endpoint**: Connect to your live instance (`http://129.121.135.39:3000`) or local gateway (`http://localhost:3000`) with custom API keys.
+- **Configurable Endpoint**: Connect to your live instance (`http://129.121.135.39:8080`) or local gateway (`http://localhost:8080`) with custom API keys.
 - **Deskwork Editorial Design**: Clean typography, crisp ink lines, hard offset shadows, and 100% vector SVG icons with zero emojis.
 
 ---

@@ -84,11 +84,12 @@
 
         <div class="form-field">
           <label class="field-label" for="cfg-gateway-url">Endpoint URL</label>
-          <input type="text" id="cfg-gateway-url" class="field-input" placeholder="http://129.121.135.39:3000">
+          <input type="text" id="cfg-gateway-url" class="field-input" placeholder="http://129.121.135.39:8080">
           <div class="preset-chips">
-            <button type="button" class="chip" data-set-url="http://129.121.135.39:3000">Live VPS</button>
-            <button type="button" class="chip" data-set-url="http://localhost:3000">Localhost:3000</button>
+            <button type="button" class="chip" data-set-url="http://129.121.135.39:8080">Live VPS (:8080)</button>
+            <button type="button" class="chip" data-set-url="http://localhost:8080">Localhost (:8080)</button>
           </div>
+          <span class="field-hint">Aegis Gateway URL (port 8080). If /v1 is included, it is normalized automatically.</span>
         </div>
 
         <div class="form-field">

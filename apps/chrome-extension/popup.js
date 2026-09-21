@@ -4,8 +4,38 @@
  * Zero emojis - 100% vector SVG icons.
  */
 
-const DEFAULT_GATEWAY = "http://129.121.135.39:3000";
+const DEFAULT_GATEWAY = "http://129.121.135.39:8080";
 const DEFAULT_MODEL = "aegis/smart-routing";
+
+/**
+ * Normalizes any user-entered or default gateway URL:
+ * - Adds http:// if scheme was omitted
+ * - Strips trailing slashes
+ * - Automatically corrects port 3000 (web UI) to port 8080 (gateway API)
+ * - Strips /v1 suffix (OpenAI SDK baseURL convention) to prevent /v1/v1 duplication
+ */
+function normalizeGatewayUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return DEFAULT_GATEWAY;
+  let url = rawUrl.trim();
+  if (!url) return DEFAULT_GATEWAY;
+
+  if (!/^https?:\/\//i.test(url)) {
+    url = `http://${url}`;
+  }
+
+  url = url.replace(/\/+$/, "");
+
+  if (url === "http://129.121.135.39:3000") {
+    url = "http://129.121.135.39:8080";
+  } else if (url === "http://localhost:3000") {
+    url = "http://localhost:8080";
+  }
+
+  url = url.replace(/\/v1$/, "");
+  url = url.replace(/\/+$/, "");
+
+  return url;
+}
 
 // Application State
 let state = {
@@ -74,6 +104,7 @@ async function loadState() {
           state.gatewayUrl = res.aegisState.gatewayUrl || DEFAULT_GATEWAY;
           state.apiKey = res.aegisState.apiKey || "";
         }
+        state.gatewayUrl = normalizeGatewayUrl(state.gatewayUrl);
         syncInputsWithState();
         resolve();
       });
@@ -84,6 +115,7 @@ async function loadState() {
           state = { ...state, ...JSON.parse(saved) };
         } catch (_) {}
       }
+      state.gatewayUrl = normalizeGatewayUrl(state.gatewayUrl);
       syncInputsWithState();
       resolve();
     }
@@ -123,7 +155,7 @@ async function checkHealth() {
   elements.statusDot.className = "status-dot dot-unknown";
   elements.statusText.textContent = "Connecting...";
 
-  const base = (state.gatewayUrl || DEFAULT_GATEWAY).replace(/\/+$/, "");
+  const base = normalizeGatewayUrl(state.gatewayUrl || DEFAULT_GATEWAY);
   const startTime = performance.now();
 
   try {
@@ -170,7 +202,7 @@ function initSettingsUI() {
   // Preset Endpoint Chips
   elements.presetChips.forEach((chip) => {
     chip.addEventListener("click", () => {
-      elements.cfgGatewayUrl.value = chip.getAttribute("data-set-url");
+      elements.cfgGatewayUrl.value = normalizeGatewayUrl(chip.getAttribute("data-set-url"));
     });
   });
 
@@ -185,25 +217,26 @@ function initSettingsUI() {
     elements.connectionStatusBox.classList.remove("hidden", "success", "error");
     elements.connectionStatusBox.textContent = "Pinging gateway...";
 
-    const base = elements.cfgGatewayUrl.value.trim().replace(/\/+$/, "");
+    const base = normalizeGatewayUrl(elements.cfgGatewayUrl.value.trim() || DEFAULT_GATEWAY);
     try {
       const res = await fetch(`${base}/health`);
       if (res.ok) {
         elements.connectionStatusBox.classList.add("success");
-        elements.connectionStatusBox.textContent = `Connected successfully to ${base}`;
+        elements.connectionStatusBox.textContent = `Connected successfully to ${base} (/health 200 OK)`;
       } else {
         elements.connectionStatusBox.classList.add("error");
-        elements.connectionStatusBox.textContent = `Endpoint responded with HTTP ${res.status}`;
+        elements.connectionStatusBox.textContent = `Endpoint ${base} responded with HTTP ${res.status}`;
       }
     } catch (err) {
       elements.connectionStatusBox.classList.add("error");
-      elements.connectionStatusBox.textContent = `Connection failed: ${err.message}`;
+      elements.connectionStatusBox.textContent = `Connection failed to ${base}: ${err.message}`;
     }
   });
 
   // Save Settings Button
   elements.btnSaveSettings.addEventListener("click", () => {
-    state.gatewayUrl = elements.cfgGatewayUrl.value.trim() || DEFAULT_GATEWAY;
+    state.gatewayUrl = normalizeGatewayUrl(elements.cfgGatewayUrl.value.trim() || DEFAULT_GATEWAY);
+    elements.cfgGatewayUrl.value = state.gatewayUrl;
     state.apiKey = elements.cfgApiKey.value.trim();
     state.selectedModel = elements.cfgModel.value;
 
@@ -395,19 +428,36 @@ async function sendMessage() {
   appendMessageDOM(userMessage);
   scrollToBottom();
 
+  const baseUrl = normalizeGatewayUrl(state.gatewayUrl || DEFAULT_GATEWAY);
+  const selectedModel = state.selectedModel || DEFAULT_MODEL;
+
+  // Check for API key before dispatching
+  if (!state.apiKey) {
+    const keyWarn = {
+      id: "err-" + Date.now(),
+      role: "assistant",
+      content: "Missing API Key: Please open Settings (gear icon in the top right) and enter your Aegis API key.",
+      timestamp: Date.now(),
+    };
+    state.messages.push(keyWarn);
+    saveState();
+    appendMessageDOM(keyWarn);
+    scrollToBottom();
+    return;
+  }
+
   // Show Typing Indicator
   elements.typingIndicator.classList.remove("hidden");
   elements.btnSendChat.disabled = true;
   scrollToBottom();
 
-  const baseUrl = (state.gatewayUrl || DEFAULT_GATEWAY).replace(/\/+$/, "");
-  const selectedModel = state.selectedModel || DEFAULT_MODEL;
-
-  // Build OpenAI-compatible chat messages
-  const conversation = state.messages.map((m) => ({
-    role: m.role,
-    content: m.content,
-  }));
+  // Build OpenAI-compatible chat messages (filter out local UI error messages)
+  const conversation = state.messages
+    .filter((m) => m.role === "user" || (m.role === "assistant" && !m.content.startsWith("Request Error:") && !m.content.startsWith("Missing API Key:")))
+    .map((m) => ({
+      role: m.role,
+      content: m.content,
+    }));
 
   const payload = {
     model: selectedModel,
@@ -417,10 +467,8 @@ async function sendMessage() {
 
   const headers = {
     "Content-Type": "application/json",
+    "Authorization": `Bearer ${state.apiKey}`,
   };
-  if (state.apiKey) {
-    headers["Authorization"] = `Bearer ${state.apiKey}`;
-  }
 
   const startTime = performance.now();
 
@@ -438,10 +486,36 @@ async function sendMessage() {
     const routedModel = res.headers.get("x-aegis-model") || selectedModel;
     const costSaved = res.headers.get("x-aegis-cost-saved");
 
-    const data = await res.json();
+    // Robust parsing: read text first to prevent "Unexpected end of JSON input" on empty bodies or HTML
+    let data = null;
+    let rawText = "";
+    try {
+      rawText = await res.text();
+      data = rawText ? JSON.parse(rawText) : null;
+    } catch (_) {
+      // Body is not valid JSON
+    }
 
     if (!res.ok) {
-      throw new Error(data?.error?.message || data?.detail || `Gateway error HTTP ${res.status}`);
+      const serverMsg =
+        data?.error?.message ||
+        data?.detail ||
+        (rawText && rawText.length < 300 ? rawText.trim() : `Gateway HTTP ${res.status} (${res.statusText || "Error"})`);
+
+      let advice = "";
+      if (res.status === 401 || res.status === 403) {
+        advice = "\n\nPlease check that your Aegis API key is valid in Settings.";
+      } else if (res.status === 404) {
+        advice = `\n\nEndpoint route not found on ${baseUrl}. Ensure your gateway is running on port 8080.`;
+      } else if (res.status >= 500) {
+        advice = "\n\nThe gateway encountered an error while processing the request.";
+      }
+
+      throw new Error(`${serverMsg}${advice}`);
+    }
+
+    if (!data) {
+      throw new Error(`Gateway returned HTTP ${res.status} with an empty response.`);
     }
 
     const choice = data.choices?.[0];

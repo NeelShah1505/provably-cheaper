@@ -10,7 +10,7 @@ import * as vscode from "vscode";
 const SECRET_KEY = "aegis.apiKey";
 const CONFIG_SECTION = "aegis";
 const BASE_URL_SETTING = "baseUrl";
-const DEFAULT_GATEWAY_URL = "http://129.121.135.39:3000";
+const DEFAULT_GATEWAY_URL = "http://129.121.135.39:8080";
 
 /** The chat model id to suggest in generated config — matches Aegis's own routing model
  * naming convention (`provider/model`), and `auto` tells Aegis's router to pick. */
@@ -216,7 +216,7 @@ async function setBaseUrl(): Promise<void> {
   const url = await vscode.window.showInputBox({
     title: "Aegis Gateway URL",
     prompt:
-      "The base URL of the Aegis gateway you're connecting to (e.g. http://129.121.135.39:3000 or http://localhost:3000).",
+      "The base URL of the Aegis gateway you're connecting to (e.g. http://129.121.135.39:8080 or http://localhost:8080).",
     value: current ?? DEFAULT_GATEWAY_URL,
     placeHolder: DEFAULT_GATEWAY_URL,
     ignoreFocusOut: true,
@@ -247,7 +247,10 @@ async function setBaseUrl(): Promise<void> {
 }
 
 function normalizeBaseUrl(raw: string): string {
-  return raw.replace(/\/+$/, "").replace(/\/v1$/, "");
+  let url = raw.trim().replace(/\/+$/, "").replace(/\/v1$/, "").replace(/\/+$/, "");
+  if (url === "http://129.121.135.39:3000") url = "http://129.121.135.39:8080";
+  else if (url === "http://localhost:3000") url = "http://localhost:8080";
+  return url;
 }
 
 function getConfiguredBaseUrl(): string | undefined {
@@ -718,9 +721,8 @@ function getManagerWebviewHtml(baseUrl: string, apiKey: string): string {
         <button class="btn btn-secondary" id="btn-ping">Test Ping</button>
       </div>
       <div class="presets">
-        <span class="preset-chip" onclick="setPresetUrl('${DEFAULT_GATEWAY_URL}')">Live VPS Gateway</span>
-        <span class="preset-chip" onclick="setPresetUrl('http://localhost:3000')">Localhost (3000)</span>
-        <span class="preset-chip" onclick="setPresetUrl('http://localhost:8080')">Localhost (8080)</span>
+        <span class="preset-chip" onclick="setPresetUrl('${DEFAULT_GATEWAY_URL}')">Live VPS Gateway (:8080)</span>
+        <span class="preset-chip" onclick="setPresetUrl('http://localhost:8080')">Localhost (:8080)</span>
       </div>
       <div id="ping-feedback" class="feedback-box"></div>
     </div>

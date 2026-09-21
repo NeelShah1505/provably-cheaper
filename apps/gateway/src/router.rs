@@ -31,6 +31,7 @@ pub fn build_router(state: AppState) -> Router {
 
     let public = Router::new()
         .route("/health", get(health::health))
+        .route("/v1/health", get(health::health))
         .route("/ready", get(health::ready))
         .route("/metrics", get(health::metrics))
         .route("/status", get(health::public_status))
@@ -42,20 +43,26 @@ pub fn build_router(state: AppState) -> Router {
         );
 
     // The OpenAI- and Anthropic-compatible surfaces. These are what a customer points
-    // The OpenAI- and Anthropic-compatible surfaces. These are what a customer points
-    // their SDK at. Supports both /v1/ prefixed and non-prefixed routes for maximum IDE compatibility.
+    // their SDK at. Supports /v1/, non-prefixed, and /v1/v1/ (defensive against client baseUrl
+    // concatenation bugs) routes for maximum client and IDE compatibility.
     let gateway = Router::new()
         .route(
             "/v1/chat/completions",
             post(openai_compat::chat_completions),
         )
         .route("/chat/completions", post(openai_compat::chat_completions))
+        .route(
+            "/v1/v1/chat/completions",
+            post(openai_compat::chat_completions),
+        )
         .route("/v1/models", get(openai_compat::list_models))
         .route("/models", get(openai_compat::list_models))
+        .route("/v1/v1/models", get(openai_compat::list_models))
         .route("/v1/embeddings", post(openai_compat::embeddings))
         .route("/embeddings", post(openai_compat::embeddings))
         .route("/v1/messages", post(anthropic_compat::messages))
-        .route("/messages", post(anthropic_compat::messages));
+        .route("/messages", post(anthropic_compat::messages))
+        .route("/v1/v1/messages", post(anthropic_compat::messages));
 
     let api = Router::new()
         .route("/api/auth/signup", post(management::signup))

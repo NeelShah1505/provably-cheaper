@@ -261,3 +261,14 @@ async fn the_management_api_rejects_anonymous_callers_rather_than_serving_them()
         );
     }
 }
+
+#[tokio::test]
+async fn defensive_prefixed_aliases_are_reachable() {
+    // Clients frequently append /v1 to a base_url that already has /v1 or check /v1/health.
+    // The router must gracefully handle these rather than silently returning 404.
+    assert_eq!(probe("GET", "/v1/health").await, StatusCode::OK);
+    assert_ne!(
+        probe("POST", "/v1/v1/chat/completions").await,
+        StatusCode::NOT_FOUND
+    );
+}
