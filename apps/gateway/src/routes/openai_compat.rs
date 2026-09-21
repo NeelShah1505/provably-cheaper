@@ -2160,6 +2160,16 @@ async fn stream_chat(
 
     let configured_providers = get_configured_providers(state, auth_context.org_id).await;
     let policy = load_policy(state, auth_context).await;
+
+    // ---- [6d-Streaming] Enterprise PII & Privacy Redaction Shield -----------------
+    let should_redact_pii = policy
+        .as_ref()
+        .and_then(|p| p.rules.iter().find_map(|r| r.action.redact_pii))
+        .unwrap_or(false);
+
+    if should_redact_pii {
+        crate::engine::pii::redact_request_pii(&mut request);
+    }
     let byok_configured = has_byok_credentials(state, auth_context.org_id).await;
     let plan_ceiling = if byok_configured {
         None
