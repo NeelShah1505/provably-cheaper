@@ -1338,6 +1338,9 @@ pub async fn get_email_settings(State(state): State<AppState>, headers: HeaderMa
     }
 }
 
+// The fields mirror `Config`'s SMTP knobs one-for-one; a named struct would repeat
+// those names a second time for no gain.
+#[allow(clippy::type_complexity)]
 fn check_system_email_config(
     config: &crate::config::Config,
 ) -> (
@@ -2306,6 +2309,28 @@ pub async fn delete_provider(
     }
 }
 
+/// Build a placeholder pricing row for a model the live `/models` discovery found but
+/// the pricing table has no verified price for.
+///
+/// **The price is a deliberate over-estimate, not a guess at the real rate.** Every
+/// discovered-only row is priced at the frontier placeholder ($2.50/$10 per Mtok).
+/// Two properties follow, both in the conservative direction the pricing table's own
+/// rules demand:
+///
+/// 1. The router will never *downgrade into* the model — downgrade candidates must be
+///    strictly cheaper than the requested model, and a frontier-tier blend loses that
+///    comparison against almost everything. A keyword-guessed "$0.01 flash-class" used
+///    to do the opposite: it made unpriceable models the router's favourite target,
+///    and any real price above the guess meant silently under-billed actual costs and
+///    inflated savings — the exact discrepancy class this table exists to prevent.
+/// 2. If a caller explicitly requests the model, the booked cost is *over*-stated
+///    until a human verifies the row. Over-stating is loud (the customer sees it and
+///    asks; the row carries the full UNVERIFIED marker and is counted by
+///    `unverified_count`); under-stating is silent.
+///
+/// Capability and context-window heuristics remain: they are metadata about what the
+/// model can do, not money, and getting them right makes the row usable the moment a
+/// verified price lands.
 fn infer_model_pricing_row(provider: &str, raw_id: &str) -> repo::PricingRow {
     let canonical_id = if raw_id.starts_with(&format!("{provider}/")) {
         raw_id.to_string()
@@ -2317,34 +2342,7 @@ fn infer_model_pricing_row(provider: &str, raw_id: &str) -> repo::PricingRow {
         .unwrap_or(raw_id);
     let lowered = bare_id.to_ascii_lowercase();
 
-    let (tier, input_mc, output_mc) = if lowered.contains("flagship")
-        || lowered.contains("frontier")
-        || lowered.contains("o1")
-        || lowered.contains("o3")
-        || lowered.contains("405b")
-    {
-        ("frontier", 2_500_000, 10_000_000)
-    } else if lowered.contains("plus")
-        || lowered.contains("pro")
-        || lowered.contains("max")
-        || lowered.contains("sonnet")
-        || lowered.contains("70b")
-        || lowered.contains("r1")
-    {
-        ("premium", 1_400_000, 1_400_000)
-    } else if lowered.contains("flash")
-        || lowered.contains("mini")
-        || lowered.contains("lite")
-        || lowered.contains("air")
-        || lowered.contains("turbo")
-        || lowered.contains("8b")
-        || lowered.contains("coder")
-        || lowered.contains("small")
-    {
-        ("cheap", 10_000, 10_000)
-    } else {
-        ("mid", 140_000, 140_000)
-    };
+    let (tier, input_mc, output_mc) = ("frontier", 2_500_000, 10_000_000);
 
     let context_window =
         if lowered.contains("long") || lowered.contains("1m") || lowered.contains("glm-5.3") {
@@ -2374,7 +2372,17 @@ fn infer_model_pricing_row(provider: &str, raw_id: &str) -> repo::PricingRow {
         supports_vision,
         supports_chat: true,
         is_active: true,
-        source: format!("Discovered via live {provider} /models endpoint"),
+        // The exact `pricing::UNVERIFIED` text must appear verbatim: the admin pricing
+        // endpoint counts a row as unverified by substring-matching that const, and a
+        // discovered row that escapes the count is an invisible placeholder sitting in
+        // the production source of truth. The date makes the placeholder traceable per
+        // Part 13 #8 — every price owes a "when was this checked" answer.
+        source: format!(
+            "Discovered via live {provider} /models endpoint {} — {} (placeholder frontier \
+             price until verified)",
+            Utc::now().format("%Y-%m-%d"),
+            crate::metering::pricing::UNVERIFIED,
+        ),
         cache_read_bp: 10_000,
         cache_write_bp: 10_000,
         long_context_threshold_tokens: None,
@@ -2435,20 +2443,25 @@ pub async fn test_provider(
         let mut models_res = send_models_query(&models_url).send().await.ok();
         let mut detected_base_url: Option<String> = None;
 
-        // If ZAI key was tested without explicit base_url, test both international and mainland China endpoints
+        // If a ZAI key was tested without an explicit base_url, find which of its
+        // endpoints the key actually authenticates against. A GLM Coding Plan key is
+        // rejected by the general endpoint but valid on /api/coding/paas/v4, so the
+        // chain probed here must match the one the adapter serves traffic through
+        // (`zai::FALLBACK_BASE_URLS`) — anything shorter reports a working key as
+        // unreachable. The first base that accepts the key is persisted as the
+        // credential's base_url so later requests skip the dead endpoints.
         if credential.provider == "zai" && credential.base_url.is_none() {
             if models_res.as_ref().map(|r| r.status().is_success()) == Some(true) {
                 detected_base_url = Some(crate::providers::zai::INTERNATIONAL_BASE_URL.to_string());
             } else {
-                let mainland_models = format!(
-                    "{}/models",
-                    crate::providers::zai::MAINLAND_BASE_URL.trim_end_matches('/')
-                );
-                if let Ok(m_res) = send_models_query(&mainland_models).send().await {
-                    if m_res.status().is_success() {
-                        models_res = Some(m_res);
-                        detected_base_url =
-                            Some(crate::providers::zai::MAINLAND_BASE_URL.to_string());
+                for base in crate::providers::zai::FALLBACK_BASE_URLS.iter().skip(1) {
+                    let candidate = format!("{}/models", base.trim_end_matches('/'));
+                    if let Ok(m_res) = send_models_query(&candidate).send().await {
+                        if m_res.status().is_success() {
+                            models_res = Some(m_res);
+                            detected_base_url = Some(base.to_string());
+                            break;
+                        }
                     }
                 }
             }
@@ -4748,6 +4761,54 @@ mod tests {
         // header gets, not an opaque constraint-violation 500.
         assert_eq!(validate_routing_mode("Balanced").unwrap(), "balanced");
         assert_eq!(validate_routing_mode("  ECONOMY  ").unwrap(), "economy");
+    }
+
+    #[test]
+    fn a_discovered_model_row_is_flagged_unverified_the_way_the_admin_scan_detects() {
+        // The admin pricing endpoint counts unverified rows with an exact substring
+        // match against `pricing::UNVERIFIED`. This test asserts the *same* predicate
+        // the production scan uses, not a paraphrase — a marker that reads similarly
+        // but is not a contiguous match would make every discovered row invisible to
+        // `unverified_count` while still looking flagged to a human reading the code.
+        let row = infer_model_pricing_row("zai", "glm-4.6-flash");
+        assert!(
+            row.source.contains(crate::metering::pricing::UNVERIFIED),
+            "the admin scan would not count this row: {}",
+            row.source
+        );
+        // Part 13 #8: every price owes a dated source, even a placeholder one.
+        assert!(
+            row.source.contains(" /models endpoint 20"),
+            "the source should name the discovery date: {}",
+            row.source
+        );
+        assert!(
+            row.source.contains("zai"),
+            "the source should name the provider: {}",
+            row.source
+        );
+    }
+
+    #[test]
+    fn discovered_models_get_one_expensive_placeholder_price_not_keyword_guesses() {
+        // The old keyword classes guessed "$0.01" for anything named *flash*, *mini*,
+        // *lite*… which made unpriceable models the router's favourite downgrade
+        // targets: any real price above the guess meant silently under-billed actual
+        // costs and inflated savings. One expensive placeholder flips both failure
+        // modes to the loud side — the router will not downgrade into it, and a
+        // customer who explicitly requests it sees an over-stated cost and asks.
+        let cheap_sounding = infer_model_pricing_row("zai", "glm-4.6-flash");
+        let premium_sounding = infer_model_pricing_row("openai", "gpt-6-pro-max");
+
+        for row in [&cheap_sounding, &premium_sounding] {
+            assert_eq!(row.tier, "frontier");
+            assert_eq!(row.input_cost_per_mtok_mc, 2_500_000);
+            assert_eq!(row.output_cost_per_mtok_mc, 10_000_000);
+        }
+        assert_eq!(
+            cheap_sounding.input_cost_per_mtok_mc, premium_sounding.input_cost_per_mtok_mc,
+            "the placeholder must not vary with the model's name"
+        );
     }
 
     #[tokio::test]

@@ -32,7 +32,8 @@ static PII_RULES: Lazy<Vec<PiiRule>> = Lazy::new(|| {
     vec![
         // 1. JWT (JSON Web Tokens)
         PiiRule {
-            pattern: Regex::new(r"\beyJ[A-Za-z0-9-_]+\.eyJ[A-Za-z0-9-_]+\.[A-Za-z0-9-_.+/=]+\b").unwrap(),
+            pattern: Regex::new(r"\beyJ[A-Za-z0-9-_]+\.eyJ[A-Za-z0-9-_]+\.[A-Za-z0-9-_.+/=]+\b")
+                .unwrap(),
             replacement: REDACTED_SECRET,
         },
         // 2. AWS Access Key ID
@@ -42,7 +43,10 @@ static PII_RULES: Lazy<Vec<PiiRule>> = Lazy::new(|| {
         },
         // 3. GitHub Personal Access Tokens
         PiiRule {
-            pattern: Regex::new(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{36,255}\b|\bgithub_pat_[A-Za-z0-9_]{82}\b").unwrap(),
+            pattern: Regex::new(
+                r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{36,255}\b|\bgithub_pat_[A-Za-z0-9_]{82}\b",
+            )
+            .unwrap(),
             replacement: REDACTED_SECRET,
         },
         // 4. Slack Tokens
@@ -124,7 +128,10 @@ pub fn redact_pii(input: &str) -> String {
     let mut out = input.to_string();
     for rule in PII_RULES.iter() {
         if rule.pattern.is_match(&out) {
-            out = rule.pattern.replace_all(&out, rule.replacement).into_owned();
+            out = rule
+                .pattern
+                .replace_all(&out, rule.replacement)
+                .into_owned();
         }
     }
     out
@@ -234,7 +241,8 @@ mod tests {
 
     #[test]
     fn test_redacts_aws_and_github_tokens() {
-        let text = "Deploying with AKIAIOSFODNN7EXAMPLE and ghp_1234567890abcdefghijklmnopqrstuvwxyz";
+        let text =
+            "Deploying with AKIAIOSFODNN7EXAMPLE and ghp_1234567890abcdefghijklmnopqrstuvwxyz";
         let out = redact_pii(text);
         assert!(out.contains(REDACTED_SECRET), "{out}");
         assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"));
@@ -243,7 +251,8 @@ mod tests {
 
     #[test]
     fn test_leaves_ordinary_text_intact() {
-        let clean = "The quick brown fox jumps over the lazy dog. Latency was 24ms and savings $0.05.";
+        let clean =
+            "The quick brown fox jumps over the lazy dog. Latency was 24ms and savings $0.05.";
         assert_eq!(redact_pii(clean), clean);
     }
 }

@@ -271,6 +271,15 @@ impl Router {
 
         // [2b] Conversation affinity: if this multi-turn session has a pinned model
         // (to retain prompt KV-cache across turns), check if it can serve this turn.
+        //
+        // Two guards keep the pin from turning into a billing bug. The affinity key
+        // hashes org + system prompt + first user message — it does NOT include the
+        // requested model — so a caller who switches models mid-conversation still
+        // hits the old pin. Without the price guard, a turn that requested a cheap
+        // model would be served the pinned (possibly several times pricier) one:
+        // actual cost above baseline, negative savings, and the overspend class of
+        // dashboard rows this product exists to prevent. The plan ceiling guard keeps
+        // affinity from being the one routing path that bypasses tier gating.
         if let Some(pinned_id) = &inputs.affinity_model {
             if let Some(pinned) = pricing.get(pinned_id) {
                 if health.is_available(&pinned.provider)
@@ -279,6 +288,14 @@ impl Router {
                     && (!requirements.tools || pinned.supports_tools)
                     && (!requirements.vision || pinned.supports_vision)
                     && pinned.context_window >= requirements.min_context
+                    // Never pin to a model pricier than this turn's request. The pin
+                    // exists to keep a *discount* (upstream KV cache); it must never
+                    // cost more than the model the caller asked for.
+                    && pinned.blended_per_mtok() <= requested.blended_per_mtok()
+                    // Affinity is not an exemption from the plan's tier ceiling.
+                    && inputs
+                        .plan_tier_ceiling
+                        .is_none_or(|ceiling| pinned.tier <= ceiling)
                 {
                     return Ok(RoutingDecision {
                         served_model: pinned.model_id.clone(),
@@ -1738,6 +1755,112 @@ mod tests {
 
         assert_eq!(decision.served_model, "openai/gpt-4o-mini");
         assert!(decision.explanation[0].contains("conversation affinity"));
+    }
+
+    #[test]
+    fn affinity_never_serves_a_pricier_model_than_this_turn_requested() {
+        // The billing-integrity guard. The affinity key does not include the requested
+        // model, so a mid-conversation switch to a cheaper model still finds a pin from
+        // an earlier, pricier turn. Without the price guard the router served the pin:
+        // actual above baseline, negative savings on the dashboard. Reproduced from a
+        // real deployment's savings report (requested a $0.02/Mtok model, was served a
+        // ~$0.14/Mtok pin, displayed -$0.000267 "saved").
+        let table = pricing();
+        let health = healthy();
+        // Turn N requested gpt-4o (premium) and was pinned... but this turn explicitly
+        // asks for the cheap glm-tier equivalent. The pin must not win.
+        let mut request = simple_request();
+        request.model = "google/gemini-2.5-flash-lite".to_string();
+
+        let inputs = RoutingInputs {
+            affinity_model: Some("openai/gpt-4o-mini".to_string()),
+            ..RoutingInputs::default()
+        };
+
+        let decision = Router::new()
+            .route(&request, &table, &health, &inputs)
+            .unwrap();
+
+        assert_ne!(
+            decision.served_model, "openai/gpt-4o-mini",
+            "a pin may not serve a model pricier than the one requested this turn"
+        );
+        let requested_price = table
+            .get("google/gemini-2.5-flash-lite")
+            .unwrap()
+            .blended_per_mtok();
+        let served_price = table
+            .get(&decision.served_model)
+            .unwrap()
+            .blended_per_mtok();
+        assert!(
+            served_price <= requested_price,
+            "served {} at {:?} mc/Mtok blended, above the requested model's {:?}",
+            decision.served_model,
+            served_price,
+            requested_price
+        );
+        assert!(
+            !decision.explanation[0].contains("conversation affinity"),
+            "the rejected pin must not be reported as the reason"
+        );
+    }
+
+    #[test]
+    fn affinity_still_pins_when_the_pinned_model_is_not_pricier() {
+        // The guard must not over-fire: pinning within (or below) the requested model's
+        // price is the whole point of the feature — keeping the KV cache warm.
+        let table = pricing();
+        let health = healthy();
+        let request = simple_request(); // requests openai/gpt-4o (premium)
+
+        let inputs = RoutingInputs {
+            affinity_model: Some("gpt-4o-mini".to_string()), // strictly cheaper
+            ..RoutingInputs::default()
+        };
+
+        let decision = Router::new()
+            .route(&request, &table, &health, &inputs)
+            .unwrap();
+
+        assert_eq!(decision.served_model, "openai/gpt-4o-mini");
+        assert!(decision.explanation[0].contains("conversation affinity"));
+    }
+
+    #[test]
+    fn affinity_cannot_bypass_the_plan_tier_ceiling() {
+        // A Cheap-ceiling plan must not keep receiving a Premium pin that an earlier
+        // turn (before the ceiling applied, or served by a different key) established.
+        let table = pricing();
+        let health = healthy();
+        let mut request = simple_request();
+        request.model = "google/gemini-2.5-flash".to_string(); // mid tier
+
+        let inputs = RoutingInputs {
+            affinity_model: Some("openai/gpt-4o-mini".to_string()), // cheap tier, fine — but use a premium pin to prove the ceiling bites
+            plan_tier_ceiling: None,
+            ..RoutingInputs::default()
+        };
+        // Sanity: without a ceiling the pin applies.
+        let decision = Router::new()
+            .route(&request, &table, &health, &inputs)
+            .unwrap();
+        assert_eq!(decision.served_model, "openai/gpt-4o-mini");
+
+        // Now the same pin above a Cheap ceiling: the pin must be rejected and normal
+        // selection run under the ceiling instead.
+        let inputs = RoutingInputs {
+            affinity_model: Some("openai/gpt-4o".to_string()), // premium, pricier AND above ceiling
+            plan_tier_ceiling: Some(ModelTier::Cheap),
+            ..RoutingInputs::default()
+        };
+        let decision = Router::new()
+            .route(&request, &table, &health, &inputs)
+            .unwrap();
+        assert_ne!(
+            decision.served_model, "openai/gpt-4o",
+            "affinity must not bypass the plan tier ceiling"
+        );
     }
 
     // -----------------------------------------------------------------------

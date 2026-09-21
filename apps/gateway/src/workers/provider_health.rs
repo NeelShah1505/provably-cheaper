@@ -153,71 +153,83 @@ pub async fn probe_reachable(
         None => crate::providers::Credential::new(key),
     };
 
-    let base_url = credential
-        .base_url
-        .as_deref()
-        .unwrap_or_else(|| provider.default_base_url());
-    let models_url = format!("{}/models", base_url.trim_end_matches('/'));
+    let auth = provider.auth_headers(&live);
 
-    let mut request = state.http.get(&models_url).timeout(PROBE_TIMEOUT);
-    for (header, value) in provider.auth_headers(&live) {
-        request = request.header(header, value);
-    }
-
-    match request.send().await {
-        Ok(response) => {
-            let status = response.status();
-            if status.is_success() {
-                Some(true)
-            } else if status == reqwest::StatusCode::NOT_FOUND
-                || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
-            {
-                // This provider has no listing endpoint. That is a fact about the provider,
-                // not about the credential — unknown, not broken.
-                None
-            } else if credential.provider == "zai" && credential.base_url.is_none() {
-                // If ZAI failed on international URL, try mainland China BigModel endpoint
-                let mainland_models = format!(
-                    "{}/models",
-                    crate::providers::zai::MAINLAND_BASE_URL.trim_end_matches('/')
-                );
-                let mut req2 = state.http.get(&mainland_models).timeout(PROBE_TIMEOUT);
-                for (h, v) in provider.auth_headers(&live) {
-                    req2 = req2.header(h, v);
-                }
-                if let Ok(resp2) = req2.send().await {
-                    if resp2.status().is_success() {
-                        return Some(true);
+    // ZAI without an explicit base_url: the key may be a GLM Coding Plan key that only
+    // authenticates on /api/coding/paas/v4, or a mainland-portal key. Probe the same
+    // chain the adapter serves traffic through so a working key cannot be reported
+    // unreachable — the chain and the adapter must never drift apart (see
+    // `zai::FALLBACK_BASE_URLS`).
+    if credential.provider == "zai" && credential.base_url.is_none() {
+        let mut saw_listing_absent = true;
+        for base in crate::providers::zai::FALLBACK_BASE_URLS {
+            let url = format!("{}/models", base.trim_end_matches('/'));
+            match fetch_models_status(&state.http, &url, &auth).await {
+                Some(status) if status.is_success() => return Some(true),
+                Some(status) => {
+                    if status != reqwest::StatusCode::NOT_FOUND
+                        && status != reqwest::StatusCode::METHOD_NOT_ALLOWED
+                    {
+                        // An endpoint that answered and refused us means the chain has a
+                        // real auth failure, not a missing route — but a later base may
+                        // still accept the key, so keep walking.
+                        saw_listing_absent = false;
                     }
                 }
-                Some(false)
-            } else {
-                // 401/403 is the case this whole worker exists to catch: the key is wrong,
-                // revoked, or out of quota. 5xx is the provider being down, which is also
-                // genuinely "not reachable right now".
-                Some(false)
+                None => {
+                    // Transport error on this base; try the next.
+                    saw_listing_absent = false;
+                }
             }
         }
-        // A transport error is a real unreachability, from this gateway's vantage point.
-        Err(_) => {
-            if credential.provider == "zai" && credential.base_url.is_none() {
-                let mainland_models = format!(
-                    "{}/models",
-                    crate::providers::zai::MAINLAND_BASE_URL.trim_end_matches('/')
-                );
-                let mut req2 = state.http.get(&mainland_models).timeout(PROBE_TIMEOUT);
-                for (h, v) in provider.auth_headers(&live) {
-                    req2 = req2.header(h, v);
-                }
-                if let Ok(resp2) = req2.send().await {
-                    if resp2.status().is_success() {
-                        return Some(true);
-                    }
-                }
-            }
+        // Every base either lacks a listing endpoint or refused the key. Only the
+        // former is "we could not check" — refused everywhere is unreachable.
+        if saw_listing_absent {
+            None
+        } else {
             Some(false)
         }
+    } else {
+        let base_url = credential
+            .base_url
+            .as_deref()
+            .unwrap_or_else(|| provider.default_base_url());
+        let models_url = format!("{}/models", base_url.trim_end_matches('/'));
+
+        match fetch_models_status(&state.http, &models_url, &auth).await {
+            Some(status) if status.is_success() => Some(true),
+            // This provider has no listing endpoint. That is a fact about the provider,
+            // not about the credential — unknown, not broken.
+            Some(status)
+                if status == reqwest::StatusCode::NOT_FOUND
+                    || status == reqwest::StatusCode::METHOD_NOT_ALLOWED =>
+            {
+                None
+            }
+            // 401/403 is the case this whole worker exists to catch: the key is wrong,
+            // revoked, or out of quota. 5xx is the provider being down, which is also
+            // genuinely "not reachable right now".
+            Some(_) => Some(false),
+            // A transport error is a real unreachability, from this gateway's vantage point.
+            None => Some(false),
+        }
     }
+}
+
+/// GET one `/models` URL with the given auth headers, returning the response status.
+///
+/// `None` means the request never got an HTTP answer (timeout, DNS, connection refused)
+/// — distinct from any status the provider itself returned.
+async fn fetch_models_status(
+    http: &reqwest::Client,
+    url: &str,
+    auth: &[(String, String)],
+) -> Option<reqwest::StatusCode> {
+    let mut request = http.get(url).timeout(PROBE_TIMEOUT);
+    for (header, value) in auth {
+        request = request.header(header, value);
+    }
+    request.send().await.ok().map(|r| r.status())
 }
 
 #[cfg(test)]

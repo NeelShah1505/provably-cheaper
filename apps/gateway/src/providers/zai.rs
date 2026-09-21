@@ -16,6 +16,23 @@ use std::time::Duration;
 
 pub const INTERNATIONAL_BASE_URL: &str = "https://api.z.ai/api/paas/v4";
 pub const MAINLAND_BASE_URL: &str = "https://open.bigmodel.cn/api/paas/v4";
+/// Endpoint for GLM Coding Plan subscriptions. Keys issued under a coding plan
+/// authenticate here and are rejected by the general endpoint above — verified
+/// 2026-09-21 (both endpoints exist and are auth-gated; a coding-plan key 401s on
+/// `api/paas/v4`). Without this in the chain, a valid coding-plan key shows as
+/// unreachable in the Providers dashboard while every real request fails over and
+/// fails, because the old two-endpoint fallback never tried the one base URL the
+/// key actually works against.
+pub const CODING_BASE_URL: &str = "https://api.z.ai/api/coding/paas/v4";
+
+/// Every base URL a key without an explicit `base_url` is tried against, in order.
+///
+/// Exported so the credential-test path and the provider-health sweep probe exactly
+/// the same chain the adapter serves real traffic through — a reachability display
+/// that checks fewer endpoints than the adapter would fall back to reports
+/// "unreachable" for keys that work.
+pub const FALLBACK_BASE_URLS: &[&str] =
+    &[INTERNATIONAL_BASE_URL, CODING_BASE_URL, MAINLAND_BASE_URL];
 
 pub const MODELS: &[&str] = &[
     "glm-5.3",
@@ -62,6 +79,9 @@ fn sanitize_zai_body(mut body: serde_json::Value, bare_model: &str) -> serde_jso
     body
 }
 
+// One parameter per concern of a single POST; a bundling struct would only relocate
+// them (see the same allowance on `Router::select_at_tier`).
+#[allow(clippy::too_many_arguments)]
 async fn do_chat_post(
     provider: &ZaiProvider,
     http: &reqwest::Client,
@@ -170,44 +190,27 @@ impl Provider for ZaiProvider {
         timeout: Duration,
         idempotency_key: Option<&str>,
     ) -> Result<NormalizedResponse> {
+        // With an explicit base_url the caller chose their endpoint; try only that.
+        // Otherwise walk the whole chain: general international, coding plan, mainland.
+        // The first success wins; if every base fails, the *primary* error is the one
+        // worth surfacing (a key bad on api.z.ai is the fact to report, not whatever
+        // open.bigmodel.cn said about a foreign key).
+        // A named local, not a match on the `as_deref()` expression: the slice below
+        // borrows the `Option`'s storage, and a scrutinee temporary would be dropped
+        // at the end of the match while `bases` is still live.
         let explicit_base = credential.base_url.as_deref();
-        let primary_base = explicit_base.unwrap_or(INTERNATIONAL_BASE_URL);
-        let primary_url = format!(
-            "{}{}",
-            primary_base.trim_end_matches('/'),
-            self.chat_path(model)
-        );
+        let bases: &[&str] = match &explicit_base {
+            Some(url) => std::slice::from_ref(url),
+            None => FALLBACK_BASE_URLS,
+        };
 
-        let res = do_chat_post(
-            self,
-            http,
-            &primary_url,
-            request,
-            model,
-            credential,
-            timeout,
-            idempotency_key,
-        )
-        .await;
-
-        // If no explicit base_url was set and the primary endpoint failed with auth/model error,
-        // fall back automatically to the mainland China BigModel endpoint.
-        if explicit_base.is_none() && res.is_err() {
-            let fallback_base = if primary_base == INTERNATIONAL_BASE_URL {
-                MAINLAND_BASE_URL
-            } else {
-                INTERNATIONAL_BASE_URL
-            };
-            let fallback_url = format!(
-                "{}{}",
-                fallback_base.trim_end_matches('/'),
-                self.chat_path(model)
-            );
-
-            if let Ok(fallback_res) = do_chat_post(
+        let mut primary_err = None;
+        for (i, base) in bases.iter().enumerate() {
+            let url = format!("{}{}", base.trim_end_matches('/'), self.chat_path(model));
+            match do_chat_post(
                 self,
                 http,
-                &fallback_url,
+                &url,
                 request,
                 model,
                 credential,
@@ -216,11 +219,16 @@ impl Provider for ZaiProvider {
             )
             .await
             {
-                return Ok(fallback_res);
+                Ok(response) => return Ok(response),
+                Err(e) => {
+                    if i == 0 {
+                        primary_err = Some(e);
+                    }
+                }
             }
         }
-
-        res
+        Err(primary_err
+            .expect("bases is never empty: it is either the explicit base or FALLBACK_BASE_URLS"))
     }
 
     async fn chat_stream(
@@ -233,12 +241,10 @@ impl Provider for ZaiProvider {
         idempotency_key: Option<&str>,
     ) -> Result<ChunkStream> {
         let explicit_base = credential.base_url.as_deref();
-        let primary_base = explicit_base.unwrap_or(INTERNATIONAL_BASE_URL);
-        let primary_url = format!(
-            "{}{}",
-            primary_base.trim_end_matches('/'),
-            self.chat_path(model)
-        );
+        let bases: &[&str] = match &explicit_base {
+            Some(url) => std::slice::from_ref(url),
+            None => FALLBACK_BASE_URLS,
+        };
 
         let mut body = self.build_body(request, model);
         if let Some(map) = body.as_object_mut() {
@@ -248,45 +254,30 @@ impl Provider for ZaiProvider {
         let headers =
             crate::providers::with_idempotency_key(self.auth_headers(credential), idempotency_key);
 
-        let res = openai::open_stream(
-            http,
-            &primary_url,
-            body.clone(),
-            headers.clone(),
-            self.id(),
-            timeout,
-            openai::parse_stream_chunk,
-        )
-        .await;
-
-        if explicit_base.is_none() && res.is_err() {
-            let fallback_base = if primary_base == INTERNATIONAL_BASE_URL {
-                MAINLAND_BASE_URL
-            } else {
-                INTERNATIONAL_BASE_URL
-            };
-            let fallback_url = format!(
-                "{}{}",
-                fallback_base.trim_end_matches('/'),
-                self.chat_path(model)
-            );
-
-            if let Ok(fallback_res) = openai::open_stream(
+        let mut primary_err = None;
+        for (i, base) in bases.iter().enumerate() {
+            let url = format!("{}{}", base.trim_end_matches('/'), self.chat_path(model));
+            match openai::open_stream(
                 http,
-                &fallback_url,
-                body,
-                headers,
+                &url,
+                body.clone(),
+                headers.clone(),
                 self.id(),
                 timeout,
                 openai::parse_stream_chunk,
             )
             .await
             {
-                return Ok(fallback_res);
+                Ok(stream) => return Ok(stream),
+                Err(e) => {
+                    if i == 0 {
+                        primary_err = Some(e);
+                    }
+                }
             }
         }
-
-        res
+        Err(primary_err
+            .expect("bases is never empty: it is either the explicit base or FALLBACK_BASE_URLS"))
     }
 }
 
@@ -314,5 +305,25 @@ mod tests {
         req.temperature = Some(0.0);
         let body = provider.build_body(&req, "glm-4-flash");
         assert_eq!(body["temperature"], 0.01);
+    }
+
+    #[test]
+    fn the_fallback_chain_includes_the_coding_plan_endpoint() {
+        // A GLM Coding Plan key authenticates only against /api/coding/paas/v4. If that
+        // base is missing from the chain, a valid key is reported unreachable by every
+        // probe that uses FALLBACK_BASE_URLS while the adapter simultaneously fails to
+        // serve it — the exact "zai is unreachable" dashboard state.
+        assert!(FALLBACK_BASE_URLS.contains(&CODING_BASE_URL));
+        assert_eq!(FALLBACK_BASE_URLS.first(), Some(&INTERNATIONAL_BASE_URL));
+        assert!(FALLBACK_BASE_URLS.contains(&MAINLAND_BASE_URL));
+        // No duplicates: a double attempt doubles the provider-side error budget a
+        // failing key burns on every request.
+        let mut seen = std::collections::HashSet::new();
+        for base in FALLBACK_BASE_URLS {
+            assert!(
+                seen.insert(base),
+                "duplicate base URL in the zai fallback chain"
+            );
+        }
     }
 }

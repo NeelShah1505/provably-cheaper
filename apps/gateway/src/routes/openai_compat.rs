@@ -2129,8 +2129,12 @@ async fn stream_chat(
                 let _ = usage::emit(state.store.as_ref(), &event).await;
 
                 state.metrics.record_request("/v1/chat/completions", 200);
-                state.metrics.record_overhead_ms(outcome.gateway_overhead_ms);
-                state.metrics.record_latency_ms(outcome.total_latency_ms as f64);
+                state
+                    .metrics
+                    .record_overhead_ms(outcome.gateway_overhead_ms);
+                state
+                    .metrics
+                    .record_latency_ms(outcome.total_latency_ms as f64);
 
                 let sse_chunks = crate::cache::streaming::StreamReplayer::to_sse_chunks(
                     &hit.entry.response,
@@ -2150,7 +2154,9 @@ async fn stream_chat(
                     header::CONTENT_TYPE,
                     HeaderValue::from_static("text/event-stream; charset=utf-8"),
                 );
-                response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
                 for (name, value) in outcome.headers() {
                     response.headers_mut().insert(name, value);
                 }

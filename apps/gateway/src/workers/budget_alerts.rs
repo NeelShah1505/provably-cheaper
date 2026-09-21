@@ -201,6 +201,9 @@ fn parse_mailbox(raw: &str, default_fallback: &str) -> lettre::message::Mailbox 
 }
 
 /// Low-level SMTP email dispatcher supporting STARTTLS, direct SSL/TLS, and plain unencrypted relays.
+// One parameter per SMTP-session knob; bundling them into a config struct here would
+// just move the ten fields one level down without hiding anything.
+#[allow(clippy::too_many_arguments)]
 pub async fn send_smtp_message(
     host: &str,
     port: u16,
@@ -332,7 +335,7 @@ pub async fn send_smtp_message(
                 || raw_err.contains("BadCredentials")
                 || raw_err.contains("Username and Password not accepted")
             {
-                format!("SMTP authentication failed (535 Bad Credentials). If using Gmail, you must use a 16-character Google App Password (not your personal Google account password) and ensure 2-Step Verification is on.")
+                "SMTP authentication failed (535 Bad Credentials). If using Gmail, you must use a 16-character Google App Password (not your personal Google account password) and ensure 2-Step Verification is on.".to_string()
             } else if raw_err.contains("connection refused")
                 || raw_err.contains("timed out")
                 || raw_err.contains("ConnectionRefused")
