@@ -816,6 +816,16 @@ pub async fn execute_with_headroom(
 
     let configured_providers = get_configured_providers(state, auth.org_id).await;
     let policy = load_policy(state, auth).await;
+
+    // ---- [6d] Enterprise PII & Privacy Redaction Shield --------------------------
+    let should_redact_pii = policy
+        .as_ref()
+        .and_then(|p| p.rules.iter().find_map(|r| r.action.redact_pii))
+        .unwrap_or(false);
+
+    if should_redact_pii {
+        crate::engine::pii::redact_request_pii(&mut request);
+    }
     // Lift the free-tier model ceiling only when the org has BYOK credentials stored in
     // the database. Shared pooled keys (config-sourced) do NOT qualify — those are Aegis
     // platform keys and the ceiling still protects platform economics on the free plan.

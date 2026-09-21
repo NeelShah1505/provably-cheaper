@@ -53,6 +53,40 @@ static SECRET_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
         // fragment of a malformed credential reaches a log line and the PEM markers
         // themselves get truncated out of it.
         r#""private_key"\s*:\s*"[^"]*""#,
+        // JWT tokens
+        r"\beyJ[A-Za-z0-9-_]+\.eyJ[A-Za-z0-9-_]+\.[A-Za-z0-9-_.+/=]+\b",
+        // AWS Access Key ID
+        r"\bAKIA[0-9A-Z]{16}\b",
+        // GitHub Personal Access Tokens
+        r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{36,255}\b|\bgithub_pat_[A-Za-z0-9_]{82}\b",
+        // Slack Tokens
+        r"\bxox[baprs]-[0-9]{10,13}-[0-9]{10,13}[a-zA-Z0-9-]*\b",
+        // Payment Cards (16 digits formatted or continuous candidate)
+        r"\b(?:\d{4}[ -]){3}\d{4}\b|\b\d{16}\b",
+        // Card CVV / CVC with context
+        r"(?i)\b(?:cvv|cvc|security code)[#:\s]+[0-9]{3,4}\b",
+        // Aadhaar Number (India: 12 digits, first digit 2-9)
+        r"\b[2-9]\d{3}[ -]\d{4}[ -]\d{4}\b|\b[2-9]\d{11}\b",
+        // PAN Card (India: 5 uppercase letters, 4 digits, 1 uppercase letter)
+        r"\b[A-Z]{5}[0-9]{4}[A-Z]\b",
+        // US Social Security Number (SSN)
+        r"\b\d{3}[ -]\d{2}[ -]\d{4}\b",
+        // Indian Passport (1 letter A-PR-WY, 7 digits)
+        r"\b[A-PR-WYa-pr-wy][0-9]{7}\b",
+        // Contextual Passport
+        r"(?i)\b(?:passport[#:\s]+)[A-Z0-9]{6,9}\b",
+        // Indian Driving License
+        r"\b[A-Z]{2}[ -]?[0-9]{2}[ -]?[0-9]{4}[ -]?[0-9]{7}\b",
+        // Indian Voter ID (EPIC)
+        r"\b[A-Z]{3}[0-9]{7}\b",
+        // Indian IFSC Code
+        r"\b[A-Z]{4}0[A-Z0-9]{6}\b",
+        // Email Addresses
+        r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
+        // Indian Mobile Numbers (10 digits starting with 6-9)
+        r"(?:\+91[ -]?|0)?[6-9]\d{4}[ -]?\d{5}\b",
+        // International E.164 Phone Numbers
+        r"\+(?:[0-9] ?){7,14}[0-9]\b",
     ]
     .iter()
     .filter_map(|p| Regex::new(p).ok())
@@ -285,5 +319,25 @@ mod tests {
         // Non-secret diagnostic content must survive, or the logs become useless.
         assert!(out.contains("/v1/chat/completions"));
         assert!(out.contains("gpt-4o"));
+    }
+
+    #[test]
+    fn redacts_aadhaar_pan_and_passports_in_logs() {
+        let line = "user requested KYC with aadhaar 4532 9876 1234 and pan ABCDE1234F and passport K1234567";
+        let out = redact(line);
+        assert!(!out.contains("4532 9876 1234"), "{out}");
+        assert!(!out.contains("ABCDE1234F"), "{out}");
+        assert!(!out.contains("K1234567"), "{out}");
+        assert!(out.contains(REDACTED));
+    }
+
+    #[test]
+    fn redacts_phone_cards_and_developer_tokens_in_logs() {
+        let line = "error contacting customer phone +91 9876543210 card 4111 2222 3333 4444 aws AKIAIOSFODNN7EXAMPLE";
+        let out = redact(line);
+        assert!(!out.contains("9876543210"), "{out}");
+        assert!(!out.contains("4111 2222 3333 4444"), "{out}");
+        assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"), "{out}");
+        assert!(out.contains(REDACTED));
     }
 }

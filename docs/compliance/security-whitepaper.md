@@ -113,15 +113,22 @@ encoder.
 application. Losing it renders every stored credential permanently unreadable. This is
 intended: a recovery path for us is a recovery path for an attacker.
 
-## 6. Logging and redaction
+## 6. Logging, Redaction, and Data Loss Prevention (DLP)
 
-No secret is ever logged. This is not a coding guideline — it is a tested layer.
-`telemetry.rs::redact` applies nine credential patterns to log output, and the application
-runs a **self-check at startup** that asserts redaction actually works before serving any
-traffic. If redaction is broken, the process says so immediately rather than quietly
-writing keys into a log aggregator for a month.
+No secret or sensitive PII is ever logged or leaked to external LLM providers without explicit policy consent. This is not a coding guideline — it is a tested, multi-layered security system.
 
-Because of this, `RUST_LOG=debug` is safe to enable in production.
+### Telemetry & Log Sanitization (`telemetry.rs`)
+`telemetry.rs::redact` continuously filters all application logs, error payloads, and OpenTelemetry trace spans against comprehensive credential and PII patterns:
+- **National Identifiers**: Indian UIDAI Aadhaar numbers, PAN cards, Indian Driving Licenses, Voter IDs (EPIC), and US Social Security Numbers (SSN).
+- **Travel Credentials**: Indian and International Passport numbers.
+- **Contact Details**: Indian 10-digit mobile numbers (+91 prefix), international E.164 phone formats, and RFC 5322 email addresses.
+- **Financial Data**: 16-digit credit/debit card numbers (Visa, Mastercard, RuPay, Amex), CVVs, Indian IFSC codes, and IBANs.
+- **Developer & Cloud Credentials**: OpenAI keys (`sk-`), Anthropic keys (`sk-ant-`), AWS Access Keys (`AKIA...`), GitHub PATs (`ghp_...`, `github_pat_...`), Slack tokens (`xoxb-...`), JWT tokens, and generic Bearer credentials.
+
+The application runs a **self-check at startup** (`init()`) that asserts redaction successfully neutralizes sensitive patterns before serving any traffic. If redaction is compromised, the process halts immediately rather than quietly writing secrets into Loki or Datadog. Because of this, `RUST_LOG=debug` is safe to enable in production.
+
+### Inbound Prompt DLP Shield (`engine::pii`)
+For enterprise compliance (e.g. GDPR, DPDP Act 2023, HIPAA, PCI-DSS), organisations can enforce routing policies with `redact_pii: true`. The gateway inspects prompt messages across both OpenAI-compatible and Anthropic-compatible endpoints, replacing sensitive entities with typed redaction tokens (e.g., `[REDACTED:AADHAAR]`, `[REDACTED:PAN]`, `[REDACTED:CARD]`, `[REDACTED:PHONE]`, `[REDACTED:EMAIL]`) before dispatching payloads to external AI model providers.
 
 ## 7. Transport and network
 

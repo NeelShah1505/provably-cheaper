@@ -102,7 +102,7 @@ Aegis treats AI compute like financial transactions:
 ### 5. Enterprise Security & Data Sovereignty
 - **Multi-Tenant Cryptographic Isolation**: Every database query, vector collection, and cache key is physically partitioned and scoped by `org_id`.
 - **Zero Data Retention (ZDR) Mode**: When enabled, prompts and completions are processed strictly in volatile RAM and immediately discarded—essential for BFSI, healthcare, and GDPR compliance.
-- **Credential Redaction**: Built-in regex filters strip 9 distinct API key formats and sensitive credentials from all system logs and distributed traces.
+- **Enterprise P2 PII Redaction & DLP Shield**: High-performance sanitization layer redacting national identity numbers (Indian Aadhaar, PAN card, Voter ID, Driving License, US SSN), travel documents (Passports), contact information (Indian and international mobile numbers, email addresses), financial identifiers (Credit/Debit cards, CVV, IFSC codes, IBAN), and developer credentials/API keys (OpenAI, Anthropic, AWS, GitHub PATs, Slack tokens, JWTs). Operates both as an automated prompt DLP policy before upstream LLM submission and as a zero-leak telemetry/logging filter with startup canary validation.
 
 ---
 

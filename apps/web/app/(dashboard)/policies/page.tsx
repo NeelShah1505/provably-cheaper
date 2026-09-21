@@ -34,8 +34,18 @@ const PRESETS: Array<{
     model_tier?: string;
     pin_model?: string;
     deny?: boolean;
+    redact_pii?: boolean;
   };
 }> = [
+  {
+    id: "pii-shield",
+    label: "Enterprise PII & Privacy Shield",
+    badge: "DLP Guard",
+    description:
+      "Automatically sanitizes personal identity numbers (Aadhaar, PAN, Passports), phone numbers, payment cards, and credentials from prompts before hitting AI models.",
+    condition: {},
+    action: { redact_pii: true },
+  },
   {
     id: "pin-complex",
     label: "Never downgrade complex work",
@@ -92,7 +102,7 @@ export default function PoliciesPage() {
   const [condTools, setCondTools] = useState<string>("any");
 
   // Visual Action (THEN)
-  const [actionType, setActionType] = useState<"passthrough" | "tier" | "pin" | "deny">("passthrough");
+  const [actionType, setActionType] = useState<"passthrough" | "tier" | "pin" | "deny" | "redact_pii">("passthrough");
   const [actionTier, setActionTier] = useState<string>("cheap");
   const [actionPinModel, setActionPinModel] = useState<string>("openai/gpt-4o-mini");
 
@@ -125,6 +135,8 @@ export default function PoliciesPage() {
       then.pin_model = actionPinModel.trim() || "openai/gpt-4o-mini";
     } else if (actionType === "deny") {
       then.deny = true;
+    } else if (actionType === "redact_pii") {
+      then.redact_pii = true;
     }
 
     return { when, then };
@@ -192,6 +204,8 @@ export default function PoliciesPage() {
       setActionPinModel(found.action.pin_model);
     } else if (found.action.deny) {
       setActionType("deny");
+    } else if (found.action.redact_pii) {
+      setActionType("redact_pii");
     }
   }
 
@@ -275,6 +289,8 @@ export default function PoliciesPage() {
       actionText = `Pin strictly to ${rule.then.pin_model}`;
     } else if (rule.then.deny) {
       actionText = "Block request outright (403)";
+    } else if (rule.then.redact_pii) {
+      actionText = "Sanitize PII & Credentials (DLP Shield)";
     }
 
     return {
@@ -548,6 +564,32 @@ export default function PoliciesPage() {
                         </span>
                         <span className="block text-[10px] font-normal text-[var(--color-muted-light)] mt-0.5">
                           Deny with 403 Forbidden
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActionType("redact_pii");
+                          setActivePreset(null);
+                        }}
+                        className={`col-span-2 rounded-md border p-2 text-left text-xs font-bold transition-all ${
+                          actionType === "redact_pii"
+                            ? "border-[var(--color-ink)] bg-[var(--color-surface)] shadow-[1px_1px_0_0_var(--color-ink)] text-[var(--color-ink)]"
+                            : "border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-muted)] hover:bg-[var(--color-surface)]"
+                        }`}
+                      >
+                        <span className="flex items-center gap-1.5">
+                          <svg className="w-3.5 h-3.5 text-emerald-600 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
+                          </svg>
+                          <span>Redact PII (DLP Shield)</span>
+                          <span className="ml-auto inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-mono font-semibold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-400">
+                            Enterprise P2
+                          </span>
+                        </span>
+                        <span className="block text-[10px] font-normal text-[var(--color-muted-light)] mt-0.5">
+                          Sanitizes Aadhaar, PAN, Passports, SSN, Phone, Cards, and Secrets before forwarding
                         </span>
                       </button>
                     </div>

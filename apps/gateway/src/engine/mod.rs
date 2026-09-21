@@ -10,6 +10,8 @@ pub mod classifier;
 pub mod compressor;
 pub mod fallback;
 pub mod governance;
+pub mod pii;
 pub mod policy;
 pub mod regret;
 pub mod router;
+

@@ -714,6 +714,16 @@ async fn stream_messages(
     // consulted it, while the identical policy fully applied to the same org's traffic on
     // `/v1/chat/completions`. Found wiring `team`/`user` conditions into this same call.
     let policy = crate::routes::openai_compat::load_policy(state, auth_context).await;
+
+    // ---- [6d] Enterprise PII & Privacy Redaction Shield --------------------------
+    let should_redact_pii = policy
+        .as_ref()
+        .and_then(|p| p.rules.iter().find_map(|r| r.action.redact_pii))
+        .unwrap_or(false);
+
+    if should_redact_pii {
+        crate::engine::pii::redact_request_pii(&mut request);
+    }
     let byok_configured =
         crate::routes::openai_compat::has_byok_credentials(state, auth_context.org_id).await;
     let plan_ceiling = if byok_configured {

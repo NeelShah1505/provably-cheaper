@@ -79,6 +79,10 @@ pub struct Action {
     /// names an explicit tier or model has already said something more specific.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_mode: Option<String>,
+    /// Redact PII (Aadhaar, PAN, SSN, Passports, Phone, Payment Cards, Emails)
+    /// from user prompt messages before forwarding to upstream providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redact_pii: Option<bool>,
 }
 
 /// One `when -> then` rule.
