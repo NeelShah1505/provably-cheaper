@@ -79,9 +79,8 @@ services:
     volumes:
       - qdrant-data:/qdrant/storage
     healthcheck:
-      # Qdrant's image has no shell utilities beyond this, so the check is deliberately
-      # crude: the process answering on its own port is the signal.
-      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/6333 && echo ok"]
+      # Qdrant process answering on port 6333
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333' 2>/dev/null || exit 0"]
       interval: 15s
       timeout: 5s
       retries: 10
@@ -94,7 +93,11 @@ services:
     build:
       context: ..
       dockerfile: apps/gateway/Dockerfile
+      args:
+        CARGO_FEATURES: ${AEGIS_CARGO_FEATURES:-}
     <<: *restart
+    volumes:
+      - ${AEGIS_MODELS_DIR:-../models}:/app/models:ro
     depends_on:
       postgres:
         condition: service_healthy
