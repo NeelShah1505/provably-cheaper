@@ -465,7 +465,13 @@ impl PricingTable {
         let s =
             |provider: &str, date: &str| format!("{provider} published pricing — verified {date}");
 
-        // Verified 2026-08-21 against each published pricing page.
+        // Verified 2026-08-21 against each published pricing page, then re-verified
+        // 2026-09-21 provider by provider against every live official pricing page. The
+        // re-verification found and fixed real errors — most seriously the entire Z.AI
+        // block, whose seeded rates were fractions of the published ones (glm-5.3-flash
+        // seeded at $0.02/$0.02 against a published $0.15/$0.50, ~7x on input), meaning
+        // every request the router served on those models was metered at a fraction of
+        // its true cost. Individual rows carry the date they were last actually checked.
         //
         // Three conservative choices, applied consistently, because every one of these
         // numbers becomes a savings claim on a customer invoice:
@@ -489,7 +495,7 @@ impl PricingTable {
                 400_000,
                 true,
                 true,
-                s("OpenAI", "2026-08-21"),
+                s("OpenAI", "2026-09-21"),
             ),
             m(
                 "openai/gpt-5-mini",
@@ -501,7 +507,7 @@ impl PricingTable {
                 400_000,
                 true,
                 true,
-                s("OpenAI", "2026-08-21"),
+                s("OpenAI", "2026-09-21"),
             ),
             m(
                 "openai/gpt-5-nano",
@@ -513,7 +519,7 @@ impl PricingTable {
                 400_000,
                 true,
                 true,
-                s("OpenAI", "2026-08-21"),
+                s("OpenAI", "2026-09-21"),
             ),
             m(
                 "openai/gpt-4o",
@@ -525,7 +531,7 @@ impl PricingTable {
                 128_000,
                 true,
                 true,
-                s("OpenAI", "2026-08-21"),
+                s("OpenAI", "2026-09-21"),
             ),
             m(
                 "openai/gpt-4o-mini",
@@ -537,7 +543,7 @@ impl PricingTable {
                 128_000,
                 true,
                 true,
-                s("OpenAI", "2026-08-21"),
+                s("OpenAI", "2026-09-21"),
             ),
             m(
                 "openai/gpt-4.1",
@@ -549,7 +555,7 @@ impl PricingTable {
                 1_047_576,
                 true,
                 true,
-                s("OpenAI", "2026-08-21"),
+                s("OpenAI", "2026-09-21"),
             ),
             m(
                 "openai/gpt-4.1-mini",
@@ -561,7 +567,7 @@ impl PricingTable {
                 1_047_576,
                 true,
                 true,
-                s("OpenAI", "2026-08-21"),
+                s("OpenAI", "2026-09-21"),
             ),
             m(
                 "openai/gpt-4.1-nano",
@@ -573,7 +579,7 @@ impl PricingTable {
                 1_047_576,
                 true,
                 true,
-                s("OpenAI", "2026-08-21"),
+                s("OpenAI", "2026-09-21"),
             ),
             m(
                 "openai/o3",
@@ -585,7 +591,7 @@ impl PricingTable {
                 200_000,
                 true,
                 true,
-                s("OpenAI", "2026-08-21"),
+                s("OpenAI", "2026-09-21"),
             ),
             m(
                 "openai/o4-mini",
@@ -597,7 +603,7 @@ impl PricingTable {
                 200_000,
                 true,
                 true,
-                s("OpenAI", "2026-08-21"),
+                s("OpenAI", "2026-09-21"),
             ),
             m(
                 "openai/text-embedding-3-small",
@@ -609,7 +615,7 @@ impl PricingTable {
                 8_191,
                 false,
                 false,
-                s("OpenAI", "2026-08-21"),
+                s("OpenAI", "2026-09-21"),
             ),
             m(
                 "openai/text-embedding-3-large",
@@ -621,7 +627,7 @@ impl PricingTable {
                 8_191,
                 false,
                 false,
-                s("OpenAI", "2026-08-21"),
+                s("OpenAI", "2026-09-21"),
             ),
             // ---------------- Anthropic ----------------
             // platform.claude.com/docs/en/about-claude/pricing
@@ -629,6 +635,18 @@ impl PricingTable {
             // Sonnet 5 at $2/$10 is cheaper than Sonnet 4.5 at $3/$15, so the router now
             // prefers it — a real saving that exists only because this table is current.
             // That is the case for the monthly pricing runbook in one line.
+            m(
+                "anthropic/claude-fable-5-1",
+                "anthropic",
+                "Claude Fable 5.1",
+                ModelTier::Frontier,
+                10.00,
+                50.00,
+                1_000_000,
+                true,
+                true,
+                s("Anthropic", "2026-09-21"),
+            ),
             m(
                 "anthropic/claude-fable-5",
                 "anthropic",
@@ -639,7 +657,7 @@ impl PricingTable {
                 1_000_000,
                 true,
                 true,
-                s("Anthropic", "2026-08-21"),
+                s("Anthropic", "2026-09-21"),
             ),
             m(
                 "anthropic/claude-opus-5",
@@ -651,7 +669,7 @@ impl PricingTable {
                 1_000_000,
                 true,
                 true,
-                s("Anthropic", "2026-08-21"),
+                s("Anthropic", "2026-09-21"),
             ),
             m(
                 "anthropic/claude-opus-4-8",
@@ -663,7 +681,7 @@ impl PricingTable {
                 1_000_000,
                 true,
                 true,
-                s("Anthropic", "2026-08-21"),
+                s("Anthropic", "2026-09-21"),
             ),
             m(
                 "anthropic/claude-opus-4-7",
@@ -711,7 +729,7 @@ impl PricingTable {
                 1_000_000,
                 true,
                 true,
-                s("Anthropic", "2026-08-21"),
+                s("Anthropic", "2026-09-21"),
             ),
             m(
                 "anthropic/claude-sonnet-4-6",
@@ -723,7 +741,7 @@ impl PricingTable {
                 1_000_000,
                 true,
                 true,
-                s("Anthropic", "2026-08-21"),
+                s("Anthropic", "2026-09-21"),
             ),
             m(
                 "anthropic/claude-sonnet-4-5",
@@ -747,33 +765,64 @@ impl PricingTable {
                 200_000,
                 true,
                 true,
-                s("Anthropic", "2026-08-21"),
+                s("Anthropic", "2026-09-21"),
             ),
             // ---------------- Google ----------------
-            // ai.google.dev/gemini-api/docs/pricing — base context tier.
+            // ai.google.dev/gemini-api/docs/pricing — base context tier. Re-verified
+            // 2026-09-21: 3.6 Flash is $0.75/$3.75 (the seed previously carried
+            // $0.30/$2.50, which under-billed every request it served by ~60%), and
+            // 3.1 Pro Preview is $2.00/$12.00 with a >200k tier at $4.00/$18.00.
+            // Google has scheduled a 3.6-Flash increase to $1.50/$7.50 for 2027-01-01;
+            // nothing in this table tracks future-dated changes yet — see the pricing
+            // runbook. Audio-input tokens on the 2.5 Flash pair bill at a higher rate
+            // than the text rates modelled here; the gateway meters text tokens.
+            m(
+                "google/gemini-3.8-flash",
+                "google",
+                "Gemini 3.8 Flash",
+                ModelTier::Mid,
+                0.75,
+                3.75,
+                1_048_576,
+                true,
+                true,
+                s("Google", "2026-09-21"),
+            ),
+            m(
+                "google/gemini-3.7-flash",
+                "google",
+                "Gemini 3.7 Flash",
+                ModelTier::Mid,
+                0.75,
+                3.75,
+                1_048_576,
+                true,
+                true,
+                s("Google", "2026-09-21"),
+            ),
             m(
                 "google/gemini-3.6-flash",
                 "google",
                 "Gemini 3.6 Flash",
                 ModelTier::Mid,
-                0.30,
-                2.50,
+                0.75,
+                3.75,
                 1_048_576,
                 true,
                 true,
-                s("Google", "2026-08-24"),
+                s("Google", "2026-09-21"),
             ),
             m(
                 "google/gemini-3.1-pro-preview",
                 "google",
                 "Gemini 3.1 Pro Preview",
                 ModelTier::Premium,
-                1.25,
-                10.00,
+                2.00,
+                12.00,
                 1_048_576,
                 true,
                 true,
-                s("Google", "2026-08-24"),
+                s("Google", "2026-09-21"),
             ),
             m(
                 "google/gemini-2.5-pro",
@@ -785,7 +834,7 @@ impl PricingTable {
                 1_048_576,
                 true,
                 true,
-                s("Google", "2026-08-21"),
+                s("Google", "2026-09-21"),
             ),
             m(
                 "google/gemini-2.5-flash",
@@ -797,7 +846,7 @@ impl PricingTable {
                 1_048_576,
                 true,
                 true,
-                s("Google", "2026-08-21"),
+                s("Google", "2026-09-21"),
             ),
             m(
                 "google/gemini-2.5-flash-lite",
@@ -809,12 +858,9 @@ impl PricingTable {
                 1_048_576,
                 true,
                 true,
-                // Confirmed 2026-08-24 via live search (Google's own pricing page did not
-                // render through the fetch tool used — see the audit report). Same call
-                // found this model's retirement is announced for 2026-10-16, about seven
-                // weeks out at time of writing. Nothing in this pricing table currently
+                // Retirement announced for 2026-10-16. Nothing in this pricing table
                 // tracks upcoming provider deprecations; see the audit's pricing section.
-                s("Google", "2026-08-24"),
+                s("Google", "2026-09-21"),
             ),
             // ---------------- Vertex AI ----------------
             // Google's stated policy is that Vertex charges the identical per-token rate
@@ -877,24 +923,24 @@ impl PricingTable {
                 "vertex",
                 "Gemini 3.6 Flash (Vertex AI)",
                 ModelTier::Mid,
-                0.30,
-                2.50,
+                0.75,
+                3.75,
                 1_048_576,
                 true,
                 true,
-                s("Google (Vertex parity)", "2026-09-01"),
+                s("Google (Vertex parity)", "2026-09-21"),
             ),
             m(
                 "vertex/gemini-3.1-pro-preview",
                 "vertex",
                 "Gemini 3.1 Pro Preview (Vertex AI)",
                 ModelTier::Premium,
-                1.25,
-                10.00,
+                2.00,
+                12.00,
                 1_048_576,
                 true,
                 true,
-                s("Google (Vertex parity)", "2026-09-01"),
+                s("Google (Vertex parity)", "2026-09-21"),
             ),
             // ---------------- DeepSeek ----------------
             // api-docs.deepseek.com — PEAK rates, see the note above.
