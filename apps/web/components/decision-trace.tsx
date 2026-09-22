@@ -121,7 +121,7 @@ export function DecisionTrace({
       )}
 
       {/* Score Diagnostics Section */}
-      {numericScore != null && (
+      {numericScore != null ? (
         <div className="rounded-xl border border-[var(--color-line)] bg-[var(--color-surface)] p-4 shadow-[2px_2px_0_0_var(--color-ink)]">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--color-line)] pb-3">
             <div>
@@ -207,6 +207,27 @@ export function DecisionTrace({
               </div>
             </div>
           )}
+        </div>
+      ) : (
+        <div className="rounded-xl border border-[var(--color-line)] bg-[var(--color-surface)] p-4 shadow-[2px_2px_0_0_var(--color-ink)]">
+          <div className="flex items-center justify-between gap-2 border-b border-[var(--color-line)] pb-2.5">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-bold uppercase tracking-wider text-[var(--color-muted-light)] font-mono">
+                Routing & Complexity Status
+              </span>
+              <Stamp tone={isFallback ? "other" : routingReason === "policy" ? "verdict" : "muted"}>
+                {routingReason ? routingReason.toUpperCase() : "DIRECT"}
+              </Stamp>
+            </div>
+            <span className="text-xs font-mono text-[var(--color-muted-light)]">Deterministic Rule</span>
+          </div>
+          <p className="mt-2 text-xs text-[var(--color-muted)] leading-relaxed">
+            {routingReason === "policy"
+              ? "This request was deterministically governed by an active Project or Organisation Policy (pinned model rule), which takes priority over algorithmic complexity scoring."
+              : isFallback
+                ? "This request engaged the Failover Resilience Circuit because the primary candidate or credentials were unreachable. The failover target was served directly."
+                : "This request was passed through directly without AI model substitution or complexity downgrading."}
+          </p>
         </div>
       )}
 

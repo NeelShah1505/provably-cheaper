@@ -373,11 +373,13 @@ const STAMP_TONES: Record<StampTone, string> = {
 export function Stamp({
   children,
   tone = "muted",
+  className = "",
 }: {
   children: ReactNode;
   tone?: StampTone;
+  className?: string;
 }) {
-  return <span className={`stamp ${STAMP_TONES[tone]}`}>{children}</span>;
+  return <span className={`stamp ${STAMP_TONES[tone]} ${className}`}>{children}</span>;
 }
 
 /**
@@ -396,13 +398,15 @@ const ATTRIBUTION_STYLES: Record<AttributionActor, string> = {
 export function AttributionChip({
   actor,
   label,
+  className = "",
 }: {
   actor: AttributionActor;
   label: string;
+  className?: string;
 }) {
   return (
     <span
-      className={`inline-flex max-w-[120px] truncate items-center justify-center gap-1 rounded-full px-2.5 py-0.5 text-center text-[10px] font-mono font-bold uppercase tracking-wider ${ATTRIBUTION_STYLES[actor]}`}
+      className={`inline-flex max-w-[120px] truncate items-center justify-center gap-1 rounded-full px-2.5 py-0.5 text-center text-[10px] font-mono font-bold uppercase tracking-wider ${ATTRIBUTION_STYLES[actor]} ${className}`}
       title={label}
     >
       {label}
@@ -613,15 +617,20 @@ export function TableShell({
 export function Th({
   children,
   align = "left",
+  compact = false,
   className = "",
 }: {
   children: ReactNode;
   align?: "left" | "right";
+  compact?: boolean;
   className?: string;
 }) {
+  const pad = compact
+    ? "px-1.5 sm:px-2 py-1.5 sm:py-2 text-[10px] sm:text-[11px]"
+    : "px-2.5 sm:px-3.5 py-2.5 sm:py-3 text-[11px] sm:text-xs";
   return (
     <th
-      className={`border-b-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface2)] px-2.5 sm:px-3.5 py-2.5 sm:py-3 font-mono text-[11px] sm:text-xs font-bold uppercase tracking-wider text-[var(--color-ink)] leading-tight ${
+      className={`border-b-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface2)] font-mono font-bold uppercase tracking-wider text-[var(--color-ink)] leading-tight ${pad} ${
         align === "right" ? "text-right" : "text-left"
       } ${className}`}
     >
@@ -635,17 +644,22 @@ export function Td({
   align = "left",
   mono = false,
   muted = false,
+  compact = false,
   className = "",
 }: {
   children: ReactNode;
   align?: "left" | "right";
   mono?: boolean;
   muted?: boolean;
+  compact?: boolean;
   className?: string;
 }) {
+  const pad = compact
+    ? "px-1.5 sm:px-2 py-1 sm:py-1.5 text-[11px] sm:text-xs"
+    : "px-2.5 sm:px-3.5 py-2 sm:py-2.5 text-xs";
   return (
     <td
-      className={`border-b border-[var(--color-line)] px-2.5 sm:px-3.5 py-2 sm:py-2.5 text-xs leading-normal ${
+      className={`border-b border-[var(--color-line)] leading-normal ${pad} ${
         align === "right" ? "text-right" : "text-left"
       } ${mono ? "tabular font-mono font-bold" : ""} ${
         muted ? "text-[var(--color-muted-light)]" : "text-[var(--color-ink)] font-medium"

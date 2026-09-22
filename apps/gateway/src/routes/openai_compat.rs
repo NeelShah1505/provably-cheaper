@@ -1092,7 +1092,7 @@ pub async fn execute_with_headroom(
         output_cost_mc: output_cost.as_i64(),
         cache: CacheOutcome::Miss,
         routing_reason,
-        complexity_score: decision.complexity_score,
+        complexity_score: decision.complexity_score.or(Some(classification.score)),
         tokens,
         gateway_overhead_ms: clock.overhead_ms(),
         total_latency_ms: clock.total_ms(),
@@ -2260,7 +2260,8 @@ async fn stream_chat(
     let state_for_stream = state.clone();
     let auth_for_stream = auth_context.clone();
     let estimated_input = request.estimated_input_tokens();
-    let complexity = decision.complexity_score;
+    let classification = router.classify(&request);
+    let complexity = decision.complexity_score.or(Some(classification.score));
     let mut explanation = decision.explanation.clone();
     let routing_reason = if used_fallback {
         explanation.clear();
