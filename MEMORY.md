@@ -4,8 +4,8 @@
 > This file is the handoff protocol. It tells you where the project is, what genuinely
 > works, what does not, what was decided and why, and exactly what to do next.
 >
-> **Last updated:** 2026-09-15
-> **Updated by:** Claude (Claude Code) — session 18
+> **Last updated:** 2026-09-22
+> **Updated by:** Claude (Claude Code) — session 23
 > **Update this file before ending any session.** See `CLAUDE.md`.
 
 ---
@@ -27,7 +27,7 @@ First commands:
 
 ```bash
 bash scripts/status.sh          # what the repo actually contains right now
-cargo test --lib                # 774 passing, 0 failing, 0 ignored, ~5s, no database needed
+cargo test --lib                # 981 passing, 0 failing, 0 ignored, ~5s, no database needed
 bash scripts/verify-phase.sh 3  # automated acceptance checks for a phase
 ```
 
@@ -58,7 +58,7 @@ against a real running gateway+dashboard or only checked against source.
 |-------|------|--------|
 | 0 | Foundation: repo, CI, dev stack, schema, config | 🟢 complete |
 | 1 | Auth, keys, orgs | 🟢 complete; TOTP now fully enforced end to end (session 6) |
-| 2 | Core gateway (proxy + metering) | 🟡 budget check is now atomic under concurrency — reserve-then-true-up, proven against `MemoryStore` and real Redis (fixed session 6, was found session 5). Only remaining gap: 9 pricing rows still unverified — a data task, not a code gap |
+| 2 | Core gateway (proxy + metering) | 🟡 budget check is now atomic under concurrency — reserve-then-true-up, proven against `MemoryStore` and real Redis (fixed session 6, was found session 5). The last pricing gap is closed too: all 120 seed rows re-verified against official provider pages 2026-09-21, zero UNVERIFIED rows in the active set (session 23, commit `296a8bb`) — remaining item is applying the dated SQL to the office server and re-running the k6 load test (P4.8, infra-blocked) |
 | 3 | Optimization engine | 🟢 complete; fallback chain populated with real cross-provider alternates, streaming has full retry/fallback/health-tracking, routing is health- and bandit-informed (session 6). Semantic cache is now wired in too (session 7), plus a new third cache tier not in the original spec — see ADR-008 |
 | 4 | Dashboards, billing, launch prep | 🟡 built; budget threshold alerts now actually deliver (fixed session 6); k6 load test against a deployed instance still not executed (infra-blocked, see below) |
 | 5 | Launch + provider expansion | 🟢 complete; Vertex AI added session 5 as a tenth provider (`docs/adr/0007-vertex-ai-jwt-signing.md`), not yet verified against a real GCP project |
@@ -101,6 +101,87 @@ Detail with per-criterion evidence: `docs/PHASES.md`. Machine-readable: `.aegis/
 ---
 
 ## Current Focus
+
+**Session 23 (2026-09-22) — the pricing mandate finished end to end, plus a strategy
+document answering the founder's six production-scaling questions — and the real root
+cause of the week-long "corrupted target dir" flakiness, which was never cargo's
+fault.**
+
+1. **Pricing source of truth, fully re-verified (commit `296a8bb`).** Every one of the
+   120 seed rows (94 active + 26 inactive) re-checked against official provider pages
+   dated 2026-09-21; the active set has **zero UNVERIFIED rows** for the first time in
+   the project's history (the phase-2 "9 unverified rows" gap is closed). Cache rates
+   now follow each family's published schedule (Anthropic 10% read/12.5% write, Fable
+   5.1 2.5% read; OpenAI gpt-5 10% / gpt-4o 50% / gpt-4.1 25%; DeepSeek Pro 33.4%;
+   Grok per-generation; …) instead of a flat 10%; long-context second bands seeded for
+   gemini-2.5-pro, gemini-3.1-pro-preview, grok-4.3/4.5/4.6 and MiniMax-M3 (all-tokens
+   re-priced past the threshold, matching provider behaviour); 21 dropped models
+   retired via `is_active = false` (priced history kept); Qwen corrected off a stale
+   seed (qwen-max $2.40/$9.60 → $1.60/$6.40 Singapore list). `scripts/seed.sql` was
+   **regenerated mechanically from `pricing.rs`** by a throwaway parser (no
+   hand-transcription of 120 rows) and now emits the full column list including cache
+   bp and the long-context triple; `scripts/update-pricing-2026-09-21.sql` is the
+   standalone supersede-then-insert update for the deployed office server — history
+   untouched, models dropped from the seed retired by the UPDATE alone, reload via
+   `POST /api/admin/pricing/reload` or the 3 AM worker. Router tests recalibrated to
+   the new cheapest-model floor (qwen-turbo blend 0.0875 vs glm-4-32b 0.10, gap
+   ≈1.14×) so the degraded-provider and boundary tests stay deterministic. Two code
+   facts worth keeping: provider-qualified aliases ("mistral/mistral-large-latest")
+   must be registered separately from bare ones now that the floating ids are no
+   longer canonical, and the `model_aliases` **table** is dead weight at runtime —
+   aliases resolve only from `register_default_aliases` in code (seed inserts kept for
+   consistency only).
+2. **The flakiness diagnosis, corrected: Windows commit-limit exhaustion (os error
+   1455, "The paging file is too small for this operation to complete"), not racing
+   cargo processes.** The recurring E0786 "invalid metadata" / E0463 / "required in
+   rlib format" failures were rustc mmap'ing an rlib mid-link when the machine's
+   commit limit (16 GB RAM + 34.5 GB pagefile ≈ 50 GB) ran out under full-parallel
+   builds of all test binaries; the half-mapped file is then reported as corrupt, and
+   `cargo clean` "fixes" it only by luck of a less memory-hungry rebuild. The
+   reliable fix: build with **`-j 2`** (`CARGO_INCREMENTAL=0` as well). With that,
+   the full verification chain went green in one pass: `cargo fmt --check` clean,
+   `clippy --all-targets -- -D warnings` clean, complete `cargo test` suite passing
+   (981 lib tests; every integration suite; doc-tests ran last and passed, which
+   proves all suites before them passed too, since cargo aborts at the first failing
+   suite). Full details in Gotchas.
+3. **Stale integration tests repaired (commit `f6332f7`).** `tests/auth_and_billing.rs`
+   still called `update_org_settings` with 7 args (now 9) and built
+   `AdminUpdateOrgRequest` without the two new fields; `approve_key_request` had dead
+   outer `generated`/`encrypted_key` bindings (shadowed in the else branch); one
+   8-param repo fn needed the file's conventional `too_many_arguments` allow. All
+   pre-existing breaks surfaced by `-D warnings` once the build could actually
+   complete.
+4. **`docs/PRODUCTION_SCALING.md` (commit `ee143f5`) — the founder's six questions,**
+   each answered with file-cited current behaviour plus phased plans: (a) multimodal
+   — already modeled end-to-end at the type/routing/metering level (`Content::Parts`
+   passthrough, `has_image()` → `supports_vision` router filter, provider-reported
+   usage covers image tokens), with **one real correctness gap**: the cache
+   fingerprint hashes `text_content()` only, so same-text-different-image requests
+   collide within an org — fingerprint v2 (hash full content JSON) is plan M1, do
+   first; (b) savings demos — a replay-based A/B harness (routing/cache forced off vs
+   on) over captured or seeded traffic; (c) telemetry — the redaction module's
+   mechanics and the org-facing story: data plane per-org, control plane centralized,
+   prompts never cross the trust boundary, request bodies never logged;
+   (d) onboarding + the architecture decision — **centralized control plane,
+   per-organization data plane** (data residency is the sales pitch; physical
+   separation eliminates the cross-tenant bug class and the every-customer's-keys-in-
+   one-DB target); (e) code-leak protection — layered: source controls, stripped/LTO
+   release binaries (Rust's real advantage), canary tokens per release channel,
+   contractual trade-secret protection, and honesty about what binary hardening
+   cannot do; (f) licensing — Ed25519-signed offline-verifiable license + server-side
+   activation + hourly heartbeat with a 72 h grace period, limits enforced at key
+   creation/rate limiter/metering, append-only `license_events` tracking. Sequencing
+   table at the end: fingerprint v2, licensing, and the replay harness are the three
+   revenue-gating items.
+5. **Honesty note on this file's own drift:** sessions between 22 and this one landed
+   commits `d7bdd11`…`eded661` (dynamic complexity scoring, PII streaming shield,
+   Docker/ONNX build work, key-RBAC tightening, zai fallback health probing, three
+   billing/display fixes, extension URL normalization, two UI table/scrollbar passes)
+   **without Session Log entries** — this entry does not backfill them; their commits
+   and messages are the record. Memory staleness is itself the thing the protocol
+   warns about; noted here so the gap is visible rather than silent.
+
+---
 
 **Session 22 (2026-09-15) — a live bug report from the deployed office server, traced and
 fixed same-session: "all 4 tiers are unlocked for all users who sign up."** The founder
@@ -1298,6 +1379,28 @@ tests. Full detail in the Session Log below and the audit artifact.
 
 ## Next Steps (in order)
 
+**Added by session 23, ahead of everything below:**
+1. **Apply the pricing update to the office server DB** — `psql "$DATABASE_URL" -f
+   scripts/update-pricing-2026-09-21.sql` on `129.121.135.39`, then reload the
+   gateway's in-memory snapshot (`POST /api/admin/pricing/reload`) or let the 3 AM
+   pricing-refresh worker pick it up. Until then, metering there keeps billing at the
+   previous snapshot — including the stale qwen-max price the founder flagged.
+2. **Push everything to GitHub once `gh` is re-authenticated** — still broken since
+   session 22 (`gh auth login -h github.com`); the backlog now includes sessions 22's
+   three commits plus this session's `296a8bb`, `f6332f7`, `ee143f5`, and the
+   intermediate commits `d7bdd11`…`eded661`.
+3. **Founder review of `docs/PRODUCTION_SCALING.md`** — the six-question strategy doc.
+   The three revenue-gating items it identifies, in build order: (a) fingerprint v2
+   (hash full content JSON, not just text — the one multimodal correctness gap;
+   ~1 day, M1 in the doc); (b) licensing L1/L2 (Ed25519-signed license file +
+   activation/heartbeat tracking; needs an ADR for the Ed25519 crate and the
+   control-plane service); (c) the savings replay harness (S1–S3) for pilot
+   sign-offs. Each adopted item gets an ADR where flagged and a phase entry before
+   implementation.
+4. **Redeploy the office server with current `main`** (carried from session 22; still
+   waiting on the `AEGIS_ENV` decision below — see that entry for the four hardening
+   relaxations at stake).
+
 **Added by session 22, ahead of everything below — one decision needed from the founder,
 then a redeploy:**
 1. **Decide how `AEGIS_ENV` should actually be set for the office server**, then fix
@@ -1572,6 +1675,20 @@ Full records in `docs/adr/`. The ones that will surprise you:
 
 Each of these cost real time during the build.
 
+- **E0786 "invalid metadata" / E0463 / "required in rlib format" on this machine =
+  Windows commit-limit exhaustion, not a corrupt target dir and not racing cargo
+  processes** (session 23, after a week of misdiagnosis). The real signature is
+  buried in the error notes: `os error 1455 — The paging file is too small for this
+  operation to complete`. rustc mmap's rlib files while linking; when the machine's
+  commit limit (16 GB RAM + ~34.5 GB pagefile) runs out during a full-parallel build
+  of every test binary, the half-mapped file is reported as invalid metadata, and
+  subsequent builds then genuinely fail on it. `cargo clean` only appears to help
+  (the rebuild is smaller/luckier). The reliable fix: **build with `-j 2`** (plus
+  `CARGO_INCREMENTAL=0` if you like), and never run `cargo test --doc` as a quick
+  probe — it builds deps rmeta-only, which then poisons subsequent link builds and
+  forces a real clean. Do not start background cargo while a foreground cargo is
+  running regardless — the race failure mode and the memory failure mode look
+  identical in the summary lines; only the `os error 1455` note distinguishes them.
 - **A `next build` failure that *moves* between unrelated routes is environmental, not
   yours** (session 18). Three consecutive builds failed three different ways — `Cannot
   find module for page: /admin/orgs`, a missing `.next/types/(auth)/join/page.ts`, then
@@ -1720,6 +1837,24 @@ Each of these cost real time during the build.
 ## Session Log
 
 Newest first.
+
+### 2026-09-22 — Session 23 — Claude (pricing seed fully verified + production-scaling strategy doc + the commit-limit diagnosis)
+
+Full account in Current Focus. Three commits: `296a8bb` (pricing: all 120 rows
+re-verified 2026-09-21, per-family cache rates, long-context bands, 21 retirements,
+seed.sql regenerated mechanically from pricing.rs, supersede-then-insert update script
+for the office server), `f6332f7` (stale integration tests repaired, dead bindings
+removed — green under `-D warnings` for the first time in a while), `ee143f5`
+(`docs/PRODUCTION_SCALING.md`: multimodal status + fingerprint-v2 plan, savings replay
+harness, telemetry/org story, centralized-control-plane + per-org-data-plane decision,
+code-leak layering, Ed25519 licensing design). Methodologically notable: the week-long
+"corrupted target dir" was finally root-caused to Windows commit-limit exhaustion
+(`os error 1455` hiding in the error notes) — the lesson is to read the full error
+output, including `= note:` lines, before accepting a diagnosis by elimination, and
+that `cargo clean` as a fix can be pure survivorship bias. Full suite green in one
+`-j 2` pass: 981 lib tests, every integration suite, doc-tests last. Also recorded
+honestly: sessions between 22 and this one landed `d7bdd11`…`eded661` without Session
+Log entries; their commit messages are the record.
 
 ### 2026-09-15 — Session 22 — Claude (model catalogue plan-ceiling bug, found live on the office server)
 
