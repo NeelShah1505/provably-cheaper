@@ -936,12 +936,12 @@ export default function KeysPage() {
                     </Td>
                     <Td>
                       {assignee ? (
-                        <div className="flex flex-col">
-                          <span className="text-xs font-semibold text-[var(--color-ink)]">
+                        <div className="flex flex-col max-w-[130px]">
+                          <span className="truncate text-xs font-semibold text-[var(--color-ink)]" title={assignee.name ?? assignee.email}>
                             {assignee.name ?? assignee.email}
                           </span>
                           {assignee.name && (
-                            <span className="text-[10px] font-mono text-[var(--color-muted-light)]">
+                            <span className="truncate text-[10px] font-mono text-[var(--color-muted-light)]" title={assignee.email}>
                               {assignee.email}
                             </span>
                           )}
@@ -1004,21 +1004,21 @@ export default function KeysPage() {
                       {key.monthly_budget_mc === null ? (
                         "-"
                       ) : (
-                        <div className="flex flex-col">
+                        <div className="flex flex-col max-w-[120px]">
                           <span className="font-semibold text-[var(--color-ink)]">
                             {formatUsd(key.monthly_budget_mc)}
                           </span>
                           {totalApprovedTopupMc > 0 && (
                             <span
-                              className="text-[10px] text-[var(--color-accent)] font-sans font-medium whitespace-nowrap"
+                              className="text-[10px] text-[var(--color-accent)] font-sans font-medium leading-tight"
                               title={`Original: ${formatUsd(Math.max(0, key.monthly_budget_mc - totalApprovedTopupMc))} + Approved Top-up: ${formatUsd(totalApprovedTopupMc)}`}
                             >
-                              {formatUsd(Math.max(0, key.monthly_budget_mc - totalApprovedTopupMc))} + {formatUsd(totalApprovedTopupMc)} top-up
+                              +{formatUsd(totalApprovedTopupMc)} top-up
                             </span>
                           )}
                           {keyPendingTopup?.monthly_budget_mc && (
-                            <span className="text-[10px] text-yellow-600 dark:text-yellow-400 font-sans whitespace-nowrap">
-                              +{formatUsd(keyPendingTopup.monthly_budget_mc)} top-up pending
+                            <span className="text-[10px] text-yellow-600 dark:text-yellow-400 font-sans leading-tight">
+                              +{formatUsd(keyPendingTopup.monthly_budget_mc)} pending
                             </span>
                           )}
                         </div>

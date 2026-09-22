@@ -27,7 +27,7 @@ import {
 import {
   bareModelName,
   formatLatency,
-  formatTimestamp,
+  formatTokens,
   formatUsd,
 } from "@/lib/format";
 import { DecisionTrace } from "@/components/decision-trace";
@@ -280,13 +280,14 @@ export default function RequestsPage() {
                         </span>
                       </Td>
                       <Td align="right" mono>
-                        <span className="text-xs text-[var(--color-muted)]">
-                          {member.input_tokens.toLocaleString()} / {member.output_tokens.toLocaleString()}
-                        </span>
+                        <div className="text-xs text-[var(--color-muted)] leading-tight">
+                          <span>{formatTokens(member.input_tokens)} in</span>
+                          <span className="block text-[10px] text-[var(--color-muted-light)]">{formatTokens(member.output_tokens)} out</span>
+                        </div>
                       </Td>
                       <Td align="right" mono>
                         <span className="font-semibold text-[var(--color-ink)]">
-                          {totalTokens.toLocaleString()}
+                          {formatTokens(totalTokens)}
                         </span>
                       </Td>
                       <Td align="right" mono>{formatUsd(member.actual_cost_mc)}</Td>
@@ -322,16 +323,16 @@ export default function RequestsPage() {
             <TableShell>
               <thead>
                 <tr>
-                  <Th>Time</Th>
-                  {teams.length > 0 && <Th>Project</Th>}
-                  <Th>Member</Th>
-                  <Th>Requested</Th>
-                  <Th>Served</Th>
+                  <Th className="w-[85px]">Time</Th>
+                  {teams.length > 0 && <Th className="w-[95px]">Project</Th>}
+                  <Th className="w-[95px]">Member</Th>
+                  <Th className="w-[110px]">Requested</Th>
+                  <Th className="w-[110px]">Served</Th>
                   <Th>Routing</Th>
                   <Th align="right">Tokens</Th>
                   <Th align="right">Cost</Th>
                   <Th align="right">Saved</Th>
-                  <Th align="right"><span title="Time to first token (TTFT) for streaming; total latency for non-streaming">Latency / TTFT</span></Th>
+                  <Th align="right"><span title="Time to first token (TTFT) for streaming; total latency for non-streaming">Latency</span></Th>
                   <Th align="right">Status</Th>
                 </tr>
               </thead>
@@ -347,11 +348,28 @@ export default function RequestsPage() {
                     className="cursor-pointer hover:bg-[var(--color-surface2)]"
                     title="Click to see this request's decision trace"
                   >
-                    <Td muted mono>{formatTimestamp(row.created_at)}</Td>
+                    <Td muted mono className="whitespace-nowrap">
+                      <div className="flex flex-col leading-tight">
+                        <span className="font-mono text-[11px] font-bold text-[var(--color-ink)]">
+                          {new Date(row.created_at).toLocaleTimeString("en-US", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" })}
+                        </span>
+                        <span className="text-[10px] text-[var(--color-muted-light)]">
+                          {new Date(row.created_at).toLocaleDateString("en-US", { month: "short", day: "numeric" })}
+                        </span>
+                      </div>
+                    </Td>
                     {teams.length > 0 && (
-                      <Td muted={!row.team_id}>{projectName(row.team_id)}</Td>
+                      <Td muted={!row.team_id}>
+                        <div className="max-w-[90px] truncate" title={projectName(row.team_id)}>
+                          {projectName(row.team_id)}
+                        </div>
+                      </Td>
                     )}
-                    <Td muted={!row.user_name}>{row.user_name ?? "-"}</Td>
+                    <Td muted={!row.user_name}>
+                      <div className="max-w-[90px] truncate" title={row.user_name ?? "-"}>
+                        {row.user_name ?? "-"}
+                      </div>
+                    </Td>
                     <Td>
                       <AttributionChip actor="you" label={bareModelName(row.requested_model)} />
                     </Td>
@@ -373,41 +391,41 @@ export default function RequestsPage() {
                     </Td>
                     <Td align="right" mono>
                       <div className="flex flex-col items-end leading-tight">
-                        <span>
-                          {row.input_tokens.toLocaleString()} in / {row.output_tokens.toLocaleString()} out
+                        <span className="whitespace-nowrap text-xs">
+                          {row.input_tokens.toLocaleString()} / {row.output_tokens.toLocaleString()}
                         </span>
                         {row.cached_input_tokens && row.cached_input_tokens > 0 ? (
-                          <span className="text-[11px] text-[var(--color-positive)] font-sans">
+                          <span className="text-[10px] text-[var(--color-positive)] font-sans whitespace-nowrap">
                             {row.cached_input_tokens.toLocaleString()} cached
                           </span>
                         ) : null}
                         {row.tokens_saved_by_compression && row.tokens_saved_by_compression > 0 ? (
-                          <span className="text-[11px] text-amber-600 dark:text-amber-400 font-sans font-medium">
-                            compressed from {(row.input_tokens + row.tokens_saved_by_compression).toLocaleString()} tok ({row.tokens_saved_by_compression.toLocaleString()} saved)
+                          <span className="text-[10px] text-amber-600 dark:text-amber-400 font-sans font-medium whitespace-nowrap" title={`Compressed from ${(row.input_tokens + row.tokens_saved_by_compression).toLocaleString()} tok`}>
+                            -{row.tokens_saved_by_compression.toLocaleString()} saved
                           </span>
                         ) : null}
                       </div>
                     </Td>
                     <Td align="right" mono>
                       <div className="flex flex-col items-end leading-tight">
-                        <span className="font-semibold">{formatUsd(row.actual_cost_mc)}</span>
+                        <span className="font-semibold text-xs">{formatUsd(row.actual_cost_mc)}</span>
                         {(row.input_cost_mc !== undefined || row.output_cost_mc !== undefined) && row.actual_cost_mc > 0 ? (
-                          <span className="text-[11px] text-[var(--color-muted-light)] font-sans">
-                            in: {formatUsd(row.input_cost_mc ?? 0)} · out: {formatUsd(row.output_cost_mc ?? 0)}
+                          <span className="text-[10px] text-[var(--color-muted-light)] font-sans whitespace-nowrap">
+                            in: {formatUsd(row.input_cost_mc ?? 0)}
                           </span>
                         ) : null}
                       </div>
                     </Td>
                     <Td align="right" mono>
                       {row.gross_savings_mc > 0 ? (
-                        <span className="text-[var(--color-positive)] font-bold">
+                        <span className="text-[var(--color-positive)] font-bold text-xs">
                           {formatUsd(row.gross_savings_mc)}
                         </span>
                       ) : (
                         <span className="text-[var(--color-muted-light)]">-</span>
                       )}
                     </Td>
-                    <Td align="right" mono muted>
+                    <Td align="right" mono muted className="whitespace-nowrap text-xs">
                       {formatLatency(row.latency_ms)}
                     </Td>
                     <Td align="right" mono>

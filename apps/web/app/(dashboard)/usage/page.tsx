@@ -435,79 +435,81 @@ export default function UsagePage() {
               {formatTokens(totals.inputTokens)} input and{" "}
               {formatTokens(totals.outputTokens)} output tokens over this period.
             </p>
-            <div className="mt-4 overflow-x-auto">
-              <table className="w-full min-w-[560px] text-sm">
-                <thead>
-                  <tr>
-                    <th className="hairline px-3 py-2 text-left text-xs font-medium uppercase tracking-wide text-[var(--color-muted-light)]">
-                      Day
-                    </th>
-                    <th className="hairline px-3 py-2 text-right text-xs font-medium uppercase tracking-wide text-[var(--color-muted-light)]">
-                      Requests
-                    </th>
-                    <th className="hairline px-3 py-2 text-right text-xs font-medium uppercase tracking-wide text-[var(--color-muted-light)]">
-                      Input tokens
-                    </th>
-                    <th className="hairline px-3 py-2 text-right text-xs font-medium uppercase tracking-wide text-[var(--color-muted-light)]">
-                      Output tokens
-                    </th>
-                    <th className="hairline px-3 py-2 text-right text-xs font-medium uppercase tracking-wide text-[var(--color-muted-light)]">
-                      Baseline
-                    </th>
-                    <th className="hairline px-3 py-2 text-right text-xs font-medium uppercase tracking-wide text-[var(--color-muted-light)]">
-                      Actual
-                    </th>
-                    <th className="hairline px-3 py-2 text-right text-xs font-medium uppercase tracking-wide text-[var(--color-muted-light)]">
-                      Saved
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {[...daily].reverse().map((entry) => (
-                    <tr key={entry.day}>
-                      <td className="hairline px-3 py-2 text-[var(--color-muted)]">
-                        {entry.day}
-                      </td>
-                      <td className="tabular hairline px-3 py-2 text-right text-[var(--color-muted)]">
-                        {formatCount(entry.requests)}
-                      </td>
-                      <td className="tabular hairline px-3 py-2 text-right text-[var(--color-muted-light)]">
-                        {formatTokens(entry.inputTokens)}
-                      </td>
-                      <td className="tabular hairline px-3 py-2 text-right text-[var(--color-muted-light)]">
-                        {formatTokens(entry.outputTokens)}
-                      </td>
-                      <td className="tabular hairline px-3 py-2 text-right text-[var(--color-muted-light)]">
-                        {formatUsd(entry.baseline)}
-                      </td>
-                      <td className="tabular hairline px-3 py-2 text-right text-[var(--color-muted)]">
-                        {formatUsd(entry.actual)}
-                      </td>
-                      <td className="tabular hairline px-3 py-2 text-right">
-                        {entry.baseline > 0 && entry.baseline >= entry.actual ? (
-                          <span className="text-[var(--color-accent)] font-medium">
-                            {formatUsd(entry.grossSavings)}
-                          </span>
-                        ) : entry.baseline === 0 && entry.actual === 0 ? (
-                          <span className="font-mono text-xs text-[var(--color-muted-light)]">
-                            $0.00
-                          </span>
-                        ) : (
-                          <span
-                            className="inline-flex items-center gap-1 font-mono text-xs text-amber-600 dark:text-amber-400"
-                            title="Routing chose a model that cost more than the one you requested. Aegis absorbs this overspend — you are not charged the difference."
-                          >
-                            $0.00
-                            <span className="rounded bg-amber-100 dark:bg-amber-900/40 px-1 py-0.5 text-[9px] text-amber-700 dark:text-amber-300 font-semibold">
-                              Overspend
-                            </span>
-                          </span>
-                        )}
-                      </td>
+            <div className="mt-4 w-full overflow-hidden rounded-xl border border-[var(--color-line)] bg-[var(--color-surface)]">
+              <div className="w-full overflow-x-auto scrollbar-none">
+                <table className="w-full border-collapse text-xs sm:text-sm">
+                  <thead>
+                    <tr className="border-b border-[var(--color-line)] bg-[var(--color-surface2)]">
+                      <th className="px-3 py-2.5 text-left text-xs font-mono font-bold uppercase tracking-wider text-[var(--color-ink)]">
+                        Day
+                      </th>
+                      <th className="px-3 py-2.5 text-right text-xs font-mono font-bold uppercase tracking-wider text-[var(--color-ink)]">
+                        Requests
+                      </th>
+                      <th className="px-3 py-2.5 text-right text-xs font-mono font-bold uppercase tracking-wider text-[var(--color-ink)]">
+                        Input
+                      </th>
+                      <th className="px-3 py-2.5 text-right text-xs font-mono font-bold uppercase tracking-wider text-[var(--color-ink)]">
+                        Output
+                      </th>
+                      <th className="px-3 py-2.5 text-right text-xs font-mono font-bold uppercase tracking-wider text-[var(--color-ink)]">
+                        Baseline
+                      </th>
+                      <th className="px-3 py-2.5 text-right text-xs font-mono font-bold uppercase tracking-wider text-[var(--color-ink)]">
+                        Actual
+                      </th>
+                      <th className="px-3 py-2.5 text-right text-xs font-mono font-bold uppercase tracking-wider text-[var(--color-ink)]">
+                        Saved
+                      </th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {[...daily].reverse().map((entry) => (
+                      <tr key={entry.day} className="border-b border-[var(--color-line)] last:border-0 hover:bg-[var(--color-surface2)]/50 transition-colors">
+                        <td className="px-3 py-2 text-[var(--color-muted)] font-mono text-xs">
+                          {entry.day}
+                        </td>
+                        <td className="tabular px-3 py-2 text-right text-[var(--color-muted)] font-mono text-xs">
+                          {formatCount(entry.requests)}
+                        </td>
+                        <td className="tabular px-3 py-2 text-right text-[var(--color-muted-light)] font-mono text-xs">
+                          {formatTokens(entry.inputTokens)}
+                        </td>
+                        <td className="tabular px-3 py-2 text-right text-[var(--color-muted-light)] font-mono text-xs">
+                          {formatTokens(entry.outputTokens)}
+                        </td>
+                        <td className="tabular px-3 py-2 text-right text-[var(--color-muted-light)] font-mono text-xs">
+                          {formatUsd(entry.baseline)}
+                        </td>
+                        <td className="tabular px-3 py-2 text-right text-[var(--color-muted)] font-mono text-xs">
+                          {formatUsd(entry.actual)}
+                        </td>
+                        <td className="tabular px-3 py-2 text-right text-xs">
+                          {entry.baseline > 0 && entry.baseline >= entry.actual ? (
+                            <span className="text-[var(--color-accent)] font-bold">
+                              {formatUsd(entry.grossSavings)}
+                            </span>
+                          ) : entry.baseline === 0 && entry.actual === 0 ? (
+                            <span className="font-mono text-xs text-[var(--color-muted-light)]">
+                              $0.00
+                            </span>
+                          ) : (
+                            <span
+                              className="inline-flex items-center gap-1 font-mono text-xs text-amber-600 dark:text-amber-400"
+                              title="Routing chose a model that cost more than the one you requested. Aegis absorbs this overspend — you are not charged the difference."
+                            >
+                              $0.00
+                              <span className="rounded bg-amber-100 dark:bg-amber-900/40 px-1 py-0.5 text-[9px] text-amber-700 dark:text-amber-300 font-semibold">
+                                Overspend
+                              </span>
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           </Card>
         </>

@@ -216,8 +216,8 @@ export default function ModelsPage() {
               <Th align="right">Input /Mtok</Th>
               <Th align="right">Output /Mtok</Th>
               <Th align="right">Blended</Th>
-              <Th align="right">Cheapest in tier</Th>
-              <Th align="right">Saving</Th>
+              <Th align="right">Best in tier</Th>
+              <Th align="right">Save %</Th>
               <Th align="right">Context</Th>
             </tr>
           </thead>

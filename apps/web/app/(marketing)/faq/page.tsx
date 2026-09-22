@@ -123,19 +123,19 @@ export default function FaqPage() {
         </header>
 
         {/* Comparison Matrix Table */}
-        <div className="overflow-x-auto rounded-2xl border border-[var(--color-ink)] bg-[var(--color-surface)] shadow-[3px_3px_0_var(--shadow-color)]">
+        <div className="overflow-x-auto scrollbar-none rounded-2xl border border-[var(--color-ink)] bg-[var(--color-surface)] shadow-[3px_3px_0_var(--shadow-color)]">
           <table className="w-full border-collapse text-left text-xs">
             <thead>
               <tr className="border-b border-[var(--color-ink)] bg-[var(--color-surface2)]">
-                <th className="px-4 py-3 font-bold text-[var(--color-ink)]">Layer</th>
-                <th className="px-3 py-3 text-center font-bold text-[var(--color-muted)]">Lowers Cost</th>
-                <th className="px-3 py-3 text-center font-bold text-[var(--color-muted)]">No Pay Twice</th>
-                <th className="px-3 py-3 text-center font-bold text-[var(--color-muted)]">Budgets</th>
-                <th className="px-3 py-3 text-center font-bold text-[var(--color-muted)]">Visibility</th>
-                <th className="px-3 py-3 text-center font-bold text-[var(--color-muted)]">Attribution</th>
-                <th className="px-3 py-3 text-center font-bold text-[var(--color-muted)]">Cuts Spend</th>
-                <th className="px-3 py-3 text-center font-bold text-[var(--color-muted)]">Shows Savings</th>
-                <th className="px-3 py-3 text-center font-bold text-[var(--color-muted)]">Protects Quality</th>
+                <th className="px-3 sm:px-4 py-2.5 sm:py-3 font-bold text-[var(--color-ink)]">Layer</th>
+                <th className="px-1.5 sm:px-2.5 py-2.5 sm:py-3 text-center font-bold text-[var(--color-muted)] text-[11px] sm:text-xs">Lowers Cost</th>
+                <th className="px-1.5 sm:px-2.5 py-2.5 sm:py-3 text-center font-bold text-[var(--color-muted)] text-[11px] sm:text-xs">No Pay Twice</th>
+                <th className="px-1.5 sm:px-2.5 py-2.5 sm:py-3 text-center font-bold text-[var(--color-muted)] text-[11px] sm:text-xs">Budgets</th>
+                <th className="px-1.5 sm:px-2.5 py-2.5 sm:py-3 text-center font-bold text-[var(--color-muted)] text-[11px] sm:text-xs">Visibility</th>
+                <th className="px-1.5 sm:px-2.5 py-2.5 sm:py-3 text-center font-bold text-[var(--color-muted)] text-[11px] sm:text-xs">Attribution</th>
+                <th className="px-1.5 sm:px-2.5 py-2.5 sm:py-3 text-center font-bold text-[var(--color-muted)] text-[11px] sm:text-xs">Cuts Spend</th>
+                <th className="px-1.5 sm:px-2.5 py-2.5 sm:py-3 text-center font-bold text-[var(--color-muted)] text-[11px] sm:text-xs">Shows Savings</th>
+                <th className="px-1.5 sm:px-2.5 py-2.5 sm:py-3 text-center font-bold text-[var(--color-muted)] text-[11px] sm:text-xs">Protects Quality</th>
               </tr>
             </thead>
             <tbody>
@@ -146,7 +146,7 @@ export default function FaqPage() {
                     row.isAegis ? "bg-[var(--color-surface2)] font-bold" : "hover:bg-[var(--color-surface2)]"
                   }`}
                 >
-                  <th className="px-4 py-3.5">
+                  <th className="px-3 sm:px-4 py-2.5 sm:py-3.5">
                     <span className={row.isAegis ? "text-[var(--color-ink)] font-bold text-sm" : "text-[var(--color-ink)] font-bold"}>
                       {row.layer}
                     </span>
@@ -154,14 +154,14 @@ export default function FaqPage() {
                       {row.subtext}
                     </span>
                   </th>
-                  <td className="px-3 py-3.5 text-center text-sm font-bold text-[var(--color-ink)]">{row.lowersCost}</td>
-                  <td className="px-3 py-3.5 text-center text-sm font-bold text-[var(--color-ink)]">{row.noRepeatPay}</td>
-                  <td className="px-3 py-3.5 text-center text-sm font-bold text-[var(--color-ink)]">{row.safetyBudgets}</td>
-                  <td className="px-3 py-3.5 text-center text-sm font-bold text-[var(--color-ink)]">{row.visibility}</td>
-                  <td className="px-3 py-3.5 text-center text-sm font-bold text-[var(--color-ink)]">{row.attribution}</td>
-                  <td className="px-3 py-3.5 text-center text-sm font-bold text-[var(--color-ink)]">{row.cutsSpend}</td>
-                  <td className="px-3 py-3.5 text-center text-sm font-bold text-[var(--color-ink)]">{row.showsSavings}</td>
-                  <td className="px-3 py-3.5 text-center text-sm font-bold text-[var(--color-ink)]">{row.protectsQuality}</td>
+                  <td className="px-1.5 sm:px-2.5 py-2.5 sm:py-3.5 text-center text-sm font-bold text-[var(--color-ink)]">{row.lowersCost}</td>
+                  <td className="px-1.5 sm:px-2.5 py-2.5 sm:py-3.5 text-center text-sm font-bold text-[var(--color-ink)]">{row.noRepeatPay}</td>
+                  <td className="px-1.5 sm:px-2.5 py-2.5 sm:py-3.5 text-center text-sm font-bold text-[var(--color-ink)]">{row.safetyBudgets}</td>
+                  <td className="px-1.5 sm:px-2.5 py-2.5 sm:py-3.5 text-center text-sm font-bold text-[var(--color-ink)]">{row.visibility}</td>
+                  <td className="px-1.5 sm:px-2.5 py-2.5 sm:py-3.5 text-center text-sm font-bold text-[var(--color-ink)]">{row.attribution}</td>
+                  <td className="px-1.5 sm:px-2.5 py-2.5 sm:py-3.5 text-center text-sm font-bold text-[var(--color-ink)]">{row.cutsSpend}</td>
+                  <td className="px-1.5 sm:px-2.5 py-2.5 sm:py-3.5 text-center text-sm font-bold text-[var(--color-ink)]">{row.showsSavings}</td>
+                  <td className="px-1.5 sm:px-2.5 py-2.5 sm:py-3.5 text-center text-sm font-bold text-[var(--color-ink)]">{row.protectsQuality}</td>
                 </tr>
               ))}
             </tbody>

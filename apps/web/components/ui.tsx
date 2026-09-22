@@ -402,7 +402,8 @@ export function AttributionChip({
 }) {
   return (
     <span
-      className={`inline-flex min-w-[80px] items-center justify-center gap-1.5 rounded-full px-3 py-1 text-center text-[10px] font-mono font-bold uppercase tracking-wider ${ATTRIBUTION_STYLES[actor]}`}
+      className={`inline-flex max-w-[120px] truncate items-center justify-center gap-1 rounded-full px-2.5 py-0.5 text-center text-[10px] font-mono font-bold uppercase tracking-wider ${ATTRIBUTION_STYLES[actor]}`}
+      title={label}
     >
       {label}
     </span>
@@ -587,10 +588,24 @@ export function ErrorState({ message }: { message: string }) {
 // Tables
 // ---------------------------------------------------------------------------
 
-export function TableShell({ children }: { children: ReactNode }) {
+export function TableShell({
+  children,
+  className = "",
+  tableClassName = "",
+}: {
+  children: ReactNode;
+  className?: string;
+  tableClassName?: string;
+}) {
   return (
-    <div className="overflow-x-auto rounded-2xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] shadow-[3px_3px_0_var(--shadow-color)]">
-      <table className="w-full min-w-[640px] text-sm">{children}</table>
+    <div
+      className={`w-full overflow-hidden rounded-2xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] shadow-[3px_3px_0_var(--shadow-color)] ${className}`}
+    >
+      <div className="w-full overflow-x-auto scrollbar-none">
+        <table className={`w-full border-collapse text-xs sm:text-sm ${tableClassName}`}>
+          {children}
+        </table>
+      </div>
     </div>
   );
 }
@@ -606,7 +621,7 @@ export function Th({
 }) {
   return (
     <th
-      className={`border-b-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface2)] px-4 py-3.5 font-mono text-xs font-bold uppercase tracking-wider text-[var(--color-ink)] ${
+      className={`border-b-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface2)] px-2.5 sm:px-3.5 py-2.5 sm:py-3 font-mono text-[11px] sm:text-xs font-bold uppercase tracking-wider text-[var(--color-ink)] leading-tight ${
         align === "right" ? "text-right" : "text-left"
       } ${className}`}
     >
@@ -630,9 +645,11 @@ export function Td({
 }) {
   return (
     <td
-      className={`border-b border-[var(--color-line)] px-4 py-3.5 text-xs ${align === "right" ? "text-right" : "text-left"} ${
-        mono ? "tabular font-mono font-bold" : ""
-      } ${muted ? "text-[var(--color-muted-light)]" : "text-[var(--color-ink)] font-medium"} ${className}`}
+      className={`border-b border-[var(--color-line)] px-2.5 sm:px-3.5 py-2 sm:py-2.5 text-xs leading-normal ${
+        align === "right" ? "text-right" : "text-left"
+      } ${mono ? "tabular font-mono font-bold" : ""} ${
+        muted ? "text-[var(--color-muted-light)]" : "text-[var(--color-ink)] font-medium"
+      } ${className}`}
     >
       {children}
     </td>

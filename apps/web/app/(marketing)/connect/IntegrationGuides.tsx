@@ -284,8 +284,8 @@ function RoutingModes({ baseUrl }: { baseUrl: string }) {
           on the model you asked for.
         </p>
 
-        <div className="mt-4 overflow-x-auto">
-          <table className="w-full min-w-[420px] border-collapse text-left">
+        <div className="mt-4 w-full overflow-hidden">
+          <table className="w-full border-collapse text-left text-xs sm:text-sm">
             <thead>
               <tr className="border-b-2 border-[var(--color-ink)]">
                 <th className="py-2 pr-3 font-mono text-[10px] uppercase tracking-wide text-[var(--color-muted-light)]">

@@ -250,51 +250,65 @@ export default function OrganizationAuditPage() {
             <TableShell>
               <thead>
                 <tr>
-                  <Th className="w-44">When (IST)</Th>
-                  <Th className="w-44">Action</Th>
-                  <Th className="w-40">Resource</Th>
+                  <Th className="w-28 sm:w-32">When (IST)</Th>
+                  <Th className="w-28 sm:w-36">Action</Th>
+                  <Th className="w-24 sm:w-32">Resource</Th>
                   <Th>Details</Th>
-                  <Th className="w-48">Actor</Th>
+                  <Th className="w-32 sm:w-44">Actor</Th>
                 </tr>
               </thead>
               <tbody>
-                {filteredEntries.map((entry) => (
-                  <tr key={entry.id}>
-                    <Td muted mono>
-                      {formatTimestamp(entry.created_at)}
-                    </Td>
-                    <Td mono className="text-xs">
-                      {entry.action}
-                    </Td>
-                    <Td muted mono className="text-xs">
-                      {entry.resource_type}
-                      {entry.resource_id ? ` #${entry.resource_id.slice(0, 8)}` : ""}
-                    </Td>
-                    <Td className="text-xs">{renderAuditDetails(entry)}</Td>
-                    <Td>
-                      {entry.actor_name || entry.actor_email ? (
-                        <div className="flex flex-col">
-                          <span className="text-xs font-semibold text-[var(--color-ink)]">
-                            {entry.actor_name ?? entry.actor_email}
-                          </span>
-                          {entry.actor_name && entry.actor_email && (
-                            <span className="text-[10px] font-mono text-[var(--color-muted-light)]">
-                              {entry.actor_email}
+                {filteredEntries.map((entry) => {
+                  const tsFormatted = formatTimestamp(entry.created_at);
+                  const parts = tsFormatted.split(", ");
+                  const datePart = parts[0] ?? "";
+                  const timePart = parts[1] ?? "";
+
+                  return (
+                    <tr key={entry.id}>
+                      <Td muted mono>
+                        <div className="leading-tight">
+                          <span className="font-semibold text-[var(--color-ink)]">{timePart || tsFormatted}</span>
+                          {datePart && (
+                            <span className="block text-[10px] text-[var(--color-muted-light)]">
+                              {datePart}
                             </span>
                           )}
                         </div>
-                      ) : entry.user_id ? (
-                        <span className="text-xs font-mono text-[var(--color-muted)]">
-                          User #{entry.user_id.slice(0, 8)}
-                        </span>
-                      ) : (
-                        <span className="text-xs font-medium text-[var(--color-muted-light)]">
-                          System
-                        </span>
-                      )}
-                    </Td>
-                  </tr>
-                ))}
+                      </Td>
+                      <Td mono className="text-xs">
+                        {entry.action}
+                      </Td>
+                      <Td muted mono className="text-xs">
+                        {entry.resource_type}
+                        {entry.resource_id ? ` #${entry.resource_id.slice(0, 8)}` : ""}
+                      </Td>
+                      <Td className="text-xs">{renderAuditDetails(entry)}</Td>
+                      <Td>
+                        {entry.actor_name || entry.actor_email ? (
+                          <div className="flex flex-col max-w-[160px]">
+                            <span className="truncate text-xs font-semibold text-[var(--color-ink)]" title={(entry.actor_name ?? entry.actor_email) || undefined}>
+                              {entry.actor_name ?? entry.actor_email}
+                            </span>
+                            {entry.actor_name && entry.actor_email && (
+                              <span className="truncate text-[10px] font-mono text-[var(--color-muted-light)]" title={entry.actor_email || undefined}>
+                                {entry.actor_email}
+                              </span>
+                            )}
+                          </div>
+                        ) : entry.user_id ? (
+                          <span className="text-xs font-mono text-[var(--color-muted)]">
+                            User #{entry.user_id.slice(0, 8)}
+                          </span>
+                        ) : (
+                          <span className="text-xs font-medium text-[var(--color-muted-light)]">
+                            System
+                          </span>
+                        )}
+                      </Td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </TableShell>
           )}

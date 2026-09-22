@@ -380,22 +380,22 @@ export default function ProvidersPage() {
                 </div>
 
                 {showAddFormModels && (
-                  <div className="mt-3.5 overflow-x-auto rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)]">
+                  <div className="mt-3.5 overflow-x-auto scrollbar-none rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)]">
                     <table className="w-full text-left font-mono text-xs">
                       <thead className="border-b border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-muted)]">
                         <tr>
-                          <th className="px-3 py-2 font-medium">Model ID</th>
-                          <th className="px-3 py-2 font-medium">Tier</th>
-                          <th className="px-3 py-2 font-medium">Context</th>
-                          <th className="px-3 py-2 font-medium">Blended Price</th>
-                          <th className="px-3 py-2 font-medium">Capabilities</th>
-                          <th className="px-3 py-2 font-medium text-right">Copy</th>
+                          <th className="px-2.5 sm:px-3 py-2 font-medium">Model ID</th>
+                          <th className="px-2.5 sm:px-3 py-2 font-medium">Tier</th>
+                          <th className="px-2.5 sm:px-3 py-2 font-medium">Context</th>
+                          <th className="px-2.5 sm:px-3 py-2 font-medium">Blended Price</th>
+                          <th className="px-2.5 sm:px-3 py-2 font-medium">Capabilities</th>
+                          <th className="px-2.5 sm:px-3 py-2 font-medium text-right">Copy</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[var(--color-line)] text-[var(--color-ink)]">
                         {selectedProviderModels.map((m) => (
                           <tr key={m.model_id} className="hover:bg-[var(--color-surface2)]/60">
-                            <td className="px-3 py-2 font-bold">
+                            <td className="px-2.5 sm:px-3 py-2 font-bold">
                               <div>{m.model_id}</div>
                               {m.description && (
                                 <div className="text-[10px] font-normal text-[var(--color-muted)]">
@@ -403,16 +403,16 @@ export default function ProvidersPage() {
                                 </div>
                               )}
                             </td>
-                            <td className="px-3 py-2">
+                            <td className="px-2.5 sm:px-3 py-2">
                               <Badge size="sm" tone={tierTone(m.tier)}>{m.tier}</Badge>
                             </td>
-                            <td className="px-3 py-2 text-[var(--color-muted)]">
+                            <td className="px-2.5 sm:px-3 py-2 text-[var(--color-muted)]">
                               {formatContext(m.context_window)}
                             </td>
-                            <td className="px-3 py-2">
+                            <td className="px-2.5 sm:px-3 py-2">
                               {formatMc(m.blended_per_mtok_mc)} / Mtok
                             </td>
-                            <td className="px-3 py-2 text-[10px] text-[var(--color-muted)]">
+                            <td className="px-2.5 sm:px-3 py-2 text-[10px] text-[var(--color-muted)]">
                               <div className="flex items-center gap-2">
                                 {m.supports_vision && (
                                   <span className="inline-flex items-center gap-1">
@@ -857,17 +857,17 @@ export default function ProvidersPage() {
           }
 
           return (
-            <div className="mt-4 overflow-x-auto rounded-xl border border-[var(--color-line)] bg-[var(--color-surface)]">
+            <div className="mt-4 overflow-x-auto scrollbar-none rounded-xl border border-[var(--color-line)] bg-[var(--color-surface)]">
               <table className="w-full text-left font-mono text-xs">
                 <thead className="border-b border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-muted)]">
                   <tr>
-                    <th className="px-4 py-2.5 font-medium">Model ID</th>
-                    <th className="px-4 py-2.5 font-medium">Provider</th>
-                    <th className="px-4 py-2.5 font-medium">Tier</th>
-                    <th className="px-4 py-2.5 font-medium">Context</th>
-                    <th className="px-4 py-2.5 font-medium">Pricing</th>
-                    <th className="px-4 py-2.5 font-medium">Reachability</th>
-                    <th className="px-4 py-2.5 font-medium text-right">Actions</th>
+                    <th className="px-2.5 sm:px-3.5 py-2 sm:py-2.5 font-medium">Model ID</th>
+                    <th className="px-2.5 sm:px-3.5 py-2 sm:py-2.5 font-medium">Provider</th>
+                    <th className="px-2.5 sm:px-3.5 py-2 sm:py-2.5 font-medium">Tier</th>
+                    <th className="px-2.5 sm:px-3.5 py-2 sm:py-2.5 font-medium">Context</th>
+                    <th className="px-2.5 sm:px-3.5 py-2 sm:py-2.5 font-medium">Pricing</th>
+                    <th className="px-2.5 sm:px-3.5 py-2 sm:py-2.5 font-medium">Reachability</th>
+                    <th className="px-2.5 sm:px-3.5 py-2 sm:py-2.5 font-medium text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--color-line)] text-[var(--color-ink)]">
@@ -875,7 +875,7 @@ export default function ProvidersPage() {
                     const isConfigured = credentials.some((c) => c.provider === m.provider);
                     return (
                       <tr key={m.model_id} className="hover:bg-[var(--color-surface2)]/50 transition-colors">
-                        <td className="px-4 py-2.5 font-bold">
+                        <td className="px-2.5 sm:px-3.5 py-2 sm:py-2.5 font-bold">
                           <div className="flex items-center gap-2">
                             <span>{m.model_id}</span>
                             {m.supports_vision && (
@@ -890,37 +890,37 @@ export default function ProvidersPage() {
                               <span title="Supports Tools">
                                 <svg className="w-3.5 h-3.5 text-[var(--color-muted)]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
+                                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
                                 </svg>
                               </span>
                             )}
                           </div>
                         </td>
-                        <td className="px-4 py-2.5 text-[var(--color-muted)]">
-                          {PROVIDER_LABELS[m.provider] || m.provider}
+                        <td className="px-2.5 sm:px-3.5 py-2 sm:py-2.5">
+                          <span className="capitalize">{m.provider}</span>
                         </td>
-                        <td className="px-4 py-2.5">
+                        <td className="px-2.5 sm:px-3.5 py-2 sm:py-2.5">
                           <Badge size="sm" tone={tierTone(m.tier)}>{m.tier}</Badge>
                         </td>
-                        <td className="px-4 py-2.5 text-[var(--color-muted)]">
+                        <td className="px-2.5 sm:px-3.5 py-2 sm:py-2.5 text-[var(--color-muted)]">
                           {formatContext(m.context_window)}
                         </td>
-                        <td className="px-4 py-2.5">
-                          <span className="font-bold">{formatMc(m.blended_per_mtok_mc)}</span>
-                          <span className="text-[10px] text-[var(--color-muted-light)]"> / Mtok</span>
+                        <td className="px-2.5 sm:px-3.5 py-2 sm:py-2.5">
+                          <div className="flex flex-col">
+                            <span>{formatMc(m.blended_per_mtok_mc)}/Mtok</span>
+                            <span className="text-[10px] text-[var(--color-muted)]">
+                              in: {formatMc(m.input_per_mtok_mc)} | out: {formatMc(m.output_per_mtok_mc)}
+                            </span>
+                          </div>
                         </td>
-                        <td className="px-4 py-2.5">
+                        <td className="px-2.5 sm:px-3.5 py-2 sm:py-2.5">
                           {isConfigured ? (
-                            <span className="inline-flex items-center gap-1 rounded-full bg-[var(--color-surface2)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--color-positive)] border border-[var(--color-line)]">
-                              <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-positive)]" />
-                              Reachable (Key Active)
-                            </span>
+                            <Badge tone="success" size="sm">Configured</Badge>
                           ) : (
-                            <span className="inline-flex items-center gap-1 rounded-full bg-[var(--color-surface2)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--color-muted-light)] border border-[var(--color-line)]">
-                              Key Required
-                            </span>
+                            <Badge tone="neutral" size="sm">Needs Key</Badge>
                           )}
                         </td>
-                        <td className="px-4 py-2.5 text-right">
+                        <td className="px-2.5 sm:px-3.5 py-2 sm:py-2.5 text-right">
                           <div className="flex items-center justify-end gap-2">
                             <button
                               type="button"
