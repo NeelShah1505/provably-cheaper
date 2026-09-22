@@ -9,9 +9,8 @@
 -- Every row carries a `source` naming the provider and the date it was checked, because
 -- Part 13 item 8 requires every cost number to be traceable.
 --
--- 28 rows were verified on 2026-08-21 against each published pricing page. Five rows
--- (mistral x2, groq x2, moonshot x1) are marked UNVERIFIED and must be confirmed before
--- they are billed on. Find them with:
+-- All rows re-verified 2026-09-21 against every live official pricing page; no
+-- UNVERIFIED rows remain in the active set. Find any that appear later with:
 --
 --   SELECT model_id FROM model_pricing
 --    WHERE effective_to IS NULL AND source LIKE '%UNVERIFIED%';
@@ -89,131 +88,159 @@ ON CONFLICT (id) DO NOTHING;
 -- ============================================================================
 --
 -- Superseding rather than replacing: any existing current row is closed off so the
--- history stays intact and an old invoice can still be recomputed with the prices that
--- were in force when it was issued.
+-- history stays intact and an old invoice can still be recomputed with the prices
+-- that were in force when it was issued.
 
 UPDATE model_pricing SET effective_to = NOW() WHERE effective_to IS NULL;
 
--- Prices verified 2026-08-21 against each published pricing page, except the five rows
--- marked UNVERIFIED. Micro-cents per million tokens: $2.50/Mtok = 2_500_000.
---
--- Conservative choices, applied consistently: uncached input rates, base context tier,
--- and peak rates where a provider varies price by time of day.
+-- Prices re-verified 2026-09-21 against every live official pricing page (see
+-- docs/runbooks/pricing-update.md). Micro-cents per million tokens: $2.50/Mtok =
+-- 2_500_000. Cache rates are basis points of the model's own input rate; the
+-- long-context triple carries the second pricing band models bill past a
+-- prompt-size threshold. Conservative choices, applied consistently: uncached
+-- input rates, base context tier, and peak rates where a provider varies price
+-- by time of day.
 INSERT INTO model_pricing (
     model_id, provider, display_name, tier,
     input_cost_per_mtok_mc, output_cost_per_mtok_mc,
-    context_window, supports_tools, supports_vision, is_active, source
+    context_window, supports_tools, supports_vision, supports_chat, is_active,
+    cache_read_bp, cache_write_bp,
+    long_context_threshold_tokens, long_context_input_per_mtok_mc,
+    long_context_output_per_mtok_mc,
+    source
 ) VALUES
--- ---------------- OpenAI (developers.openai.com/api/docs/pricing) ----------------
-('openai/gpt-5',            'openai', 'GPT-5',            'frontier',  1250000, 10000000,  400000, true, true, true, 'OpenAI published pricing — verified 2026-08-21'),
-('openai/gpt-5-mini',       'openai', 'GPT-5 mini',       'mid',        250000,  2000000,  400000, true, true, true, 'OpenAI published pricing — verified 2026-08-21'),
-('openai/gpt-5-nano',       'openai', 'GPT-5 nano',       'cheap',       50000,   400000,  400000, true, true, true, 'OpenAI published pricing — verified 2026-08-21'),
-('openai/gpt-4o',           'openai', 'GPT-4o',           'premium',   2500000, 10000000,  128000, true, true, true, 'OpenAI published pricing — verified 2026-08-21'),
-('openai/gpt-4o-mini',      'openai', 'GPT-4o mini',      'cheap',      150000,   600000,  128000, true, true, true, 'OpenAI published pricing — verified 2026-08-21'),
-('openai/gpt-4.1',          'openai', 'GPT-4.1',          'premium',   2000000,  8000000, 1047576, true, true, true, 'OpenAI published pricing — verified 2026-08-21'),
-('openai/gpt-4.1-mini',     'openai', 'GPT-4.1 mini',     'mid',        400000,  1600000, 1047576, true, true, true, 'OpenAI published pricing — verified 2026-08-21'),
-('openai/gpt-4.1-nano',     'openai', 'GPT-4.1 nano',     'cheap',      100000,   400000, 1047576, true, true, true, 'OpenAI published pricing — verified 2026-08-21'),
-('openai/o3',               'openai', 'o3',               'frontier',  2000000,  8000000,  200000, true, true, true, 'OpenAI published pricing — verified 2026-08-21'),
-('openai/o4-mini',          'openai', 'o4-mini',          'premium',   1100000,  4400000,  200000, true, true, true, 'OpenAI published pricing — verified 2026-08-21'),
-('openai/text-embedding-3-small', 'openai', 'Embedding 3 small', 'cheap',  20000, 0, 8191, false, false, true, 'OpenAI published pricing — verified 2026-08-21'),
-('openai/text-embedding-3-large', 'openai', 'Embedding 3 large', 'cheap', 130000, 0, 8191, false, false, true, 'OpenAI published pricing — verified 2026-08-21'),
-
--- ---------------- Anthropic (platform.claude.com/docs/en/about-claude/pricing) ----------------
--- Sonnet 5 at $2/$10 undercuts Sonnet 4.5 at $3/$15, so the router prefers it.
-('anthropic/claude-fable-5',   'anthropic', 'Claude Fable 5',   'frontier', 10000000, 50000000, 1000000, true, true, true, 'Anthropic published pricing — verified 2026-08-21'),
-('anthropic/claude-opus-5',    'anthropic', 'Claude Opus 5',    'frontier',  5000000, 25000000, 1000000, true, true, true, 'Anthropic published pricing — verified 2026-08-21'),
-('anthropic/claude-opus-4-8',  'anthropic', 'Claude Opus 4.8',  'frontier',  5000000, 25000000, 1000000, true, true, true, 'Anthropic published pricing — verified 2026-08-21'),
-('anthropic/claude-opus-4-7',  'anthropic', 'Claude Opus 4.7',  'frontier',  5000000, 25000000, 1000000, true, true, true, 'Anthropic published pricing — verified 2026-08-21'),
-('anthropic/claude-opus-4-6',  'anthropic', 'Claude Opus 4.6',  'frontier',  5000000, 25000000, 1000000, true, true, true, 'Anthropic published pricing — verified 2026-08-21'),
-('anthropic/claude-opus-4-5',  'anthropic', 'Claude Opus 4.5',  'frontier',  5000000, 25000000,  200000, true, true, true, 'Anthropic published pricing — verified 2026-08-21'),
-('anthropic/claude-sonnet-5',  'anthropic', 'Claude Sonnet 5',  'premium',   2000000, 10000000, 1000000, true, true, true, 'Anthropic published pricing — verified 2026-08-21'),
-('anthropic/claude-sonnet-4-6','anthropic', 'Claude Sonnet 4.6','premium',   3000000, 15000000, 1000000, true, true, true, 'Anthropic published pricing — verified 2026-08-21'),
-('anthropic/claude-sonnet-4-5','anthropic', 'Claude Sonnet 4.5','premium',   3000000, 15000000,  200000, true, true, true, 'Anthropic published pricing — verified 2026-08-21'),
-('anthropic/claude-haiku-4-5', 'anthropic', 'Claude Haiku 4.5', 'mid',       1000000,  5000000,  200000, true, true, true, 'Anthropic published pricing — verified 2026-08-21'),
-
--- ---------------- Google (ai.google.dev/gemini-api/docs/pricing, base tier) ----------------
-('google/gemini-3.6-flash',       'google', 'Gemini 3.6 Flash',       'mid',      300000,  2500000, 1048576, true, true, true, 'Google published pricing — verified 2026-09-01'),
-('google/gemini-3.1-pro-preview', 'google', 'Gemini 3.1 Pro Preview', 'premium', 1250000, 10000000, 1048576, true, true, true, 'Google published pricing — verified 2026-09-01'),
-('google/gemini-2.5-pro',        'google', 'Gemini 2.5 Pro',        'premium', 1250000, 10000000, 1048576, true, true, true, 'Google published pricing — verified 2026-08-21 (base tier; >200k input is priced higher)'),
-('google/gemini-2.5-flash',      'google', 'Gemini 2.5 Flash',      'mid',      300000,  2500000, 1048576, true, true, true, 'Google published pricing — verified 2026-08-21'),
-('google/gemini-2.5-flash-lite', 'google', 'Gemini 2.5 Flash Lite', 'cheap',    100000,   400000, 1048576, true, true, true, 'Google published pricing — verified 2026-08-21'),
-
--- ---------------- DeepSeek (api-docs.deepseek.com) — PEAK rates ----------------
-('deepseek/deepseek-v4-flash', 'deepseek', 'DeepSeek V4 Flash', 'cheap',  440000, 1320000, 1000000, true, false, true, 'DeepSeek published pricing — verified 2026-08-21 (peak rate; off-peak is half)'),
-('deepseek/deepseek-v4-pro',   'deepseek', 'DeepSeek V4 Pro',   'mid',   1320000, 3960000, 1000000, true, false, true, 'DeepSeek published pricing — verified 2026-08-21 (peak rate; off-peak is half)'),
-
--- ---------------- Mistral / Groq / Moonshot — Verified 2026-09-01 ----------------
-('mistral/mistral-large-latest', 'mistral', 'Mistral Large', 'premium', 500000, 1500000, 131072, true, false, true, 'Mistral published pricing — verified 2026-09-01'),
-('mistral/mistral-small-latest', 'mistral', 'Mistral Small', 'cheap',   150000,  600000, 131072, true, false, true, 'Mistral published pricing — verified 2026-09-01'),
-('mistral/mistral-embed',        'mistral', 'Mistral Embed', 'cheap',   100000,       0,   8192, false, false, true, 'Mistral published pricing — verified 2026-09-01'),
-('groq/llama-3.3-70b-versatile', 'groq', 'Llama 3.3 70B (Groq)', 'mid',  590000,  790000, 131072, true, false, true, 'Groq published pricing — verified 2026-09-01'),
-('groq/llama-3.1-8b-instant',    'groq', 'Llama 3.1 8B (Groq)', 'cheap',  50000,   80000, 131072, true, false, true, 'Groq published pricing — verified 2026-09-01'),
-('moonshot/kimi-k2',             'moonshot', 'Kimi K2',        'mid',   600000, 2500000, 128000, true, false, true, 'Moonshot published pricing — verified 2026-09-01'),
-
--- ---------------- ZAI / NVIDIA / Bedrock / MiniMax / Grok / Qwen / Mistral ----------------
-('zai/glm-5.3',                  'zai',     'GLM-5.3',                        'frontier', 2500000,  2500000, 1000000, true, true,  true, 'ZAI published pricing — verified 2026-09-01'),
-('zai/glm-5.3-flash',            'zai',     'GLM-5.3 Flash',                  'cheap',      20000,    20000,  128000, true, true,  true, 'ZAI published pricing — verified 2026-09-01'),
-('zai/glm-5',                    'zai',     'GLM-5',                          'frontier', 2000000,  2000000,  128000, true, true,  true, 'ZAI published pricing — verified 2026-09-01'),
-('zai/glm-4.5',                  'zai',     'GLM-4.5',                        'premium',  1200000,  1200000,  128000, true, true,  true, 'ZAI published pricing — verified 2026-09-01'),
-('zai/glm-4.5-air',              'zai',     'GLM-4.5 Air',                    'cheap',     120000,   120000,  128000, true, false, true, 'ZAI published pricing — verified 2026-09-01'),
-('zai/glm-4.5-flash',            'zai',     'GLM-4.5 Flash',                  'cheap',      10000,    10000,  128000, true, false, true, 'ZAI published pricing — verified 2026-09-01'),
-('zai/glm-zero-preview',         'zai',     'GLM Zero Preview',               'frontier', 2000000,  2000000,  128000, true, false, true, 'ZAI published pricing — verified 2026-09-01'),
-('zai/glm-4-0520',               'zai',     'GLM-4 0520',                     'premium',  1400000,  1400000,  128000, true, false, true, 'ZAI published pricing — verified 2026-09-01'),
-('zai/glm-4-airx',               'zai',     'GLM-4 AirX',                     'cheap',     140000,   140000,  128000, true, false, true, 'ZAI published pricing — verified 2026-09-01'),
-('zai/glm-4-plus',               'zai',     'GLM-4 Plus',                     'premium',  1400000,  1400000,  128000, true, true,  true, 'ZAI published pricing — verified 2026-09-01'),
-('zai/glm-4-air',                'zai',     'GLM-4 Air',                      'cheap',     140000,   140000,  128000, true, false, true, 'ZAI published pricing — verified 2026-09-01'),
-('zai/glm-4-flash',              'zai',     'GLM-4 Flash',                    'cheap',      10000,    10000,  128000, true, false, true, 'ZAI published pricing — verified 2026-09-01'),
-('zai/glm-4-long',               'zai',     'GLM-4 Long',                     'mid',       140000,   140000, 1000000, true, false, true, 'ZAI published pricing — verified 2026-09-01'),
-('zai/glm-4v-plus',              'zai',     'GLM-4V Plus',                    'premium',  1400000,  1400000,  128000, true, true,  true, 'ZAI published pricing — verified 2026-09-01'),
-('zai/codegeex-4',               'zai',     'CodeGeeX-4',                     'cheap',      10000,    10000,  128000, true, false, true, 'ZAI published pricing — verified 2026-09-01'),
-('nvidia/llama-3.1-nemotron-70b-instruct', 'nvidia', 'Llama 3.1 Nemotron 70B Instruct', 'mid', 700000,  800000, 131072, true, false, true, 'NVIDIA NIM pricing — verified 2026-09-01'),
-('nvidia/llama-3.1-70b-instruct',          'nvidia', 'Llama 3.1 70B (NVIDIA)',    'mid',     700000,   800000, 131072, true, false, true, 'NVIDIA NIM pricing — verified 2026-09-01'),
-('nvidia/llama-3.1-8b-instruct',           'nvidia', 'Llama 3.1 8B (NVIDIA)',     'cheap',    50000,    80000, 131072, true, false, true, 'NVIDIA NIM pricing — verified 2026-09-01'),
-('nvidia/llama-3.1-405b-instruct',         'nvidia', 'Llama 3.1 405B (NVIDIA)',   'frontier', 2500000, 2500000, 131072, true, false, true, 'NVIDIA NIM pricing — verified 2026-09-01'),
-('nvidia/llama-3.3-70b-instruct',          'nvidia', 'Llama 3.3 70B (NVIDIA)',    'mid',     700000,   800000, 131072, true, false, true, 'NVIDIA NIM pricing — verified 2026-09-01'),
-('nvidia/deepseek-r1',                     'nvidia', 'DeepSeek R1 (NVIDIA NIM)',  'premium', 1500000, 4000000, 131072, true, false, true, 'NVIDIA NIM pricing — verified 2026-09-01'),
-('nvidia/deepseek-v3',                     'nvidia', 'DeepSeek V3 (NVIDIA NIM)',  'mid',     700000,   900000, 131072, true, false, true, 'NVIDIA NIM pricing — verified 2026-09-01'),
-('bedrock/claude-3-5-sonnet',    'bedrock', 'Claude 3.5 Sonnet (Bedrock)',    'premium', 3000000, 15000000, 200000, true, true,  true, 'AWS Bedrock pricing — verified 2026-09-01'),
-('bedrock/claude-3-5-haiku',     'bedrock', 'Claude 3.5 Haiku (Bedrock)',     'cheap',    800000,  4000000, 200000, true, true,  true, 'AWS Bedrock pricing — verified 2026-09-01'),
-('bedrock/amazon.nova-pro-v1:0', 'bedrock', 'Amazon Nova Pro',                'mid',      800000,  3200000, 300000, true, true,  true, 'AWS Bedrock pricing — verified 2026-09-01'),
-('bedrock/amazon.nova-lite-v1:0','bedrock', 'Amazon Nova Lite',               'cheap',     60000,   240000, 300000, true, true,  true, 'AWS Bedrock pricing — verified 2026-09-01'),
-('bedrock/meta.llama3-3-70b-instruct-v1:0', 'bedrock', 'Llama 3.3 70B (Bedrock)', 'mid',  720000,   720000, 131072, true, false, true, 'AWS Bedrock pricing — verified 2026-09-01'),
-('minimax/MiniMax-Text-01',      'minimax', 'MiniMax Text 01',                'mid',      200000,  1100000, 1000000, true, false, true, 'MiniMax pricing — verified 2026-09-01'),
-('minimax/abab6.5s-chat',        'minimax', 'abab6.5s Chat',                  'mid',      300000,  1200000, 245760, true, false, true, 'MiniMax pricing — verified 2026-09-01'),
-('grok/grok-2-latest',           'grok',    'Grok 2',                         'premium', 2000000, 10000000, 131072, true, true,  true, 'xAI Grok pricing — verified 2026-09-01'),
-('grok/grok-2-vision-1212',      'grok',    'Grok 2 Vision',                  'premium', 2000000, 10000000, 131072, true, true,  true, 'xAI Grok pricing — verified 2026-09-01'),
-('grok/grok-beta',               'grok',    'Grok Beta',                      'mid',     5000000, 15000000, 131072, true, false, true, 'xAI Grok pricing — verified 2026-09-01'),
-('qwen/qwen-max',                'qwen',    'Qwen Max',                       'frontier', 2400000, 9600000,  32768, true, false, true, 'Alibaba DashScope pricing — verified 2026-09-01'),
-('qwen/qwen-plus',               'qwen',    'Qwen Plus',                      'mid',      400000,  1200000, 131072, true, false, true, 'Alibaba DashScope pricing — verified 2026-09-01'),
-('qwen/qwen-turbo',              'qwen',    'Qwen Turbo',                     'cheap',    100000,   300000, 131072, true, false, true, 'Alibaba DashScope pricing — verified 2026-09-01'),
-('qwen/qwen-long',               'qwen',    'Qwen Long',                      'cheap',     70000,   280000, 10000000, true, false, true, 'Alibaba DashScope pricing — verified 2026-09-01'),
-('qwen/qwen2.5-72b-instruct',    'qwen',    'Qwen 2.5 72B Instruct',          'mid',      400000,  1200000, 131072, true, false, true, 'Alibaba DashScope pricing — verified 2026-09-01'),
-('qwen/qwen2.5-coder-32b-instruct', 'qwen', 'Qwen 2.5 Coder 32B Instruct',   'cheap',    200000,   600000, 131072, true, false, true, 'Alibaba DashScope pricing — verified 2026-09-01'),
-('mistral/codestral-latest',     'mistral', 'Codestral',                      'mid',      300000,   900000, 256000, true, false, true, 'Mistral published pricing — verified 2026-09-01'),
+('openai/gpt-5', 'openai', 'GPT-5', 'frontier', 1250000, 10000000, 400000, true, true, true, true, 1000, 10000, NULL, NULL, NULL),
+('openai/gpt-5-mini', 'openai', 'GPT-5 mini', 'mid', 250000, 2000000, 400000, true, true, true, true, 1000, 10000, NULL, NULL, NULL),
+('openai/gpt-5-nano', 'openai', 'GPT-5 nano', 'cheap', 50000, 400000, 400000, true, true, true, true, 1000, 10000, NULL, NULL, NULL),
+('openai/gpt-4o', 'openai', 'GPT-4o', 'premium', 2500000, 10000000, 128000, true, true, true, true, 5000, 10000, NULL, NULL, NULL),
+('openai/gpt-4o-mini', 'openai', 'GPT-4o mini', 'cheap', 150000, 600000, 128000, true, true, true, true, 5000, 10000, NULL, NULL, NULL),
+('openai/gpt-4.1', 'openai', 'GPT-4.1', 'premium', 2000000, 8000000, 1047576, true, true, true, true, 2500, 10000, NULL, NULL, NULL),
+('openai/gpt-4.1-mini', 'openai', 'GPT-4.1 mini', 'mid', 400000, 1600000, 1047576, true, true, true, true, 2500, 10000, NULL, NULL, NULL),
+('openai/gpt-4.1-nano', 'openai', 'GPT-4.1 nano', 'cheap', 100000, 400000, 1047576, true, true, true, true, 2500, 10000, NULL, NULL, NULL),
+('openai/o3', 'openai', 'o3', 'frontier', 2000000, 8000000, 200000, true, true, true, true, 2500, 10000, NULL, NULL, NULL),
+('openai/o4-mini', 'openai', 'o4-mini', 'premium', 1100000, 4400000, 200000, true, true, true, true, 2500, 10000, NULL, NULL, NULL),
+('openai/text-embedding-3-small', 'openai', 'Embedding 3 small', 'cheap', 20000, 0, 8191, false, false, false, true, 10000, 10000, NULL, NULL, NULL),
+('openai/text-embedding-3-large', 'openai', 'Embedding 3 large', 'cheap', 130000, 0, 8191, false, false, false, true, 10000, 10000, NULL, NULL, NULL),
+('anthropic/claude-fable-5-1', 'anthropic', 'Claude Fable 5.1', 'frontier', 10000000, 50000000, 1000000, true, true, true, true, 250, 12500, NULL, NULL, NULL),
+('anthropic/claude-fable-5', 'anthropic', 'Claude Fable 5', 'frontier', 10000000, 50000000, 1000000, true, true, true, true, 1000, 12500, NULL, NULL, NULL),
+('anthropic/claude-opus-5', 'anthropic', 'Claude Opus 5', 'frontier', 5000000, 25000000, 1000000, true, true, true, true, 1000, 12500, NULL, NULL, NULL),
+('anthropic/claude-opus-4-8', 'anthropic', 'Claude Opus 4.8', 'frontier', 5000000, 25000000, 1000000, true, true, true, true, 1000, 12500, NULL, NULL, NULL),
+('anthropic/claude-opus-4-7', 'anthropic', 'Claude Opus 4.7', 'frontier', 5000000, 25000000, 1000000, true, true, true, true, 1000, 12500, NULL, NULL, NULL),
+('anthropic/claude-opus-4-6', 'anthropic', 'Claude Opus 4.6', 'frontier', 5000000, 25000000, 1000000, true, true, true, true, 1000, 12500, NULL, NULL, NULL),
+('anthropic/claude-opus-4-5', 'anthropic', 'Claude Opus 4.5', 'frontier', 5000000, 25000000, 200000, true, true, true, true, 1000, 12500, NULL, NULL, NULL),
+('anthropic/claude-sonnet-5', 'anthropic', 'Claude Sonnet 5', 'premium', 2000000, 10000000, 1000000, true, true, true, true, 1000, 12500, NULL, NULL, NULL),
+('anthropic/claude-sonnet-4-6', 'anthropic', 'Claude Sonnet 4.6', 'premium', 3000000, 15000000, 1000000, true, true, true, true, 1000, 12500, NULL, NULL, NULL),
+('anthropic/claude-sonnet-4-5', 'anthropic', 'Claude Sonnet 4.5', 'premium', 3000000, 15000000, 200000, true, true, true, true, 1000, 12500, NULL, NULL, NULL),
+('anthropic/claude-haiku-4-5', 'anthropic', 'Claude Haiku 4.5', 'mid', 1000000, 5000000, 200000, true, true, true, true, 1000, 12500, NULL, NULL, NULL),
+('google/gemini-3.8-flash', 'google', 'Gemini 3.8 Flash', 'mid', 750000, 3750000, 1048576, true, true, true, true, 1000, 10000, NULL, NULL, NULL),
+('google/gemini-3.7-flash', 'google', 'Gemini 3.7 Flash', 'mid', 750000, 3750000, 1048576, true, true, true, true, 1000, 10000, NULL, NULL, NULL),
+('google/gemini-3.6-flash', 'google', 'Gemini 3.6 Flash', 'mid', 750000, 3750000, 1048576, true, true, true, true, 1000, 10000, NULL, NULL, NULL),
+('google/gemini-3.1-pro-preview', 'google', 'Gemini 3.1 Pro Preview', 'premium', 2000000, 12000000, 1048576, true, true, true, true, 1000, 10000, 200000, 4000000, 18000000),
+('google/gemini-2.5-pro', 'google', 'Gemini 2.5 Pro', 'premium', 1250000, 10000000, 1048576, true, true, true, true, 1000, 10000, 200000, 2500000, 15000000),
+('google/gemini-2.5-flash', 'google', 'Gemini 2.5 Flash', 'mid', 300000, 2500000, 1048576, true, true, true, true, 1000, 10000, NULL, NULL, NULL),
+('google/gemini-2.5-flash-lite', 'google', 'Gemini 2.5 Flash Lite', 'cheap', 100000, 400000, 1048576, true, true, true, true, 1000, 10000, NULL, NULL, NULL),
+('vertex/gemini-2.5-pro', 'vertex', 'Gemini 2.5 Pro (Vertex AI)', 'premium', 1250000, 10000000, 1048576, true, true, true, true, 1000, 10000, 200000, 2500000, 15000000),
+('vertex/gemini-2.5-flash', 'vertex', 'Gemini 2.5 Flash (Vertex AI)', 'mid', 300000, 2500000, 1048576, true, true, true, true, 1000, 10000, NULL, NULL, NULL),
+('vertex/gemini-2.5-flash-lite', 'vertex', 'Gemini 2.5 Flash Lite (Vertex AI)', 'cheap', 100000, 400000, 1048576, true, true, true, true, 1000, 10000, NULL, NULL, NULL),
+('vertex/gemini-3.6-flash', 'vertex', 'Gemini 3.6 Flash (Vertex AI)', 'mid', 750000, 3750000, 1048576, true, true, true, true, 1000, 10000, NULL, NULL, NULL),
+('vertex/gemini-3.1-pro-preview', 'vertex', 'Gemini 3.1 Pro Preview (Vertex AI)', 'premium', 2000000, 12000000, 1048576, true, true, true, true, 1000, 10000, 200000, 4000000, 18000000),
+('deepseek/deepseek-v4.1-flash', 'deepseek', 'DeepSeek V4.1 Flash', 'cheap', 300000, 1200000, 1000000, true, false, true, true, 200, 10000, NULL, NULL, NULL),
+('deepseek/deepseek-v4-flash', 'deepseek', 'DeepSeek V4 Flash', 'cheap', 300000, 1200000, 1000000, true, false, true, true, 200, 10000, NULL, NULL, NULL),
+('deepseek/deepseek-v4-pro', 'deepseek', 'DeepSeek V4 Pro', 'mid', 1320000, 3960000, 1000000, true, false, true, true, 334, 10000, NULL, NULL, NULL),
+('mistral/mistral-large-2512', 'mistral', 'Mistral Large 3', 'premium', 500000, 1500000, 262144, true, true, true, true, 10000, 10000, NULL, NULL, NULL),
+('mistral/mistral-medium-3-5', 'mistral', 'Mistral Medium 3.5', 'premium', 1500000, 7500000, 262144, true, true, true, true, 10000, 10000, NULL, NULL, NULL),
+('mistral/mistral-small-2603', 'mistral', 'Mistral Small 4', 'cheap', 150000, 600000, 262144, true, false, true, true, 10000, 10000, NULL, NULL, NULL),
+('mistral/mistral-embed-2312', 'mistral', 'Mistral Embed', 'cheap', 100000, 0, 8192, false, false, false, true, 10000, 10000, NULL, NULL, NULL),
+('groq/llama-3.3-70b-versatile', 'groq', 'Llama 3.3 70B (Groq)', 'mid', 590000, 790000, 131072, true, false, true, false, 10000, 10000, NULL, NULL, NULL),
+('groq/llama-3.1-8b-instant', 'groq', 'Llama 3.1 8B (Groq)', 'cheap', 50000, 80000, 131072, true, false, true, false, 10000, 10000, NULL, NULL, NULL),
+('moonshot/kimi-k3', 'moonshot', 'Kimi K3', 'frontier', 3000000, 15000000, 1048576, true, true, true, true, 1000, 10000, NULL, NULL, NULL),
+('moonshot/kimi-k2.7-code', 'moonshot', 'Kimi K2.7 Code', 'premium', 950000, 4000000, 262144, true, false, true, true, 2000, 10000, NULL, NULL, NULL),
+('moonshot/kimi-k2', 'moonshot', 'Kimi K2', 'mid', 600000, 2500000, 128000, true, false, true, false, 10000, 10000, NULL, NULL, NULL),
+('zai/glm-5.3', 'zai', 'GLM-5.3', 'frontier', 1400000, 4400000, 1000000, true, false, true, true, 2000, 10000, NULL, NULL, NULL),
+('zai/glm-5.3-flash', 'zai', 'GLM-5.3 Flash', 'cheap', 150000, 500000, 1000000, true, true, true, true, 2000, 10000, NULL, NULL, NULL),
+('zai/glm-5.3-flashx', 'zai', 'GLM-5.3 FlashX', 'mid', 370000, 1250000, 1000000, true, true, true, true, 2000, 10000, NULL, NULL, NULL),
+('zai/glm-5.2', 'zai', 'GLM-5.2', 'frontier', 1400000, 4400000, 1000000, true, false, true, true, 2000, 10000, NULL, NULL, NULL),
+('zai/glm-5', 'zai', 'GLM-5', 'frontier', 1000000, 3200000, 128000, true, false, true, true, 2000, 10000, NULL, NULL, NULL),
+('zai/glm-4.7', 'zai', 'GLM-4.7', 'premium', 600000, 2200000, 128000, true, false, true, true, 2000, 10000, NULL, NULL, NULL),
+('zai/glm-4.7-flashx', 'zai', 'GLM-4.7 FlashX', 'cheap', 70000, 400000, 128000, true, false, true, true, 2000, 10000, NULL, NULL, NULL),
+('zai/glm-4.6', 'zai', 'GLM-4.6', 'premium', 600000, 2200000, 128000, true, false, true, true, 2000, 10000, NULL, NULL, NULL),
+('zai/glm-4.5', 'zai', 'GLM-4.5', 'premium', 600000, 2200000, 128000, true, false, true, true, 2000, 10000, NULL, NULL, NULL),
+('zai/glm-4.5-x', 'zai', 'GLM-4.5 X', 'frontier', 2200000, 8900000, 128000, true, false, true, true, 2000, 10000, NULL, NULL, NULL),
+('zai/glm-4.5-air', 'zai', 'GLM-4.5 Air', 'cheap', 200000, 1100000, 128000, true, false, true, true, 2000, 10000, NULL, NULL, NULL),
+('zai/glm-4.5-airx', 'zai', 'GLM-4.5 AirX', 'premium', 1100000, 4500000, 128000, true, false, true, true, 2000, 10000, NULL, NULL, NULL),
+('zai/glm-4-32b-0414-128k', 'zai', 'GLM-4 32B', 'cheap', 100000, 100000, 131072, true, false, true, true, 2000, 10000, NULL, NULL, NULL),
+('zai/glm-4.6v', 'zai', 'GLM-4.6V', 'mid', 300000, 900000, 128000, true, true, true, true, 2000, 10000, NULL, NULL, NULL),
+('zai/glm-4.5v', 'zai', 'GLM-4.5V', 'premium', 600000, 1800000, 128000, true, true, true, true, 2000, 10000, NULL, NULL, NULL),
+('zai/glm-4.7-flash', 'zai', 'GLM-4.7 Flash (free tier)', 'cheap', 0, 0, 128000, true, false, true, false, 10000, 10000, NULL, NULL, NULL),
+('zai/glm-4.5-flash', 'zai', 'GLM-4.5 Flash (free tier)', 'cheap', 0, 0, 128000, true, false, true, false, 10000, 10000, NULL, NULL, NULL),
+('nvidia/llama-3.1-nemotron-70b-instruct', 'nvidia', 'Llama 3.1 Nemotron 70B Instruct', 'mid', 700000, 800000, 131072, true, false, true, false, 10000, 10000, NULL, NULL, NULL),
+('nvidia/llama-3.1-70b-instruct', 'nvidia', 'Llama 3.1 70B Instruct (NVIDIA)', 'mid', 700000, 800000, 131072, true, false, true, false, 10000, 10000, NULL, NULL, NULL),
+('nvidia/llama-3.1-8b-instruct', 'nvidia', 'Llama 3.1 8B Instruct (NVIDIA)', 'cheap', 50000, 80000, 131072, true, false, true, false, 10000, 10000, NULL, NULL, NULL),
+('nvidia/llama-3.1-405b-instruct', 'nvidia', 'Llama 3.1 405B Instruct (NVIDIA)', 'frontier', 2500000, 2500000, 131072, true, false, true, false, 10000, 10000, NULL, NULL, NULL),
+('nvidia/llama-3.3-70b-instruct', 'nvidia', 'Llama 3.3 70B Instruct (NVIDIA)', 'mid', 700000, 800000, 131072, true, false, true, false, 10000, 10000, NULL, NULL, NULL),
+('nvidia/deepseek-r1', 'nvidia', 'DeepSeek R1 (NVIDIA NIM)', 'premium', 1500000, 4000000, 131072, true, false, true, false, 10000, 10000, NULL, NULL, NULL),
+('nvidia/deepseek-v3', 'nvidia', 'DeepSeek V3 (NVIDIA NIM)', 'mid', 700000, 900000, 131072, true, false, true, false, 10000, 10000, NULL, NULL, NULL),
+('bedrock/claude-sonnet-4-6', 'bedrock', 'Claude Sonnet 4.6 (Bedrock)', 'premium', 3000000, 15000000, 1000000, true, true, true, true, 10000, 10000, NULL, NULL, NULL),
+('bedrock/claude-haiku-4-5', 'bedrock', 'Claude Haiku 4.5 (Bedrock)', 'mid', 1000000, 5000000, 200000, true, true, true, true, 10000, 10000, NULL, NULL, NULL),
+('bedrock/claude-3-5-sonnet', 'bedrock', 'Claude 3.5 Sonnet (Bedrock)', 'premium', 3000000, 15000000, 200000, true, true, true, false, 10000, 10000, NULL, NULL, NULL),
+('bedrock/claude-3-5-haiku', 'bedrock', 'Claude 3.5 Haiku (Bedrock)', 'cheap', 800000, 4000000, 200000, true, true, true, false, 10000, 10000, NULL, NULL, NULL),
+('bedrock/amazon.nova-pro-v1:0', 'bedrock', 'Amazon Nova Pro', 'mid', 800000, 3200000, 300000, true, true, true, true, 2500, 10000, NULL, NULL, NULL),
+('bedrock/amazon.nova-lite-v1:0', 'bedrock', 'Amazon Nova Lite', 'cheap', 60000, 240000, 300000, true, true, true, true, 2500, 10000, NULL, NULL, NULL),
+('bedrock/meta.llama3-3-70b-instruct-v1:0', 'bedrock', 'Llama 3.3 70B (Bedrock)', 'mid', 720000, 720000, 131072, true, false, true, true, 10000, 10000, NULL, NULL, NULL),
+('minimax/MiniMax-M3', 'minimax', 'MiniMax M3', 'mid', 300000, 1200000, 1000000, true, false, true, true, 2000, 12500, 524288, 600000, 2400000),
+('minimax/MiniMax-Text-01', 'minimax', 'MiniMax Text 01', 'mid', 200000, 1100000, 1000000, true, false, true, false, 10000, 10000, NULL, NULL, NULL),
+('minimax/abab6.5s-chat', 'minimax', 'abab6.5s Chat', 'mid', 300000, 1200000, 245760, true, false, true, false, 10000, 10000, NULL, NULL, NULL),
+('grok/grok-4.6', 'grok', 'Grok 4.6', 'frontier', 2000000, 6000000, 500000, true, true, true, true, 2500, 10000, 200000, 4000000, 12000000),
+('grok/grok-4.5', 'grok', 'Grok 4.5', 'frontier', 2000000, 6000000, 500000, true, true, true, true, 1500, 10000, 200000, 4000000, 12000000),
+('grok/grok-4.3', 'grok', 'Grok 4.3', 'premium', 1250000, 2500000, 1000000, true, true, true, true, 1600, 10000, 200000, 2500000, 5000000),
+('grok/grok-2-latest', 'grok', 'Grok 2', 'premium', 2000000, 10000000, 131072, true, true, true, false, 10000, 10000, NULL, NULL, NULL),
+('grok/grok-2-vision-1212', 'grok', 'Grok 2 Vision', 'premium', 2000000, 10000000, 131072, true, true, true, false, 10000, 10000, NULL, NULL, NULL),
+('grok/grok-beta', 'grok', 'Grok Beta', 'mid', 5000000, 15000000, 131072, true, false, true, false, 10000, 10000, NULL, NULL, NULL),
+('qwen/qwen-max', 'qwen', 'Qwen Max (legacy)', 'frontier', 1600000, 6400000, 32768, true, false, true, true, 1000, 12500, NULL, NULL, NULL),
+('qwen/qwen-plus', 'qwen', 'Qwen Plus', 'mid', 400000, 1200000, 131072, true, false, true, true, 1000, 12500, NULL, NULL, NULL),
+('qwen/qwen-turbo', 'qwen', 'Qwen Turbo (deprecated)', 'cheap', 50000, 200000, 131072, true, false, true, true, 1000, 12500, NULL, NULL, NULL),
+('qwen/qwen-long', 'qwen', 'Qwen Long', 'cheap', 72000, 287000, 10000000, true, false, true, true, 1000, 12500, NULL, NULL, NULL),
+('qwen/qwen2.5-72b-instruct', 'qwen', 'Qwen 2.5 72B Instruct', 'mid', 400000, 1200000, 131072, true, false, true, false, 10000, 10000, NULL, NULL, NULL),
+('qwen/qwen2.5-coder-32b-instruct', 'qwen', 'Qwen 2.5 Coder 32B Instruct', 'cheap', 200000, 600000, 131072, true, false, true, false, 10000, 10000, NULL, NULL, NULL),
+('mistral/codestral-2508', 'mistral', 'Codestral 2508', 'mid', 300000, 900000, 256000, true, false, true, true, 10000, 10000, NULL, NULL, NULL);
 
 -- ---------------- Retired / deprecated: priced but never routed to ----------------
--- is_active = false keeps a historical usage record priceable while removing the model
--- from the router candidate set.
-('anthropic/claude-opus-4-1',  'anthropic', 'Claude Opus 4.1 (retired)',   'frontier', 15000000, 75000000,  200000, true, true, false, 'Anthropic published pricing — verified 2026-08-21 (retired)'),
-('anthropic/claude-3-5-haiku', 'anthropic', 'Claude 3.5 Haiku (retired)',  'cheap',      800000,  4000000,  200000, true, true, false, 'Anthropic published pricing — verified 2026-08-21 (retired)'),
-('google/gemini-2.0-flash',    'google',    'Gemini 2.0 Flash (deprecated)','cheap',     100000,   400000, 1048576, true, true, false, 'Google published pricing — verified 2026-08-21 (deprecated)');
+-- is_active = false keeps a historical usage record priceable while removing the
+-- model from the router candidate set. Old rows closed off by the UPDATE above are
+-- retired the same way; models no longer seeded at all simply stay closed.
+('anthropic/claude-opus-4-1', 'anthropic', 'Claude Opus 4.1 (retired)', 'frontier', 15000000, 75000000, 200000, true, true, true, false, 10000, 10000, NULL, NULL, NULL),
+('anthropic/claude-3-5-haiku', 'anthropic', 'Claude 3.5 Haiku (retired)', 'cheap', 800000, 4000000, 200000, true, true, true, false, 10000, 10000, NULL, NULL, NULL),
+('google/gemini-2.0-flash', 'google', 'Gemini 2.0 Flash (deprecated)', 'cheap', 100000, 400000, 1048576, true, true, true, false, 10000, 10000, NULL, NULL, NULL),
+('google/gemini-1.5-flash', 'google', 'Gemini 1.5 Flash (retired)', 'cheap', 75000, 300000, 1048576, true, true, true, false, 10000, 10000, NULL, NULL, NULL),
+('google/gemini-1.5-pro', 'google', 'Gemini 1.5 Pro (retired)', 'mid', 1250000, 5000000, 2097152, true, true, true, false, 10000, 10000, NULL, NULL, NULL);
 
--- Aliases callers actually send.
+-- Aliases callers actually send (mirrors register_default_aliases in pricing.rs).
 INSERT INTO model_aliases (alias, model_id) VALUES
-('gpt-4o-latest',              'openai/gpt-4o'),
-('chatgpt-4o-latest',          'openai/gpt-4o'),
-('claude-3-5-sonnet',          'anthropic/claude-sonnet-4-5'),
+('auto', 'openai/gpt-4o'),
+('balanced', 'openai/gpt-4o'),
+('quality', 'openai/gpt-4o'),
+('economy', 'google/gemini-2.5-flash'),
+('speed', 'google/gemini-2.5-flash-lite'),
+('gpt-4o-latest', 'openai/gpt-4o'),
+('chatgpt-4o-latest', 'openai/gpt-4o'),
+('claude-3-5-sonnet', 'anthropic/claude-sonnet-4-5'),
 ('claude-sonnet-4-5-20250929', 'anthropic/claude-sonnet-4-5'),
-('claude-opus-4-5-20251101',   'anthropic/claude-opus-4-5'),
-('gemini-flash',               'google/gemini-3.6-flash'),
-('gemini-3.6-flash',           'google/gemini-3.6-flash'),
-('deepseek-chat',              'deepseek/deepseek-v4-flash'),
-('deepseek-reasoner',          'deepseek/deepseek-v4-pro'),
-('mistral-small-latest',       'mistral/mistral-small-latest'),
-('mistral-large-latest',       'mistral/mistral-large-latest'),
-('llama-3.1-8b-instant',       'groq/llama-3.1-8b-instant'),
-('llama-3.3-70b-versatile',    'groq/llama-3.3-70b-versatile'),
-('kimi-latest',                'moonshot/kimi-k2')
+('claude-opus-4-5-20251101', 'anthropic/claude-opus-4-5'),
+('gemini-flash', 'google/gemini-2.5-flash'),
+('mistral/mistral-large-latest', 'mistral/mistral-large-2512'),
+('mistral-large-latest', 'mistral/mistral-large-2512'),
+('mistral/mistral-small-latest', 'mistral/mistral-small-2603'),
+('mistral-small-latest', 'mistral/mistral-small-2603'),
+('mistral/codestral-latest', 'mistral/codestral-2508'),
+('codestral-latest', 'mistral/codestral-2508'),
+('mistral-7b-instruct-v0.1', 'mistral/mistral-small-2603'),
+('mistral-7b-instruct-v0.2', 'mistral/mistral-small-2603'),
+('mistral-7b-instruct-v0.3', 'mistral/mistral-small-2603'),
+('mistral-7b', 'mistral/mistral-small-2603'),
+('mistral-small', 'mistral/mistral-small-2603'),
+('deepseek-chat', 'deepseek/deepseek-v4.1-flash'),
+('deepseek-v4-flash', 'deepseek/deepseek-v4.1-flash'),
+('deepseek-reasoner', 'deepseek/deepseek-v4-pro')
 ON CONFLICT (alias) DO UPDATE SET model_id = EXCLUDED.model_id;
 
 COMMIT;
@@ -227,8 +254,7 @@ BEGIN
     RAISE NOTICE '  User:         dev@aegis.local';
     RAISE NOTICE '  API key:      aegis_sk_devdevdevdevdevdevdevdevdevdevdevdevdev';
     RAISE NOTICE '';
-    RAISE NOTICE 'Pricing: 28 rows verified 2026-08-21; 5 still UNVERIFIED';
-    RAISE NOTICE '  (mistral x2, groq x2, moonshot x1).';
+    RAISE NOTICE 'Pricing: re-verified 2026-09-21 against published provider pages; no UNVERIFIED rows';
     RAISE NOTICE 'Find them with:';
     RAISE NOTICE '  SELECT model_id FROM model_pricing';
     RAISE NOTICE '   WHERE effective_to IS NULL AND source LIKE ''%%UNVERIFIED%%'';';

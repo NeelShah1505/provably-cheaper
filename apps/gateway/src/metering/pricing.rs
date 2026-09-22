@@ -279,18 +279,30 @@ impl PricingTable {
         self.add_alias("balanced", "openai/gpt-4o");
         self.add_alias("quality", "openai/gpt-4o");
         self.add_alias("economy", "google/gemini-2.5-flash");
-        self.add_alias("speed", "groq/llama-3.3-70b-versatile");
+        // "speed" pointed at Groq's llama-3.3-70b, which Groq has moved behind
+        // Enterprise plans — the fastest *publicly billed* model in the table now.
+        self.add_alias("speed", "google/gemini-2.5-flash-lite");
         self.add_alias("gpt-4o-latest", "openai/gpt-4o");
         self.add_alias("chatgpt-4o-latest", "openai/gpt-4o");
         self.add_alias("claude-3-5-sonnet", "anthropic/claude-sonnet-4-5");
         self.add_alias("claude-sonnet-4-5-20250929", "anthropic/claude-sonnet-4-5");
         self.add_alias("claude-opus-4-5-20251101", "anthropic/claude-opus-4-5");
         self.add_alias("gemini-flash", "google/gemini-2.5-flash");
-        self.add_alias("mistral-7b-instruct-v0.1", "mistral/mistral-small-latest");
-        self.add_alias("mistral-7b-instruct-v0.2", "mistral/mistral-small-latest");
-        self.add_alias("mistral-7b-instruct-v0.3", "mistral/mistral-small-latest");
-        self.add_alias("mistral-7b", "mistral/mistral-small-latest");
-        self.add_alias("mistral-small", "mistral/mistral-small-latest");
+        // Mistral retired the floating `-latest` ids; the aliases keep historical
+        // request bodies pricing correctly while the active rows are version-pinned.
+        // Both spellings are registered: bare, as Mistral's API accepts, and
+        // provider-qualified, as this table's own canonical ids are written.
+        self.add_alias("mistral/mistral-large-latest", "mistral/mistral-large-2512");
+        self.add_alias("mistral-large-latest", "mistral/mistral-large-2512");
+        self.add_alias("mistral/mistral-small-latest", "mistral/mistral-small-2603");
+        self.add_alias("mistral-small-latest", "mistral/mistral-small-2603");
+        self.add_alias("mistral/codestral-latest", "mistral/codestral-2508");
+        self.add_alias("codestral-latest", "mistral/codestral-2508");
+        self.add_alias("mistral-7b-instruct-v0.1", "mistral/mistral-small-2603");
+        self.add_alias("mistral-7b-instruct-v0.2", "mistral/mistral-small-2603");
+        self.add_alias("mistral-7b-instruct-v0.3", "mistral/mistral-small-2603");
+        self.add_alias("mistral-7b", "mistral/mistral-small-2603");
+        self.add_alias("mistral-small", "mistral/mistral-small-2603");
         self.add_alias("deepseek-chat", "deepseek/deepseek-v4.1-flash");
         self.add_alias("deepseek-v4-flash", "deepseek/deepseek-v4.1-flash");
         self.add_alias("deepseek-reasoner", "deepseek/deepseek-v4-pro");
@@ -988,34 +1000,49 @@ impl PricingTable {
                 false,
                 s("DeepSeek", "2026-09-21"),
             ),
-            // ---------------- Mistral / Groq / Moonshot ----------------
-            // Verified 2026-09-01 against official published pricing pages.
+            // ---------------- Mistral ----------------
+            // mistral.ai/pricing/api + docs.mistral.ai — re-verified 2026-09-21.
+            // Mistral's official pages now use versioned ids; the `-latest` spellings
+            // are kept as aliases further down. Prices unchanged from the 2026-09-01
+            // check; context windows corrected to the current published values.
             m(
-                "mistral/mistral-large-latest",
+                "mistral/mistral-large-2512",
                 "mistral",
-                "Mistral Large",
+                "Mistral Large 3",
                 ModelTier::Premium,
                 0.50,
                 1.50,
-                131_072,
+                262_144,
                 true,
-                false,
-                s("Mistral", "2026-09-01"),
+                true,
+                s("Mistral", "2026-09-21"),
             ),
             m(
-                "mistral/mistral-small-latest",
+                "mistral/mistral-medium-3-5",
                 "mistral",
-                "Mistral Small",
+                "Mistral Medium 3.5",
+                ModelTier::Premium,
+                1.50,
+                7.50,
+                262_144,
+                true,
+                true,
+                s("Mistral", "2026-09-21"),
+            ),
+            m(
+                "mistral/mistral-small-2603",
+                "mistral",
+                "Mistral Small 4",
                 ModelTier::Cheap,
                 0.15,
                 0.60,
-                131_072,
+                262_144,
                 true,
                 false,
-                s("Mistral", "2026-09-01"),
+                s("Mistral", "2026-09-21"),
             ),
             m(
-                "mistral/mistral-embed",
+                "mistral/mistral-embed-2312",
                 "mistral",
                 "Mistral Embed",
                 ModelTier::Cheap,
@@ -1024,8 +1051,15 @@ impl PricingTable {
                 8_192,
                 false,
                 false,
-                s("Mistral", "2026-09-01"),
+                s("Mistral", "2026-09-21"),
             ),
+            // ---------------- Groq ----------------
+            // console.groq.com/docs/models, 2026-09-21: both Llama chat models moved to
+            // the Enterprise tier ("contact sales") — Groq publishes no per-token price
+            // for them any more, and the widely-cited $0.59/$0.79 figures are 2024
+            // launch pricing that no official page confirms. The last public prices are
+            // kept for historical usage records; the rows are marked inactive below so
+            // the router stops selecting a model we cannot price honestly.
             m(
                 "groq/llama-3.3-70b-versatile",
                 "groq",
@@ -1036,7 +1070,9 @@ impl PricingTable {
                 131_072,
                 true,
                 false,
-                s("Groq", "2026-09-01"),
+                "Groq moved llama-3.3-70b-versatile to Enterprise (no public per-token \
+                 price) — legacy launch price retained, checked 2026-09-21"
+                    .to_string(),
             ),
             m(
                 "groq/llama-3.1-8b-instant",
@@ -1048,7 +1084,38 @@ impl PricingTable {
                 131_072,
                 true,
                 false,
-                s("Groq", "2026-09-01"),
+                "Groq moved llama-3.1-8b-instant to Enterprise (no public per-token \
+                 price) — legacy launch price retained, checked 2026-09-21"
+                    .to_string(),
+            ),
+            // ---------------- Moonshot ----------------
+            // platform.kimi.ai/docs/pricing — re-verified 2026-09-21. The kimi-k2
+            // generation was discontinued 2026-05-25; the current lineup is kimi-k3 and
+            // the kimi-k2.7 coding pair. K3 cache reads bill at 10% of input with a
+            // 100%-of-input write (5-minute TTL); k2.7-code reads at 20%.
+            m(
+                "moonshot/kimi-k3",
+                "moonshot",
+                "Kimi K3",
+                ModelTier::Frontier,
+                3.00,
+                15.00,
+                1_048_576,
+                true,
+                true,
+                s("Moonshot", "2026-09-21"),
+            ),
+            m(
+                "moonshot/kimi-k2.7-code",
+                "moonshot",
+                "Kimi K2.7 Code",
+                ModelTier::Premium,
+                0.95,
+                4.00,
+                262_144,
+                true,
+                false,
+                s("Moonshot", "2026-09-21"),
             ),
             m(
                 "moonshot/kimi-k2",
@@ -1060,190 +1127,248 @@ impl PricingTable {
                 128_000,
                 true,
                 false,
-                s("Moonshot", "2026-09-01"),
+                "Moonshot discontinued the kimi-k2 generation on 2026-05-25 — last \
+                 public price retained, checked 2026-09-21"
+                    .to_string(),
             ),
             // ---------------- ZAI (Zhipu AI) ----------------
+            // docs.z.ai/guides/overview/pricing — international USD list, re-verified
+            // 2026-09-21. The previous seed prices here were fractions of the published
+            // ones (glm-5.3-flash seeded at $0.02/$0.02 against a published
+            // $0.15/$0.50): every request routed onto those rows was under-billed, the
+            // exact class of error this table exists to prevent. Mainland-only GLM-4
+            // era models are retired below — bigmodel.cn prices them in CNY with no
+            // published USD equivalent. Cache reads are ~20% of input rounded UP per
+            // row (set in the cache pass below).
             m(
                 "zai/glm-5.3",
                 "zai",
                 "GLM-5.3",
                 ModelTier::Frontier,
-                2.50,
-                2.50,
+                1.40,
+                4.40,
                 1_000_000,
                 true,
-                true,
-                s("ZAI", "2026-09-01"),
+                false,
+                s("ZAI", "2026-09-21"),
             ),
             m(
                 "zai/glm-5.3-flash",
                 "zai",
                 "GLM-5.3 Flash",
                 ModelTier::Cheap,
-                0.02,
-                0.02,
+                0.15,
+                0.50,
+                1_000_000,
+                true,
+                true,
+                s("ZAI", "2026-09-21"),
+            ),
+            m(
+                "zai/glm-5.3-flashx",
+                "zai",
+                "GLM-5.3 FlashX",
+                ModelTier::Mid,
+                0.37,
+                1.25,
+                1_000_000,
+                true,
+                true,
+                s("ZAI", "2026-09-21"),
+            ),
+            m(
+                "zai/glm-5.2",
+                "zai",
+                "GLM-5.2",
+                ModelTier::Frontier,
+                1.40,
+                4.40,
+                1_000_000,
+                true,
+                false,
+                s("ZAI", "2026-09-21"),
+            ),
+            m(
+                "zai/glm-5.1",
+                "zai",
+                "GLM-5.1",
+                ModelTier::Frontier,
+                1.40,
+                4.40,
+                // Context not stated on the pricing page; the family ships 1M on the
+                // models that publish it, but an unverified window must not let the
+                // router route a 500k prompt into a model that may refuse it.
                 128_000,
                 true,
-                true,
-                s("ZAI", "2026-09-01"),
+                false,
+                s("ZAI", "2026-09-21"),
             ),
             m(
                 "zai/glm-5",
                 "zai",
                 "GLM-5",
                 ModelTier::Frontier,
-                2.00,
-                2.00,
+                1.00,
+                3.20,
                 128_000,
                 true,
+                false,
+                s("ZAI", "2026-09-21"),
+            ),
+            m(
+                "zai/glm-4.7",
+                "zai",
+                "GLM-4.7",
+                ModelTier::Premium,
+                0.60,
+                2.20,
+                128_000,
                 true,
-                s("ZAI", "2026-09-01"),
+                false,
+                s("ZAI", "2026-09-21"),
+            ),
+            m(
+                "zai/glm-4.7-flashx",
+                "zai",
+                "GLM-4.7 FlashX",
+                ModelTier::Cheap,
+                0.07,
+                0.40,
+                128_000,
+                true,
+                false,
+                s("ZAI", "2026-09-21"),
+            ),
+            m(
+                "zai/glm-4.6",
+                "zai",
+                "GLM-4.6",
+                ModelTier::Premium,
+                0.60,
+                2.20,
+                128_000,
+                true,
+                false,
+                s("ZAI", "2026-09-21"),
             ),
             m(
                 "zai/glm-4.5",
                 "zai",
                 "GLM-4.5",
                 ModelTier::Premium,
-                1.20,
-                1.20,
+                0.60,
+                2.20,
                 128_000,
                 true,
+                false,
+                s("ZAI", "2026-09-21"),
+            ),
+            m(
+                "zai/glm-4.5-x",
+                "zai",
+                "GLM-4.5 X",
+                ModelTier::Frontier,
+                2.20,
+                8.90,
+                128_000,
                 true,
-                s("ZAI", "2026-09-01"),
+                false,
+                s("ZAI", "2026-09-21"),
             ),
             m(
                 "zai/glm-4.5-air",
                 "zai",
                 "GLM-4.5 Air",
                 ModelTier::Cheap,
-                0.12,
-                0.12,
+                0.20,
+                1.10,
                 128_000,
                 true,
                 false,
-                s("ZAI", "2026-09-01"),
+                s("ZAI", "2026-09-21"),
+            ),
+            m(
+                "zai/glm-4.5-airx",
+                "zai",
+                "GLM-4.5 AirX",
+                ModelTier::Premium,
+                1.10,
+                4.50,
+                128_000,
+                true,
+                false,
+                s("ZAI", "2026-09-21"),
+            ),
+            m(
+                "zai/glm-4-32b-0414-128k",
+                "zai",
+                "GLM-4 32B",
+                ModelTier::Cheap,
+                0.10,
+                0.10,
+                131_072,
+                true,
+                false,
+                s("ZAI", "2026-09-21"),
+            ),
+            m(
+                "zai/glm-4.6v",
+                "zai",
+                "GLM-4.6V",
+                ModelTier::Mid,
+                0.30,
+                0.90,
+                128_000,
+                true,
+                true,
+                s("ZAI", "2026-09-21"),
+            ),
+            m(
+                "zai/glm-4.5v",
+                "zai",
+                "GLM-4.5V",
+                ModelTier::Premium,
+                0.60,
+                1.80,
+                128_000,
+                true,
+                true,
+                s("ZAI", "2026-09-21"),
+            ),
+            // Free-tier models: real $0 list prices, kept INACTIVE (see the
+            // `seed_inactive_models` pass below) — a $0 row in the active table would
+            // win every price sort and route all simple traffic onto heavily
+            // rate-limited free endpoints.
+            m(
+                "zai/glm-4.7-flash",
+                "zai",
+                "GLM-4.7 Flash (free tier)",
+                ModelTier::Cheap,
+                0.0,
+                0.0,
+                128_000,
+                true,
+                false,
+                s("ZAI", "2026-09-21"),
             ),
             m(
                 "zai/glm-4.5-flash",
                 "zai",
-                "GLM-4.5 Flash",
+                "GLM-4.5 Flash (free tier)",
                 ModelTier::Cheap,
-                0.01,
-                0.01,
+                0.0,
+                0.0,
                 128_000,
                 true,
                 false,
-                s("ZAI", "2026-09-01"),
-            ),
-            m(
-                "zai/glm-zero-preview",
-                "zai",
-                "GLM Zero Preview",
-                ModelTier::Frontier,
-                2.00,
-                2.00,
-                128_000,
-                true,
-                false,
-                s("ZAI", "2026-09-01"),
-            ),
-            m(
-                "zai/glm-4-0520",
-                "zai",
-                "GLM-4 0520",
-                ModelTier::Premium,
-                1.40,
-                1.40,
-                128_000,
-                true,
-                false,
-                s("ZAI", "2026-09-01"),
-            ),
-            m(
-                "zai/glm-4-airx",
-                "zai",
-                "GLM-4 AirX",
-                ModelTier::Cheap,
-                0.14,
-                0.14,
-                128_000,
-                true,
-                false,
-                s("ZAI", "2026-09-01"),
-            ),
-            m(
-                "zai/glm-4-plus",
-                "zai",
-                "GLM-4 Plus",
-                ModelTier::Premium,
-                1.40,
-                1.40,
-                128_000,
-                true,
-                true,
-                s("ZAI", "2026-09-01"),
-            ),
-            m(
-                "zai/glm-4-air",
-                "zai",
-                "GLM-4 Air",
-                ModelTier::Cheap,
-                0.14,
-                0.14,
-                128_000,
-                true,
-                false,
-                s("ZAI", "2026-09-01"),
-            ),
-            m(
-                "zai/glm-4-flash",
-                "zai",
-                "GLM-4 Flash",
-                ModelTier::Cheap,
-                0.01,
-                0.01,
-                128_000,
-                true,
-                false,
-                s("ZAI", "2026-09-01"),
-            ),
-            m(
-                "zai/glm-4-long",
-                "zai",
-                "GLM-4 Long",
-                ModelTier::Mid,
-                0.14,
-                0.14,
-                1_000_000,
-                true,
-                false,
-                s("ZAI", "2026-09-01"),
-            ),
-            m(
-                "zai/glm-4v-plus",
-                "zai",
-                "GLM-4V Plus",
-                ModelTier::Premium,
-                1.40,
-                1.40,
-                128_000,
-                true,
-                true,
-                s("ZAI", "2026-09-01"),
-            ),
-            m(
-                "zai/codegeex-4",
-                "zai",
-                "CodeGeeX-4",
-                ModelTier::Cheap,
-                0.01,
-                0.01,
-                128_000,
-                true,
-                false,
-                s("ZAI", "2026-09-01"),
+                s("ZAI", "2026-09-21"),
             ),
             // ---------------- NVIDIA NIM ----------------
+            // build.nvidia.com / docs.api.nvidia.com, 2026-09-21: NVIDIA publishes no
+            // per-token prices anywhere official — production access runs on NVIDIA AI
+            // Enterprise credits. Every row below keeps its last-known estimate purely
+            // so historical records price, and is marked inactive in the pass below;
+            // the router must never select a model whose real cost is unknowable.
             m(
                 "nvidia/llama-3.1-nemotron-70b-instruct",
                 "nvidia",
@@ -1254,7 +1379,9 @@ impl PricingTable {
                 131_072,
                 true,
                 false,
-                s("NVIDIA", "2026-09-01"),
+                "NVIDIA publishes no per-token NIM pricing (enterprise/credits model); \
+                 estimate retained for history, checked 2026-09-21"
+                    .to_string(),
             ),
             m(
                 "nvidia/llama-3.1-70b-instruct",
@@ -1266,7 +1393,9 @@ impl PricingTable {
                 131_072,
                 true,
                 false,
-                s("NVIDIA", "2026-09-01"),
+                "NVIDIA publishes no per-token NIM pricing (enterprise/credits model); \
+                 estimate retained for history, checked 2026-09-21"
+                    .to_string(),
             ),
             m(
                 "nvidia/llama-3.1-8b-instruct",
@@ -1278,7 +1407,9 @@ impl PricingTable {
                 131_072,
                 true,
                 false,
-                s("NVIDIA", "2026-09-01"),
+                "NVIDIA publishes no per-token NIM pricing (enterprise/credits model); \
+                 estimate retained for history, checked 2026-09-21"
+                    .to_string(),
             ),
             m(
                 "nvidia/llama-3.1-405b-instruct",
@@ -1290,7 +1421,9 @@ impl PricingTable {
                 131_072,
                 true,
                 false,
-                s("NVIDIA", "2026-09-01"),
+                "NVIDIA publishes no per-token NIM pricing (enterprise/credits model); \
+                 estimate retained for history, checked 2026-09-21"
+                    .to_string(),
             ),
             m(
                 "nvidia/llama-3.3-70b-instruct",
@@ -1302,7 +1435,9 @@ impl PricingTable {
                 131_072,
                 true,
                 false,
-                s("NVIDIA", "2026-09-01"),
+                "NVIDIA publishes no per-token NIM pricing (enterprise/credits model); \
+                 estimate retained for history, checked 2026-09-21"
+                    .to_string(),
             ),
             m(
                 "nvidia/deepseek-r1",
@@ -1314,7 +1449,9 @@ impl PricingTable {
                 131_072,
                 true,
                 false,
-                s("NVIDIA", "2026-09-01"),
+                "NVIDIA publishes no per-token NIM pricing (enterprise/credits model); \
+                 estimate retained for history, checked 2026-09-21"
+                    .to_string(),
             ),
             m(
                 "nvidia/deepseek-v3",
@@ -1326,9 +1463,40 @@ impl PricingTable {
                 131_072,
                 true,
                 false,
-                s("NVIDIA", "2026-09-01"),
+                "NVIDIA publishes no per-token NIM pricing (enterprise/credits model); \
+                 estimate retained for history, checked 2026-09-21"
+                    .to_string(),
             ),
             // ---------------- AWS Bedrock ----------------
+            // aws.amazon.com/bedrock/pricing + the AWS bulk pricing feed (us-west-2,
+            // standard on-demand) — re-verified 2026-09-21. Claude-on-Bedrock prices
+            // match Anthropic direct (cross-checked against claude.com/pricing); the
+            // cache pass below gives those rows Anthropic's cache rates. Nova cache
+            // reads bill at 25% of input.
+            m(
+                "bedrock/claude-sonnet-4-6",
+                "bedrock",
+                "Claude Sonnet 4.6 (Bedrock)",
+                ModelTier::Premium,
+                3.00,
+                15.00,
+                1_000_000,
+                true,
+                true,
+                s("Bedrock", "2026-09-21"),
+            ),
+            m(
+                "bedrock/claude-haiku-4-5",
+                "bedrock",
+                "Claude Haiku 4.5 (Bedrock)",
+                ModelTier::Mid,
+                1.00,
+                5.00,
+                200_000,
+                true,
+                true,
+                s("Bedrock", "2026-09-21"),
+            ),
             m(
                 "bedrock/claude-3-5-sonnet",
                 "bedrock",
@@ -1339,7 +1507,9 @@ impl PricingTable {
                 200_000,
                 true,
                 true,
-                s("Bedrock", "2026-09-01"),
+                "Superseded by Sonnet 4.5/4.6/5 on Bedrock — last public price \
+                 retained, checked 2026-09-21"
+                    .to_string(),
             ),
             m(
                 "bedrock/claude-3-5-haiku",
@@ -1351,7 +1521,9 @@ impl PricingTable {
                 200_000,
                 true,
                 true,
-                s("Bedrock", "2026-09-01"),
+                "Superseded by Haiku 4.5 on Bedrock — last public price retained, \
+                 checked 2026-09-21"
+                    .to_string(),
             ),
             m(
                 "bedrock/amazon.nova-pro-v1:0",
@@ -1363,7 +1535,7 @@ impl PricingTable {
                 300_000,
                 true,
                 true,
-                s("Bedrock", "2026-09-01"),
+                s("Bedrock", "2026-09-21"),
             ),
             m(
                 "bedrock/amazon.nova-lite-v1:0",
@@ -1375,7 +1547,7 @@ impl PricingTable {
                 300_000,
                 true,
                 true,
-                s("Bedrock", "2026-09-01"),
+                s("Bedrock", "2026-09-21"),
             ),
             m(
                 "bedrock/meta.llama3-3-70b-instruct-v1:0",
@@ -1387,9 +1559,28 @@ impl PricingTable {
                 131_072,
                 true,
                 false,
-                s("Bedrock", "2026-09-01"),
+                s("Bedrock", "2026-09-21"),
             ),
             // ---------------- MiniMax ----------------
+            // platform.minimax.io/docs/guides/pricing-paygo — re-verified 2026-09-21.
+            // The Text-01/abab generation is delisted; the current line is the M-series.
+            // M3 bills $0.30/$1.20 up to 512k of prompt, then doubles to the $0.60/$2.40
+            // list above that — modelled as a long-context tier in the pass below
+            // (billing list, not the promo'd rate, past the threshold; a promo
+            // withdrawal cannot silently under-bill). M3 cache reads bill at 20% of
+            // input, writes at 125% (set in the cache pass).
+            m(
+                "minimax/MiniMax-M3",
+                "minimax",
+                "MiniMax M3",
+                ModelTier::Mid,
+                0.30,
+                1.20,
+                1_000_000,
+                true,
+                false,
+                s("MiniMax", "2026-09-21"),
+            ),
             m(
                 "minimax/MiniMax-Text-01",
                 "minimax",
@@ -1400,7 +1591,9 @@ impl PricingTable {
                 1_000_000,
                 true,
                 false,
-                s("MiniMax", "2026-09-01"),
+                "Delisted from MiniMax's current price sheet — last public price \
+                 retained, checked 2026-09-21"
+                    .to_string(),
             ),
             m(
                 "minimax/abab6.5s-chat",
@@ -1412,9 +1605,52 @@ impl PricingTable {
                 245_760,
                 true,
                 false,
-                s("MiniMax", "2026-09-01"),
+                "Delisted from MiniMax's current price sheet — last public price \
+                 retained, checked 2026-09-21"
+                    .to_string(),
             ),
             // ---------------- xAI Grok ----------------
+            // docs.x.ai/docs/models — re-verified 2026-09-21. The grok-2 generation is
+            // gone from the lineup; the current family is grok-4.3/4.5/4.6. xAI bills
+            // ALL tokens at a higher rate once the prompt reaches 200k — modelled as a
+            // long-context tier in the pass below. Cache reads: 25% (4.6), 15% (4.5),
+            // 16% (4.3) of input.
+            m(
+                "grok/grok-4.6",
+                "grok",
+                "Grok 4.6",
+                ModelTier::Frontier,
+                2.00,
+                6.00,
+                500_000,
+                true,
+                true,
+                s("xAI", "2026-09-21"),
+            ),
+            m(
+                "grok/grok-4.5",
+                "grok",
+                "Grok 4.5",
+                ModelTier::Frontier,
+                2.00,
+                6.00,
+                500_000,
+                true,
+                true,
+                s("xAI", "2026-09-21"),
+            ),
+            m(
+                "grok/grok-4.3",
+                "grok",
+                "Grok 4.3",
+                ModelTier::Premium,
+                1.25,
+                2.50,
+                1_000_000,
+                true,
+                true,
+                s("xAI", "2026-09-21"),
+            ),
             m(
                 "grok/grok-2-latest",
                 "grok",
@@ -1425,7 +1661,9 @@ impl PricingTable {
                 131_072,
                 true,
                 true,
-                s("xAI", "2026-09-01"),
+                "Absent from xAI's current model lineup — last public price retained, \
+                 checked 2026-09-21"
+                    .to_string(),
             ),
             m(
                 "grok/grok-2-vision-1212",
@@ -1437,7 +1675,9 @@ impl PricingTable {
                 131_072,
                 true,
                 true,
-                s("xAI", "2026-09-01"),
+                "Absent from xAI's current model lineup — last public price retained, \
+                 checked 2026-09-21"
+                    .to_string(),
             ),
             m(
                 "grok/grok-beta",
@@ -1449,20 +1689,31 @@ impl PricingTable {
                 131_072,
                 true,
                 false,
-                s("xAI", "2026-09-01"),
+                "Absent from xAI's current model lineup — last public price retained, \
+                 checked 2026-09-21"
+                    .to_string(),
             ),
             // ---------------- Alibaba Qwen ----------------
+            // alibabacloud.com/help/en/model-studio/billing-for-model-studio —
+            // re-verified 2026-09-21 (Singapore region, USD). qwen3-max and the tiered
+            // 3.x models are NOT seeded: their three-band context pricing does not fit
+            // this table's single long-context tier, and seeding only the cheapest band
+            // would under-bill every longer prompt. qwen2.5 open models are no longer
+            // on the billing page. Cache reads bill at 10% of input, explicit cache
+            // creation at 125% (set in the cache pass).
             m(
                 "qwen/qwen-max",
                 "qwen",
-                "Qwen Max",
+                "Qwen Max (legacy)",
                 ModelTier::Frontier,
-                2.40,
-                9.60,
+                1.60,
+                6.40,
                 32_768,
                 true,
                 false,
-                s("DashScope", "2026-09-01"),
+                "Legacy listing; corrected from a stale $2.40/$9.60 seed — current \
+                 Singapore list $1.60/$6.40, checked 2026-09-21"
+                    .to_string(),
             ),
             m(
                 "qwen/qwen-plus",
@@ -1474,31 +1725,35 @@ impl PricingTable {
                 131_072,
                 true,
                 false,
-                s("DashScope", "2026-09-01"),
+                s("DashScope", "2026-09-21"),
             ),
             m(
                 "qwen/qwen-turbo",
                 "qwen",
-                "Qwen Turbo",
+                "Qwen Turbo (deprecated)",
                 ModelTier::Cheap,
-                0.10,
-                0.30,
+                0.05,
+                0.20,
                 131_072,
                 true,
                 false,
-                s("DashScope", "2026-09-01"),
+                "Marked deprecated by Alibaba (qwen-flash recommended); corrected from \
+                 a stale $0.10/$0.30 seed, checked 2026-09-21"
+                    .to_string(),
             ),
             m(
                 "qwen/qwen-long",
                 "qwen",
                 "Qwen Long",
                 ModelTier::Cheap,
-                0.07,
-                0.28,
+                0.072,
+                0.287,
                 10_000_000,
                 true,
                 false,
-                s("DashScope", "2026-09-01"),
+                "Billed only in the Beijing region — Singapore list unavailable, \
+                 checked 2026-09-21"
+                    .to_string(),
             ),
             m(
                 "qwen/qwen2.5-72b-instruct",
@@ -1510,7 +1765,9 @@ impl PricingTable {
                 131_072,
                 true,
                 false,
-                s("DashScope", "2026-09-01"),
+                "No longer on the Model Studio billing page — last public price \
+                 retained, checked 2026-09-21"
+                    .to_string(),
             ),
             m(
                 "qwen/qwen2.5-coder-32b-instruct",
@@ -1522,68 +1779,95 @@ impl PricingTable {
                 131_072,
                 true,
                 false,
-                s("DashScope", "2026-09-01"),
+                "No longer on the Model Studio billing page — last public price \
+                 retained, checked 2026-09-21"
+                    .to_string(),
             ),
             // ---------------- Mistral ----------------
+            // docs.mistral.ai/getting-started/models — re-verified 2026-09-21. The
+            // floating `-latest` aliases are gone from the seed: they silently repoint
+            // a price to whatever Mistral ships next, so every active row is pinned to
+            // a dated version id (the old ids live on as aliases below).
             m(
-                "mistral/codestral-latest",
+                "mistral/codestral-2508",
                 "mistral",
-                "Codestral",
+                "Codestral 2508",
                 ModelTier::Mid,
                 0.30,
                 0.90,
                 256_000,
                 true,
                 false,
-                s("Mistral", "2026-09-01"),
+                s("Mistral", "2026-09-21"),
             ),
         ];
 
         // ---- Prompt-cache and long-context rates ------------------------------------
         //
         // Applied here rather than as ten more positional arguments on `m()`, which is
-        // already at the limit of what a reader can follow. Every model from a provider
-        // with a prompt cache gets that provider's rates; everything else keeps the
-        // conservative default of no discount.
+        // already at the limit of what a reader can follow.
         //
-        // These are *proportions* of each model's own input rate, not absolute prices,
-        // which is why one line covers a whole provider and why a base-rate change cannot
-        // leave the cache rate stale behind it.
-        let models: Vec<ModelPricing> = models
+        // Cache rates are *proportions* of each model's own input rate, not absolute
+        // prices, which is why one arm covers a whole provider and why a base-rate change
+        // cannot leave the cache rate stale behind it.
+        let mut models: Vec<ModelPricing> = models
             .into_iter()
-            .map(|model| {
-                let cache = match model.provider.as_str() {
-                    // Anthropic: cache reads at 10% of input, writes at 125% (the cost of
-                    // populating a five-minute cache entry). Verified against Anthropic's
-                    // prompt-caching pricing, 2026-08-26.
-                    "anthropic" => CachePricing::anthropic(),
-                    // OpenAI, Google AI Studio, and Vertex all discount a cache read to
-                    // roughly a quarter of the input rate and do not charge per write.
-                    // Verified 2026-08-26.
-                    "openai" | "google" | "vertex" => CachePricing::quarter_read(),
-                    // Everything else: no known prompt cache, or rates not verified. The
-                    // default bills cached tokens at full price, which can only over-state
-                    // our own cost estimate, never under-state a customer's bill.
-                    _ => CachePricing::none(),
-                };
+            .map(|mut model| {
                 // An embedding model has no prompt cache regardless of provider.
                 if model.model_id.contains("embed") {
-                    return with_cache(model, CachePricing::none());
+                    model.cache = CachePricing::none();
+                } else {
+                    model.cache = cache_rates_for(&model);
                 }
-                with_cache(model, cache)
-            })
-            .map(|model| {
-                // Gemini 2.5 Pro is the one model in this table with a genuine second
-                // pricing tier: past 200,000 input tokens the input rate doubles and the
-                // output rate rises by half, against a 1,048,576-token context window.
-                // A flat price under-bills every long-context request on a model sold
-                // specifically for long context. Verified 2026-08-26.
-                if model.model_id.ends_with("/gemini-2.5-pro") {
-                    return with_long_context(model, 200_000, 2.50, 15.00);
-                }
-                model
+                long_context_tier_for(model)
             })
             .collect();
+
+        // ---- Retire the dead rows still seeded above --------------------------------
+        //
+        // Each of these keeps its last-public price with a dated source so a
+        // historical usage record can still be priced, but the router must never
+        // select one: the model is free-tier (a $0 row would win every price sort),
+        // enterprise-only, delisted, or discontinued. Mirrored in the database by
+        // the same-flavoured UPDATE in scripts/seed.sql.
+        const RETIRED_SEED_IDS: &[&str] = &[
+            // Z.ai free-tier models: $0 list prices. Active they would win every
+            // cheapness sort and route real traffic onto rate-limited free endpoints,
+            // and $0 makes the savings math degenerate.
+            "zai/glm-4.7-flash",
+            "zai/glm-4.5-flash",
+            // Groq moved the public llama-3.x models behind Enterprise plans.
+            "groq/llama-3.3-70b-versatile",
+            "groq/llama-3.1-8b-instant",
+            // Moonshot discontinued the kimi-k2 generation on 2026-05-25.
+            "moonshot/kimi-k2",
+            // NVIDIA publishes no per-token NIM pricing at all.
+            "nvidia/llama-3.1-nemotron-70b-instruct",
+            "nvidia/llama-3.1-70b-instruct",
+            "nvidia/llama-3.1-8b-instruct",
+            "nvidia/llama-3.1-405b-instruct",
+            "nvidia/llama-3.3-70b-instruct",
+            "nvidia/deepseek-r1",
+            "nvidia/deepseek-v3",
+            // Superseded on Bedrock by Claude Sonnet 4.6 / Haiku 4.5.
+            "bedrock/claude-3-5-sonnet",
+            "bedrock/claude-3-5-haiku",
+            // Delisted from MiniMax's price sheet.
+            "minimax/MiniMax-Text-01",
+            "minimax/abab6.5s-chat",
+            // Absent from xAI's current lineup.
+            "grok/grok-2-latest",
+            "grok/grok-2-vision-1212",
+            "grok/grok-beta",
+            // Off Alibaba's Model Studio billing page.
+            "qwen/qwen2.5-72b-instruct",
+            "qwen/qwen2.5-coder-32b-instruct",
+        ];
+        for model in &mut models {
+            if RETIRED_SEED_IDS.contains(&model.model_id.as_str()) {
+                model.is_active = false;
+            }
+        }
 
         let mut table = PricingTable::from_models(models);
 
@@ -1817,11 +2101,6 @@ fn m(
     }
 }
 
-/// Attach prompt-cache rates to a seed row.
-fn with_cache(model: ModelPricing, cache: CachePricing) -> ModelPricing {
-    ModelPricing { cache, ..model }
-}
-
 /// Attach a long-context tier to a seed row.
 fn with_long_context(
     model: ModelPricing,
@@ -1836,6 +2115,170 @@ fn with_long_context(
             output_per_mtok: MicroCents::from_usd_per_mtok(output_usd_per_mtok),
         }),
         ..model
+    }
+}
+
+/// The prompt-cache rates a seed row carries, in basis points of its own input rate.
+///
+/// Every published cache policy among the providers this platform serves, as of the
+/// dates in the arms. Where a provider's published rate is not an exact number of
+/// basis points it is rounded **up** — rounding a cache discount down over-states our
+/// cost estimate, never under-bills a customer. The fallback is
+/// [`CachePricing::none`]: bill cached tokens at the full input rate, which is the
+/// correct behaviour for a model with no cache and the conservative default for one
+/// whose rates we have not verified.
+///
+/// When a provider changes its cache policy, change the arm here and the mirroring
+/// `cache_read_bp` / `cache_write_bp` columns in `scripts/seed.sql` together.
+fn cache_rates_for(model: &ModelPricing) -> CachePricing {
+    let bare = model
+        .model_id
+        .split_once('/')
+        .map(|(_, bare)| bare)
+        .unwrap_or(&model.model_id);
+    match model.provider.as_str() {
+        // Anthropic: reads at 10% of input, writes at 125% (the cost of populating a
+        // five-minute cache entry). Fable 5.1 introduced a cheaper read class at 2.5%,
+        // which no other model in the family has. Verified 2026-09-21.
+        "anthropic" => {
+            if bare == "claude-fable-5-1" {
+                CachePricing {
+                    read_bp: 250,
+                    write_bp: 12_500,
+                }
+            } else {
+                CachePricing::anthropic()
+            }
+        }
+        // OpenAI charges nothing to write the cache anywhere. Reads: gpt-5 family at
+        // 10% of input, gpt-4o family at 50%, everything else (gpt-4.1, o3, o4-mini)
+        // at 25%. Verified 2026-09-21.
+        "openai" => {
+            let read_bp = if bare.starts_with("gpt-5") {
+                1_000
+            } else if bare.starts_with("gpt-4o") {
+                5_000
+            } else {
+                2_500
+            };
+            CachePricing {
+                read_bp,
+                write_bp: 10_000,
+            }
+        }
+        // Google AI Studio and Vertex bill identically: implicit cache reads at 10% of
+        // input, no separate write charge. (Previously seeded at 25% — a stale figure
+        // that over-billed every cached token two and a half times.) Verified
+        // 2026-09-21.
+        "google" | "vertex" => CachePricing {
+            read_bp: 1_000,
+            write_bp: 10_000,
+        },
+        // Z.ai GLM: implicit cache reads at 20% of input, no separate write charge.
+        // glm-5.3's published 18.57% is rounded up to this single provider-wide rate —
+        // exactness would buy a fraction of a percent while multiplying the arms to
+        // keep in sync. Verified 2026-09-21.
+        "zai" => CachePricing {
+            read_bp: 2_000,
+            write_bp: 10_000,
+        },
+        // DeepSeek's context disk-cache reads at 10% (V4.x flash) and a third of input
+        // rounded up (V4-pro). Verified 2026-09-21.
+        "deepseek" => CachePricing {
+            read_bp: if bare.contains("pro") { 334 } else { 200 },
+            write_bp: 10_000,
+        },
+        // Moonshot Kimi: reads at 10% of input (20% on the coding model), and an
+        // explicit cache write costs the full input rate. Verified 2026-09-21.
+        "moonshot" => CachePricing {
+            read_bp: if bare.starts_with("kimi-k2.7") {
+                2_000
+            } else {
+                1_000
+            },
+            write_bp: 10_000,
+        },
+        // Alibaba Qwen (Model Studio): implicit cache reads at 10% of input; an
+        // *explicit* cache write bills at 125%, same shape as Anthropic's.
+        // Verified 2026-09-21.
+        "qwen" => CachePricing {
+            read_bp: 1_000,
+            write_bp: 12_500,
+        },
+        // xAI Grok: no write charge; reads at 25% (4.6), 15% (4.5) and 16% (4.3) of
+        // input, each rounded up where the published figure is not a whole number of
+        // basis points. Older grok rows bill cached tokens at full price — the
+        // conservative default. Verified 2026-09-21.
+        "grok" => {
+            let read_bp = if bare.starts_with("grok-4.6") {
+                2_500
+            } else if bare.starts_with("grok-4.5") {
+                1_500
+            } else if bare.starts_with("grok-4.3") {
+                1_600
+            } else {
+                10_000
+            };
+            CachePricing {
+                read_bp,
+                write_bp: 10_000,
+            }
+        }
+        // MiniMax M3: reads at 20% of input, writes at 125%. Verified 2026-09-21.
+        "minimax" => CachePricing {
+            read_bp: 2_000,
+            write_bp: 12_500,
+        },
+        // Bedrock bills cache through the underlying model family: Nova at a quarter
+        // of input with no write charge, hosted Claude at Anthropic's rates. The
+        // Bedrock-hosted Llama has no documented cache. Verified 2026-09-21.
+        "bedrock" => {
+            if bare.starts_with("amazon.nova") {
+                CachePricing {
+                    read_bp: 2_500,
+                    write_bp: 10_000,
+                }
+            } else if bare.starts_with("anthropic.") {
+                CachePricing::anthropic()
+            } else {
+                CachePricing::none()
+            }
+        }
+        // Mistral and Groq publish no prompt-cache billing this platform can verify,
+        // and NVIDIA's NIM models have no per-token pricing at all. Full rate.
+        _ => CachePricing::none(),
+    }
+}
+
+/// The long-context second pricing band a seed row carries, if its model has one.
+///
+/// The models here all publish two rates: a headline rate for prompts up to a
+/// threshold, and a higher rate for the *whole* prompt once it crosses it — Google and
+/// xAI bill this way, against context windows several times the threshold. A flat
+/// price under-bills every long-context request on a model sold specifically for long
+/// context, so each row here carries its real second band.
+fn long_context_tier_for(model: ModelPricing) -> ModelPricing {
+    let bare = model
+        .model_id
+        .split_once('/')
+        .map(|(_, bare)| bare)
+        .unwrap_or(&model.model_id);
+    match (model.provider.as_str(), bare) {
+        // Gemini Pro tiers double in price past 200k: 2.5 Pro to $2.50/$15.00, 3.1 Pro
+        // Preview to $4.00/$18.00. Verified 2026-09-21.
+        ("google" | "vertex", "gemini-2.5-pro") => with_long_context(model, 200_000, 2.50, 15.00),
+        ("google" | "vertex", "gemini-3.1-pro-preview") => {
+            with_long_context(model, 200_000, 4.00, 18.00)
+        }
+        // xAI bills ALL tokens at the higher band once the prompt reaches 200k.
+        // 4.6/4.5: $4.00/$12.00; 4.3: $2.50/$5.00. Verified 2026-09-21.
+        ("grok", "grok-4.6" | "grok-4.5") => with_long_context(model, 200_000, 4.00, 12.00),
+        ("grok", "grok-4.3") => with_long_context(model, 200_000, 2.50, 5.00),
+        // MiniMax M3 doubles past 512k of prompt: $0.60/$2.40 is the *list* rate, kept
+        // rather than the promo'd effective rate so a promo withdrawal cannot silently
+        // under-bill. Verified 2026-09-21.
+        ("minimax", "MiniMax-M3") => with_long_context(model, 524_288, 0.60, 2.40),
+        _ => model,
     }
 }
 
@@ -1930,24 +2373,37 @@ mod tests {
     }
 
     #[test]
-    fn an_openai_cache_read_costs_a_quarter_of_full_input() {
+    fn openai_cache_reads_follow_each_family_published_rate() {
+        // OpenAI publishes a different cache-read rate per family: gpt-5 at 10% of
+        // input, gpt-4o at 50%, and the rest (gpt-4.1, o3, o4-mini) at 25% — with no
+        // write charge anywhere. Pinned per family, because a silent change to one of
+        // the three is a billing change, not "some OpenAI number moved". (The single
+        // quarter-rate this test used to assert was correct only for the second
+        // family.)
         let t = table();
-        let model = t.get("openai/gpt-4o").expect("seeded");
+        let ratio = |id: &str| {
+            let model = t.get(id).expect("seeded");
+            let fresh = model
+                .cost_of(&crate::types::TokenUsage {
+                    input_tokens: 10_000,
+                    ..Default::default()
+                })
+                .as_i64();
+            let cached = model
+                .cost_of(&crate::types::TokenUsage {
+                    cached_input_tokens: 10_000,
+                    ..Default::default()
+                })
+                .as_i64();
+            (cached, fresh)
+        };
 
-        let fresh = model
-            .cost_of(&crate::types::TokenUsage {
-                input_tokens: 10_000,
-                ..Default::default()
-            })
-            .as_i64();
-        let cached = model
-            .cost_of(&crate::types::TokenUsage {
-                cached_input_tokens: 10_000,
-                ..Default::default()
-            })
-            .as_i64();
-
-        assert_eq!(cached * 4, fresh);
+        let (cached, fresh) = ratio("openai/gpt-5");
+        assert_eq!(cached * 10, fresh, "gpt-5 reads its cache at 10% of input");
+        let (cached, fresh) = ratio("openai/gpt-4o");
+        assert_eq!(cached * 2, fresh, "gpt-4o reads its cache at 50% of input");
+        let (cached, fresh) = ratio("openai/gpt-4.1");
+        assert_eq!(cached * 4, fresh, "gpt-4.1 reads its cache at 25% of input");
     }
 
     #[test]
@@ -2054,15 +2510,25 @@ mod tests {
     #[test]
     fn no_seeded_model_gives_a_cache_discount_it_cannot_justify() {
         // A guard against a future edit adding a discount to a provider that has no
-        // prompt cache. Only the three provider families with verified rates may deviate
-        // from full price.
+        // verified, published cache rates. Only the provider families whose rates are
+        // checked and dated in `cache_rates_for` may deviate from full price.
         for model in table().all() {
             let discounted = model.cache != CachePricing::none();
             if discounted {
                 assert!(
                     matches!(
                         model.provider.as_str(),
-                        "anthropic" | "openai" | "google" | "vertex"
+                        "anthropic"
+                            | "openai"
+                            | "google"
+                            | "vertex"
+                            | "zai"
+                            | "deepseek"
+                            | "moonshot"
+                            | "qwen"
+                            | "grok"
+                            | "minimax"
+                            | "bedrock"
                     ),
                     "{} discounts cached tokens but its provider has no verified cache \
                      rates",

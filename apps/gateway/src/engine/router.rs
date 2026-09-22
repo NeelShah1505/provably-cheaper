@@ -919,11 +919,11 @@ mod tests {
         // reaches five *consecutive* failures, so its circuit stays closed and it kept
         // winning the price sort indefinitely. Routing could only ask "is it open".
         //
-        // zai/glm-4-flash is the cheapest chat-capable seed model (blended
-        // ~$0.01/Mtok) by a wide margin over the next candidate,
-        // groq/llama-3.1-8b-instant (~$0.0575/Mtok) — about 5.75x. A price gap that size is
-        // deliberately not overturned by a mild penalty; it takes real, sustained
-        // degradation, which is exactly what is applied here.
+        // qwen/qwen-turbo is the cheapest chat-capable seed model (blended
+        // $0.0875/Mtok) over the next candidate, zai/glm-4-32b-0414-128k (blended
+        // $0.10/Mtok) — about 1.14x. A price gap that size is deliberately not
+        // overturned by a mild penalty; it takes real, sustained degradation, which is
+        // exactly what is applied here.
         let pricing = pricing();
         let health = ProviderHealth::new();
 
@@ -935,10 +935,9 @@ mod tests {
                 &RoutingInputs::default(),
             )
             .unwrap();
-        assert!(
-            baseline.served_model == "zai/glm-4-flash" || baseline.served_model == "zai/codegeex-4",
-            "this test is calibrated against the seed table's actual cheapest model, got {}",
-            baseline.served_model
+        assert_eq!(
+            baseline.served_model, "qwen/qwen-turbo",
+            "this test is calibrated against the seed table's actual cheapest model"
         );
 
         // 16 failures against 3 successes (19 total, ~15.8% success rate), never five losses in
@@ -946,22 +945,22 @@ mod tests {
         // circuit stays closed throughout — this is "degraded", not "dead".
         for _ in 0..3 {
             for _ in 0..4 {
-                health.record_failure("zai");
+                health.record_failure("qwen");
             }
-            health.record_success("zai");
+            health.record_success("qwen");
         }
         for _ in 0..4 {
-            health.record_failure("zai");
+            health.record_failure("qwen");
         }
         assert!(
-            health.is_available("zai"),
+            health.is_available("qwen"),
             "the circuit must still be closed — that is the whole point"
         );
-        let score = health.score("zai");
+        let score = health.score("qwen");
         assert!(score.is_degraded(), "15.8% success must read as degraded");
         assert!(
-            score.price_penalty() > 5.75,
-            "the penalty must be large enough to overcome a 5.75x price gap, got {}",
+            score.price_penalty() > 1.14,
+            "the penalty must be large enough to overcome a ~1.14x price gap, got {}",
             score.price_penalty()
         );
 
@@ -974,7 +973,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            degraded.served_model, "groq/llama-3.1-8b-instant",
+            degraded.served_model, "zai/glm-4-32b-0414-128k",
             "a sufficiently degraded provider must lose to the next cheapest healthy one"
         );
     }
@@ -982,14 +981,15 @@ mod tests {
     #[test]
     fn a_mildly_degraded_provider_keeps_a_large_enough_price_lead() {
         // The complement: routing must not be so reactive that any blip reshuffles
-        // selection. A provider that is still winning 90% of its requests should keep a
-        // price lead over the next candidate.
+        // selection. A provider that is still winning 90% of its requests sits at the
+        // degraded boundary, where the price penalty is exactly 1.0 — it keeps its
+        // price lead over the next candidate outright.
         let pricing = pricing();
         let health = ProviderHealth::new();
         for _ in 0..9 {
-            health.record_success("zai");
+            health.record_success("qwen");
         }
-        health.record_failure("zai");
+        health.record_failure("qwen");
 
         let decision = Router::new()
             .route(
@@ -999,9 +999,9 @@ mod tests {
                 &RoutingInputs::default(),
             )
             .unwrap();
-        assert!(
-            decision.served_model == "zai/glm-4-flash" || decision.served_model == "zai/codegeex-4",
-            "expected zai cheapest model, got {}",
+        assert_eq!(
+            decision.served_model, "qwen/qwen-turbo",
+            "a 90%-success provider must keep the cheapest slot, got {}",
             decision.served_model
         );
     }
