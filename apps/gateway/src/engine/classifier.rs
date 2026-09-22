@@ -738,8 +738,10 @@ mod tests {
         }
 
         // Substantive tool requests floor at 0.70 (Complex tier)
-        let mut substantive = NormalizedRequest::simple("gpt-4o", "Execute tool f to fetch records for project");
-        substantive.tools = vec![serde_json::json!({"type": "function", "function": {"name": "f"}})];
+        let mut substantive =
+            NormalizedRequest::simple("gpt-4o", "Execute tool f to fetch records for project");
+        substantive.tools =
+            vec![serde_json::json!({"type": "function", "function": {"name": "f"}})];
         for version in [ClassifierVersion::V1, ClassifierVersion::V2] {
             let result = Classifier::with_version(version).classify(&substantive);
             assert!(

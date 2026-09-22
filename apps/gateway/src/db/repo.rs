@@ -1347,6 +1347,7 @@ pub async fn touch_api_key(pool: &PgPool, key_id: Uuid) -> Result<()> {
 }
 
 /// Create a member request for an API key.
+#[allow(clippy::too_many_arguments)]
 pub async fn create_key_request(
     pool: &PgPool,
     org_id: Uuid,

@@ -308,16 +308,34 @@ async fn enabling_zero_retention_forces_content_capture_off() {
 
     let fixture = create_org(&pool, "retention-toggle").await;
 
-    let with_capture =
-        repo::update_org_settings(&pool, fixture.org_id, None, None, None, Some(true), None)
-            .await
-            .expect("enable capture");
+    let with_capture = repo::update_org_settings(
+        &pool,
+        fixture.org_id,
+        None,
+        None,
+        None,
+        Some(true),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("enable capture");
     assert!(with_capture.content_capture);
 
-    let private =
-        repo::update_org_settings(&pool, fixture.org_id, None, None, Some(true), None, None)
-            .await
-            .expect("enable zero retention");
+    let private = repo::update_org_settings(
+        &pool,
+        fixture.org_id,
+        None,
+        None,
+        Some(true),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("enable zero retention");
 
     assert!(private.zero_retention);
     assert!(
@@ -1937,6 +1955,8 @@ async fn a_platform_admin_can_change_a_different_tenants_plan() {
             zero_retention: None,
             content_capture: None,
             default_routing_mode: None,
+            default_rate_limit_per_minute: None,
+            default_key_budget_mc: None,
         }),
     )
     .await;
@@ -1967,6 +1987,8 @@ async fn a_platform_admin_can_change_a_different_tenants_plan() {
             zero_retention: None,
             content_capture: None,
             default_routing_mode: None,
+            default_rate_limit_per_minute: None,
+            default_key_budget_mc: None,
         }),
     )
     .await;

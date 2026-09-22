@@ -5442,9 +5442,6 @@ pub async fn approve_key_request(
             )));
         }
 
-        let generated = crypto::generate_api_key();
-        let encrypted_key =
-            crypto::encrypt(&state.config.master_key, generated.plaintext.as_bytes())?;
         let org = repo::find_org(pool, context.org_id).await?;
         let default_rl = org
             .as_ref()
@@ -5474,7 +5471,12 @@ pub async fn approve_key_request(
             .await?
             .ok_or_else(|| AegisError::NotFound("API key not found during top-up update".into()))?;
 
-            auth::invalidate_key(state.store.as_ref(), &state.key_cache, &existing_key.key_hash).await?;
+            auth::invalidate_key(
+                state.store.as_ref(),
+                &state.key_cache,
+                &existing_key.key_hash,
+            )
+            .await?;
             (updated, None)
         } else {
             let generated = crypto::generate_api_key();
