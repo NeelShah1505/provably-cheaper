@@ -3,6 +3,17 @@
 > **Cut enterprise AI bills by 40% to 70% with zero application code changes and sub-millisecond gateway overhead.**  
 > *Financial precision, cryptographic multi-tenancy, and microsecond latency engineered in Rust.*
 
+<p align="center">
+  <img src="https://img.shields.io/badge/Language-Rust_2021-DEA584?style=for-the-badge&logo=rust&logoColor=white" alt="Rust" />
+  <img src="https://img.shields.io/badge/Runtime-Tokio_%2B_Axum-black?style=for-the-badge&logo=tokio&logoColor=white" alt="Tokio" />
+  <img src="https://img.shields.io/badge/Gateway_Overhead-P99_%3C_0.9ms-00D26A?style=for-the-badge" alt="Latency" />
+  <img src="https://img.shields.io/badge/Accounting-Integer_Micro--Cents-0070F3?style=for-the-badge" alt="Financial Math" />
+  <img src="https://img.shields.io/badge/Caching-Triple--Tier_Hybrid-8A2BE2?style=for-the-badge" alt="Caching" />
+  <img src="https://img.shields.io/badge/Frontend-Next.js_15_App_Router-black?style=for-the-badge&logo=next.js&logoColor=white" alt="Next.js" />
+  <img src="https://img.shields.io/badge/Storage-PostgreSQL_%2B_Redis-336791?style=for-the-badge&logo=postgresql&logoColor=white" alt="Postgres" />
+  <img src="https://img.shields.io/badge/Vector_Engine-Qdrant_%2B_ONNX_Local-E6194B?style=for-the-badge&logo=qdrant&logoColor=white" alt="Qdrant" />
+</p>
+
 ---
 
 ## What is Aegis? (The 10-Second Concept)
@@ -336,13 +347,13 @@ flowchart TD
     Execute["Dispatch Upstream SSE Stream"]:::mono
 
     Input --> FeatureVec --> Classifier
-    Classifier -->|Score ≤ 0.50 (Simple / Economy)| Downscale
-    Classifier -->|Score > 0.50 (Complex / Frontier)| Frontier
+    Classifier -->|Score under 0.50: Economy Tier| Downscale
+    Classifier -->|Score over 0.50: Frontier Tier| Frontier
     Downscale --> Bandit
     Frontier --> Bandit
     Bandit --> CircuitBreaker
     CircuitBreaker -->|Healthy| Execute
-    CircuitBreaker -->|Degraded / Down| Failover --> Execute
+    CircuitBreaker -->|Degraded or Offline| Failover --> Execute
 
     classDef mono fill:transparent,stroke:#ffffff,stroke-width:1.5px,color:#ffffff;
 ```
