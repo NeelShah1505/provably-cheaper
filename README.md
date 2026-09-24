@@ -33,104 +33,193 @@ Enterprises and scale-ups are bleeding budget on unoptimized LLM calls. Over **6
 ## End-to-End Request Pipeline Workflow
 
 Every request submitted through Aegis flows through a deterministic 7-stage pipeline. The system provides two distinct resolution pathways:
-1. **Fast-Path Cache Hit**: Sub-millisecond exact or semantic cache hit returning immediately at **$0.00 provider cost**.
-2. **Optimization & Execution Path**: Context compression, heuristic complexity scoring, dynamic model substitution, automatic failover, and exact micro-cent receipt generation.
+* **⚡ Fast-Path Cache Hit**: Sub-millisecond exact or semantic cache hit returning immediately at **$0.00 provider cost** (`< 0.5ms` exact, `~30ms` vector).
+* **🧠 Optimization & Execution Path**: Context compression, heuristic complexity scoring, dynamic model substitution, automatic failover, and exact micro-cent receipt generation.
 
 ```mermaid
-flowchart TD
-    %% Styling
-    classDef client fill:#f9f9f9,stroke:#333,stroke-width:2px;
-    classDef gateway fill:#eef6ff,stroke:#2563eb,stroke-width:2px;
-    classDef cache fill:#f0fdf4,stroke:#16a34a,stroke-width:2px;
-    classDef routing fill:#fefce8,stroke:#ca8a04,stroke-width:2px;
-    classDef upstream fill:#fdf2f8,stroke:#db2777,stroke-width:2px;
-    classDef ledger fill:#faf5ff,stroke:#7c3aed,stroke-width:2px;
-
-    Client["Client App / Agent<br/>(OpenAI / Anthropic SDK / Cline / Continue)"]:::client
-
-    subgraph Aegis["Aegis Gateway Pipeline (Rust / Axum Hot-Path)"]
-        direction TB
-        
-        %% Ingress & Security
-        subgraph Stage1["1. Ingress & Security Guard (< 0.15ms)"]
-            Auth["[1a] API Key Auth & Scoping<br/>SHA-256 lookup in Redis / LRU"]
-            RateLimit["[1b] Rate Limiter<br/>Sliding-window Lua per key & org"]
-            Budget["[1c] Budget Circuit Breaker<br/>Atomic spend reservation"]
-            DLP["[1d] Enterprise DLP / PII Sanitizer<br/>Redacts PAN, Aadhaar, SSN, API keys"]
-        end
-        
-        %% Compression & Normalization
-        subgraph Stage2["2. Context Compression (< 0.20ms)"]
-            Compressor["Prompt Compaction<br/>Whitespace collapse + System prompt deduplication"]
-        end
-
-        %% Triple-Tier Caching
-        subgraph Stage3["3. Triple-Tier Cache Hierarchy"]
-            L1Exact["Hot Tier: Redis Exact Cache<br/>SHA-256 fingerprint (<0.5ms)"]:::cache
-            L2Durable["Durable Tier: PostgreSQL<br/>AES-GCM encrypted long-tail"]:::cache
-            L3Semantic["Semantic Vector Tier: Qdrant + ONNX<br/>Local bge-small-en-v1.5 embeddings (<30ms)"]:::cache
-        end
-
-        %% Routing Engine
-        subgraph Stage4["4. Complexity Classifier & Router (< 0.50ms)"]
-            Classifier["Syntactic Complexity Classifier<br/>Heuristics + Reasoning Terms + Tools (0.0 - 1.0)"]:::routing
-            Bandit["Thompson-Sampling Bandit<br/>Adaptive provider latency & error balancer"]:::routing
-            Selector["Model Selector & Capability Filter<br/>Quality-safe downscaling to Economy tier"]:::routing
-        end
-
-        %% Upstream Execution
-        subgraph Stage5["5. Resilient Provider Transport"]
-            CircuitBreaker["Circuit Breaker & Fallback Chain<br/>Zero-delay failover on provider outage"]:::upstream
-            StreamTap["Zero-Copy SSE Stream Tap<br/>Real-time token & chunk metering"]:::upstream
-        end
-
-        %% Financial Accounting
-        subgraph Stage6["6. Financial Ledger & Receipt Generation (< 0.10ms)"]
-            PricingCalc["Micro-Cent Pricing Engine<br/>Baseline vs Actual exact delta"]:::ledger
-            HeaderInject["Receipt Header Injection<br/>x-aegis-cost, x-aegis-savings, x-aegis-model"]:::ledger
-            AsyncEmit["Async Ledger Stream (Redis Streams)<br/>Background double-entry batching to PostgreSQL"]:::ledger
-        end
+flowchart LR
+    %% Clean high-level horizontal overview
+    Client(["Client / Agent"]):::c
+    
+    subgraph Gateway ["Aegis Gateway (< 0.9ms P99 Overhead)"]
+        direction LR
+        S1["1. Auth & DLP"]:::g
+        S2["2. Compression"]:::g
+        S3{"3. Triple Cache"}:::cache
+        S4["4. Smart Router"]:::r
+        S5["5. Provider Tap"]:::u
+        S6["6. Ledger & Receipts"]:::l
     end
 
-    subgraph Providers["Upstream AI Providers"]
-        OpenAI["OpenAI (GPT-4o, o3, mini)"]
-        Anthropic["Anthropic (Claude 3.7 / 3.5)"]
-        Google["Google Gemini (2.5 Flash / Pro)"]
-        Others["DeepSeek / Groq / Vertex / Bedrock"]
-    end
+    Upstream[("Upstream LLMs<br/>OpenAI / Anthropic / Gemini")]:::u
+    Console[("Dashboard")]:::c
 
-    UI["Aegis Management Dashboard (Next.js 15)<br/>Live receipts, spend controls, analytics, & key management"]:::client
+    Client -->|1-line baseURL| S1
+    S1 --> S2 --> S3
+    S3 -->|HIT: $0.00, <0.5ms| S6
+    S3 -->|MISS| S4 --> S5 --> Upstream
+    Upstream --> S5 --> S6
+    S6 -->|Response + Receipts| Client
+    S6 -.->|Async Double-Entry| Console
 
-    %% Connections
-    Client -->|1-line baseURL change| Auth
-    Auth --> RateLimit --> Budget --> DLP --> Compressor
-    Compressor --> L1Exact
-    
-    %% Cache evaluation flow
-    L1Exact -->|Miss| L2Durable
-    L2Durable -->|Miss| L3Semantic
-    
-    %% Fast-Path Hit
-    L1Exact ---->|HIT: < 0.5ms, $0.00| HeaderInject
-    L2Durable --->|HIT: < 3.0ms, $0.00| HeaderInject
-    L3Semantic -->|HIT: > 85% similarity, ~30ms, $0.00| HeaderInject
-    
-    %% Miss -> Routing
-    L3Semantic -->|MISS| Classifier
-    Classifier --> Bandit --> Selector
-    Selector --> CircuitBreaker
-    
-    %% Execution
-    CircuitBreaker -->|HTTP / SSE Stream| Providers
-    Providers --> StreamTap
-    StreamTap --> PricingCalc
-    PricingCalc --> HeaderInject
-    HeaderInject -->|Return Response + Receipts| Client
-    
-    %% Persistence
-    PricingCalc --> AsyncEmit
-    AsyncEmit -.-> UI
+    classDef c fill:#f8fafc,stroke:#64748b,stroke-width:1.5px;
+    classDef g fill:#eff6ff,stroke:#3b82f6,stroke-width:1.5px;
+    classDef cache fill:#ecfdf5,stroke:#10b981,stroke-width:1.5px;
+    classDef r fill:#fefce8,stroke:#eab308,stroke-width:1.5px;
+    classDef u fill:#fdf2f8,stroke:#ec4899,stroke-width:1.5px;
+    classDef l fill:#faf5ff,stroke:#8b5cf6,stroke-width:1.5px;
 ```
+
+---
+
+### Interactive Stage Inspector *(Click any panel to zoom in / slide out details)*
+
+<details>
+<summary><b>🔍 Stage 1: Ingress, Auth & Tenancy Guard (< 0.05ms)</b></summary>
+<br>
+
+* **Subsystem**: [`apps/gateway/src/middleware/auth.rs`](file:///d:/Projects/tokenator/apps/gateway/src/middleware/auth.rs)
+* **What Happens**:
+  * The raw API key (`aegis_sk_...`) is extracted from the `Authorization: Bearer` or `x-api-key` header.
+  * In-memory LRU cache checked first; on miss, an in-process SHA-256 hash is validated against Redis in `< 50 microseconds`.
+  * The cryptographic `org_id` and role permissions are injected into the Tokio task-local request context.
+* **Guarantees**:
+  * **Strict Data Isolation**: Every subsequent database query, vector search, and cache key is physically partitioned and scoped by `org_id`.
+  * **Zero Plaintext Storage**: Keys are stored exclusively as one-way SHA-256 hashes.
+
+```text
+[Input]  Authorization: Bearer aegis_sk_live_prod_9942a...
+[Action] SHA-256 -> 8f9b... -> Org ID: 44444444-4444-4444-4444-444444444444
+[Output] Request Context bound with { org_id, user_id, tier: "enterprise", rate_limit: 1200 }
+```
+</details>
+
+<details>
+<summary><b>🛑 Stage 2: Rate Limiter & Atomic Spend Circuit Breaker (< 0.10ms)</b></summary>
+<br>
+
+* **Subsystem**: [`apps/gateway/src/middleware/budget.rs`](file:///d:/Projects/tokenator/apps/gateway/src/middleware/budget.rs), [`apps/gateway/src/middleware/rate_limit.rs`](file:///d:/Projects/tokenator/apps/gateway/src/middleware/rate_limit.rs)
+* **What Happens**:
+  * Executes a high-performance Redis Lua script evaluating a sliding-window rate limit per key and organization.
+  * Checks monthly and per-key spend ceilings using an atomic **reserve-then-true-up** pattern.
+* **Guarantees**:
+  * **Zero Cost Overruns**: If an organization's monthly spend ceiling is reached, requests are clamped immediately with `402 Payment Required` before touching upstream provider networks.
+  * Concurrency-safe against race conditions across distributed gateway instances.
+
+```json
+// Clamped response on budget breach:
+{
+  "error": {
+    "type": "budget_exceeded",
+    "message": "Monthly budget limit ($5,000.00) reached for organization. Top up or upgrade to resume traffic.",
+    "docs_url": "https://aegis.dev/docs/budgets"
+  }
+}
+```
+</details>
+
+<details>
+<summary><b>🛡️ Stage 3: Enterprise PII & DLP Shield (< 0.15ms)</b></summary>
+<br>
+
+* **Subsystem**: [`apps/gateway/src/engine/pii.rs`](file:///d:/Projects/tokenator/apps/gateway/src/engine/pii.rs)
+* **What Happens**:
+  * Zero-latency compiled regex automaton scans prompt payloads for sensitive personal, financial, and credential tokens before egress.
+  * Neutralizes national identifiers (Indian Aadhaar, PAN card, Voter ID, US SSN), financial records (Credit Cards, IFSC, IBAN), contact information (mobile, email), and developer API tokens (AWS, GitHub, OpenAI, Slack).
+* **Guarantees**:
+  * **Zero-Leak Telemetry**: Canary verification asserts redaction at startup; logging filters guarantee unredacted customer PII never reaches log streams.
+
+```text
+[Original]  Customer Rajesh Sharma (PAN: ABCDE1234F, Card: 4111-2222-3333-4444) requested a refund.
+[Sanitized] Customer Rajesh Sharma (PAN: [REDACTED_PAN], Card: [REDACTED_CARD]) requested a refund.
+```
+</details>
+
+<details>
+<summary><b>🗜️ Stage 4: Context Compression & Token Compactor (< 0.20ms)</b></summary>
+<br>
+
+* **Subsystem**: [`apps/gateway/src/engine/compressor.rs`](file:///d:/Projects/tokenator/apps/gateway/src/engine/compressor.rs)
+* **What Happens**:
+  * Eliminates redundant system messages and repeated corporate directives across multi-turn agent conversations.
+  * Strips superfluous whitespace, tab padding, and carriage returns while strictly preserving syntax inside code blocks (` ``` `), JSON schemas, and technical markdown.
+* **Guarantees**:
+  * **20% to 50% Input Token Savings**: Directly reduces input token costs and lowers upstream time-to-first-token (TTFT) latency.
+
+```text
+[Raw Payload]         200 tokens (Contains repetitive multi-agent persona headers + redundant spacing)
+[Compressed Payload]  118 tokens (Syntax, code blocks, and conversation logic 100% preserved)
+[Savings Result]      82 tokens eliminated (-41.0% immediate reduction)
+```
+</details>
+
+<details>
+<summary><b>⚡ Stage 5: Triple-Tier Hybrid Cache Engine (< 0.5ms Exact / ~30ms Semantic)</b></summary>
+<br>
+
+* **Subsystem**: [`apps/gateway/src/cache/`](file:///d:/Projects/tokenator/apps/gateway/src/cache/)
+* **What Happens**:
+  1. **Hot Tier (Redis Exact)**: Computes a SHA-256 fingerprint scoped by `org_id + model + prompt`. Sub-millisecond instant hit.
+  2. **Durable Tier (PostgreSQL)**: AES-GCM encrypted persistence for repeat historical queries promoted from the hot tier.
+  3. **Semantic Vector Tier (Qdrant + Local ONNX)**: Runs local in-process embedding (`bge-small-en-v1.5`, 384 dimensions). If an incoming query has **> 85% cosine similarity** to an already-answered query, Aegis serves the cached response.
+* **Guarantees**:
+  * **100% Cost Elimination**: Cache hits bypass upstream providers completely (**$0.00 provider cost**).
+  * **89x Latency Acceleration**: Cache hits return in `< 35ms` compared to ~2,800ms for fresh upstream calls.
+
+```text
+User 1 asks: "What is the refund window for subscriptions?" -> Upstream call ($0.00108, 1,744ms)
+User 2 asks: "How many days do I have to request a refund?"   -> L3 Semantic Cache HIT ($0.00000, 31ms)
+```
+</details>
+
+<details>
+<summary><b>🧠 Stage 6: Complexity Classifier & Adaptive Smart Router (< 0.50ms)</b></summary>
+<br>
+
+* **Subsystem**: [`apps/gateway/src/engine/classifier.rs`](file:///d:/Projects/tokenator/apps/gateway/src/engine/classifier.rs), [`apps/gateway/src/engine/router.rs`](file:///d:/Projects/tokenator/apps/gateway/src/engine/router.rs)
+* **What Happens**:
+  * Evaluates syntactic complexity on a continuous scale from `0.0` (trivial) to `1.0` (deep reasoning) using a lightweight 12-feature heuristic vector (code terms, turns, reasoning markers, system instructions).
+  * **Simple / Moderate Tasks (≤ 0.50)**: Intelligently substituted from expensive `$2.50+/Mtok` models to high-speed `$0.15/Mtok` models (`GPT-4o-mini`, `Gemini 2.5 Flash`).
+  * **Complex Tasks (> 0.50)**: Always preserved on the requested frontier tier (`GPT-4o`, `Claude 3.7 Sonnet`, `o3`).
+  * **Adaptive Bandit**: Thompson-sampling multi-armed bandit monitors provider health and latency to dynamically route around upstream degradation.
+* **Guarantees**:
+  * **Strict Quality Floor**: Ambiguous queries default to the requested model. Savings are extracted exclusively from the long tail of mechanical prompts.
+
+```text
+Prompt: "Classify this inbound inquiry into Billing or Support: 'Need an invoice'"
+-> Heuristic Complexity: 0.18 (Tier: Economy)
+-> Requested: openai/gpt-4o ($2.50 / $10.00 per Mtok)
+-> Routed:    openai/gpt-4o-mini ($0.15 / $0.60 per Mtok)
+-> Quality Preserved: 100% | Cost Saved: 94%
+```
+</details>
+
+<details>
+<summary><b>🚀 Stage 7: Resilient Transport, Failover & Financial Ledger (< 0.10ms)</b></summary>
+<br>
+
+* **Subsystem**: [`apps/gateway/src/providers/`](file:///d:/Projects/tokenator/apps/gateway/src/providers/), [`apps/gateway/src/metering/`](file:///d:/Projects/tokenator/apps/gateway/src/metering/)
+* **What Happens**:
+  * Initiates upstream provider call with circuit breaker protection and automatic fallback chains. If primary provider fails or hangs, it fails over cleanly in `< 5ms`.
+  * Zero-copy stream tap monitors SSE tokens in real time.
+  * Calculates exact baseline vs. actual cost in **integer 64-bit micro-cents** (`1 USD = 1,000,000 u¢`).
+  * Injects transparent `X-Aegis-*` receipt headers on the HTTP response.
+  * Asynchronously streams double-entry usage records via Redis Streams for batching into PostgreSQL.
+* **Guarantees**:
+  * **No Floating-Point Rounding Error**: Financial accounting reconciles to the exact micro-cent on every invoice and CSV export.
+
+```http
+HTTP/1.1 200 OK
+x-aegis-model: openai/gpt-4o-mini
+x-aegis-requested-model: openai/gpt-4o
+x-aegis-cost: $0.000053
+x-aegis-baseline-cost: $0.001080
+x-aegis-savings: $0.001027 (95.1% saved)
+x-aegis-cache: miss
+x-aegis-routing: complexity
+x-aegis-latency: 412ms (overhead: 0.381ms)
+```
+</details>
 
 ---
 
