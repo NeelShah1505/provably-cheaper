@@ -1,34 +1,21 @@
 # Aegis: High-Performance AI Cost Optimization Gateway
 
-<p align="center">
-  <strong>Cut enterprise AI bills by 40% to 70% with zero application code changes and sub-millisecond gateway overhead.</strong><br>
-  <em>Financial precision, cryptographic multi-tenancy, and microsecond latency engineered in Rust.</em>
-</p>
-
-<p align="center">
-  <img src="https://img.shields.io/badge/Language-Rust_2021-000000?style=for-the-badge&logo=rust&logoColor=white" alt="Rust" />
-  <img src="https://img.shields.io/badge/Runtime-Tokio_%2B_Axum-000000?style=for-the-badge&logo=tokio&logoColor=white" alt="Tokio" />
-  <img src="https://img.shields.io/badge/Latency_P99-%3C_0.9ms-000000?style=for-the-badge" alt="Latency" />
-  <img src="https://img.shields.io/badge/Accounting-Integer_Micro--Cents-000000?style=for-the-badge" alt="Financial Math" />
-  <img src="https://img.shields.io/badge/Caching-Triple--Tier_Hybrid-000000?style=for-the-badge" alt="Caching" />
-  <img src="https://img.shields.io/badge/Console-Next.js_15-000000?style=for-the-badge&logo=next.js&logoColor=white" alt="Next.js" />
-  <img src="https://img.shields.io/badge/Storage-PostgreSQL_%2B_Redis-000000?style=for-the-badge" alt="Storage" />
-  <img src="https://img.shields.io/badge/Vector-Qdrant_%2B_Local_ONNX-000000?style=for-the-badge" alt="Vector" />
-</p>
+> **Cut enterprise AI bills by 40% to 70% with zero application code changes and sub-millisecond gateway overhead.**  
+> *Financial precision, cryptographic multi-tenancy, and microsecond latency engineered in Rust.*
 
 ---
 
 ## What is Aegis? (The 10-Second Concept)
 
-**Aegis is a high-performance reverse proxy that sits between your applications and upstream LLMs (OpenAI, Anthropic, Gemini, Groq, Bedrock).**
+**Aegis is an intelligent, high-throughput reverse proxy and financial control plane for LLMs.** Built in memory-safe **Rust**, Aegis drops directly between client applications and providers (OpenAI, Anthropic, Google Gemini, DeepSeek, Groq, Bedrock) via a **single-line `baseURL` change**.
 
-By simply pointing your client to Aegis instead of direct provider URLs, Aegis automatically eliminates AI waste through **context compression**, **multi-tiered caching**, and **intelligent model downscaling**—adding **less than 1 millisecond of latency overhead**.
+It automatically eliminates enterprise AI waste through **context compression**, **triple-tier caching**, and **intelligent model downscaling**—adding **less than 1ms of gateway overhead**.
 
-```
+```text
 +-----------------------------------------------------------------------------------------------+
 |                                    THE AEGIS ARCHITECTURE                                     |
 +-----------------------------------------------------------------------------------------------+
-|  Your Applications / AI Agents / Engineers                                                    |
+|  Client Applications / AI Agents / Engineers                                                  |
 |         │                                                                                     |
 |         │  (1-Line Change: baseURL = "http://aegis-gateway:8080/v1")                          |
 |         ▼                                                                                     |
@@ -56,7 +43,7 @@ By simply pointing your client to Aegis instead of direct provider URLs, Aegis a
 
 Enterprises routinely overspend by 60%+ on LLM APIs. Aegis tackles this with **three concrete optimization levers**:
 
-```
+```text
                                   THREE COST-REDUCTION LEVERS
                                   
      [ Lever 1: Caching ]           [ Lever 2: Compression ]           [ Lever 3: Downscaling ]
@@ -86,37 +73,138 @@ Enterprises routinely overspend by 60%+ on LLM APIs. Aegis tackles this with **t
 
 ---
 
-## Architectural Workflow
+## System Architecture
 
-A visual map of how a request moves through Aegis:
+A complete topological map of the Aegis Gateway request lifecycle:
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': { 'primaryColor': '#ffffff', 'primaryTextColor': '#000000', 'primaryBorderColor': '#000000', 'lineColor': '#000000', 'secondaryColor': '#ffffff', 'tertiaryColor': '#ffffff', 'mainBkg': '#ffffff', 'nodeBorder': '#000000' }}}%%
+%%{init: {
+  'theme': 'base',
+  'themeVariables': {
+    'darkMode': true,
+    'background': 'transparent',
+    'mainBkg': 'transparent',
+    'nodeBkg': 'transparent',
+    'clusterBkg': 'transparent',
+    'clusterBorder': '#ffffff',
+    'nodeBorder': '#ffffff',
+    'lineColor': '#ffffff',
+    'textColor': '#ffffff',
+    'primaryColor': 'transparent',
+    'primaryTextColor': '#ffffff',
+    'primaryBorderColor': '#ffffff',
+    'secondaryColor': 'transparent',
+    'secondaryTextColor': '#ffffff',
+    'secondaryBorderColor': '#ffffff',
+    'tertiaryColor': 'transparent',
+    'tertiaryTextColor': '#ffffff',
+    'tertiaryBorderColor': '#ffffff',
+    'edgeLabelBackground': '#0d1117'
+  }
+}}%%
+flowchart TD
+    Client["Client Applications / Agents<br/>(OpenAI / Anthropic SDKs / Cline / Continue)"]:::mono
+    
+    subgraph Aegis["Aegis Gateway  (Rust Tokio / Axum Core — P99 < 0.9ms)"]
+        Ingress["[0] Unified Ingress Proxy<br/>(/v1/chat/completions · /v1/messages)"]:::mono
+        Auth["[1] Auth & RBAC Guard<br/>Scoped by org_id · SHA-256 in Redis"]:::mono
+        Budget["[2] Budget Circuit Breaker<br/>Atomic spend limits & token caps"]:::mono
+        DLP["[3] Enterprise DLP & PII Shield<br/>Zero-leak regex pattern redaction"]:::mono
+        Compressor["[4] Context Compression<br/>Prompt deduplication & whitespace stripping"]:::mono
+        
+        subgraph Caching["Triple-Tier Hybrid Cache Engine"]
+            HotCache["Hot Tier: Redis<br/>SHA-256 exact fingerprint (< 0.5ms)"]:::mono
+            DurableCache["Durable Tier: PostgreSQL<br/>AES-GCM encrypted long-tail cache"]:::mono
+            SemanticCache["Semantic Tier: Qdrant + Local ONNX<br/>bge-small-en-v1.5 embeddings (~30ms)"]:::mono
+        end
+        
+        Router["[5] Complexity Classifier & Smart Router<br/>0.0 - 1.0 heuristic scoring & Thompson bandit"]:::mono
+        Ledger["[6] Micro-Cent Financial Ledger<br/>Exact accounting & transparent header injection"]:::mono
+    end
+    
+    subgraph Upstream["Upstream Model Providers"]
+        OpenAI["OpenAI (GPT-4o, o3, mini)"]:::mono
+        Anthropic["Anthropic (Claude 3.7 / 3.5)"]:::mono
+        Google["Google Gemini (2.5 Flash / Pro)"]:::mono
+        Others["DeepSeek / Groq / Vertex / Bedrock"]:::mono
+    end
+    
+    Dashboard["Next.js 15 Management Console<br/>(Real-time analytics, receipts, budgets, keys)"]:::mono
+
+    Client -->|1-line baseURL change| Ingress
+    Ingress --> Auth --> Budget --> DLP --> Compressor
+    Compressor --> HotCache
+    HotCache -->|Miss| DurableCache
+    DurableCache -->|Miss| SemanticCache
+    SemanticCache -->|Hit: $0.00, < 35ms| Ingress
+    HotCache -->|Hit: $0.00, < 0.5ms| Ingress
+    SemanticCache -->|Miss| Router
+    Router -->|Passthrough / Downscaled| Upstream
+    Upstream --> Ingress
+    Ingress --> Ledger
+    Ledger -.->|Async Double-Entry Batching| Dashboard
+
+    classDef mono fill:transparent,stroke:#ffffff,stroke-width:1.5px,color:#ffffff;
+```
+
+---
+
+## Architectural Workflow (Step-by-Step)
+
+The system provides two distinct resolution pathways:
+* **Fast-Path Cache Hit**: Sub-millisecond exact or semantic cache hit returning immediately at **$0.00 provider cost** (`< 0.5ms` exact, `~30ms` vector).
+* **Optimization & Execution Path**: Context compression, heuristic complexity scoring, dynamic model substitution, automatic failover, and exact micro-cent receipt generation.
+
+```mermaid
+%%{init: {
+  'theme': 'base',
+  'themeVariables': {
+    'darkMode': true,
+    'background': 'transparent',
+    'mainBkg': 'transparent',
+    'nodeBkg': 'transparent',
+    'clusterBkg': 'transparent',
+    'clusterBorder': '#ffffff',
+    'nodeBorder': '#ffffff',
+    'lineColor': '#ffffff',
+    'textColor': '#ffffff',
+    'primaryColor': 'transparent',
+    'primaryTextColor': '#ffffff',
+    'primaryBorderColor': '#ffffff',
+    'secondaryColor': 'transparent',
+    'secondaryTextColor': '#ffffff',
+    'secondaryBorderColor': '#ffffff',
+    'tertiaryColor': 'transparent',
+    'tertiaryTextColor': '#ffffff',
+    'tertiaryBorderColor': '#ffffff',
+    'edgeLabelBackground': '#0d1117'
+  }
+}}%%
 flowchart LR
-    Client(["Client App"]):::bw
+    Client(["Client App"]):::mono
     
     subgraph Gateway ["Aegis Gateway  (< 0.9ms P99 Overhead)"]
         direction LR
-        S1["1. Auth & DLP"]:::bw
-        S2["2. Compression"]:::bw
-        S3{"3. Cache Check"}:::bw
-        S4["4. Smart Router"]:::bw
-        S5["5. Upstream Tap"]:::bw
-        S6["6. Ledger & Receipts"]:::bw
+        S1["[1] Auth & DLP"]:::mono
+        S2["[2] Compression"]:::mono
+        S3{"[3] Cache Check"}:::mono
+        S4["[4] Smart Router"]:::mono
+        S5["[5] Upstream Tap"]:::mono
+        S6["[6] Ledger & Receipts"]:::mono
     end
 
-    Upstream[("Upstream Providers<br/>OpenAI / Anthropic / Gemini")]:::bw
-    Console[("Management Console")]:::bw
+    Upstream[("Upstream Providers<br/>OpenAI / Anthropic / Gemini")]:::mono
+    Console[("Management Console")]:::mono
 
     Client -->|1-line baseURL| S1
     S1 --> S2 --> S3
-    S3 -->|CACHE HIT: $0.00, <0.5ms| S6
+    S3 -->|CACHE HIT: $0.00, < 0.5ms| S6
     S3 -->|CACHE MISS| S4 --> S5 --> Upstream
     Upstream --> S5 --> S6
     S6 -->|Response + Receipt Headers| Client
     S6 -.->|Async Double-Entry| Console
 
-    classDef bw fill:#ffffff,stroke:#000000,stroke-width:2px,color:#000000;
+    classDef mono fill:transparent,stroke:#ffffff,stroke-width:1.5px,color:#ffffff;
 ```
 
 ---
@@ -124,7 +212,7 @@ flowchart LR
 ### Interactive Stage Inspector *(Click any panel to slide out details)*
 
 <details>
-<summary><b>▶ Stage 1: Ingress, Auth & Tenancy Guard (< 0.05ms)</b></summary>
+<summary><b>[01] INGRESS, AUTH & TENANCY GUARD &nbsp;•&nbsp; <code>&lt; 0.05ms</code></b></summary>
 <br>
 
 * **Subsystem**: [`apps/gateway/src/middleware/auth.rs`](file:///d:/Projects/tokenator/apps/gateway/src/middleware/auth.rs)
@@ -144,7 +232,7 @@ flowchart LR
 </details>
 
 <details>
-<summary><b>▶ Stage 2: Rate Limiter & Atomic Spend Circuit Breaker (< 0.10ms)</b></summary>
+<summary><b>[02] RATE LIMITER & ATOMIC SPEND CIRCUIT BREAKER &nbsp;•&nbsp; <code>&lt; 0.10ms</code></b></summary>
 <br>
 
 * **Subsystem**: [`apps/gateway/src/middleware/budget.rs`](file:///d:/Projects/tokenator/apps/gateway/src/middleware/budget.rs), [`apps/gateway/src/middleware/rate_limit.rs`](file:///d:/Projects/tokenator/apps/gateway/src/middleware/rate_limit.rs)
@@ -155,7 +243,6 @@ flowchart LR
   * **Zero Cost Overruns**: If an organization's monthly spend ceiling is reached, requests halt with `402 Payment Required` before touching upstream networks.
 
 ```json
-// Clamped response on budget breach:
 {
   "error": {
     "type": "budget_exceeded",
@@ -167,7 +254,7 @@ flowchart LR
 </details>
 
 <details>
-<summary><b>▶ Stage 3: Enterprise PII & DLP Shield (< 0.15ms)</b></summary>
+<summary><b>[03] ENTERPRISE PII & DLP SHIELD &nbsp;•&nbsp; <code>&lt; 0.15ms</code></b></summary>
 <br>
 
 * **Subsystem**: [`apps/gateway/src/engine/pii.rs`](file:///d:/Projects/tokenator/apps/gateway/src/engine/pii.rs)
@@ -184,7 +271,7 @@ flowchart LR
 </details>
 
 <details>
-<summary><b>▶ Stage 4: Context Compression & Token Compactor (< 0.20ms)</b></summary>
+<summary><b>[04] CONTEXT COMPRESSION & TOKEN COMPACTOR &nbsp;•&nbsp; <code>&lt; 0.20ms</code></b></summary>
 <br>
 
 * **Subsystem**: [`apps/gateway/src/engine/compressor.rs`](file:///d:/Projects/tokenator/apps/gateway/src/engine/compressor.rs)
@@ -202,7 +289,7 @@ flowchart LR
 </details>
 
 <details>
-<summary><b>▶ Stage 5: Triple-Tier Hybrid Cache Engine (< 0.5ms Exact / ~30ms Semantic)</b></summary>
+<summary><b>[05] TRIPLE-TIER HYBRID CACHE ENGINE &nbsp;•&nbsp; <code>&lt; 0.5ms Exact / ~30ms Semantic</code></b></summary>
 <br>
 
 * **Subsystem**: [`apps/gateway/src/cache/`](file:///d:/Projects/tokenator/apps/gateway/src/cache/)
@@ -221,7 +308,7 @@ User 2 asks: "How many days do I have to request a refund?"   -> L3 Semantic Cac
 </details>
 
 <details>
-<summary><b>▶ Stage 6: Complexity Classifier & Adaptive Smart Router (< 0.50ms)</b></summary>
+<summary><b>[06] COMPLEXITY CLASSIFIER & ADAPTIVE SMART ROUTER &nbsp;•&nbsp; <code>&lt; 0.50ms</code></b></summary>
 <br>
 
 * **Subsystem**: [`apps/gateway/src/engine/classifier.rs`](file:///d:/Projects/tokenator/apps/gateway/src/engine/classifier.rs), [`apps/gateway/src/engine/router.rs`](file:///d:/Projects/tokenator/apps/gateway/src/engine/router.rs)
@@ -243,7 +330,7 @@ Prompt: "Classify this inbound inquiry into Billing or Support: 'Need an invoice
 </details>
 
 <details>
-<summary><b>▶ Stage 7: Resilient Transport, Failover & Financial Ledger (< 0.10ms)</b></summary>
+<summary><b>[07] RESILIENT TRANSPORT, FAILOVER & FINANCIAL LEDGER &nbsp;•&nbsp; <code>&lt; 0.10ms</code></b></summary>
 <br>
 
 * **Subsystem**: [`apps/gateway/src/providers/`](file:///d:/Projects/tokenator/apps/gateway/src/providers/), [`apps/gateway/src/metering/`](file:///d:/Projects/tokenator/apps/gateway/src/metering/)
@@ -276,7 +363,28 @@ x-aegis-latency: 412ms (overhead: 0.381ms)
 When a client requests a frontier model (`openai/gpt-4o`) for a simple task, Aegis optimizes the request in real time:
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': { 'primaryColor': '#ffffff', 'primaryTextColor': '#000000', 'primaryBorderColor': '#000000', 'lineColor': '#000000', 'secondaryColor': '#ffffff', 'tertiaryColor': '#ffffff', 'actorBkg': '#ffffff', 'actorBorder': '#000000', 'actorTextColor': '#000000', 'signalColor': '#000000', 'signalTextColor': '#000000', 'labelBoxBkgColor': '#ffffff', 'labelBoxBorderColor': '#000000', 'labelTextColor': '#000000', 'loopTextColor': '#000000', 'noteBkgColor': '#ffffff', 'noteBorderColor': '#000000', 'noteTextColor': '#000000' }}}%%
+%%{init: {
+  'theme': 'base',
+  'themeVariables': {
+    'darkMode': true,
+    'background': 'transparent',
+    'actorBkg': 'transparent',
+    'actorBorder': '#ffffff',
+    'actorTextColor': '#ffffff',
+    'actorLineColor': '#ffffff',
+    'signalColor': '#ffffff',
+    'signalTextColor': '#ffffff',
+    'labelBoxBkgColor': 'transparent',
+    'labelBoxBorderColor': '#ffffff',
+    'labelTextColor': '#ffffff',
+    'loopTextColor': '#ffffff',
+    'noteBkgColor': 'transparent',
+    'noteBorderColor': '#ffffff',
+    'noteTextColor': '#ffffff',
+    'activationBkgColor': 'transparent',
+    'activationBorderColor': '#ffffff'
+  }
+}}%%
 sequenceDiagram
     autonumber
     actor App as Client Application
@@ -321,7 +429,7 @@ x-aegis-latency: 412ms (overhead: 0.381ms)
 
 ## 1-Line Drop-in Integration
 
-Aegis conforms 100% to the OpenAI and Anthropic REST schemas. Point your existing client to Aegis by changing **one single line**:
+Aegis conforms 100% to the standard OpenAI and Anthropic REST schemas. Point your existing client to Aegis by changing **one single line**:
 
 ### Python (OpenAI SDK)
 ```python
@@ -384,18 +492,18 @@ Point your editor's coding assistant to Aegis to instantly meter, cache, and aud
 | **Hot-Path Runtime** | N/A | Python / FastAPI (GIL bound) | **Rust + Tokio + Axum (Zero GC)** |
 | **Gateway Latency (P99)** | N/A | 15ms – 55ms | **< 0.9ms** |
 | **Cost Math & Billing** | Float approximations | Approximate floats | **64-bit Integer Micro-Cents** |
-| **Complexity-Aware Routing** | ❌ None | ❌ Static round-robin / fallback | **✅ Heuristic + Multi-Armed Bandit** |
-| **Semantic Vector Cache** | ❌ None | Optional external vector DB | **✅ Local In-Process ONNX + Qdrant** |
-| **Context Compression** | ❌ None | Basic truncation | **✅ Whitespace + System Deduplication** |
-| **Cryptographic Multi-Tenancy** | ❌ None | Partial / App-level | **✅ Strict org_id scoping on all keys & queries** |
-| **Enterprise DLP / PII Shield** | ❌ None | Add-on plugin | **✅ Built-in zero-leak regex engine** |
+| **Complexity-Aware Routing** | None | Static round-robin / fallback | **Heuristic + Multi-Armed Bandit** |
+| **Semantic Vector Cache** | None | Optional external vector DB | **Local In-Process ONNX + Qdrant** |
+| **Context Compression** | None | Basic truncation | **Whitespace + System Deduplication** |
+| **Cryptographic Multi-Tenancy** | None | Partial / App-level | **Strict org_id scoping on all keys & queries** |
+| **Enterprise DLP / PII Shield** | None | Add-on plugin | **Built-in zero-leak regex engine** |
 | **Deployment Model** | Cloud-only | Cloud / Self-hosted | **Self-hosted Docker / Kubernetes / Cloud** |
 
 ---
 
 ## Monorepo Architecture
 
-```
+```text
 aegis/
 ├── apps/
 │   ├── gateway/                  # Core Rust + Axum High-Throughput Gateway
