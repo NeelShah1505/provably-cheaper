@@ -719,16 +719,20 @@ pub async fn execute_with_headroom(
     // suppression and routing's KV-cache affinity must partition conversations the same way.
     let affinity_key = conversation_affinity_key(auth.org_id, &request);
     let mut request_embedding: Option<Vec<f32>> = None;
+    let cacheable_request = fingerprint::cacheability(&request, auth.zero_retention).is_cacheable();
+    let conversation_ok = request.messages.len() <= SEMANTIC_MAX_CONVERSATION_MESSAGES;
+    let worth_it = state.config.semantic_cache_evaluate_all
+        || semantic_lookup_worth_it(
+            state.embedder.is_local(),
+            state.config.semantic_cache_allow_remote_embedding,
+            semantic_classification.complexity,
+        );
+
     if smart_caching_enabled
         && !auth.zero_retention
-        && fingerprint::cacheability(&request, auth.zero_retention).is_cacheable()
-        && request.messages.len() <= SEMANTIC_MAX_CONVERSATION_MESSAGES
-        && (state.config.semantic_cache_evaluate_all
-            || semantic_lookup_worth_it(
-                state.embedder.is_local(),
-                state.config.semantic_cache_allow_remote_embedding,
-                semantic_classification.complexity,
-            ))
+        && cacheable_request
+        && conversation_ok
+        && worth_it
     {
         let text = semantic::embedding_text(&request);
         if let Some(embedding) = state.embedder.embed(&text).await {
@@ -739,7 +743,7 @@ pub async fn execute_with_headroom(
                 domain,
             );
             let semantic_context = semantic::SemanticContext::of(&request, affinity_key.clone());
-            if let Ok(Some(hit)) = semantic_cache
+            match semantic_cache
                 .get(
                     &embedding,
                     auth.org_id,
@@ -749,38 +753,74 @@ pub async fn execute_with_headroom(
                 )
                 .await
             {
-                // Now that we know these two different wordings mean the same thing,
-                // cache *this* wording's exact fingerprint too — the next repeat of this
-                // specific phrasing skips the embedding call entirely.
-                tiered_exact_store(
-                    state,
-                    auth,
-                    &request,
-                    &request_fingerprint,
-                    &hit.entry.response,
-                    &hit.entry.served_model,
-                )
-                .await;
+                Ok(Some(hit)) => {
+                    tracing::debug!(
+                        org_id = %auth.org_id,
+                        similarity = hit.similarity,
+                        "semantic cache hit"
+                    );
+                    // Now that we know these two different wordings mean the same thing,
+                    // cache *this* wording's exact fingerprint too — the next repeat of this
+                    // specific phrasing skips the embedding call entirely.
+                    tiered_exact_store(
+                        state,
+                        auth,
+                        &request,
+                        &request_fingerprint,
+                        &hit.entry.response,
+                        &hit.entry.served_model,
+                    )
+                    .await;
 
-                return Ok(cache_hit_outcome(
-                    state,
-                    request_id,
-                    requested_model,
-                    hit.entry.response,
-                    hit.entry.served_model,
-                    auth.savings_share_bp,
-                    CacheOutcome::Semantic,
-                    format!(
-                        "served from Aegis's semantic cache — a differently-worded version \
-                         of this request was already answered ({:.0}% similar), so no \
-                         provider was called and this request cost nothing",
-                        hit.similarity * 100.0
-                    ),
-                    &clock,
-                ));
+                    return Ok(cache_hit_outcome(
+                        state,
+                        request_id,
+                        requested_model,
+                        hit.entry.response,
+                        hit.entry.served_model,
+                        auth.savings_share_bp,
+                        CacheOutcome::Semantic,
+                        format!(
+                            "served from Aegis's semantic cache — a differently-worded version \
+                             of this request was already answered ({:.0}% similar), so no \
+                             provider was called and this request cost nothing",
+                            hit.similarity * 100.0
+                        ),
+                        &clock,
+                    ));
+                }
+                Ok(None) => {
+                    tracing::debug!(
+                        org_id = %auth.org_id,
+                        "semantic cache miss (no entry matched above similarity threshold)"
+                    );
+                    request_embedding = Some(embedding);
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        org_id = %auth.org_id,
+                        error = %e,
+                        "semantic cache lookup failed"
+                    );
+                    request_embedding = Some(embedding);
+                }
             }
-            request_embedding = Some(embedding);
+        } else {
+            tracing::debug!(
+                org_id = %auth.org_id,
+                "semantic cache lookup skipped: embedder produced no embedding (missing credential or offline)"
+            );
         }
+    } else {
+        tracing::debug!(
+            org_id = %auth.org_id,
+            smart_caching_enabled,
+            zero_retention = auth.zero_retention,
+            cacheable_request,
+            conversation_ok,
+            worth_it,
+            "semantic cache lookup bypassed"
+        );
     }
 
     state.metrics.record_cache(if auth.zero_retention {
@@ -849,17 +889,18 @@ pub async fn execute_with_headroom(
         // description of intent rather than behaviour. It reorders candidates the router
         // has already accepted; it can never widen the set.
         bandit: Some(state.bandit.as_ref()),
-        affinity_model,
+        affinity_model: affinity_model.clone(),
         configured_providers: configured_providers.clone(),
     };
 
     let router = Router::with_classifier(Classifier::new());
-    let decision = router.route(&request, &state.pricing(), &state.health, &inputs)?;
+    let pricing = state.pricing();
+    let decision = router.route(&request, &pricing, &state.health, &inputs)?;
 
     // ---- [7] Provider execution with fallback -------------------------------------
-    let requested_provider = state
-        .pricing()
+    let requested_provider = pricing
         .get(&requested_model)
+        .or_else(|| pricing.anchor_model_for(&requested_model, plan_ceiling))
         .map(|m| m.provider.clone())
         .unwrap_or_else(|| decision.provider.clone());
 
@@ -877,20 +918,29 @@ pub async fn execute_with_headroom(
 
     let (response, served_model, provider_id, used_fallback) = attempt?;
 
-    // Maintain conversation affinity in Redis (30-minute sliding window) to preserve
-    // upstream KV prompt cache discounts on subsequent turns.
-    if let Some(ref key) = affinity_key {
-        let _ = state
-            .store
-            .set_ex(key, &served_model, std::time::Duration::from_secs(1800))
-            .await;
-    }
-
     // ---- [8]/[9] Usage and cost ---------------------------------------------------
     let tokens = resolve_usage(&response, &request);
 
-    let actual_cost = state
-        .pricing()
+    // Maintain conversation affinity in Redis (30-minute sliding window) to preserve
+    // upstream KV prompt cache discounts on subsequent turns.
+    // Two-phase KV cache pinning lifecycle:
+    // 1. Establish pin on Turn 1 if prompt meets cache threshold (>= 1024 tokens) or cache writes occurred.
+    // 2. Refresh pin on Turn 2+ only if cached_input_tokens > 0 or cache_write_tokens > 0.
+    // 3. Break on Complex: if a complex turn broke the pin, update the pin to the newly served model.
+    if let Some(ref key) = affinity_key {
+        let should_pin = tokens.cached_input_tokens > 0
+            || tokens.cache_write_tokens > 0
+            || tokens.total() >= 1024
+            || affinity_model.as_deref() != Some(&served_model);
+        if should_pin {
+            let _ = state
+                .store
+                .set_ex(key, &served_model, std::time::Duration::from_secs(1800))
+                .await;
+        }
+    }
+
+    let actual_cost = pricing
         .cost_of(&served_model, &tokens)
         .unwrap_or(MicroCents::ZERO);
 
@@ -907,9 +957,12 @@ pub async fn execute_with_headroom(
         tokens
     };
 
-    let baseline_cost = state
-        .pricing()
-        .cost_of(&requested_model, &uncompressed_tokens)
+    let baseline_cost = pricing
+        .anchor_model_for(&requested_model, plan_ceiling)
+        .and_then(|m| pricing.cost_of(&m.model_id, &uncompressed_tokens))
+        .or_else(|| {
+            pricing.cost_of(&requested_model, &uncompressed_tokens)
+        })
         .unwrap_or_else(|| {
             // Model not found in the pricing table. Falling back to actual_cost
             // silently zeros out gross_savings (baseline == actual → saved $0.00),
@@ -2390,7 +2443,13 @@ async fn stream_chat(
             .unwrap_or(MicroCents::ZERO);
         let baseline_cost = state_for_stream
             .pricing()
-            .cost_of(&requested_model, &tokens)
+            .anchor_model_for(&requested_model, None)
+            .and_then(|m| state_for_stream.pricing().cost_of(&m.model_id, &tokens))
+            .or_else(|| {
+                state_for_stream
+                    .pricing()
+                    .cost_of(&requested_model, &tokens)
+            })
             .unwrap_or_else(|| {
                 tracing::warn!(
                     requested = %requested_model,

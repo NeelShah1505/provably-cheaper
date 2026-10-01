@@ -932,7 +932,13 @@ async fn stream_messages(
             .unwrap_or(MicroCents::ZERO);
         let baseline_cost = state_for_stream
             .pricing()
-            .cost_of(&requested_model, &tokens)
+            .anchor_model_for(&requested_model, None)
+            .and_then(|m| state_for_stream.pricing().cost_of(&m.model_id, &tokens))
+            .or_else(|| {
+                state_for_stream
+                    .pricing()
+                    .cost_of(&requested_model, &tokens)
+            })
             .unwrap_or(actual_cost);
         let savings = SavingsBreakdown::compute(
             baseline_cost,

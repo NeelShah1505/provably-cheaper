@@ -265,34 +265,35 @@ impl Features {
     /// Single pass over lowercased text: the hot path budget for the whole routing stage
     /// is 0.5ms, and this runs on every uncached request.
     pub fn extract(request: &NormalizedRequest) -> Features {
-        let text = request.all_text();
-        let lowered = text.to_lowercase();
         let system = request.system_text();
         let last_user = request.last_user_message().unwrap_or_default();
+        let user_lowered = last_user.to_lowercase();
 
-        let tokens = request.estimated_input_tokens() as f32;
+        let total_tokens = request.estimated_input_tokens() as f32;
+        let system_tokens = (system.chars().count() as f32 / 4.0).min(total_tokens);
+        let non_system_tokens = (total_tokens - system_tokens).max(0.0);
         let turns = request.messages.len() as f32;
 
-        let code_block = if text.contains("```") { 1.0 } else { 0.0 };
-        let code_hits = CODE_TERMS.iter().filter(|t| lowered.contains(**t)).count() as f32;
+        let code_block = if last_user.contains("```") { 1.0 } else { 0.0 };
+        let code_hits = CODE_TERMS.iter().filter(|t| user_lowered.contains(**t)).count() as f32;
         let reasoning_hits = REASONING_TERMS
             .iter()
-            .filter(|t| lowered.contains(**t))
+            .filter(|t| user_lowered.contains(**t))
             .count() as f32;
-        let has_code_intent = (code_hits > 0.0 || text.contains("```"))
-            && CODE_INTENT_VERBS.iter().any(|v| lowered.contains(*v));
+        let has_code_intent = (code_hits > 0.0 || last_user.contains("```"))
+            && CODE_INTENT_VERBS.iter().any(|v| user_lowered.contains(*v));
         let trivial_hits = TRIVIAL_TERMS
             .iter()
-            .filter(|t| lowered.contains(**t))
+            .filter(|t| user_lowered.contains(**t))
             .count() as f32;
-        let is_explanatory = EXPLANATORY_TERMS.iter().any(|t| lowered.contains(*t));
+        let is_explanatory = EXPLANATORY_TERMS.iter().any(|t| user_lowered.contains(*t));
 
         // Multi-step is the conjunction of two independent signals: several demanding
         // verbs AND the connectives that chain them. Either alone is common in ordinary
         // prose; together they reliably mark a compound task.
         let chaining_hits = CHAINING_TERMS
             .iter()
-            .filter(|t| lowered.contains(**t))
+            .filter(|t| user_lowered.contains(**t))
             .count() as f32;
         let multi_step_signal = if reasoning_hits >= 3.0 && chaining_hits >= 1.0 {
             1.0
@@ -321,7 +322,7 @@ impl Features {
         };
 
         Features {
-            length: clamp01(tokens / 3_000.0),
+            length: clamp01(non_system_tokens / 3_000.0),
             turns: clamp01(turns / 16.0),
             code_block,
             code_terms: clamp01(code_hits / 4.0),
@@ -421,22 +422,22 @@ pub enum ClassifierVersion {
 /// Committed rather than loaded at runtime: scoring stays deterministic, reviewable in a
 /// diff, and free of a model-loading failure mode in the hot path.
 pub const V2_WEIGHTS: [f32; 12] = [
-    0.0072,  // length
-    0.0860,  // turns
-    0.0545,  // code_block
-    0.0172,  // code_terms
-    0.0666,  // code_intent
-    0.0843,  // explanatory
-    0.1958,  // multi_step
-    0.2144,  // reasoning
+    0.0115,  // length
+    0.1123,  // turns
+    0.0647,  // code_block
+    0.0120,  // code_terms
+    0.0756,  // code_intent
+    0.0880,  // explanatory
+    0.2319,  // multi_step
+    0.1771,  // reasoning
     0.0000,  // system_length
-    -0.1189, // trivial
-    -0.1998, // short_question
-    0.0000,  // tools (short-circuited before scoring; retained for vector alignment)
+    -0.1247, // trivial
+    -0.1934, // short_question
+    0.0000,  // tools
 ];
 
 /// Bias term for the V2 model.
-pub const V2_BIAS: f32 = 0.4008;
+pub const V2_BIAS: f32 = 0.3966;
 
 /// The result of classifying one request.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -543,12 +544,9 @@ pub fn score_v1(features: &Features) -> f32 {
     score -= 0.16 * features.short_question;
 
     if features.tools > 0.0 {
-        // Tool-calling requires schema validation and function execution.
-        // Enforce a 0.71 baseline floor so tool requests remain in the Complex band (>0.70)
-        // and are never downgraded, while allowing complex prompts to dynamically
-        // scale all the way up to 1.00 based on prompt features rather than flatlining
-        // at a constant 0.75.
-        score = (0.71 + clamp01(score) * 0.29).clamp(0.71, 1.0);
+        // Flat Medium floor (0.40) for any tool request:
+        // simple, explainable, never cheap-tier, and router's supports_tools filter guarantees capability.
+        score = score.max(0.40);
     }
 
     clamp01(score)
@@ -587,7 +585,7 @@ pub fn score_v2(features: &Features) -> f32 {
         .sum();
     let mut score = clamp01(sum + V2_BIAS);
     if features.tools > 0.0 {
-        score = (0.71 + score * 0.29).clamp(0.71, 1.0);
+        score = score.max(0.40);
     }
     clamp01(score)
 }
@@ -724,22 +722,22 @@ mod tests {
 
     #[test]
     fn tool_requests_never_route_cheap() {
-        // Tool use ensures requests never route to the cheap/economy tier (< 0.30).
+        // Tool use ensures requests never route to the cheap/economy tier (< 0.35).
         let mut request = NormalizedRequest::simple("gpt-4o", "hi");
         request.tools = vec![serde_json::json!({"type": "function", "function": {"name": "f"}})];
         for version in [ClassifierVersion::V1, ClassifierVersion::V2] {
             let result = Classifier::with_version(version).classify(&request);
             assert!(
-                result.score >= 0.30,
+                result.score >= 0.40,
                 "{version:?} scored a tool request below floor: {}",
                 result.score
             );
             assert_ne!(result.complexity, Complexity::Simple);
         }
 
-        // Substantive tool requests floor at 0.70 (Complex tier)
+        // Substantive tool requests scale dynamically up to Complex
         let mut substantive =
-            NormalizedRequest::simple("gpt-4o", "Execute tool f to fetch records for project");
+            NormalizedRequest::simple("gpt-4o", "Analyze this stack trace, diagnose the root cause, and refactor the multi-threaded code step by step.");
         substantive.tools =
             vec![serde_json::json!({"type": "function", "function": {"name": "f"}})];
         for version in [ClassifierVersion::V1, ClassifierVersion::V2] {
@@ -754,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn trivial_tool_request_does_not_flatline_at_075() {
+    fn trivial_tool_request_floors_at_medium_while_heavy_reaches_complex() {
         let mut trivial = NormalizedRequest::simple("gpt-4o", "meow");
         trivial.tools = vec![serde_json::json!({"type": "function", "function": {"name": "f"}})];
         let trivial_result = Classifier::new().classify(&trivial);
@@ -766,10 +764,9 @@ mod tests {
         heavy.tools = vec![serde_json::json!({"type": "function", "function": {"name": "f"}})];
         let heavy_result = Classifier::new().classify(&heavy);
 
-        // Scores must not flatline at a hardcoded 0.75:
-        // Trivial starts at the Complex floor (0.71), while heavy scales dynamically above it.
-        assert_ne!(trivial_result.score, 0.75);
-        assert!(trivial_result.score >= 0.70 && trivial_result.score <= 0.72);
+        assert_eq!(trivial_result.complexity, Complexity::Medium);
+        assert!(trivial_result.score >= 0.40 && trivial_result.score <= 0.45);
+        assert_eq!(heavy_result.complexity, Complexity::Complex);
         assert!(heavy_result.score > trivial_result.score);
     }
 
