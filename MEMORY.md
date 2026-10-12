@@ -114,7 +114,11 @@ a false success message again. Re-verified against a live Postgres: 99 rows load
 active, zero UNVERIFIED — the exact claim session 23 made, now actually proven. Full
 account, and what was deliberately left alone, in the session 24 Session Log entry below
 — this paragraph intentionally does not duplicate it.** See that entry before touching
-`scripts/seed.sql` or any self-hosted deploy step again.
+`scripts/seed.sql` or any self-hosted deploy step again. **Same session, continued:** on
+a new `devops` branch (local only, not pushed), `infra/docker-compose.self-hosted.yml` no
+longer bundles Postgres — it now requires an external `DATABASE_URL` — and every service
+joins a pre-existing external Docker network named `aapanel` instead of a stack-local one,
+for a company-server deployment behind aaPanel. Full detail in the Session Log addendum.
 
 ---
 
@@ -1924,6 +1928,48 @@ for this test and the request would fail regardless; flagged in case it's a real
 validation inconsistency between routes rather than an artifact of the fixed test key.
 
 Commit: `scripts/seed.sql` fix only, conventional-commit, this session.
+
+**Same session, continued: `devops` branch — self-hosted stack adapted for the
+company's own server (aaPanel + an external, already-managed Postgres).** User asked
+for three things: a `devops` branch, Postgres removed from `infra/docker-compose.self-
+hosted.yml` in favour of an external database, and every service moved onto a
+pre-existing external Docker network named `aapanel` (created by aaPanel's Docker UI) so
+aaPanel's own reverse proxy can reach `gateway`/`web` by container name. All three done
+on branch `devops` (created from `main`, not yet pushed).
+
+Removed the `postgres` service and its volume entirely; `gateway`'s `DATABASE_URL` is now
+a required, no-default env var (`${DATABASE_URL:?...}`) instead of being assembled from
+`POSTGRES_*` vars pointed at an in-stack hostname, and its `depends_on` no longer waits on
+a `postgres` health check that no longer exists. Added a top-level `networks: { aapanel:
+{ external: true } }` and attached every remaining service (`redis`, `qdrant`, `gateway`,
+`web`) to it, replacing the compose-generated default network. Updated
+`infra/self-hosted.env.example` to drop `POSTGRES_PASSWORD`/`POSTGRES_USER`/`POSTGRES_DB`
+and add `DATABASE_URL` as a required value with guidance on `sslmode=require`.
+
+**Verified, not just written:** `docker compose ... config` validates cleanly with the
+new required vars supplied. Separately created a real `aapanel` Docker network, brought
+up `redis` + `qdrant` against this file, and confirmed with `docker network inspect
+aapanel` that both containers actually joined it — then tore both down and removed the
+test network. Did not attempt a full `up` against a real external Postgres (none was
+available to test against); the gateway's own startup sequence (connect → migrate →
+ensure usage partitions → bind) is unchanged by this, so the same migration-on-startup
+behaviour documented in `docs/HANDOFF.md` applies once a real `DATABASE_URL` is supplied.
+
+**No ADR added, deliberately.** This doesn't change the chosen stack (Postgres is still
+Postgres, per `MASTER_BUILD.md` Part 2) — only where *this specific file's* instance of
+it runs, for this specific deployment. `docker-compose.yml` (local dev) is untouched and
+still bundles its own throwaway Postgres.
+
+**What the next person must still do on the real server, not simulated here:** create the
+`aegis` database and a role on the external Postgres if it doesn't exist yet; confirm
+network/firewall reachability from the Docker host to that external DB; enable
+`pg_stat_statements` on it (`MASTER_BUILD.md` Part 4 requires it, and nothing in this
+compose file can configure an external server's `shared_preload_libraries`); create the
+`aapanel` Docker network if aaPanel's UI hasn't already (`docker network create aapanel`);
+and run `scripts/seed.sql` after first boot exactly as session 24's earlier entry
+describes — that fix is unrelated to this change and still applies.
+
+Not committed to `origin` — branch exists locally only, per this session's scope.
 
 ### 2026-09-22 — Session 23 — Claude (pricing seed fully verified + production-scaling strategy doc + the commit-limit diagnosis)
 
