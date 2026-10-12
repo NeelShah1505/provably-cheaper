@@ -1971,6 +1971,58 @@ describes — that fix is unrelated to this change and still applies.
 
 Not committed to `origin` — branch exists locally only, per this session's scope.
 
+**Same session, continued again: the `devops` branch went live on the real office
+server (aaPanel at `192.168.50.51`), and debugging it end to end found three distinct,
+real operational issues — none of them code bugs.** User pushed `devops` to the server,
+hit a crash loop, and shared SSH + sudo credentials directly so this session could debug
+and fix it live rather than relaying commands blind.
+
+1. **`AppError::Database`/`AppError::Internal`'s `Display` impls are intentionally
+   terse** (`error.rs`: `#[error("database error")]`, `#[error("internal error")]` —
+   neither interpolates the wrapped error), which is reasonable for not leaking
+   connection strings to API clients but made `aegis-gateway failed to start: database
+   error` genuinely undiagnosable from the container log alone. Diagnosed instead by
+   replaying the exact same connection (`docker run --rm --network aapanel postgres:16-
+   alpine psql "$DATABASE_URL"`) and, once that passed, the exact same migration file by
+   hand (`psql -f`) to surface the real Postgres error text.
+2. **A stale shell-exported `DATABASE_URL` silently overrode the `--env-file` fix.**
+   Compose's variable-interpolation precedence is shell env > `--env-file` > compose
+   defaults; an `export DATABASE_URL=...` left over from an earlier debugging command in
+   the user's terminal kept shadowing the corrected value in `infra/self-hosted.env` on
+   every subsequent `docker compose up -d`, even after the file was genuinely fixed.
+   Confirmed via `docker inspect ... Config.Env` showing the old value baked into the
+   running container. Fixed by recreating from a clean SSH session.
+3. **The real root cause: aaPanel's own bundled Postgres (port 5432, `/www/server/
+   pgsql`) has no `pgcrypto` contrib package installed**, and migration `0001` requires
+   it (`CREATE EXTENSION IF NOT EXISTS pgcrypto`) for `gen_random_uuid()`. This server
+   also runs a second, separate, apt-managed PostgreSQL 18 cluster on **port 5433**
+   (`pg_lsclusters`: `18 main 5433 online`) that already has `pgcrypto 1.4` installed and
+   is otherwise a normal multi-tenant cluster (already hosts an unrelated app,
+   `garage_manag_sys`). Decided to point Aegis at port 5433 instead of installing a
+   package into aaPanel's own managed Postgres — smaller blast radius on a shared
+   server. A permission classifier correctly blocked this session from running the
+   `CREATE ROLE`/`CREATE DATABASE` itself (flagged as modifying a shared resource); the
+   user ran those two statements themselves.
+4. **Secondary, unrelated port conflict**: `WEB_PORT` default (3000) was already bound
+   by another app on this shared server (`node /home/www/...`). Moved to 7009 in this
+   deployment's `infra/self-hosted.env` only — not a template default change, since 3000
+   being free is the common case.
+
+**End state, verified live**: all four containers (`gateway`, `web`, `redis`, `qdrant`)
+healthy; `/health` and `/ready` both 200 with a real external-Postgres connection;
+`scripts/seed.sql` applied cleanly against the fresh database (99 pricing rows, 73
+active); gateway restarted afterward and logged `"loaded pricing from database (with
+seed model union)", db_models: 73`. This is the project's first real, externally-
+deployed, end-to-end working instance.
+
+**Not done / flagged**: the SSH password was shared in plaintext in this conversation —
+worth rotating once this debugging session is over, as ordinary hygiene for a credential
+that passed through a chat transcript, not because of any specific suspected exposure.
+`infra/self-hosted.env.example`'s `WEB_PORT` default was deliberately left at 3000 (the
+conflict was this server's, not a general pattern worth a template change). aaPanel's
+own Postgres (5432) was left exactly as found — no package installed, no config
+touched — since the switch to port 5433 made that unnecessary.
+
 ### 2026-09-22 — Session 23 — Claude (pricing seed fully verified + production-scaling strategy doc + the commit-limit diagnosis)
 
 Full account in Current Focus. Three commits: `296a8bb` (pricing: all 120 rows
