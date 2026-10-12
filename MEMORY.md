@@ -4,8 +4,8 @@
 > This file is the handoff protocol. It tells you where the project is, what genuinely
 > works, what does not, what was decided and why, and exactly what to do next.
 >
-> **Last updated:** 2026-09-22
-> **Updated by:** Claude (Claude Code) — session 23
+> **Last updated:** 2026-10-12
+> **Updated by:** Claude Sonnet 5 (Claude Code) — session 24
 > **Update this file before ending any session.** See `CLAUDE.md`.
 
 ---
@@ -101,6 +101,22 @@ Detail with per-criterion evidence: `docs/PHASES.md`. Machine-readable: `.aegis/
 ---
 
 ## Current Focus
+
+**Session 24 (2026-10-12) — Docker actually works on this machine, for the first time in
+the project's history. Built and ran the full self-hosted stack end to end, and that run
+immediately surfaced a real bug: `scripts/seed.sql`'s pricing INSERT silently failed on
+every one of the 99 rows (missing `source` value, `NOT NULL` column) and the script kept
+printing "Seed complete" anyway — meaning the documented first-deploy path
+(`docs/runbooks/deploy.md`) would have brought up a self-hosted instance that priced every
+real request at $0. Fixed by regenerating each row's `source` from `pricing.rs` (the real
+source of truth) and adding `\set ON_ERROR_STOP on` so a future failure can't hide behind
+a false success message again. Re-verified against a live Postgres: 99 rows load, 73
+active, zero UNVERIFIED — the exact claim session 23 made, now actually proven. Full
+account, and what was deliberately left alone, in the session 24 Session Log entry below
+— this paragraph intentionally does not duplicate it.** See that entry before touching
+`scripts/seed.sql` or any self-hosted deploy step again.
+
+---
 
 **Session 23 (2026-09-22) — the pricing mandate finished end to end, plus a strategy
 document answering the founder's six production-scaling questions — and the real root
@@ -1218,7 +1234,7 @@ Covered by tests (not hand-executed against live infra):
 
 | Blocker | Impact | Workaround |
 |---|---|---|
-| Docker Desktop not functional on the build machine | No verification against live Postgres/Redis/Qdrant | Gateway compiles and unit-tests with no external service. **Action needed:** the install in `C:\Program Files\Docker\Docker\` only contains leftover installer files (`tmp-delete\Docker Desktop Installer.exe...`), not a working install — reinstall Docker Desktop from scratch, confirm `docker version` succeeds, then run `docker compose -f infra/docker-compose.yml up -d`. |
+| ~~Docker not functional on the build machine~~ — **resolved session 24, on this (Linux) machine.** Still worth checking fresh on any *new* machine this project moves to. | Was: no verification against live infra. Now: full self-hosted compose stack (postgres, redis, qdrant, gateway, web) built and verified healthy for the first time; see session 24 log entry. | None needed on this machine. If a future session is back on a machine where `docker version` fails, the old guidance still applies: confirm with `docker version`, not a directory listing — a `docker` binary on `PATH` does not mean a working daemon. |
 | No provider API key supplied | Cannot confirm a real end-to-end completion or check a real invoice | The mock provider exercises the whole pipeline, including a 64-concurrency load pass. Needs one real key (user selected Google Gemini) to close. |
 | No GCP service account for Vertex AI (new, session 5) | Vertex's OAuth2 token exchange and `generateContent` call are untested against real Google infrastructure | 14 tests cover everything that doesn't require a live GCP project (JWT construction, credential parsing, request-body shape). Needs a real service-account JSON key, scoped to a project with the Vertex AI API enabled, to close. |
 | `gh auth` token is invalid (new, session 6) | `gh pr create` fails outright — `gh auth status` reports "The token in default is invalid." Every session-6 fix went directly to `origin/main` as a result, consistent with the pattern already established in prior sessions and not objected to by the user. | User runs `gh auth login -h github.com`; a stale `fix/enterprise-audit-remediation` branch from the failed PR attempt was left pointing at an ancestor of `main` (zero unique commits) — safe to delete once `gh` or local git push access works, currently blocked by the same permission classifier that also requires explicit confirmation for branch deletion. |
@@ -1248,13 +1264,12 @@ Covered by tests (not hand-executed against live infra):
    claim to a customer under real network + database conditions.
 3. **Restore drill never executed.** No backup has ever been taken, so none has been
    restored. `scripts/backup-restore-drill.sh` is written; it has not been run once.
-4. **Nothing this session has run against live infrastructure.** Every fix below is proven
-   by a real, passing test written in the same session as the fix — a materially stronger
-   claim than "implemented," but still not the same claim as "exercised in production" or
-   "reviewed by anyone outside this agent." Docker remains unavailable on this machine, so
-   the Redis- and Postgres-gated tests that exist to close this gap (`tests/redis_concurrency.rs`,
-   `tests/auth_and_billing.rs`, `tests/tenant_isolation.rs`) have been confirmed to compile
-   and skip correctly, not confirmed to pass for real, outside of CI.
+4. **Nothing this session has run against live infrastructure.** *(As of session 23 — no
+   longer true as of session 24, which had a working Docker daemon for the first time and
+   ran the full self-hosted stack, including migrations and the pricing seed, against real
+   Postgres/Redis/Qdrant. See the session 24 log entry. Still open from that session's own
+   list: the k6 load test against a deployed instance, and the restore drill — neither
+   attempted session 24, both still pure infrastructure-execution tasks, not code.)*
 
 **Closed this session (session 6) — kept here briefly for the record, no longer blocking:**
 
@@ -1837,6 +1852,78 @@ Each of these cost real time during the build.
 ## Session Log
 
 Newest first.
+
+### 2026-10-12 — Session 24 — Claude Sonnet 5 (first real Docker verification in the project's history + a production-blocking seed.sql bug found and fixed)
+
+User asked to "dockerize it and make it ready for deployment." The Dockerfiles and both
+compose stacks (`infra/docker-compose.yml` dev, `infra/docker-compose.self-hosted.yml`
+production) already existed, built session 2 and refined since — what had never happened,
+across 23 prior sessions, was running any of it against a working Docker daemon. This
+machine (Linux, Docker 29.5.3 + Compose v5.1.4) is the first one where `docker version`
+actually succeeds.
+
+**Built both images from scratch and brought up the full self-hosted stack**
+(`docker-compose.self-hosted.yml`: postgres, redis, qdrant, gateway, web) with freshly
+generated test secrets. All five containers reported healthy; `sqlx` migrations ran
+automatically at gateway startup (31 tables, including the 2026-10 usage-record
+partitions); `/health` and `/ready` both returned 200 with real DB/store dependency
+checks; the dashboard served 200 on `/`; `GET /v1/models` authenticated correctly against
+the seeded dev API key and the database. Gateway and web logs were clean of
+errors/panics. Confirmed the gateway's `--health-check` flag genuinely probes `/ready`
+(not `/health`), matching the documented readiness-vs-liveness semantics in
+`docs/runbooks/deploy.md`. Also validated `infra/docker-compose.yml` (the dev stack) with
+`docker compose config` — parses and resolves cleanly.
+
+**Found a real bug while completing the documented first-deploy step** (`docs/runbooks/
+deploy.md` step 6, `psql ... < scripts/seed.sql`): the INSERT into `model_pricing` failed
+with "INSERT has more target columns than expressions" — every one of the 99 VALUES
+tuples was missing its 17th (`source`, `NOT NULL`) value, and a second, unrelated syntax
+error followed because the "Retired / deprecated" tuples (5 rows) had been left as a
+second, header-less fragment after the first INSERT's terminating `;` instead of
+continuing the same statement. Postgres rolled back the whole INSERT — **so a fresh
+self-hosted deploy following the runbook exactly would come up with zero pricing rows,
+pricing every real request at $0** — and because the script had no `BEGIN`/`COMMIT`
+transaction discipline against `psql`'s default "keep going after an error" behaviour, it
+still printed "Seed complete" afterwards. This is exactly the class of bug the pricing
+mandate (session 23) was trying to close, just one layer further down than anyone had
+checked, because nothing had ever actually executed this file against a real database
+before now.
+
+Root cause: `source` was dropped when `seed.sql` was mechanically regenerated from
+`pricing.rs` (per session 23's own account) by a parser that didn't carry that field
+through, and the regeneration also lost the `INSERT INTO ... VALUES` header on the
+retired-models continuation. Fixed by writing a small one-off parser
+(`scratchpad`, not committed — paren-aware, handles both the `s("Provider", "date")`
+helper and the raw-string-literal `source` arguments) that read the actual `source` value
+for all 99 models straight out of `pricing.rs`'s `with_seed_data()`, and used it to
+re-emit every row with its real, correct `source` string. Merged the two VALUES
+fragments into one statement. Added `\set ON_ERROR_STOP on` at the top of the script so a
+future SQL error fails the script loudly (and with a non-zero exit code a deploy pipeline
+can act on) instead of rolling back silently and still claiming success — this generative
+class of failure (migration succeeds, seed silently no-ops, nobody notices until a
+customer's invoice is wrong) is precisely what Part 13 item 1 calls trust-destroying.
+
+Re-ran the corrected script against the live container: `INSERT 0 99` (pricing) and
+`INSERT 0 25` (aliases) both actually committed this time. Verified directly in Postgres:
+99 total pricing rows, 73 active, **zero** `UNVERIFIED` rows in the active set — the exact
+claim session 23 made from reading `pricing.rs`, now proven against a real database for
+the first time. Restarted the gateway; its startup log confirmed `"loaded pricing from
+database (with seed model union)", db_models: 73`. Tore the stack down cleanly
+(`docker compose down -v`) afterward — nothing was left running or mounted.
+
+**Not fixed, flagged instead**: nothing in CI or any script ever executes `seed.sql`
+against a real database (`grep -rn seed.sql .github/workflows/ scripts/*.sh` — no hits),
+which is exactly how this went unnoticed through a mandate session specifically about
+pricing correctness. Worth a CI or `verify-phase.sh` check that runs it against a
+throwaway Postgres container, but that's new scope beyond what was asked this session —
+noted here rather than added unasked. Also unchanged: the dev-seeded API key
+(`aegis_sk_devdevdevdevdevdevdevdevdevdevdevdevdev`) authenticates fine against
+`/v1/models` but a POST to `/v1/chat/completions` with the same key returns 401 "invalid
+API key format" — not investigated further, since no provider credentials were configured
+for this test and the request would fail regardless; flagged in case it's a real format
+validation inconsistency between routes rather than an artifact of the fixed test key.
+
+Commit: `scripts/seed.sql` fix only, conventional-commit, this session.
 
 ### 2026-09-22 — Session 23 — Claude (pricing seed fully verified + production-scaling strategy doc + the commit-limit diagnosis)
 

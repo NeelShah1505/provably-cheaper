@@ -2,10 +2,10 @@
   "$comment": "Machine-readable project state. The human-readable companion is MEMORY.md; keep the two in agreement. Validated by scripts/check-memory-freshness.sh in CI.",
   "schema_version": 1,
   "project": "aegis",
-  "last_updated": "2026-09-22",
-  "docker_available": false,
+  "last_updated": "2026-10-12",
+  "docker_available": true,
   "current_phase": 2,
-  "next_task": "Session 23 (2026-09-22): completed the pricing mandate end to end - all 120 seed rows re-verified against official provider pages dated 2026-09-21 (zero UNVERIFIED rows in the active set, closing the long-standing phase-2 pricing gap), per-family cache rates, long-context second bands (gemini/grok/MiniMax-M3), 21 models retired is_active=false, seed.sql regenerated mechanically from pricing.rs, and scripts/update-pricing-2026-09-21.sql (supersede-then-insert) prepared for the office server - awaiting psql apply + POST /api/admin/pricing/reload there. Root-caused the recurring E0786/rlig build failures to Windows commit-limit exhaustion (os error 1455): build with -j 2. Full verification chain green (fmt, clippy -D warnings, 981 lib tests + all integration suites). Wrote docs/PRODUCTION_SCALING.md answering the founder's six questions (multimodal + fingerprint-v2 plan, savings replay harness, telemetry org story, centralized control plane / per-org data plane, code-leak protection, Ed25519 licensing). Next: apply pricing SQL to office server, push pending commits once gh auth is fixed, founder review of the strategy doc (revenue gates: fingerprint v2, licensing, replay harness), then the carried AEGIS_ENV decision + office-server redeploy.",
+  "next_task": "Session 24 (2026-10-12): first working Docker daemon in the project's history. Built apps/gateway and apps/web images and ran the full infra/docker-compose.self-hosted.yml stack (postgres, redis, qdrant, gateway, web) - all five healthy, migrations ran automatically, /health and /ready both 200, dashboard served 200, GET /v1/models authenticated against the seeded dev key and the database. Running the documented first-deploy seed step (scripts/seed.sql per docs/runbooks/deploy.md) surfaced a real bug: every model_pricing row was missing its NOT NULL source value (dropped during session 23's mechanical regeneration from pricing.rs), the INSERT silently failed and rolled back, and the script still printed \"Seed complete\" - a fresh self-hosted deploy would have priced every request at $0. Fixed: regenerated each row's source from pricing.rs, merged the two fractured VALUES statements back into one, added \\set ON_ERROR_STOP on so this class of failure can't hide again. Re-verified against the live container: 99 rows load, 73 active, zero UNVERIFIED. Validated infra/docker-compose.yml (dev stack) separately via `docker compose config`. Tore the test stack down cleanly afterward. Not done this session: k6 load test against a deployed instance, restore drill, adding a CI check that actually executes seed.sql (flagged as a gap, not added - out of this session's scope). Next: apply the same seed.sql fix path to the real office server deployment, then the carried items from session 23 (apply pricing SQL to office server, founder review of docs/PRODUCTION_SCALING.md, the AEGIS_ENV decision + office-server redeploy).",
   "audit": {
     "id": "session-5-enterprise-readiness-audit",
     "date": "2026-08-25",
@@ -292,6 +292,8 @@
     "live_provider_verified": false,
     "vertex_ai_live_verified": false,
     "docker_functional_on_build_machine": true,
+    "self_hosted_compose_stack_verified_healthy": true,
+    "seed_sql_verified_against_real_postgres": true,
     "redis_concurrency_tests_run_against_real_redis": true,
     "phase_tasks_complete": "68/69",
     "providers_registered": 10
