@@ -2023,6 +2023,26 @@ conflict was this server's, not a general pattern worth a template change). aaPa
 own Postgres (5432) was left exactly as found — no package installed, no config
 touched — since the switch to port 5433 made that unnecessary.
 
+**Same session, continued a third time: login requests 404ing at
+`/api/api/auth/login`.** Root cause was the template itself —
+`infra/self-hosted.env.example`'s `AEGIS_API_PUBLIC_URL` example literal was
+`https://aegis.internal/api`, but `apps/web/lib/api.ts`'s `getApiUrl()` returns that
+value verbatim and every call already prefixes its own `/api/...` (e.g.
+`apiRequest("/api/auth/login", ...)`), so following the example literally doubles the
+prefix on every request. Confirmed the live nginx vhost
+(`/www/server/panel/vhost/nginx/aegis.aitglobalindia.com.conf`) already had the right
+shape — `location ^~ /api { proxy_pass http://127.0.0.1:7006; }`, full path preserved,
+matching the gateway's own `/api/auth/login` route exactly — so the fix was the env
+value, not the proxy config. Changed `AEGIS_API_PUBLIC_URL` to the bare origin (no
+`/api` suffix), rebuilt the `web` image (this value is baked in at build time, a
+restart alone does nothing — confirmed by the Dockerfile's own comment), recreated the
+container, and verified against the real public domain: `GET /api/auth/login` now
+correctly 405s (route matched, wrong method) and a real login with the seeded dev
+credentials returns 200 with a session. Fixed the template's example too
+(`infra/self-hosted.env.example`) so the next self-hosted deploy doesn't walk into the
+same thing — gives both the same-domain-path-routed and separate-subdomain forms
+explicitly instead of one ambiguous example.
+
 ### 2026-09-22 — Session 23 — Claude (pricing seed fully verified + production-scaling strategy doc + the commit-limit diagnosis)
 
 Full account in Current Focus. Three commits: `296a8bb` (pricing: all 120 rows
