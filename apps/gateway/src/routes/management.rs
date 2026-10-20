@@ -178,6 +178,10 @@ pub struct SignupRequest {
     pub password: String,
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
+    pub plan: Option<String>,
+    #[serde(default)]
+    pub org_name: Option<String>,
 }
 
 /// Minimum password length.
@@ -287,19 +291,31 @@ async fn do_signup(
     // Every signup gets a personal organisation, so a new user has somewhere to put keys
     // immediately rather than being asked to make a decision before seeing the product.
     let slug = slug_from_email(&request.email, &user.id.simple().to_string()[..8]);
-    let org_name = request.name.clone().unwrap_or_else(|| {
-        request
-            .email
-            .split('@')
-            .next()
-            .unwrap_or("Personal")
-            .to_string()
-    });
+    let org_name = request
+        .org_name
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| request.name.clone().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| {
+            request
+                .email
+                .split('@')
+                .next()
+                .unwrap_or("Personal")
+                .to_string()
+        });
+    let plan = request
+        .plan
+        .as_deref()
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| matches!(p.as_str(), "free" | "pro" | "team" | "enterprise"))
+        .unwrap_or_else(|| state.config.default_org_plan.clone());
+
     let org = repo::create_org_with_owner(
         pool,
         &org_name,
         &slug,
-        &state.config.default_org_plan,
+        &plan,
         user.id,
     )
     .await?;

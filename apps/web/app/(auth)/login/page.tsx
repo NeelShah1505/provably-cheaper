@@ -194,6 +194,7 @@ export default function LoginPage() {
   const [ssoUnavailable, setSsoUnavailable] = useState(false);
   const [activeTab, setActiveTab] = useState<"enterprise" | "team" | "pro" | "free" | "staff">("enterprise");
   const [selectedProfileId, setSelectedProfileId] = useState<string | null>(null);
+  const [showDemoProfiles, setShowDemoProfiles] = useState(false);
 
   async function performLogin(loginEmail: string, loginPass: string) {
     setError(null);
@@ -246,124 +247,21 @@ export default function LoginPage() {
   const currentTabProfiles = DEMO_PROFILES.filter((p) => p.tier === activeTab);
 
   return (
-    <div className="space-y-6">
-      {/* 1-Click Role & Tier Demo Switcher */}
-      <Card className="p-5 bg-[var(--color-surface)] border-[var(--color-ink)]">
-        <div className="flex items-center justify-between pb-3 border-b border-[var(--color-desk-line)]">
-          <div className="flex items-center gap-2">
-            <svg className="w-4 h-4 text-[var(--color-accent)]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z" />
-            </svg>
-            <h2 className="text-xs font-bold uppercase tracking-wider text-[var(--color-ink)] font-mono">
-              Demo Profiles &amp; Role Templates
-            </h2>
-          </div>
-          <span className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded-full bg-[var(--color-surface2)] text-[var(--color-muted)] border border-[var(--color-ink)]">
-            1-Click Fill
-          </span>
-        </div>
-
-        {/* Tier Tabs */}
-        <div className="mt-3 flex gap-1.5 overflow-x-auto pb-1">
-          {TIER_TABS.map((tab) => {
-            const isActive = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setActiveTab(tab.id)}
-                className={`flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold transition-all ${
-                  isActive
-                    ? "bg-[var(--color-surface2)] text-[var(--color-ink)] border-[1.5px] border-[var(--color-ink)] shadow-[2px_2px_0_var(--shadow-color)]"
-                    : "text-[var(--color-muted)] hover:bg-[var(--color-surface2)] hover:text-[var(--color-ink)] border border-transparent"
-                }`}
-              >
-                <svg className="w-3.5 h-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d={tab.iconPath} />
-                </svg>
-                <span>{tab.label}</span>
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Profiles Grid for Active Tier */}
-        <div className="mt-3 grid gap-2.5 sm:grid-cols-2">
-          {currentTabProfiles.map((p) => {
-            const isSelected = selectedProfileId === p.id || email === p.email;
-            return (
-              <div
-                key={p.id}
-                onClick={() => handleSelectProfile(p, false)}
-                className={`group relative flex flex-col justify-between rounded-xl border p-3 cursor-pointer transition-all ${
-                  isSelected
-                    ? "border-[var(--color-accent)] bg-[var(--color-surface2)] shadow-[2px_2px_0_var(--color-accent)]"
-                    : "border-[var(--color-line-dark)] bg-[var(--color-surface)] hover:border-[var(--color-ink)] hover:bg-[var(--color-surface2)]"
-                }`}
-              >
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-bold text-xs text-[var(--color-ink)] group-hover:text-[var(--color-accent)]">
-                      {p.roleName}
-                    </span>
-                    <span
-                      className={`font-mono text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-                        p.tone === "accent"
-                          ? "bg-[var(--color-accent-bg)] text-[var(--color-accent)] border-[var(--color-accent)]"
-                          : p.tone === "warn"
-                            ? "bg-[var(--color-amber-bg)] text-[var(--color-amber)] border-[var(--color-amber)]"
-                            : p.tone === "success"
-                              ? "bg-[var(--color-positive-bg)] text-[var(--color-positive)] border-[var(--color-positive)]"
-                              : p.tone === "info"
-                                ? "bg-[var(--color-ochre-bg)] text-[var(--color-ochre)] border-[var(--color-ochre)]"
-                                : "bg-[var(--color-surface2)] text-[var(--color-ink)] border-[var(--color-ink)]"
-                      }`}
-                    >
-                      {p.roleBadge}
-                    </span>
-                  </div>
-                  <div className="mt-1 text-[11px] font-mono text-[var(--color-muted-light)] truncate">
-                    {p.email}
-                  </div>
-                  <div className="mt-1 text-[10px] text-[var(--color-muted)] font-medium leading-tight">
-                    {p.capabilities}
-                  </div>
-                </div>
-
-                <div className="mt-3 pt-2 border-t border-[var(--color-desk-line)] flex items-center justify-between">
-                  <span className="text-[10px] font-bold text-[var(--color-muted)]">
-                    {p.description}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleSelectProfile(p, true);
-                    }}
-                    className="inline-flex items-center gap-1 rounded-lg bg-[var(--color-surface)] px-2 py-1 text-[10px] font-bold text-[var(--color-ink)] border border-[var(--color-ink)] shadow-[1px_1px_0_var(--shadow-color)] hover:bg-[var(--color-accent)] hover:text-white transition-colors"
-                  >
-                    <span>Sign in</span>
-                    <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M14 5l7 7m0 0l-7 7m7-7H3" />
-                    </svg>
-                  </button>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </Card>
-
-      {/* Manual Sign-in Card */}
+    <div className="space-y-6 max-w-lg mx-auto">
+      {/* Primary Sign-in Card */}
       <Card className="p-7">
-        <h1 className="font-serif text-xl font-semibold tracking-tight text-[var(--color-ink)]">
-          Sign in
-        </h1>
-        <p className="mt-1 text-xs text-[var(--color-muted)] font-medium">
-          Enter your credentials or click any demo role above to authenticate.
-        </p>
+        <div className="flex items-center justify-between pb-3 border-b border-[var(--color-desk-line)] mb-5">
+          <div>
+            <h1 className="font-serif text-xl font-semibold tracking-tight text-[var(--color-ink)]">
+              Sign in to Aegis
+            </h1>
+            <p className="mt-1 text-xs text-[var(--color-muted)] font-medium">
+              Access your AI gateway organization and role workspace.
+            </p>
+          </div>
+        </div>
 
-        <form onSubmit={handleSubmit} className="mt-6 space-y-4">
+        <form onSubmit={handleSubmit} className="space-y-4">
           <Field
             label="Work Email"
             id="email"
@@ -412,19 +310,150 @@ export default function LoginPage() {
           disabled={checkingSso}
           className="mt-4 w-full rounded-[var(--radius)] border border-[var(--color-line-dark)] bg-[var(--color-surface2)] px-4 py-2.5 text-sm font-bold text-[var(--color-ink)] transition-colors hover:border-[var(--color-accent)] disabled:opacity-60"
         >
-          {checkingSso ? "Checking…" : "Sign in with single sign-on"}
+          {checkingSso ? "Checking…" : "Sign in with Single Sign-On (SSO)"}
         </button>
-        <p className="mt-2 text-center text-[11px] text-[var(--color-muted-light)]">
-          For Enterprise organisations with SSO configured.
-        </p>
 
-        <p className="mt-6 text-center text-xs text-[var(--color-muted)] font-medium">
-          Don&apos;t have an account?{" "}
-          <Link href="/signup" className="font-bold text-[var(--color-ink)] underline hover:text-[var(--color-accent)]">
-            Create free account
+        <div className="mt-6 pt-5 border-t border-[var(--color-line)] text-center">
+          <p className="text-xs text-[var(--color-muted)] font-medium">
+            New to Aegis or setting up an organization?
+          </p>
+          <Link
+            href="/signup?plan=enterprise"
+            className="mt-2.5 inline-flex items-center justify-center gap-1.5 w-full rounded-xl bg-[var(--color-surface2)] px-4 py-2.5 text-xs font-bold text-[var(--color-ink)] border border-[var(--color-ink)] shadow-[2px_2px_0_var(--shadow-color)] hover:bg-[var(--color-accent)] hover:text-white transition-all"
+          >
+            <span>Create New Organization &amp; Choose Plan Tier</span>
+            <span aria-hidden="true">&rarr;</span>
           </Link>
-        </p>
+        </div>
       </Card>
+
+      {/* Demo Profiles Toggle Header */}
+      <div className="rounded-xl border border-[var(--color-line)] bg-[var(--color-surface)] p-3 text-center">
+        <div className="flex items-center justify-between">
+          <span className="text-xs font-mono text-[var(--color-muted)]">
+            Sandbox &amp; Role Templates
+          </span>
+          <button
+            type="button"
+            onClick={() => setShowDemoProfiles(!showDemoProfiles)}
+            className="text-xs font-bold text-[var(--color-accent)] hover:underline inline-flex items-center gap-1"
+          >
+            <span>{showDemoProfiles ? "Hide Demo Profiles" : "Show 1-Click Demo Profiles"}</span>
+            <svg
+              className={`w-3.5 h-3.5 transition-transform ${showDemoProfiles ? "rotate-180" : ""}`}
+              fill="none"
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+            >
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7" />
+            </svg>
+          </button>
+        </div>
+
+        {/* Collapsible 1-Click Role & Tier Demo Switcher */}
+        {showDemoProfiles && (
+          <div className="mt-4 pt-4 border-t border-[var(--color-desk-line)] text-left">
+            <div className="flex items-center justify-between pb-2">
+              <span className="text-[11px] font-mono text-[var(--color-muted)]">
+                Click any profile to test specific RBAC permissions:
+              </span>
+              <span className="text-[9px] font-mono font-semibold px-2 py-0.5 rounded-full bg-[var(--color-surface2)] text-[var(--color-muted)] border border-[var(--color-line-dark)]">
+                password123456
+              </span>
+            </div>
+
+            {/* Tier Tabs */}
+            <div className="mt-2 flex gap-1.5 overflow-x-auto pb-1">
+              {TIER_TABS.map((tab) => {
+                const isActive = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setActiveTab(tab.id)}
+                    className={`flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-xs font-bold transition-all ${
+                      isActive
+                        ? "bg-[var(--color-surface2)] text-[var(--color-ink)] border-[1.5px] border-[var(--color-ink)] shadow-[1px_1px_0_var(--shadow-color)]"
+                        : "text-[var(--color-muted)] hover:bg-[var(--color-surface2)] hover:text-[var(--color-ink)] border border-transparent"
+                    }`}
+                  >
+                    <svg className="w-3.5 h-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d={tab.iconPath} />
+                    </svg>
+                    <span>{tab.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Profiles Grid for Active Tier */}
+            <div className="mt-3 grid gap-2 sm:grid-cols-2">
+              {currentTabProfiles.map((p) => {
+                const isSelected = selectedProfileId === p.id || email === p.email;
+                return (
+                  <div
+                    key={p.id}
+                    onClick={() => handleSelectProfile(p, false)}
+                    className={`group relative flex flex-col justify-between rounded-xl border p-2.5 cursor-pointer transition-all ${
+                      isSelected
+                        ? "border-[var(--color-accent)] bg-[var(--color-surface2)] shadow-[2px_2px_0_var(--color-accent)]"
+                        : "border-[var(--color-line-dark)] bg-[var(--color-surface)] hover:border-[var(--color-ink)] hover:bg-[var(--color-surface2)]"
+                    }`}
+                  >
+                    <div>
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="font-bold text-xs text-[var(--color-ink)] group-hover:text-[var(--color-accent)]">
+                          {p.roleName}
+                        </span>
+                        <span
+                          className={`font-mono text-[9px] font-bold px-1.5 py-0.5 rounded-full border ${
+                            p.tone === "accent"
+                              ? "bg-[var(--color-accent-bg)] text-[var(--color-accent)] border-[var(--color-accent)]"
+                              : p.tone === "warn"
+                                ? "bg-[var(--color-amber-bg)] text-[var(--color-amber)] border-[var(--color-amber)]"
+                                : p.tone === "success"
+                                  ? "bg-[var(--color-positive-bg)] text-[var(--color-positive)] border-[var(--color-positive)]"
+                                  : p.tone === "info"
+                                    ? "bg-[var(--color-ochre-bg)] text-[var(--color-ochre)] border-[var(--color-ochre)]"
+                                    : "bg-[var(--color-surface2)] text-[var(--color-ink)] border-[var(--color-ink)]"
+                          }`}
+                        >
+                          {p.roleBadge}
+                        </span>
+                      </div>
+                      <div className="mt-1 text-[10px] font-mono text-[var(--color-muted-light)] truncate">
+                        {p.email}
+                      </div>
+                      <div className="mt-1 text-[9px] text-[var(--color-muted)] font-medium leading-tight">
+                        {p.capabilities}
+                      </div>
+                    </div>
+
+                    <div className="mt-2 pt-2 border-t border-[var(--color-desk-line)] flex items-center justify-between">
+                      <span className="text-[9px] font-bold text-[var(--color-muted)] truncate max-w-[120px]">
+                        {p.description}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleSelectProfile(p, true);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-md bg-[var(--color-surface)] px-2 py-0.5 text-[9px] font-bold text-[var(--color-ink)] border border-[var(--color-ink)] shadow-[1px_1px_0_var(--shadow-color)] hover:bg-[var(--color-accent)] hover:text-white transition-colors"
+                      >
+                        <span>Sign in</span>
+                        <svg className="w-2.5 h-2.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M14 5l7 7m0 0l-7 7m7-7H3" />
+                        </svg>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
