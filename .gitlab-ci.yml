@@ -56,6 +56,3 @@ PROD_deploy:
   rules:
     # Direct pushes/merge commits landing on main.
     - if: '$CI_COMMIT_BRANCH == "main"'
-    # Merge request pipelines targeting main (covers projects running "pipelines for
-    # merge requests"/merged-results, where a merge doesn't also fire a branch pipeline).
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "main"'
