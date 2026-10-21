@@ -42,6 +42,8 @@ PROD_deploy:
       WEB_PORT="${PROD_WEB_PORT:-3000}"
       RUST_LOG="${PROD_RUST_LOG:-info,aegis_gateway=info}"
       EOF
+    - echo "view the env file"
+    - cat infra/self-hosted.env
     - echo "Build started"
     - docker compose -f infra/docker-compose.self-hosted.yml --env-file infra/self-hosted.env build
     - echo "Build completed."
