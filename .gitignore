@@ -16,6 +16,9 @@ next-env.d.ts
 .env
 .env.local
 .env.*.local
+infra/self-hosted.env
+infra/dev.env
+infra/prod.env
 *.key
 *.pem
 # Deliberate, narrow exception: a throwaway RSA key generated locally with `openssl
