@@ -738,10 +738,16 @@ export interface CreditsResponse {
 // ---------------------------------------------------------------------------
 
 export const api = {
-  signup: (email: string, password: string, name?: string) =>
+  signup: (
+    email: string,
+    password: string,
+    name?: string,
+    plan?: string,
+    orgName?: string,
+  ) =>
     apiRequest<{ user: User; organization: Organization }>("/api/auth/signup", {
       method: "POST",
-      body: { email, password, name },
+      body: { email, password, name, plan, org_name: orgName },
     }),
 
   login: (email: string, password: string) =>

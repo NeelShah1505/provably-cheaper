@@ -43,6 +43,7 @@ use crate::engine::bandit::RoutingBandit;
 use crate::engine::classifier::{Classification, Classifier, TaskDomain};
 use crate::engine::fallback::{HealthScore, ProviderHealth};
 use crate::engine::policy::{PolicyContext, RoutingPolicy};
+use crate::types::Complexity;
 use crate::error::{AegisError, Result};
 use crate::metering::pricing::{PricingTable, Requirements};
 use crate::types::{ModelTier, NormalizedRequest, RoutingHint, RoutingReason};
@@ -164,19 +165,28 @@ impl Router {
         // An unknown model cannot be priced, so it cannot be compared, so it cannot be
         // safely substituted. Pass it straight through and let the provider decide
         // whether it exists.
-        let Some(requested) = pricing.get(&request.model) else {
-            return Ok(RoutingDecision {
-                served_model: request.model.clone(),
-                provider: infer_provider(&request.model),
-                reason: RoutingReason::Passthrough,
-                complexity_score: None,
-                candidates_considered: 0,
-                explanation: vec![format!(
-                    "{} is not in the pricing table, so it cannot be compared or \
-                     substituted; passed through unchanged",
-                    request.model
-                )],
-            });
+        // Exception: virtual modes like "auto", "balanced", etc. resolve to an anchor model
+        // and infer the effective hint.
+        let requested = match pricing.get(&request.model) {
+            Some(m) => m,
+            None => {
+                if let Some(anchor) = pricing.anchor_model_for(&request.model, inputs.plan_tier_ceiling) {
+                    anchor
+                } else {
+                    return Ok(RoutingDecision {
+                        served_model: request.model.clone(),
+                        provider: infer_provider(&request.model),
+                        reason: RoutingReason::Passthrough,
+                        complexity_score: None,
+                        candidates_considered: 0,
+                        explanation: vec![format!(
+                            "{} is not in the pricing table, so it cannot be compared or \
+                             substituted; passed through unchanged",
+                            request.model
+                        )],
+                    });
+                }
+            }
         };
 
         // [1] The caller's escape hatch outranks everything we might prefer.
@@ -188,11 +198,14 @@ impl Router {
 
         // The mode this decision uses from here on. Starts as the caller's own hint
         // (already resolved from the header, or the key/project/org default chain, before
-        // this function was ever called) and may be overridden by a policy's `routing_mode`
-        // action below — never by anything else, so [1]'s absolute passthrough escape hatch
-        // above stays checked against the caller's *actual* header, not a value policy
-        // could have changed.
-        let mut effective_hint = inputs.hint;
+        // this function was ever called) or inferred from virtual model identifiers
+        // ("auto", "economy", etc.), and may be overridden by a policy's `routing_mode`
+        // action below.
+        let mut effective_hint = if let Some(mode) = RoutingHint::from_model_str(&request.model) {
+            mode
+        } else {
+            inputs.hint
+        };
 
         // [2] Organisation policy.
         if let Some(policy) = inputs.policy {
@@ -282,10 +295,11 @@ impl Router {
         // affinity from being the one routing path that bypasses tier gating.
         if let Some(pinned_id) = &inputs.affinity_model {
             if let Some(pinned) = pricing.get(pinned_id) {
-                if health.is_available(&pinned.provider)
+                if classification.complexity != Complexity::Complex
+                    && health.is_available(&pinned.provider)
                     && is_allowed(&pinned.model_id, inputs)
                     && is_provider_configured(&pinned.provider, &pinned.model_id, inputs)
-                    && (!requirements.tools || pinned.supports_tools)
+                    && (!requirements.tools || (pinned.supports_tools && pinned.tier >= ModelTier::Mid))
                     && (!requirements.vision || pinned.supports_vision)
                     && pinned.context_window >= requirements.min_context
                     // Never pin to a model pricier than this turn's request. The pin
@@ -528,6 +542,7 @@ impl Router {
             .cheaper_alternatives(&requested.model_id, requirements)
             .into_iter()
             .filter(|m| m.tier <= tier)
+            .filter(|m| !requirements.tools || m.tier >= ModelTier::Mid)
             .filter(|m| is_allowed(&m.model_id, inputs))
             .filter(|m| is_provider_configured(&m.provider, &m.model_id, inputs))
             .filter(|m| health.is_available(&m.provider))
@@ -1372,13 +1387,20 @@ mod tests {
     }
 
     #[test]
-    fn tool_requests_are_never_downgraded() {
+    fn tool_requests_never_route_cheap() {
         let mut request = simple_request();
         request.tools = vec![serde_json::json!({"type": "function", "function": {"name": "f"}})];
         let decision = Router::new()
             .route(&request, &pricing(), &healthy(), &RoutingInputs::default())
             .unwrap();
-        assert_eq!(decision.served_model, "openai/gpt-4o");
+        let table = pricing();
+        let served = table.get(&decision.served_model).unwrap();
+        assert!(
+            served.tier >= ModelTier::Mid,
+            "Tool request routed to cheap tier: {}",
+            served.model_id
+        );
+        assert!(served.supports_tools);
     }
 
     #[test]

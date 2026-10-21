@@ -273,15 +273,8 @@ impl PricingTable {
         table
     }
 
-    /// Register default aliases for modes, legacy identifiers, and common shorthands.
+    /// Register default aliases for legacy identifiers, dated snapshots, and common shorthands.
     pub fn register_default_aliases(&mut self) {
-        self.add_alias("auto", "openai/gpt-4o");
-        self.add_alias("balanced", "openai/gpt-4o");
-        self.add_alias("quality", "openai/gpt-4o");
-        self.add_alias("economy", "google/gemini-2.5-flash");
-        // "speed" pointed at Groq's llama-3.3-70b, which Groq has moved behind
-        // Enterprise plans — the fastest *publicly billed* model in the table now.
-        self.add_alias("speed", "google/gemini-2.5-flash-lite");
         self.add_alias("gpt-4o-latest", "openai/gpt-4o");
         self.add_alias("chatgpt-4o-latest", "openai/gpt-4o");
         self.add_alias("claude-3-5-sonnet", "anthropic/claude-sonnet-4-5");
@@ -389,6 +382,55 @@ impl PricingTable {
         fallback: MicroCents,
     ) -> MicroCents {
         self.cost_of(requested_model, usage).unwrap_or(fallback)
+    }
+
+    /// Returns the anchor model pricing for a given requested model identifier.
+    ///
+    /// If `requested` is a concrete model (e.g. `openai/gpt-4o`), it returns its pricing.
+    /// If `requested` is a routing mode or virtual identifier (e.g. `auto`, `balanced`, `quality`, `economy`),
+    /// it resolves to the configured anchor model (`AEGIS_AUTO_ANCHOR_MODEL`, defaulting to `openai/gpt-4o`
+    /// or the highest available frontier model within `plan_ceiling`).
+    pub fn anchor_model_for(
+        &self,
+        requested: &str,
+        plan_ceiling: Option<crate::types::ModelTier>,
+    ) -> Option<&ModelPricing> {
+        if let Some(concrete) = self.get(requested) {
+            return Some(concrete);
+        }
+        let norm = requested.trim().to_ascii_lowercase();
+        if norm == "auto"
+            || norm == "balanced"
+            || norm == "quality"
+            || norm == "economy"
+            || norm == "speed"
+            || norm == "cheap"
+        {
+            if let Ok(env_anchor) = std::env::var("AEGIS_AUTO_ANCHOR_MODEL") {
+                if let Some(m) = self.get(&env_anchor) {
+                    return Some(m);
+                }
+            }
+            if let Some(m) = self.get("openai/gpt-4o") {
+                if plan_ceiling.is_none_or(|c| m.tier <= c) {
+                    return Some(m);
+                }
+            }
+            if let Some(m) = self.get("openai/gpt-5") {
+                if plan_ceiling.is_none_or(|c| m.tier <= c) {
+                    return Some(m);
+                }
+            }
+            return self
+                .all()
+                .filter(|m| m.supports_chat && plan_ceiling.is_none_or(|c| m.tier <= c))
+                .max_by(|a, b| {
+                    a.tier
+                        .cmp(&b.tier)
+                        .then_with(|| a.blended_per_mtok().cmp(&b.blended_per_mtok()))
+                });
+        }
+        None
     }
 
     /// Every active model.

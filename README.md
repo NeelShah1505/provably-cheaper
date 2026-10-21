@@ -3,6 +3,17 @@
 > **Cut enterprise AI bills by 40% to 70% with zero application code changes and sub-millisecond gateway overhead.**  
 > *Financial precision, cryptographic multi-tenancy, and microsecond latency engineered in Rust.*
 
+<p align="center">
+  <img src="https://img.shields.io/badge/Language-Rust_2021-DEA584?style=for-the-badge&logo=rust&logoColor=white" alt="Rust" />
+  <img src="https://img.shields.io/badge/Runtime-Tokio_%2B_Axum-black?style=for-the-badge&logo=tokio&logoColor=white" alt="Tokio" />
+  <img src="https://img.shields.io/badge/Gateway_Overhead-P99_%3C_0.9ms-00D26A?style=for-the-badge" alt="Latency" />
+  <img src="https://img.shields.io/badge/Accounting-Integer_Micro--Cents-0070F3?style=for-the-badge" alt="Financial Math" />
+  <img src="https://img.shields.io/badge/Caching-Triple--Tier_Hybrid-8A2BE2?style=for-the-badge" alt="Caching" />
+  <img src="https://img.shields.io/badge/Frontend-Next.js_15_App_Router-black?style=for-the-badge&logo=next.js&logoColor=white" alt="Next.js" />
+  <img src="https://img.shields.io/badge/Storage-PostgreSQL_%2B_Redis-336791?style=for-the-badge&logo=postgresql&logoColor=white" alt="Postgres" />
+  <img src="https://img.shields.io/badge/Vector_Engine-Qdrant_%2B_ONNX_Local-E6194B?style=for-the-badge&logo=qdrant&logoColor=white" alt="Qdrant" />
+</p>
+
 ---
 
 ## What is Aegis? (The 10-Second Concept)
@@ -73,23 +84,22 @@ Enterprises routinely overspend by 60%+ on LLM APIs. Aegis tackles this with **t
 
 ---
 
-## System Architecture & Request Processing
+<a id="system-architecture"></a>
+## System Architecture & Pipeline Stages
 
-Interactive architectural diagrams partitioned by processing stage. Use the navigation bar below to switch between stages:
+Explore Aegis across the 5 pipeline stages. Click any tab header below to toggle its diagram, or use the **[Previous] / [Next]** controls to step through each subsystem:
 
 | [Tab 1: System Topology](#tab-1-system-topology) | [Tab 2: Ingress & Security](#tab-2-ingress-security) | [Tab 3: Triple Cache](#tab-3-triple-cache) | [Tab 4: Smart Router](#tab-4-smart-router) | [Tab 5: Financial Ledger](#tab-5-financial-ledger) |
 | :---: | :---: | :---: | :---: | :---: |
 
 ---
 
-<a id="tab-1-system-topology"></a>
-### Tab 1: System Topology
-
-**Stage Navigation**: **[Tab 1: Topology]** &bull; [Tab 2: Ingress & Security](#tab-2-ingress-security) &bull; [Tab 3: Triple Cache](#tab-3-triple-cache) &bull; [Tab 4: Smart Router](#tab-4-smart-router) &bull; [Tab 5: Financial Ledger](#tab-5-financial-ledger)
-
-<details open>
-<summary><b>[DIAGRAM 1] END-TO-END SYSTEM TOPOLOGY &bull; Click to toggle</b></summary>
+<details id="tab-1-system-topology" name="architecture-pipeline" open>
+<summary><b>&bull; [STAGE 1 OF 5] Tab 1: End-to-End System Topology</b> &mdash; <i>[Active Stage &bull; Click to toggle]</i></summary>
 <br>
+
+| **[ACTIVE] Tab 1: System Topology** | [Tab 2: Ingress & Security](#tab-2-ingress-security) | [Tab 3: Triple Cache](#tab-3-triple-cache) | [Tab 4: Smart Router](#tab-4-smart-router) | [Tab 5: Financial Ledger](#tab-5-financial-ledger) |
+| :---: | :---: | :---: | :---: | :---: |
 
 A high-level view of how client requests flow through the Aegis Gateway, check the cache layer, dispatch to upstream providers, and stream double-entry accounting to the management console:
 
@@ -152,17 +162,23 @@ flowchart LR
 
     classDef mono fill:transparent,stroke:#ffffff,stroke-width:1.5px,color:#ffffff;
 ```
+
+| Previous Stage | Quick Tab Jump | Next Pipeline Stage |
+| :--- | :---: | ---: |
+| *(Pipeline Ingress)* | **[1: Topology]** &bull; [2: Ingress](#tab-2-ingress-security) &bull; [3: Cache](#tab-3-triple-cache) &bull; [4: Router](#tab-4-smart-router) &bull; [5: Ledger](#tab-5-financial-ledger) | [**Next Stage: Tab 2 (Ingress & Security) &rarr;**](#tab-2-ingress-security) |
+
+> **Next**: Click **[STAGE 2 OF 5]** directly below &darr; (opens Stage 2 and automatically closes Stage 1).
+
 </details>
 
 ---
 
-<a id="tab-2-ingress-security"></a>
-### Tab 2: Ingress & Security
+<details id="tab-2-ingress-security" name="architecture-pipeline">
+<summary><b>&bull; [STAGE 2 OF 5] Tab 2: Ingress, Auth, Budget & DLP Guard (&lt; 0.50ms)</b> &mdash; <i>[Click to open Stage 2]</i></summary>
+<br>
 
-**Stage Navigation**: [Tab 1: Topology](#tab-1-system-topology) &bull; **[Tab 2: Ingress & Security]** &bull; [Tab 3: Triple Cache](#tab-3-triple-cache) &bull; [Tab 4: Smart Router](#tab-4-smart-router) &bull; [Tab 5: Financial Ledger](#tab-5-financial-ledger)
-
-<details open>
-<summary><b>[DIAGRAM 2] INGRESS, AUTH, BUDGET & DLP GUARD (< 0.50ms) &bull; Click to toggle</b></summary>
+| [Tab 1: System Topology](#tab-1-system-topology) | **[ACTIVE] Tab 2: Ingress & Security** | [Tab 3: Triple Cache](#tab-3-triple-cache) | [Tab 4: Smart Router](#tab-4-smart-router) | [Tab 5: Financial Ledger](#tab-5-financial-ledger) |
+| :---: | :---: | :---: | :---: | :---: |
 <br>
 
 * **Subsystems**: [`apps/gateway/src/middleware/auth.rs`](file:///d:/Projects/tokenator/apps/gateway/src/middleware/auth.rs), [`apps/gateway/src/middleware/budget.rs`](file:///d:/Projects/tokenator/apps/gateway/src/middleware/budget.rs), [`apps/gateway/src/engine/pii.rs`](file:///d:/Projects/tokenator/apps/gateway/src/engine/pii.rs), [`apps/gateway/src/engine/compressor.rs`](file:///d:/Projects/tokenator/apps/gateway/src/engine/compressor.rs)
@@ -214,24 +230,29 @@ flowchart TD
 
     classDef mono fill:transparent,stroke:#ffffff,stroke-width:1.5px,color:#ffffff;
 ```
+| Previous Pipeline Stage | Quick Tab Jump | Next Pipeline Stage |
+| :--- | :---: | ---: |
+| [**&larr; Prev: Tab 1 (Topology)**](#tab-1-system-topology) | [1: Topology](#tab-1-system-topology) &bull; **[2: Ingress]** &bull; [3: Cache](#tab-3-triple-cache) &bull; [4: Router](#tab-4-smart-router) &bull; [5: Ledger](#tab-5-financial-ledger) | [**Next Stage: Tab 3 (Triple Cache) &rarr;**](#tab-3-triple-cache) |
+
+> **Next**: Click **[STAGE 3 OF 5]** directly below &darr; to switch to Triple-Tier Caching (automatically closes Stage 2).
+
 </details>
 
 ---
 
-<a id="tab-3-triple-cache"></a>
-### Tab 3: Triple Cache
+<details id="tab-3-triple-cache" name="architecture-pipeline">
+<summary><b>&bull; [STAGE 3 OF 5] Tab 3: Triple-Tier Hybrid Caching (&lt; 0.5ms Exact / ~30ms Semantic)</b> &mdash; <i>[Click to open Stage 3]</i></summary>
+<br>
 
-**Stage Navigation**: [Tab 1: Topology](#tab-1-system-topology) &bull; [Tab 2: Ingress & Security](#tab-2-ingress-security) &bull; **[Tab 3: Triple Cache]** &bull; [Tab 4: Smart Router](#tab-4-smart-router) &bull; [Tab 5: Financial Ledger](#tab-5-financial-ledger)
-
-<details open>
-<summary><b>[DIAGRAM 3] TRIPLE-TIER HYBRID CACHING (< 0.5ms Exact / ~30ms Semantic) &bull; Click to toggle</b></summary>
+| [Tab 1: System Topology](#tab-1-system-topology) | [Tab 2: Ingress & Security](#tab-2-ingress-security) | **[ACTIVE] Tab 3: Triple Cache** | [Tab 4: Smart Router](#tab-4-smart-router) | [Tab 5: Financial Ledger](#tab-5-financial-ledger) |
+| :---: | :---: | :---: | :---: | :---: |
 <br>
 
 * **Subsystem**: [`apps/gateway/src/cache/`](file:///d:/Projects/tokenator/apps/gateway/src/cache/)
 * **What Happens**:
   1. **Tier 1 (Redis Hot Cache)**: SHA-256 fingerprint lookup scoped by `org_id + model + prompt`. Sub-millisecond instant hit.
   2. **Tier 2 (PostgreSQL Durable)**: AES-GCM encrypted persistence for repeat long-tail queries promoted from hot tier.
-  3. **Tier 3 (Qdrant + Local ONNX)**: Runs local `bge-small-en-v1.5` embeddings in `< 15ms`. If an incoming query has **> 85% cosine similarity** to an already-answered query, Aegis serves the cached response.
+  3. **Tier 3 (Qdrant + Local ONNX)**: Runs local `bge-small-en-v1.5` embeddings in `< 15ms`. If an incoming query has **≥ 85% cosine similarity** to an already-answered query, Aegis serves the cached response.
 * **Guarantees**:
   * **100% Cost Elimination**: Cache hits bypass upstream providers completely (**$0.00 provider cost**).
   * **89x Latency Acceleration**: Cache hits return in `< 35ms` compared to ~2,800ms for fresh upstream calls.
@@ -279,17 +300,22 @@ flowchart TD
 
     classDef mono fill:transparent,stroke:#ffffff,stroke-width:1.5px,color:#ffffff;
 ```
+| Previous Pipeline Stage | Quick Tab Jump | Next Pipeline Stage |
+| :--- | :---: | ---: |
+| [**&larr; Prev: Tab 2 (Ingress & Security)**](#tab-2-ingress-security) | [1: Topology](#tab-1-system-topology) &bull; [2: Ingress](#tab-2-ingress-security) &bull; **[3: Cache]** &bull; [4: Router](#tab-4-smart-router) &bull; [5: Ledger](#tab-5-financial-ledger) | [**Next Stage: Tab 4 (Smart Router) &rarr;**](#tab-4-smart-router) |
+
+> **Next**: Click **[STAGE 4 OF 5]** directly below &darr; to switch to Complexity Router (automatically closes Stage 3).
+
 </details>
 
 ---
 
-<a id="tab-4-smart-router"></a>
-### Tab 4: Smart Router
+<details id="tab-4-smart-router" name="architecture-pipeline">
+<summary><b>&bull; [STAGE 4 OF 5] Tab 4: Complexity Classifier & Adaptive Router (&lt; 0.50ms)</b> &mdash; <i>[Click to open Stage 4]</i></summary>
+<br>
 
-**Stage Navigation**: [Tab 1: Topology](#tab-1-system-topology) &bull; [Tab 2: Ingress & Security](#tab-2-ingress-security) &bull; [Tab 3: Triple Cache](#tab-3-triple-cache) &bull; **[Tab 4: Smart Router]** &bull; [Tab 5: Financial Ledger](#tab-5-financial-ledger)
-
-<details open>
-<summary><b>[DIAGRAM 4] HEURISTIC CLASSIFIER & THOMPSON BANDIT ROUTER (< 0.50ms) &bull; Click to toggle</b></summary>
+| [Tab 1: System Topology](#tab-1-system-topology) | [Tab 2: Ingress & Security](#tab-2-ingress-security) | [Tab 3: Triple Cache](#tab-3-triple-cache) | **[ACTIVE] Tab 4: Smart Router** | [Tab 5: Financial Ledger](#tab-5-financial-ledger) |
+| :---: | :---: | :---: | :---: | :---: |
 <br>
 
 * **Subsystem**: [`apps/gateway/src/engine/classifier.rs`](file:///d:/Projects/tokenator/apps/gateway/src/engine/classifier.rs), [`apps/gateway/src/engine/router.rs`](file:///d:/Projects/tokenator/apps/gateway/src/engine/router.rs), [`apps/gateway/src/engine/bandit.rs`](file:///d:/Projects/tokenator/apps/gateway/src/engine/bandit.rs)
@@ -336,27 +362,32 @@ flowchart TD
     Execute["Dispatch Upstream SSE Stream"]:::mono
 
     Input --> FeatureVec --> Classifier
-    Classifier -->|Score ≤ 0.50 (Simple / Economy)| Downscale
-    Classifier -->|Score > 0.50 (Complex / Frontier)| Frontier
+    Classifier -->|Score under 0.50: Economy Tier| Downscale
+    Classifier -->|Score over 0.50: Frontier Tier| Frontier
     Downscale --> Bandit
     Frontier --> Bandit
     Bandit --> CircuitBreaker
     CircuitBreaker -->|Healthy| Execute
-    CircuitBreaker -->|Degraded / Down| Failover --> Execute
+    CircuitBreaker -->|Degraded or Offline| Failover --> Execute
 
     classDef mono fill:transparent,stroke:#ffffff,stroke-width:1.5px,color:#ffffff;
 ```
+| Previous Pipeline Stage | Quick Tab Jump | Next Pipeline Stage |
+| :--- | :---: | ---: |
+| [**&larr; Prev: Tab 3 (Triple Cache)**](#tab-3-triple-cache) | [1: Topology](#tab-1-system-topology) &bull; [2: Ingress](#tab-2-ingress-security) &bull; [3: Cache](#tab-3-triple-cache) &bull; **[4: Router]** &bull; [5: Ledger](#tab-5-financial-ledger) | [**Next Stage: Tab 5 (Financial Ledger) &rarr;**](#tab-5-financial-ledger) |
+
+> **Next**: Click **[STAGE 5 OF 5]** directly below &darr; to switch to Financial Ledger (automatically closes Stage 4).
+
 </details>
 
 ---
 
-<a id="tab-5-financial-ledger"></a>
-### Tab 5: Financial Ledger
+<details id="tab-5-financial-ledger" name="architecture-pipeline">
+<summary><b>&bull; [STAGE 5 OF 5] Tab 5: Integer Micro-Cent Financial Ledger & Receipts (&lt; 0.10ms)</b> &mdash; <i>[Click to open Stage 5]</i></summary>
+<br>
 
-**Stage Navigation**: [Tab 1: Topology](#tab-1-system-topology) &bull; [Tab 2: Ingress & Security](#tab-2-ingress-security) &bull; [Tab 3: Triple Cache](#tab-3-triple-cache) &bull; [Tab 4: Smart Router](#tab-4-smart-router) &bull; **[Tab 5: Financial Ledger]**
-
-<details open>
-<summary><b>[DIAGRAM 5] INTEGER MICRO-CENT ACCOUNTING & RECEIPT INJECTION (< 0.10ms) &bull; Click to toggle</b></summary>
+| [Tab 1: System Topology](#tab-1-system-topology) | [Tab 2: Ingress & Security](#tab-2-ingress-security) | [Tab 3: Triple Cache](#tab-3-triple-cache) | [Tab 4: Smart Router](#tab-4-smart-router) | **[ACTIVE] Tab 5: Financial Ledger** |
+| :---: | :---: | :---: | :---: | :---: |
 <br>
 
 * **Subsystem**: [`apps/gateway/src/metering/`](file:///d:/Projects/tokenator/apps/gateway/src/metering/), [`apps/gateway/src/workers/`](file:///d:/Projects/tokenator/apps/gateway/src/workers/)
@@ -407,6 +438,12 @@ flowchart TD
 
     classDef mono fill:transparent,stroke:#ffffff,stroke-width:1.5px,color:#ffffff;
 ```
+| Previous Pipeline Stage | Quick Tab Jump | Architecture Top |
+| :--- | :---: | ---: |
+| [**&larr; Prev: Tab 4 (Smart Router)**](#tab-4-smart-router) | [1: Topology](#tab-1-system-topology) &bull; [2: Ingress](#tab-2-ingress-security) &bull; [3: Cache](#tab-3-triple-cache) &bull; [4: Router](#tab-4-smart-router) &bull; **[5: Ledger]** | [**&uarr; Back to Architecture Top**](#system-architecture) |
+
+> **Pipeline Complete**: Click **[STAGE 1 OF 5]** above to return to the beginning.
+
 </details>
 
 ---

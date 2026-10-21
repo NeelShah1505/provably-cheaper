@@ -584,6 +584,17 @@ impl RoutingHint {
         }
     }
 
+    /// Match a model string to a virtual routing mode, if any.
+    pub fn from_model_str(model: &str) -> Option<RoutingHint> {
+        match model.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(RoutingHint::Auto),
+            "balanced" => Some(RoutingHint::Balanced),
+            "quality" => Some(RoutingHint::Quality),
+            "economy" | "cheap" => Some(RoutingHint::Economy),
+            _ => None,
+        }
+    }
+
     /// The tier this mode targets for a given complexity band.
     ///
     /// `None` means "do not substitute at all" — serve the requested model. Complex is

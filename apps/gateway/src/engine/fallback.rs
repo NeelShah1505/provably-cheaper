@@ -380,11 +380,17 @@ impl FallbackChain {
         }
 
         if !attempts.iter().any(|a| a.model_id == requested_model) {
-            attempts.push(FallbackAttempt {
-                model_id: requested_model.to_string(),
-                provider: requested_provider.to_string(),
-                is_fallback: true,
-            });
+            let is_virtual = matches!(
+                requested_model.trim().to_ascii_lowercase().as_str(),
+                "auto" | "balanced" | "quality" | "economy" | "speed" | "cheap"
+            );
+            if !is_virtual && !requested_model.is_empty() {
+                attempts.push(FallbackAttempt {
+                    model_id: requested_model.to_string(),
+                    provider: requested_provider.to_string(),
+                    is_fallback: true,
+                });
+            }
         }
 
         FallbackChain { attempts }
