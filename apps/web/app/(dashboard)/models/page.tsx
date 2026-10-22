@@ -120,13 +120,22 @@ export default function ModelsPage() {
             onClick={() => setShowGuide(true)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 text-xs font-bold text-[var(--color-ink)] shadow-[2px_2px_0_0_var(--color-ink)] hover:bg-[var(--color-surface2)] transition-all cursor-pointer"
           >
-            <span className="flex h-4 w-4 items-center justify-center rounded-full bg-[var(--color-accent)] text-white font-mono text-[10px] font-black">?</span>
+            <svg className="w-3.5 h-3.5 text-[var(--color-accent)]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+              <circle cx="12" cy="12" r="10" />
+              <path d="M12 16v-4M12 8h.01" />
+            </svg>
             How Smart Routing Works
           </button>
         }
       />
 
-      {showGuide && <SmartRoutingGuideModal onClose={() => setShowGuide(false)} />}
+      {showGuide && (
+        <SmartRoutingGuideModal
+          onClose={() => setShowGuide(false)}
+          models={models}
+          configuredProviders={configuredProviders}
+        />
+      )}
 
       {error && (
         <div className="mb-6">
