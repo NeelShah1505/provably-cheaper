@@ -355,13 +355,33 @@ pub struct FallbackAttempt {
 }
 
 impl FallbackChain {
-    /// Build a chain from the primary selection and the requested model.
+    /// Build a chain from the primary selection, requested model, and optional key allowlist.
     pub fn build(
         selected_model: &str,
         selected_provider: &str,
         requested_model: &str,
         requested_provider: &str,
         alternates: &[(String, String)],
+    ) -> FallbackChain {
+        Self::build_scoped(
+            selected_model,
+            selected_provider,
+            requested_model,
+            requested_provider,
+            alternates,
+            None,
+        )
+    }
+
+    /// Build a chain with allowed_models scope enforcement, guaranteeing no forbidden
+    /// model is ever placed in the fallback attempts.
+    pub fn build_scoped(
+        selected_model: &str,
+        selected_provider: &str,
+        requested_model: &str,
+        requested_provider: &str,
+        alternates: &[(String, String)],
+        allowed_models: Option<&[String]>,
     ) -> FallbackChain {
         let mut attempts = vec![FallbackAttempt {
             model_id: selected_model.to_string(),
@@ -370,7 +390,10 @@ impl FallbackChain {
         }];
 
         for (model, provider) in alternates {
-            if !attempts.iter().any(|a| a.model_id == *model) {
+            let is_allowed = allowed_models.map_or(true, |allowed| {
+                crate::metering::pricing::is_model_in_allowed_list(model, allowed)
+            });
+            if is_allowed && !attempts.iter().any(|a| a.model_id == *model) {
                 attempts.push(FallbackAttempt {
                     model_id: model.clone(),
                     provider: provider.clone(),
@@ -384,7 +407,10 @@ impl FallbackChain {
                 requested_model.trim().to_ascii_lowercase().as_str(),
                 "auto" | "balanced" | "quality" | "economy" | "speed" | "cheap"
             );
-            if !is_virtual && !requested_model.is_empty() {
+            let is_allowed = allowed_models.map_or(true, |allowed| {
+                crate::metering::pricing::is_model_in_allowed_list(requested_model, allowed)
+            });
+            if !is_virtual && !requested_model.is_empty() && is_allowed {
                 attempts.push(FallbackAttempt {
                     model_id: requested_model.to_string(),
                     provider: requested_provider.to_string(),
@@ -645,5 +671,35 @@ mod tests {
         }
         assert!(!health.is_available("openai"));
         assert!(health.consecutive_failures("openai") >= FAILURE_THRESHOLD);
+    }
+
+    #[test]
+    fn fallback_chain_strictly_enforces_allowed_models() {
+        let allowed = vec![
+            "anthropic/claude-sonnet-4-5".to_string(),
+            "anthropic/claude-haiku-4-5".to_string(),
+        ];
+        let alternates = vec![
+            ("anthropic/claude-haiku-4-5".to_string(), "anthropic".to_string()),
+            ("bedrock/claude-haiku-4-5".to_string(), "bedrock".to_string()),
+            ("google/gemini-2.5-flash".to_string(), "google".to_string()),
+        ];
+        let chain = FallbackChain::build_scoped(
+            "anthropic/claude-sonnet-4-5",
+            "anthropic",
+            "openai/gpt-4o",
+            "openai",
+            &alternates,
+            Some(&allowed),
+        );
+
+        // Primary is allowed: anthropic/claude-sonnet-4-5
+        // Alternates: only anthropic/claude-haiku-4-5 is allowed. Bedrock and Google are excluded.
+        // Requested model (openai/gpt-4o): NOT allowed, so it is NOT appended to attempts.
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain.attempts[0].model_id, "anthropic/claude-sonnet-4-5");
+        assert_eq!(chain.attempts[1].model_id, "anthropic/claude-haiku-4-5");
+        assert!(!chain.attempts.iter().any(|a| a.model_id == "openai/gpt-4o"));
+        assert!(!chain.attempts.iter().any(|a| a.provider == "bedrock"));
     }
 }

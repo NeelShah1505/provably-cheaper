@@ -904,7 +904,7 @@ pub async fn execute_with_headroom(
         .map(|m| m.provider.clone())
         .unwrap_or_else(|| decision.provider.clone());
 
-    let chain = FallbackChain::build(
+    let chain = FallbackChain::build_scoped(
         &decision.served_model,
         &decision.provider,
         &requested_model,
@@ -916,6 +916,7 @@ pub async fn execute_with_headroom(
             configured_providers.as_ref(),
             auth.allowed_models.as_ref(),
         ),
+        auth.allowed_models.as_deref(),
     );
 
     clock.enter_provider();
@@ -1354,7 +1355,7 @@ pub(crate) async fn open_stream_for(
         .get(requested_model)
         .map(|m| m.provider.clone())
         .unwrap_or_else(|| decision.provider.clone());
-    let chain = FallbackChain::build(
+    let chain = FallbackChain::build_scoped(
         &decision.served_model,
         &decision.provider,
         requested_model,
@@ -1366,6 +1367,7 @@ pub(crate) async fn open_stream_for(
             configured.as_ref(),
             auth.allowed_models.as_ref(),
         ),
+        auth.allowed_models.as_deref(),
     );
     open_stream_with_fallback(state, auth, request, &chain).await
 }
@@ -1598,16 +1600,10 @@ fn alternates_for(
             None => true,
         })
         .filter(|m| match allowed_models {
-            Some(allowed) => allowed.iter().any(|a| {
-                let a = a.trim();
-                a == "*"
-                    || a == m.model_id
-                    || a == m.bare_name()
-                    || a == m.provider
-                    || a == format!("{}/*", m.provider)
-                    || (a.ends_with("/*") && m.model_id.starts_with(&a[..a.len() - 1]))
-                    || a.split_once('/').map(|(_, b)| b == m.bare_name() || b == m.model_id).unwrap_or(false)
-            }),
+            Some(allowed) => {
+                crate::metering::pricing::is_model_in_allowed_list(&m.model_id, allowed)
+                    || allowed.iter().any(|a| a.trim() == m.provider)
+            }
             None => true,
         })
         .filter(|m| crate::metering::pricing::PricingTable::satisfies(m, requirements))
@@ -2294,7 +2290,7 @@ async fn stream_chat(
         .get(&requested_model)
         .map(|m| m.provider.clone())
         .unwrap_or_else(|| decision.provider.clone());
-    let chain = FallbackChain::build(
+    let chain = FallbackChain::build_scoped(
         &decision.served_model,
         &decision.provider,
         &requested_model,
@@ -2306,6 +2302,7 @@ async fn stream_chat(
             configured_providers.as_ref(),
             auth_context.allowed_models.as_ref(),
         ),
+        auth_context.allowed_models.as_deref(),
     );
 
     let opened = match open_stream_with_fallback(state, auth_context, &request, &chain).await {

@@ -146,6 +146,7 @@ services:
         # this cannot be supplied at run time however much one would prefer it.
         NEXT_PUBLIC_AEGIS_API_URL: ${AEGIS_API_PUBLIC_URL:?AEGIS_API_PUBLIC_URL must be set — the URL a browser uses to reach the gateway}
         NEXT_PUBLIC_SITE_URL: ${AEGIS_APP_URL}
+        CACHEBUST: ${CI_COMMIT_SHA:-1}
     <<: *restart
     depends_on:
       gateway:
