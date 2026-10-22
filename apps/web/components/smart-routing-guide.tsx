@@ -8,11 +8,11 @@ export interface SmartRoutingGuideModalProps {
 }
 
 export function SmartRoutingGuideModal({ onClose }: SmartRoutingGuideModalProps) {
-  const [activeTab, setActiveTab] = useState<"tiers" | "formula" | "passthrough" | "10x">("tiers");
+  const [activeTab, setActiveTab] = useState<"tiers" | "modes" | "10x" | "passthrough" | "formula">("tiers");
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs animate-in fade-in duration-150">
-      <div className="w-full max-w-3xl rounded-xl border-2 border-[var(--color-line)] bg-[var(--color-surface)] p-6 shadow-[6px_6px_0_0_var(--color-ink)] max-h-[92vh] flex flex-col overflow-hidden">
+      <div className="w-full max-w-4xl rounded-xl border-2 border-[var(--color-line)] bg-[var(--color-surface)] p-6 shadow-[6px_6px_0_0_var(--color-ink)] max-h-[92vh] flex flex-col overflow-hidden">
         {/* Modal Header */}
         <div className="flex items-start justify-between border-b border-[var(--color-line)] pb-4 shrink-0">
           <div>
@@ -21,9 +21,9 @@ export function SmartRoutingGuideModal({ onClose }: SmartRoutingGuideModalProps)
                 ?
               </span>
               <h2 className="font-serif text-xl font-bold text-[var(--color-ink)]">
-                Dynamic Smart Routing &amp; Capability Tiers
+                Dynamic Smart Routing &amp; Model Tiers
               </h2>
-              <Badge tone="accent">v2.5 Engine</Badge>
+              <Badge tone="accent">v2.5 Dynamic Engine</Badge>
             </div>
             <p className="mt-1 text-xs text-[var(--color-muted)]">
               How Aegis analyzes prompt complexity in &lt;0.2ms, dynamically balances 190+ reachable models across 3 tiers, and preserves 100% frontier intelligence.
@@ -43,59 +43,71 @@ export function SmartRoutingGuideModal({ onClose }: SmartRoutingGuideModalProps)
         </div>
 
         {/* Tab Navigation */}
-        <div className="flex gap-2 border-b border-[var(--color-line)] pt-3 pb-2 shrink-0">
+        <div className="flex gap-1.5 border-b border-[var(--color-line)] pt-3 pb-2 shrink-0 overflow-x-auto">
           <button
             type="button"
             onClick={() => setActiveTab("tiers")}
-            className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-all ${
+            className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-all whitespace-nowrap ${
               activeTab === "tiers"
                 ? "bg-[var(--color-ink)] text-white shadow-[2px_2px_0_0_var(--color-accent)]"
                 : "text-[var(--color-muted)] hover:bg-[var(--color-surface2)]"
             }`}
           >
-            1. The 3 Tiers (Google, Anthropic, OpenAI)
+            1. 3 Tiers &amp; 190+ Models
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("modes")}
+            className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-all whitespace-nowrap ${
+              activeTab === "modes"
+                ? "bg-[var(--color-ink)] text-white shadow-[2px_2px_0_0_var(--color-accent)]"
+                : "text-[var(--color-muted)] hover:bg-[var(--color-surface2)]"
+            }`}
+          >
+            2. Routing Modes (Auto / Passthrough / ...)
           </button>
           <button
             type="button"
             onClick={() => setActiveTab("10x")}
-            className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-all ${
+            className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-all whitespace-nowrap ${
               activeTab === "10x"
                 ? "bg-[var(--color-ink)] text-white shadow-[2px_2px_0_0_var(--color-accent)]"
                 : "text-[var(--color-muted)] hover:bg-[var(--color-surface2)]"
             }`}
           >
-            2. Why Dynamic Routing is 100x Better
+            3. Why Dynamic Routing is 100x Better
           </button>
           <button
             type="button"
             onClick={() => setActiveTab("passthrough")}
-            className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-all ${
+            className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-all whitespace-nowrap ${
               activeTab === "passthrough"
                 ? "bg-[var(--color-ink)] text-white shadow-[2px_2px_0_0_var(--color-accent)]"
                 : "text-[var(--color-muted)] hover:bg-[var(--color-surface2)]"
             }`}
           >
-            3. Passthrough &amp; Cline Setup
+            4. Cline &amp; Code Setup
           </button>
           <button
             type="button"
             onClick={() => setActiveTab("formula")}
-            className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-all ${
+            className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-all whitespace-nowrap ${
               activeTab === "formula"
                 ? "bg-[var(--color-ink)] text-white shadow-[2px_2px_0_0_var(--color-accent)]"
                 : "text-[var(--color-muted)] hover:bg-[var(--color-surface2)]"
             }`}
           >
-            4. Scoring Signals
+            5. Scoring Signals
           </button>
         </div>
 
         {/* Tab Contents */}
         <div className="overflow-y-auto py-4 space-y-4 pr-1 text-xs">
+          {/* TAB 1: 3 TIERS & 190+ MODELS */}
           {activeTab === "tiers" && (
             <div>
               <div className="mb-3 text-[var(--color-muted)]">
-                All 190+ reachable models are dissected into three deterministic capability tiers. In Smart Routing mode, Aegis matches your task complexity to the optimal tier:
+                All 190+ reachable models (including canonical <code>provider/model</code> and bare IDs) are segregated into three deterministic capability tiers. In Smart Routing mode, Aegis matches prompt complexity to the optimal tier:
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
@@ -103,30 +115,34 @@ export function SmartRoutingGuideModal({ onClose }: SmartRoutingGuideModalProps)
                 <div className="rounded-xl border-2 border-[#3F6B34]/30 bg-[#DCE6CC]/40 p-3.5 flex flex-col justify-between">
                   <div>
                     <div className="flex items-center justify-between">
-                      <span className="font-mono text-xs font-bold text-[#3F6B34]">&lt; 0.30 Score</span>
-                      <Stamp tone="other">Economy</Stamp>
+                      <span className="font-mono text-xs font-bold text-[#3F6B34]">&lt; 0.35 Score</span>
+                      <Stamp tone="other">Cheap / Economy</Stamp>
                     </div>
-                    <h3 className="mt-1.5 text-sm font-bold text-[var(--color-ink)]">Cheap Tier</h3>
+                    <h3 className="mt-1.5 text-sm font-bold text-[var(--color-ink)]">Tier 1: Cheap / Economy</h3>
                     <p className="mt-1 text-[11px] text-[var(--color-muted)]">
-                      Ultra-low latency, sub-dollar tokens. Ideal for summaries, classification, extraction, and lightweight chat.
+                      Sub-second response, micro-cent token rates. Ideal for classification, summarization, entity extraction, and light chat.
                     </p>
                     <div className="mt-3 space-y-1.5 border-t border-[#3F6B34]/20 pt-2 font-mono text-[11px]">
                       <div>
                         <span className="font-bold text-[var(--color-ink)]">OpenAI:</span>{" "}
-                        <span className="text-[#2F5226]">gpt-4o-mini, gpt-4.1-nano, gpt-5-nano</span>
+                        <span className="text-[#2F5226]">gpt-4o-mini ($0.15/$0.60), gpt-4.1-nano, gpt-5-nano</span>
                       </div>
                       <div>
                         <span className="font-bold text-[var(--color-ink)]">Anthropic:</span>{" "}
-                        <span className="text-[#2F5226]">claude-3-5-haiku</span>
+                        <span className="text-[#2F5226]">claude-3-5-haiku ($0.80/$4.00)</span>
                       </div>
                       <div>
                         <span className="font-bold text-[var(--color-ink)]">Google:</span>{" "}
-                        <span className="text-[#2F5226]">gemini-2.5-flash-lite, 1.5-flash</span>
+                        <span className="text-[#2F5226]">gemini-2.5-flash-lite ($0.10/$0.40), gemini-2.0-flash</span>
+                      </div>
+                      <div>
+                        <span className="font-bold text-[var(--color-ink)]">Open Source:</span>{" "}
+                        <span className="text-[#2F5226]">groq/llama-3.1-8b, deepseek-v4-flash, mistral-small, zai/glm-5.3-flash</span>
                       </div>
                     </div>
                   </div>
                   <div className="mt-3 rounded bg-white/70 p-2 font-mono text-[10px] text-[#2F5226] border border-[#3F6B34]/20">
-                    Target: $0.05 – $0.80 / Mtok (Avg 92% savings)
+                    Blended Target: $0.05 – $0.80 / Mtok (80%–95% savings)
                   </div>
                 </div>
 
@@ -134,30 +150,34 @@ export function SmartRoutingGuideModal({ onClose }: SmartRoutingGuideModalProps)
                 <div className="rounded-xl border-2 border-[#93630F]/30 bg-[#F1E0B4]/40 p-3.5 flex flex-col justify-between">
                   <div>
                     <div className="flex items-center justify-between">
-                      <span className="font-mono text-xs font-bold text-[#93630F]">0.30 – 0.69 Score</span>
-                      <Stamp tone="pending">Balanced</Stamp>
+                      <span className="font-mono text-xs font-bold text-[#93630F]">0.35 – 0.70 Score</span>
+                      <Stamp tone="pending">Mid / Balanced</Stamp>
                     </div>
-                    <h3 className="mt-1.5 text-sm font-bold text-[var(--color-ink)]">Mid Tier</h3>
+                    <h3 className="mt-1.5 text-sm font-bold text-[var(--color-ink)]">Tier 2: Mid / Balanced</h3>
                     <p className="mt-1 text-[11px] text-[var(--color-muted)]">
-                      The daily workhorse. Fast reasoning, single-file code drafting, structured workflows, and high context.
+                      The enterprise workhorse. Strong reasoning, single-file code drafting, tool use, structured JSON output, and 1M+ context.
                     </p>
                     <div className="mt-3 space-y-1.5 border-t border-[#93630F]/20 pt-2 font-mono text-[11px]">
                       <div>
                         <span className="font-bold text-[var(--color-ink)]">OpenAI:</span>{" "}
-                        <span className="text-[#6D490B]">o3-mini, gpt-5-mini, gpt-4.1-mini</span>
+                        <span className="text-[#6D490B]">o3-mini ($1.10/$4.40), o1-mini, gpt-5-mini, gpt-4.1-mini</span>
                       </div>
                       <div>
                         <span className="font-bold text-[var(--color-ink)]">Anthropic:</span>{" "}
-                        <span className="text-[#6D490B]">claude-haiku-4-5</span>
+                        <span className="text-[#6D490B]">claude-haiku-4-5 ($1.00/$5.00)</span>
                       </div>
                       <div>
                         <span className="font-bold text-[var(--color-ink)]">Google:</span>{" "}
-                        <span className="text-[#6D490B]">gemini-2.5-flash, gemini-3.6-flash</span>
+                        <span className="text-[#6D490B]">gemini-2.5-flash ($0.30/$2.50), gemini-3.6-flash, 3.7-flash</span>
+                      </div>
+                      <div>
+                        <span className="font-bold text-[var(--color-ink)]">Open Source:</span>{" "}
+                        <span className="text-[#6D490B]">llama-3.3-70b (Groq/NVIDIA), deepseek-v4-pro, qwen-2.5-72b</span>
                       </div>
                     </div>
                   </div>
                   <div className="mt-3 rounded bg-white/70 p-2 font-mono text-[10px] text-[#6D490B] border border-[#93630F]/20">
-                    Target: $0.25 – $1.25 / Mtok (Avg 65% savings)
+                    Blended Target: $0.25 – $2.50 / Mtok (50%–70% savings)
                   </div>
                 </div>
 
@@ -165,36 +185,117 @@ export function SmartRoutingGuideModal({ onClose }: SmartRoutingGuideModalProps)
                 <div className="rounded-xl border-2 border-[#A8341E]/30 bg-[#FBD5D5]/40 p-3.5 flex flex-col justify-between">
                   <div>
                     <div className="flex items-center justify-between">
-                      <span className="font-mono text-xs font-bold text-[#A8341E]">&ge; 0.70 Score</span>
-                      <Stamp tone="agent">Frontier</Stamp>
+                      <span className="font-mono text-xs font-bold text-[#A8341E]">&gt; 0.70 Score</span>
+                      <Stamp tone="agent">Frontier / Quality</Stamp>
                     </div>
-                    <h3 className="mt-1.5 text-sm font-bold text-[var(--color-ink)]">Frontier Tier</h3>
+                    <h3 className="mt-1.5 text-sm font-bold text-[var(--color-ink)]">Tier 3: Frontier / Quality</h3>
                     <p className="mt-1 text-[11px] text-[var(--color-muted)]">
-                      Flagship foundation models. Multi-file refactoring, autonomous agent loops, deep STEM, zero error tolerance.
+                      Flagship foundation intelligence. Multi-file refactoring, autonomous agent loops, deep mathematical reasoning, zero degradation floor.
                     </p>
                     <div className="mt-3 space-y-1.5 border-t border-[#A8341E]/20 pt-2 font-mono text-[11px]">
                       <div>
                         <span className="font-bold text-[var(--color-ink)]">Anthropic:</span>{" "}
-                        <span className="text-[#7A2414]">claude-3-5-sonnet, 3-7-sonnet, opus</span>
+                        <span className="text-[#7A2414]">claude-3-7-sonnet ($3/$15), claude-3-5-sonnet, claude-3-opus</span>
                       </div>
                       <div>
                         <span className="font-bold text-[var(--color-ink)]">OpenAI:</span>{" "}
-                        <span className="text-[#7A2414]">gpt-4o, o1, o3, gpt-5</span>
+                        <span className="text-[#7A2414]">gpt-4o ($2.50/$10), o1 ($15/$60), o3 ($2/$8), gpt-5</span>
                       </div>
                       <div>
                         <span className="font-bold text-[var(--color-ink)]">Google:</span>{" "}
-                        <span className="text-[#7A2414]">gemini-2.5-pro, 3.1-pro</span>
+                        <span className="text-[#7A2414]">gemini-2.5-pro ($1.25/$10), gemini-3.1-pro-preview</span>
+                      </div>
+                      <div>
+                        <span className="font-bold text-[var(--color-ink)]">Frontier Tier:</span>{" "}
+                        <span className="text-[#7A2414]">nvidia/llama-3.1-405b, grok-4.6, kimi-k3, glm-5.3</span>
                       </div>
                     </div>
                   </div>
                   <div className="mt-3 rounded bg-white/70 p-2 font-mono text-[10px] text-[#7A2414] border border-[#A8341E]/20">
-                    Target: $1.25 – $15.00+ / Mtok (Full Intelligence)
+                    Blended Target: $1.25 – $15.00+ / Mtok (Full Intelligence)
                   </div>
                 </div>
               </div>
             </div>
           )}
 
+          {/* TAB 2: ROUTING MODES */}
+          {activeTab === "modes" && (
+            <div className="space-y-3">
+              <div className="text-[var(--color-muted)]">
+                Aegis supports 5 deterministic routing modes selectable via virtual model names (<code>model: &quot;auto&quot;</code>) or HTTP headers (<code>X-Aegis-Routing-Hint</code>):
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] p-3">
+                  <div className="flex items-center justify-between">
+                    <span className="font-mono font-bold text-[var(--color-ink)]">auto</span>
+                    <Badge tone="accent">Default</Badge>
+                  </div>
+                  <p className="mt-1 text-[11px] text-[var(--color-muted)]">
+                    Dynamic complexity classification. Simple queries route to Cheap tier, medium to Mid tier, and complex queries stay on Frontier models.
+                  </p>
+                  <div className="mt-2 font-mono text-[10px] text-[var(--color-muted-light)]">
+                    <code>model: &quot;auto&quot;</code> or <code>X-Aegis-Routing-Hint: auto</code>
+                  </div>
+                </div>
+
+                <div className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] p-3">
+                  <div className="flex items-center justify-between">
+                    <span className="font-mono font-bold text-[var(--color-ink)]">passthrough</span>
+                    <Badge tone="neutral">Escape Hatch</Badge>
+                  </div>
+                  <p className="mt-1 text-[11px] text-[var(--color-muted)]">
+                    Never substitutes. Passes the exact model requested directly to the provider while maintaining token billing, budget enforcement, and encryption.
+                  </p>
+                  <div className="mt-2 font-mono text-[10px] text-[var(--color-muted-light)]">
+                    <code>X-Aegis-Routing-Hint: passthrough</code> (or set Key Default)
+                  </div>
+                </div>
+
+                <div className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] p-3">
+                  <div className="flex items-center justify-between">
+                    <span className="font-mono font-bold text-[var(--color-ink)]">economy (or cheap)</span>
+                    <Badge tone="success">Max Savings</Badge>
+                  </div>
+                  <p className="mt-1 text-[11px] text-[var(--color-muted)]">
+                    Trades harder for cost. Both simple and medium tasks drop to Cheap tier. Complex tasks still floor at Frontier tier (quality never breaks).
+                  </p>
+                  <div className="mt-2 font-mono text-[10px] text-[var(--color-muted-light)]">
+                    <code>model: &quot;economy&quot;</code> or <code>X-Aegis-Routing-Hint: economy</code>
+                  </div>
+                </div>
+
+                <div className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] p-3">
+                  <div className="flex items-center justify-between">
+                    <span className="font-mono font-bold text-[var(--color-ink)]">balanced</span>
+                    <Badge tone="warm">Sweet Spot</Badge>
+                  </div>
+                  <p className="mt-1 text-[11px] text-[var(--color-muted)]">
+                    The enterprise standard: simple queries drop to Cheap tier, medium to Mid tier, and complex queries run on Frontier models.
+                  </p>
+                  <div className="mt-2 font-mono text-[10px] text-[var(--color-muted-light)]">
+                    <code>model: &quot;balanced&quot;</code> or <code>X-Aegis-Routing-Hint: balanced</code>
+                  </div>
+                </div>
+
+                <div className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] p-3 col-span-1 md:col-span-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-mono font-bold text-[var(--color-ink)]">quality</span>
+                    <Badge tone="warn">Minimal Substitution</Badge>
+                  </div>
+                  <p className="mt-1 text-[11px] text-[var(--color-muted)]">
+                    Substitutes only where the saving is essentially free. Simple queries drop to Mid tier; medium and complex queries run on the exact model requested.
+                  </p>
+                  <div className="mt-2 font-mono text-[10px] text-[var(--color-muted-light)]">
+                    <code>model: &quot;quality&quot;</code> or <code>X-Aegis-Routing-Hint: quality</code>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 3: WHY 100X BETTER */}
           {activeTab === "10x" && (
             <div className="space-y-3">
               <div className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] p-3">
@@ -202,55 +303,74 @@ export function SmartRoutingGuideModal({ onClose }: SmartRoutingGuideModalProps)
                   <span className="text-[var(--color-positive)] font-mono">✓</span> 1. Zero Quality Degradation Floor
                 </h4>
                 <p className="mt-1 text-[11px] text-[var(--color-muted)]">
-                  Requests with score &ge; 0.70 or containing <code>tools/functions</code> automatically trigger the Tool-use Floor and are <strong>never downgraded</strong>. Complex reasoning requests always run on frontier intelligence (Claude 3.5 Sonnet, GPT-4o, or Gemini 2.5 Pro).
+                  Requests with score &ge; 0.70 or containing <code>tools/functions</code> automatically trigger the Tool-use Floor (0.75) and are <strong>never downgraded</strong>. Complex reasoning requests always run on frontier intelligence (Claude 3.5/3.7 Sonnet, GPT-4o, or Gemini 2.5 Pro).
                 </p>
               </div>
 
               <div className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] p-3">
                 <h4 className="font-bold text-[var(--color-ink)] flex items-center gap-1.5">
-                  <span className="text-[var(--color-accent)] font-mono">⚡</span> 2. In-Flight Multi-Provider Failover
+                  <span className="text-[var(--color-accent)] font-mono">⚡</span> 2. In-Flight Multi-Provider Failover &amp; Circuit Breaking
                 </h4>
                 <p className="mt-1 text-[11px] text-[var(--color-muted)]">
-                  If your primary provider encounters rate limits (HTTP 429), server downtime (503), or network timeouts, Aegis immediately reroutes to an equivalent model on another provider (e.g. OpenAI GPT-4o ➔ Anthropic Claude 3.5 Sonnet ➔ Google Gemini 2.5 Pro) in sub-10ms. Your agents never crash.
+                  If your primary provider encounters rate limits (HTTP 429), server downtime (503), or network timeouts, Aegis immediately reroutes to an equivalent model on another provider (e.g. OpenAI GPT-4o ➔ Anthropic Claude 3.5 Sonnet ➔ Google Gemini 2.5 Pro) in sub-10ms. Your agents never halt.
                 </p>
               </div>
 
               <div className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] p-3">
                 <h4 className="font-bold text-[var(--color-ink)] flex items-center gap-1.5">
-                  <span className="text-[var(--color-accent)] font-mono">🧠</span> 3. Reinforcement Learning Bandit (UCB1)
+                  <span className="text-[var(--color-accent)] font-mono">🧠</span> 3. Reinforcement Learning Bandit (UCB1 &amp; Bayesian Scoring)
                 </h4>
                 <p className="mt-1 text-[11px] text-[var(--color-muted)]">
-                  Aegis dynamically updates model weights using empirical success rates, latency percentiles, and provider health. The bandit continuously finds the optimal cost-quality frontier across all reachable provider keys.
+                  Aegis dynamically updates model weights using empirical success rates, latency percentiles, and provider health. The bandit continuously finds the optimal cost-quality frontier across all reachable provider keys without manual configuration.
                 </p>
               </div>
 
               <div className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] p-3">
                 <h4 className="font-bold text-[var(--color-ink)] flex items-center gap-1.5">
-                  <span className="text-[var(--color-accent)] font-mono">🔒</span> 4. Exact Micro-Cent Traceability
+                  <span className="text-[var(--color-accent)] font-mono">🔒</span> 4. Exact Micro-Cent Traceability ($1/Mtok = 1,000,000 µ¢)
                 </h4>
                 <p className="mt-1 text-[11px] text-[var(--color-muted)]">
-                  Every single token is billed at official provider micro-cents ($1/Mtok = 1,000,000 µ¢). Discounts for prefix prompt caching (e.g. 50% for OpenAI, 90% for Anthropic, 75% for Google) are calculated token-by-token with zero fabricated numbers.
+                  Every single token is billed at official provider micro-cents. Discounts for prefix prompt caching (e.g. 50% for OpenAI, 90% for Anthropic, 75% for Google) are calculated token-by-token with zero fabricated numbers.
+                </p>
+              </div>
+
+              <div className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] p-3">
+                <h4 className="font-bold text-[var(--color-ink)] flex items-center gap-1.5">
+                  <span className="text-[var(--color-accent)] font-mono">🔗</span> 5. Prompt KV-Cache Multi-Turn Affinity
+                </h4>
+                <p className="mt-1 text-[11px] text-[var(--color-muted)]">
+                  Multi-turn chat sessions with identical system prompts hash to a shared affinity key, pinning turns to the same model so you retain upstream KV prompt cache discounts across the conversation.
+                </p>
+              </div>
+
+              <div className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] p-3">
+                <h4 className="font-bold text-[var(--color-ink)] flex items-center gap-1.5">
+                  <span className="text-[var(--color-accent)] font-mono">🛡️</span> 6. Adaptive Budget Headroom Protection
+                </h4>
+                <p className="mt-1 text-[11px] text-[var(--color-muted)]">
+                  When an organization or API key is within 10 requests of budget exhaustion, the router smoothly tightens the target tier to Economy before hard cap enforcement, preventing abrupt 402 outages.
                 </p>
               </div>
             </div>
           )}
 
+          {/* TAB 4: PASSTHROUGH & CLINE SETUP */}
           {activeTab === "passthrough" && (
             <div className="space-y-3">
               <div className="rounded-lg border border-[var(--color-accent)]/30 bg-[var(--color-accent)]/5 p-3">
                 <div className="font-bold text-[var(--color-ink)]">What is Passthrough Mode?</div>
                 <p className="mt-1 text-[11px] text-[var(--color-muted)]">
-                  Passthrough mode instructs Aegis to bypass complexity classification, semantic caching substitution, and bandit downgrades. The exact model requested is passed straight to the upstream provider while Aegis tracks budgets, logs metrics, and protects your enterprise keys.
+                  Passthrough mode instructs Aegis to bypass complexity classification, semantic substitution, and bandit downgrades. The exact model requested is passed straight to the upstream provider while Aegis tracks budgets, logs metrics, and protects your enterprise keys.
                 </p>
               </div>
 
               <div>
-                <h4 className="font-bold text-[var(--color-ink)] mb-2">Connecting Cline Extension to Aegis:</h4>
+                <h4 className="font-bold text-[var(--color-ink)] mb-2">1. Connecting Cline Extension to Aegis:</h4>
                 <div className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] p-3 font-mono text-[11px] space-y-1.5">
                   <div><span className="text-[var(--color-muted)]">API Provider:</span> <strong>OpenAI Compatible</strong></div>
-                  <div><span className="text-[var(--color-muted)]">Base URL:</span> <strong>https://aegis.aitglobalindia.com/api/v1</strong> <span className="text-red-500 font-sans">(no :8080!)</span></div>
+                  <div><span className="text-[var(--color-muted)]">Base URL:</span> <strong>https://aegis.aitglobalindia.com/api/v1</strong> <span className="text-red-500 font-sans font-bold">(port 443 — do NOT use :8080)</span></div>
                   <div><span className="text-[var(--color-muted)]">API Key:</span> <strong>aegis_sk_your_key_here</strong></div>
-                  <div><span className="text-[var(--color-muted)]">Model ID:</span> <strong>anthropic/claude-3-5-sonnet</strong> or <strong>openai/gpt-4o</strong></div>
+                  <div><span className="text-[var(--color-muted)]">Model ID:</span> <strong>anthropic/claude-3-5-sonnet</strong> or <strong>openai/gpt-4o</strong> or <strong>auto</strong></div>
                   <div>
                     <span className="text-[var(--color-muted)]">Custom Headers:</span>
                     <pre className="mt-1 rounded bg-[var(--color-surface)] p-2 text-[10px] text-[var(--color-accent)] border border-[var(--color-line)]">
@@ -262,12 +382,32 @@ export function SmartRoutingGuideModal({ onClose }: SmartRoutingGuideModalProps)
                 </div>
               </div>
 
+              <div>
+                <h4 className="font-bold text-[var(--color-ink)] mb-2">2. In Python (OpenAI SDK):</h4>
+                <pre className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] p-3 font-mono text-[10px] text-[var(--color-ink)] overflow-x-auto">
+{`from openai import OpenAI
+
+client = OpenAI(
+    base_url="https://aegis.aitglobalindia.com/api/v1",
+    api_key="aegis_sk_your_key_here",
+    default_headers={"X-Aegis-Routing-Hint": "passthrough"} # or "auto"
+)
+
+response = client.chat.completions.create(
+    model="anthropic/claude-3-5-sonnet", # exact model
+    messages=[{"role": "user", "content": "Write high-performance Rust"}]
+)
+print(response.choices[0].message.content)`}
+                </pre>
+              </div>
+
               <div className="text-[11px] text-[var(--color-muted)] bg-[var(--color-surface2)] p-2.5 rounded border border-[var(--color-line)]">
-                💡 <strong>Pro Tip:</strong> You can also set your API Key&apos;s Default Routing Mode to <code>passthrough</code> on the Aegis Dashboard under <strong>API Keys</strong>. Then Cline doesn&apos;t need any custom headers at all!
+                💡 <strong>Pro Tip:</strong> You can also set your API Key&apos;s Default Routing Mode to <code>passthrough</code> on the Aegis Dashboard under <strong>API Keys</strong>. Then Cline and your SDKs don&apos;t need any custom headers at all!
               </div>
             </div>
           )}
 
+          {/* TAB 5: SCORING SIGNALS */}
           {activeTab === "formula" && (
             <div>
               <div className="mb-2 text-[var(--color-muted)]">
@@ -324,7 +464,7 @@ export function SmartRoutingGuideModal({ onClose }: SmartRoutingGuideModalProps)
         {/* Modal Footer */}
         <div className="mt-3 flex items-center justify-between border-t border-[var(--color-line)] pt-3 shrink-0">
           <div className="text-[11px] text-[var(--color-muted)] font-mono">
-            Aegis Gateway Router · Sub-0.2ms overhead
+            Aegis Gateway Router · Sub-0.2ms classification overhead
           </div>
           <button
             type="button"

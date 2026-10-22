@@ -132,7 +132,7 @@ INSERT INTO model_pricing (
 ('openai/text-embedding-3-large', 'openai', 'Embedding 3 large', 'cheap', 130000, 0, 8191, false, false, false, true, 10000, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-09-21'),
 ('anthropic/claude-3-7-sonnet', 'anthropic', 'Claude 3.7 Sonnet', 'frontier', 3000000, 15000000, 200000, true, true, true, true, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-09-21'),
 ('anthropic/claude-3-5-sonnet', 'anthropic', 'Claude 3.5 Sonnet', 'frontier', 3000000, 15000000, 200000, true, true, true, true, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-09-21'),
-('anthropic/claude-3-5-haiku', 'anthropic', 'Claude 3.5 Haiku', 'cheap', 800000, 400000, 200000, true, true, true, true, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-09-21'),
+('anthropic/claude-3-5-haiku', 'anthropic', 'Claude 3.5 Haiku', 'cheap', 800000, 4000000, 200000, true, true, true, true, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-09-21'),
 ('anthropic/claude-3-opus', 'anthropic', 'Claude 3 Opus', 'frontier', 15000000, 75000000, 200000, true, true, true, true, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-09-21'),
 ('anthropic/claude-fable-5-1', 'anthropic', 'Claude Fable 5.1', 'frontier', 10000000, 50000000, 1000000, true, true, true, true, 250, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-09-21'),
 ('anthropic/claude-fable-5', 'anthropic', 'Claude Fable 5', 'frontier', 10000000, 50000000, 1000000, true, true, true, true, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-09-21'),
@@ -222,7 +222,7 @@ INSERT INTO model_pricing (
 -- model from the router candidate set. Old rows closed off by the UPDATE above are
 -- retired the same way; models no longer seeded at all simply stay closed.
 ('anthropic/claude-opus-4-1', 'anthropic', 'Claude Opus 4.1 (retired)', 'frontier', 15000000, 75000000, 200000, true, true, true, false, 10000, 10000, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-08-21'),
-('anthropic/claude-3-5-haiku', 'anthropic', 'Claude 3.5 Haiku (retired)', 'cheap', 800000, 4000000, 200000, true, true, true, false, 10000, 10000, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-08-21'),
+('anthropic/claude-3-haiku', 'anthropic', 'Claude 3 Haiku (retired)', 'cheap', 250000, 1250000, 200000, true, true, true, false, 10000, 10000, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-08-21'),
 ('google/gemini-2.0-flash', 'google', 'Gemini 2.0 Flash (deprecated)', 'cheap', 100000, 400000, 1048576, true, true, true, false, 10000, 10000, NULL, NULL, NULL, 'Google published pricing — verified 2026-08-21'),
 ('google/gemini-1.5-flash', 'google', 'Gemini 1.5 Flash (retired)', 'cheap', 75000, 300000, 1048576, true, true, true, false, 10000, 10000, NULL, NULL, NULL, 'UNVERIFIED — re-check before billing, see docs/runbooks/pricing-update.md'),
 ('google/gemini-1.5-pro', 'google', 'Gemini 1.5 Pro (retired)', 'mid', 1250000, 5000000, 2097152, true, true, true, false, 10000, 10000, NULL, NULL, NULL, 'UNVERIFIED — re-check before billing, see docs/runbooks/pricing-update.md');

@@ -25,6 +25,7 @@ import {
 import { formatRelative } from "@/lib/format";
 import { copyToClipboard as universalCopy } from "@/lib/clipboard";
 import { useAuth } from "@/lib/auth-context";
+import { SmartRoutingGuideModal } from "@/components/smart-routing-guide";
 
 const PROVIDERS = [
   "openai",
@@ -119,6 +120,7 @@ export default function ProvidersPage() {
   const [catalogFilter, setCatalogFilter] = useState<string>("all");
   const [catalogSearch, setCatalogSearch] = useState<string>("");
   const [copiedModelId, setCopiedModelId] = useState<string | null>(null);
+  const [showRoutingGuide, setShowRoutingGuide] = useState(false);
 
   function copyToClipboard(text: string) {
     void universalCopy(text);
@@ -237,6 +239,18 @@ export default function ProvidersPage() {
       <SectionHeader
         title="Provider keys"
         description="Bring your own keys and settle directly with each provider - we never mark up their pricing. Keys are encrypted with AES-256-GCM and never returned to the browser."
+        action={
+          <button
+            type="button"
+            onClick={() => setShowRoutingGuide(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 text-xs font-bold text-[var(--color-ink)] shadow-[2px_2px_0_0_var(--color-ink)] hover:bg-[var(--color-surface2)] transition-all cursor-pointer"
+          >
+            <span className="flex h-4 w-4 items-center justify-center rounded-full bg-[var(--color-accent)] text-white font-mono text-[10px] font-black">
+              ?
+            </span>
+            How Smart Routing Works
+          </button>
+        }
       />
 
       {error && (
@@ -963,6 +977,9 @@ export default function ProvidersPage() {
           );
         })()}
       </Card>
+      {showRoutingGuide && (
+        <SmartRoutingGuideModal onClose={() => setShowRoutingGuide(false)} />
+      )}
     </>
   );
 }
