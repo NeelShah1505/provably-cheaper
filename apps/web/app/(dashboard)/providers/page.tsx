@@ -596,6 +596,9 @@ export default function ProvidersPage() {
             {credentials.map((credential) => {
               const credentialModels = getCatalogModelsForProvider(credential.provider, models);
               const isExpanded = expandedProvider === credential.provider;
+              const t1 = credentialModels.filter((m) => m.tier === "cheap").length;
+              const t2 = credentialModels.filter((m) => m.tier === "mid").length;
+              const t3 = credentialModels.filter((m) => m.tier === "frontier" || m.tier === "premium").length;
 
               return (
                 <li key={credential.id} className="p-5">
@@ -633,10 +636,13 @@ export default function ProvidersPage() {
                         onClick={() =>
                           setExpandedProvider(isExpanded ? null : credential.provider)
                         }
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--color-line-dark)] bg-[var(--color-surface2)] px-3 py-1.5 text-xs font-mono font-medium text-[var(--color-ink)] hover:border-[var(--color-ink)] hover:bg-[var(--color-surface)] shadow-[1px_1px_0_var(--shadow-color)] transition-all"
+                        className="inline-flex items-center gap-2 rounded-lg border border-[var(--color-line-dark)] bg-[var(--color-surface2)] px-3 py-1.5 text-xs font-mono font-medium text-[var(--color-ink)] hover:border-[var(--color-ink)] hover:bg-[var(--color-surface)] shadow-[1px_1px_0_var(--shadow-color)] transition-all cursor-pointer"
                       >
                         <span className="flex h-2 w-2 rounded-full bg-[var(--color-positive)]" />
-                        <span>Reachable Models ({credentialModels.length})</span>
+                        <span>Reachable ({credentialModels.length})</span>
+                        <span className="text-[10px] text-[var(--color-muted)] border-l border-[var(--color-line-dark)] pl-1.5">
+                          T1:{t1} · T2:{t2} · T3:{t3}
+                        </span>
                         <span className="text-[10px] text-[var(--color-muted-light)] flex items-center">
                           {isExpanded ? (
                             <svg className="w-2.5 h-2.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2.5">
@@ -676,12 +682,23 @@ export default function ProvidersPage() {
                             Reachable models via {PROVIDER_LABELS[credential.provider] || credential.provider}
                           </h4>
                           <p className="text-[11px] text-[var(--color-muted-light)]">
-                            Requests specifying these model IDs route directly through this key without markup.
+                            Dynamically segregated into the 3 capability tiers for real-time smart routing.
                           </p>
                         </div>
-                        <Badge tone="success">
-                          {credentialModels.length} {credentialModels.length === 1 ? "model ready" : "models ready"}
-                        </Badge>
+                        <div className="flex items-center gap-1.5">
+                          <span className="rounded bg-[#DCE6CC] text-[#3F6B34] border border-[#3F6B34]/30 px-2 py-0.5 font-mono text-[10px] font-bold">
+                            Tier 1: {t1}
+                          </span>
+                          <span className="rounded bg-[#F1E0B4] text-[#93630F] border border-[#93630F]/30 px-2 py-0.5 font-mono text-[10px] font-bold">
+                            Tier 2: {t2}
+                          </span>
+                          <span className="rounded bg-[#FBD5D5] text-[#A8341E] border border-[#A8341E]/30 px-2 py-0.5 font-mono text-[10px] font-bold">
+                            Tier 3: {t3}
+                          </span>
+                          <Badge tone="success">
+                            {credentialModels.length} {credentialModels.length === 1 ? "model ready" : "models ready"}
+                          </Badge>
+                        </div>
                       </div>
 
                       {credentialModels.length === 0 ? (

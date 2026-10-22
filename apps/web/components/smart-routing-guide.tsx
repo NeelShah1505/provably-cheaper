@@ -105,9 +105,15 @@ export function SmartRoutingGuideModal({ onClose }: SmartRoutingGuideModalProps)
         <div className="overflow-y-auto py-4 space-y-4 pr-1 text-xs">
           {/* TAB 1: 3 TIERS & 190+ MODELS */}
           {activeTab === "tiers" && (
-            <div>
-              <div className="mb-3 text-[var(--color-muted)]">
-                All 190+ reachable models (including canonical <code>provider/model</code> and bare IDs) are segregated into three deterministic capability tiers. In Smart Routing mode, Aegis matches prompt complexity to the optimal tier:
+            <div className="space-y-4">
+              <div className="rounded-lg border border-[var(--color-ink)] bg-[var(--color-surface2)] p-3">
+                <div className="flex items-center gap-2">
+                  <span className="flex h-2.5 w-2.5 rounded-full bg-[var(--color-positive)] animate-pulse" />
+                  <span className="font-bold text-[var(--color-ink)]">Real-Time Dynamic Key Ingestion:</span>
+                </div>
+                <p className="mt-1 text-[11px] text-[var(--color-muted)] leading-relaxed">
+                  When you or your admin configure provider keys (OpenAI, Anthropic, Google, Groq, DeepSeek, Mistral, NVIDIA NIM, ZAI, etc.), Aegis dynamically unlocks <strong>all 180–190+ reachable models</strong> and automatically partitions them into the 3 deterministic capability tiers in real time. Dynamic routing is <strong>not</strong> limited to 3 hardcoded models—it dynamically evaluates, ranks, and failovers across the <strong>entire active candidate set</strong> unlocked by your credentials.
+                </p>
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
@@ -116,28 +122,28 @@ export function SmartRoutingGuideModal({ onClose }: SmartRoutingGuideModalProps)
                   <div>
                     <div className="flex items-center justify-between">
                       <span className="font-mono text-xs font-bold text-[#3F6B34]">&lt; 0.35 Score</span>
-                      <Stamp tone="other">Cheap / Economy</Stamp>
+                      <Stamp tone="other">Tier 1 · Economy</Stamp>
                     </div>
-                    <h3 className="mt-1.5 text-sm font-bold text-[var(--color-ink)]">Tier 1: Cheap / Economy</h3>
+                    <h3 className="mt-1.5 text-sm font-bold text-[var(--color-ink)]">Tier 1: Cheap / Economy (~65 Models)</h3>
                     <p className="mt-1 text-[11px] text-[var(--color-muted)]">
-                      Sub-second response, micro-cent token rates. Ideal for classification, summarization, entity extraction, and light chat.
+                      Ultra-low latency, sub-$1/Mtok. Ideal for classification, summarization, entity extraction, semantic filtering, and lightweight chat.
                     </p>
                     <div className="mt-3 space-y-1.5 border-t border-[#3F6B34]/20 pt-2 font-mono text-[11px]">
                       <div>
                         <span className="font-bold text-[var(--color-ink)]">OpenAI:</span>{" "}
-                        <span className="text-[#2F5226]">gpt-4o-mini ($0.15/$0.60), gpt-4.1-nano, gpt-5-nano</span>
+                        <span className="text-[#2F5226]">gpt-4o-mini, gpt-4.1-nano, gpt-5-nano, gpt-3.5-turbo, embeddings</span>
                       </div>
                       <div>
                         <span className="font-bold text-[var(--color-ink)]">Anthropic:</span>{" "}
-                        <span className="text-[#2F5226]">claude-3-5-haiku ($0.80/$4.00)</span>
+                        <span className="text-[#2F5226]">claude-3-5-haiku, claude-3-haiku</span>
                       </div>
                       <div>
                         <span className="font-bold text-[var(--color-ink)]">Google:</span>{" "}
-                        <span className="text-[#2F5226]">gemini-2.5-flash-lite ($0.10/$0.40), gemini-2.0-flash</span>
+                        <span className="text-[#2F5226]">gemini-2.5-flash-lite, gemini-2.0-flash, gemini-1.5-flash-8b</span>
                       </div>
                       <div>
                         <span className="font-bold text-[var(--color-ink)]">Open Source:</span>{" "}
-                        <span className="text-[#2F5226]">groq/llama-3.1-8b, deepseek-v4-flash, mistral-small, zai/glm-5.3-flash</span>
+                        <span className="text-[#2F5226]">groq/llama-3.1-8b, deepseek-v4-flash, mistral-small, zai/glm-5.3-flash, nova-lite</span>
                       </div>
                     </div>
                   </div>
@@ -151,28 +157,28 @@ export function SmartRoutingGuideModal({ onClose }: SmartRoutingGuideModalProps)
                   <div>
                     <div className="flex items-center justify-between">
                       <span className="font-mono text-xs font-bold text-[#93630F]">0.35 – 0.70 Score</span>
-                      <Stamp tone="pending">Mid / Balanced</Stamp>
+                      <Stamp tone="pending">Tier 2 · Balanced</Stamp>
                     </div>
-                    <h3 className="mt-1.5 text-sm font-bold text-[var(--color-ink)]">Tier 2: Mid / Balanced</h3>
+                    <h3 className="mt-1.5 text-sm font-bold text-[var(--color-ink)]">Tier 2: Mid / Balanced (~75 Models)</h3>
                     <p className="mt-1 text-[11px] text-[var(--color-muted)]">
-                      The enterprise workhorse. Strong reasoning, single-file code drafting, tool use, structured JSON output, and 1M+ context.
+                      The enterprise workhorse. Multi-turn reasoning, single-file code drafting, structured JSON output, tool execution, and 1M+ context.
                     </p>
                     <div className="mt-3 space-y-1.5 border-t border-[#93630F]/20 pt-2 font-mono text-[11px]">
                       <div>
                         <span className="font-bold text-[var(--color-ink)]">OpenAI:</span>{" "}
-                        <span className="text-[#6D490B]">o3-mini ($1.10/$4.40), o1-mini, gpt-5-mini, gpt-4.1-mini</span>
+                        <span className="text-[#6D490B]">o3-mini, o1-mini, gpt-5-mini, gpt-4.1-mini, o4-mini</span>
                       </div>
                       <div>
                         <span className="font-bold text-[var(--color-ink)]">Anthropic:</span>{" "}
-                        <span className="text-[#6D490B]">claude-haiku-4-5 ($1.00/$5.00)</span>
+                        <span className="text-[#6D490B]">claude-haiku-4-5</span>
                       </div>
                       <div>
                         <span className="font-bold text-[var(--color-ink)]">Google:</span>{" "}
-                        <span className="text-[#6D490B]">gemini-2.5-flash ($0.30/$2.50), gemini-3.6-flash, 3.7-flash</span>
+                        <span className="text-[#6D490B]">gemini-2.5-flash, gemini-3.6-flash, gemini-3.7-flash, gemini-3.8-flash</span>
                       </div>
                       <div>
                         <span className="font-bold text-[var(--color-ink)]">Open Source:</span>{" "}
-                        <span className="text-[#6D490B]">llama-3.3-70b (Groq/NVIDIA), deepseek-v4-pro, qwen-2.5-72b</span>
+                        <span className="text-[#6D490B]">llama-3.3-70b (Groq/NIM), deepseek-v4-pro, deepseek-v3, qwen-2.5-72b, mistral-large, nova-pro</span>
                       </div>
                     </div>
                   </div>
@@ -186,33 +192,77 @@ export function SmartRoutingGuideModal({ onClose }: SmartRoutingGuideModalProps)
                   <div>
                     <div className="flex items-center justify-between">
                       <span className="font-mono text-xs font-bold text-[#A8341E]">&gt; 0.70 Score</span>
-                      <Stamp tone="agent">Frontier / Quality</Stamp>
+                      <Stamp tone="agent">Tier 3 · Frontier</Stamp>
                     </div>
-                    <h3 className="mt-1.5 text-sm font-bold text-[var(--color-ink)]">Tier 3: Frontier / Quality</h3>
+                    <h3 className="mt-1.5 text-sm font-bold text-[var(--color-ink)]">Tier 3: Frontier / Quality (~50 Models)</h3>
                     <p className="mt-1 text-[11px] text-[var(--color-muted)]">
-                      Flagship foundation intelligence. Multi-file refactoring, autonomous agent loops, deep mathematical reasoning, zero degradation floor.
+                      Flagship foundation intelligence. Multi-file refactoring, autonomous agent loops, deep STEM/math reasoning, zero degradation floor.
                     </p>
                     <div className="mt-3 space-y-1.5 border-t border-[#A8341E]/20 pt-2 font-mono text-[11px]">
                       <div>
-                        <span className="font-bold text-[var(--color-ink)]">Anthropic:</span>{" "}
-                        <span className="text-[#7A2414]">claude-3-7-sonnet ($3/$15), claude-3-5-sonnet, claude-3-opus</span>
+                        <span className="font-bold text-[var(--color-ink)]">OpenAI:</span>{" "}
+                        <span className="text-[#7A2414]">gpt-4o, o1, o3, gpt-5, gpt-4.1, gpt-sol, gpt-terra, fine-tuned flagships</span>
                       </div>
                       <div>
-                        <span className="font-bold text-[var(--color-ink)]">OpenAI:</span>{" "}
-                        <span className="text-[#7A2414]">gpt-4o ($2.50/$10), o1 ($15/$60), o3 ($2/$8), gpt-5</span>
+                        <span className="font-bold text-[var(--color-ink)]">Anthropic:</span>{" "}
+                        <span className="text-[#7A2414]">claude-3-7-sonnet, claude-3-5-sonnet, claude-3-opus, opus-4.5–5.1</span>
                       </div>
                       <div>
                         <span className="font-bold text-[var(--color-ink)]">Google:</span>{" "}
-                        <span className="text-[#7A2414]">gemini-2.5-pro ($1.25/$10), gemini-3.1-pro-preview</span>
+                        <span className="text-[#7A2414]">gemini-2.5-pro, gemini-3.1-pro-preview, vertex variants</span>
                       </div>
                       <div>
                         <span className="font-bold text-[var(--color-ink)]">Frontier Tier:</span>{" "}
-                        <span className="text-[#7A2414]">nvidia/llama-3.1-405b, grok-4.6, kimi-k3, glm-5.3</span>
+                        <span className="text-[#7A2414]">nvidia/llama-3.1-405b, grok-4.6, kimi-k3, glm-5.3, deepseek-r1</span>
                       </div>
                     </div>
                   </div>
                   <div className="mt-3 rounded bg-white/70 p-2 font-mono text-[10px] text-[#7A2414] border border-[#A8341E]/20">
                     Blended Target: $1.25 – $15.00+ / Mtok (Full Intelligence)
+                  </div>
+                </div>
+              </div>
+
+              {/* Comprehensive Provider Capability Breakdown */}
+              <div className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] p-3">
+                <h4 className="font-bold text-[var(--color-ink)] text-xs mb-2">
+                  Complete Provider Dissection Matrix Across All 190+ Reachable Models:
+                </h4>
+                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-2 font-mono text-[10px]">
+                  <div className="rounded border border-[var(--color-line)] bg-[var(--color-surface2)] p-2">
+                    <span className="font-bold text-[var(--color-ink)] block border-b border-[var(--color-line)] pb-1">OpenAI Family</span>
+                    <div className="mt-1 space-y-0.5 text-[var(--color-muted)]">
+                      <div><strong className="text-[#3F6B34]">T1:</strong> gpt-4o-mini, 4.1-nano, 5-nano, 3.5-turbo, text-embedding-3</div>
+                      <div><strong className="text-[#93630F]">T2:</strong> o3-mini, o1-mini, 4.1-mini, 5-mini, o4-mini</div>
+                      <div><strong className="text-[#A8341E]">T3:</strong> gpt-4o, o1, o3, gpt-5, gpt-4.1, gpt-sol, gpt-terra</div>
+                    </div>
+                  </div>
+
+                  <div className="rounded border border-[var(--color-line)] bg-[var(--color-surface2)] p-2">
+                    <span className="font-bold text-[var(--color-ink)] block border-b border-[var(--color-line)] pb-1">Anthropic Claude</span>
+                    <div className="mt-1 space-y-0.5 text-[var(--color-muted)]">
+                      <div><strong className="text-[#3F6B34]">T1:</strong> claude-3-5-haiku, claude-3-haiku</div>
+                      <div><strong className="text-[#93630F]">T2:</strong> claude-haiku-4-5, sonnet snapshots</div>
+                      <div><strong className="text-[#A8341E]">T3:</strong> claude-3-7-sonnet, 3-5-sonnet, 3-opus, opus-4.5–5.1</div>
+                    </div>
+                  </div>
+
+                  <div className="rounded border border-[var(--color-line)] bg-[var(--color-surface2)] p-2">
+                    <span className="font-bold text-[var(--color-ink)] block border-b border-[var(--color-line)] pb-1">Google Gemini</span>
+                    <div className="mt-1 space-y-0.5 text-[var(--color-muted)]">
+                      <div><strong className="text-[#3F6B34]">T1:</strong> gemini-2.5-flash-lite, 2.0-flash-lite, 1.5-flash-8b</div>
+                      <div><strong className="text-[#93630F]">T2:</strong> gemini-2.5-flash, 3.6-flash, 3.7-flash, 3.8-flash</div>
+                      <div><strong className="text-[#A8341E]">T3:</strong> gemini-2.5-pro, gemini-3.1-pro-preview</div>
+                    </div>
+                  </div>
+
+                  <div className="rounded border border-[var(--color-line)] bg-[var(--color-surface2)] p-2">
+                    <span className="font-bold text-[var(--color-ink)] block border-b border-[var(--color-line)] pb-1">Open Ecosystem</span>
+                    <div className="mt-1 space-y-0.5 text-[var(--color-muted)]">
+                      <div><strong className="text-[#3F6B34]">T1:</strong> llama-3.1-8b, deepseek-v4-flash, mistral-small, glm-5.3-flash</div>
+                      <div><strong className="text-[#93630F]">T2:</strong> llama-3.3-70b, deepseek-v3, codestral, qwen-72b, nova-pro</div>
+                      <div><strong className="text-[#A8341E]">T3:</strong> llama-3.1-405b, deepseek-r1, grok-4.6, kimi-k3, glm-5.3</div>
+                    </div>
                   </div>
                 </div>
               </div>

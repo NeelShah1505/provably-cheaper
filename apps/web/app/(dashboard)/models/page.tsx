@@ -99,6 +99,15 @@ export default function ModelsPage() {
     (model) => model.is_reachable && (showRetired || model.is_active),
   ).length;
 
+  const tier1Models = models.filter((m) => m.tier === "cheap");
+  const tier1Reachable = tier1Models.filter((m) => m.is_reachable).length;
+
+  const tier2Models = models.filter((m) => m.tier === "mid");
+  const tier2Reachable = tier2Models.filter((m) => m.is_reachable).length;
+
+  const tier3Models = models.filter((m) => m.tier === "frontier" || m.tier === "premium");
+  const tier3Reachable = tier3Models.filter((m) => m.is_reachable).length;
+
   return (
     <>
       <SectionHeader
@@ -126,7 +135,7 @@ export default function ModelsPage() {
       )}
 
       {configuredProviders.length > 0 && (
-        <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] p-4 shadow-[2px_2px_0_var(--shadow-color)]">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] p-4 shadow-[2px_2px_0_var(--shadow-color)]">
           <div className="flex items-center gap-2">
             <span className="flex h-2.5 w-2.5 rounded-full bg-[var(--color-positive)] animate-pulse" />
             <span className="text-xs font-bold text-[var(--color-ink)]">
@@ -141,10 +150,76 @@ export default function ModelsPage() {
             </div>
           </div>
           <span className="text-xs font-medium text-[var(--color-muted)]">
-            Auto-routing strictly stays within these active endpoints.
+            Smart routing dynamically selects among {reachableCount} active models across your keys.
           </span>
         </div>
       )}
+
+      {/* Real-time 3 Deterministic Capability Tiers Overview */}
+      <div className="mb-6 grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <button
+          type="button"
+          onClick={() => setTier(tier === "cheap" ? "all" : "cheap")}
+          className={`text-left rounded-xl border-2 p-3.5 transition-all cursor-pointer ${
+            tier === "cheap"
+              ? "border-[#3F6B34] bg-[#DCE6CC]/50 shadow-[3px_3px_0_0_#3F6B34]"
+              : "border-[#3F6B34]/30 bg-[#DCE6CC]/20 hover:border-[#3F6B34] hover:bg-[#DCE6CC]/30"
+          }`}
+        >
+          <div className="flex items-center justify-between">
+            <span className="font-mono text-[10px] font-black uppercase tracking-wider text-[#3F6B34]">Tier 1 · Economy</span>
+            <span className="rounded-full bg-[#3F6B34] px-1.5 py-0.5 font-mono text-[10px] font-bold text-white">
+              {tier1Reachable} Live / {tier1Models.length}
+            </span>
+          </div>
+          <div className="mt-1.5 text-sm font-bold text-[var(--color-ink)]">Cheap / Economy</div>
+          <p className="mt-0.5 text-[11px] text-[var(--color-muted)]">
+            Sub-$1/Mtok · summaries, extraction, simple Q&amp;A
+          </p>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setTier(tier === "mid" ? "all" : "mid")}
+          className={`text-left rounded-xl border-2 p-3.5 transition-all cursor-pointer ${
+            tier === "mid"
+              ? "border-[#93630F] bg-[#F1E0B4]/50 shadow-[3px_3px_0_0_#93630F]"
+              : "border-[#93630F]/30 bg-[#F1E0B4]/20 hover:border-[#93630F] hover:bg-[#F1E0B4]/30"
+          }`}
+        >
+          <div className="flex items-center justify-between">
+            <span className="font-mono text-[10px] font-black uppercase tracking-wider text-[#93630F]">Tier 2 · Balanced</span>
+            <span className="rounded-full bg-[#93630F] px-1.5 py-0.5 font-mono text-[10px] font-bold text-white">
+              {tier2Reachable} Live / {tier2Models.length}
+            </span>
+          </div>
+          <div className="mt-1.5 text-sm font-bold text-[var(--color-ink)]">Mid / Balanced</div>
+          <p className="mt-0.5 text-[11px] text-[var(--color-muted)]">
+            $1–$4/Mtok · coding, high context, multi-turn dev
+          </p>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setTier(tier === "frontier" || tier === "premium" ? "all" : "frontier")}
+          className={`text-left rounded-xl border-2 p-3.5 transition-all cursor-pointer ${
+            tier === "frontier" || tier === "premium"
+              ? "border-[#A8341E] bg-[#FBD5D5]/50 shadow-[3px_3px_0_0_#A8341E]"
+              : "border-[#A8341E]/30 bg-[#FBD5D5]/20 hover:border-[#A8341E] hover:bg-[#FBD5D5]/30"
+          }`}
+        >
+          <div className="flex items-center justify-between">
+            <span className="font-mono text-[10px] font-black uppercase tracking-wider text-[#A8341E]">Tier 3 · Frontier</span>
+            <span className="rounded-full bg-[#A8341E] px-1.5 py-0.5 font-mono text-[10px] font-bold text-white">
+              {tier3Reachable} Live / {tier3Models.length}
+            </span>
+          </div>
+          <div className="mt-1.5 text-sm font-bold text-[var(--color-ink)]">Frontier / Quality</div>
+          <p className="mt-0.5 text-[11px] text-[var(--color-muted)]">
+            Flagship reasoning · tool calls, agent loops, zero floor
+          </p>
+        </button>
+      </div>
 
       {planTierCeiling && (
         <div className="mb-6 rounded-2xl border-[1.5px] border-[var(--color-line-dark)] bg-[var(--color-surface2)] p-4">
