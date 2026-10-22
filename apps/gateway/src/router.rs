@@ -43,8 +43,9 @@ pub fn build_router(state: AppState) -> Router {
         );
 
     // The OpenAI- and Anthropic-compatible surfaces. These are what a customer points
-    // their SDK at. Supports /v1/, non-prefixed, and /v1/v1/ (defensive against client baseUrl
-    // concatenation bugs) routes for maximum client and IDE compatibility.
+    // their SDK at. Supports /v1/, non-prefixed, /v1/v1/, and /api/v1/ /api/ prefixes
+    // so clients passing through reverse proxies (e.g. Nginx proxying /api/ to the gateway)
+    // resolve cleanly without 404 or path truncation.
     let gateway = Router::new()
         .route(
             "/v1/chat/completions",
@@ -55,14 +56,28 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/v1/chat/completions",
             post(openai_compat::chat_completions),
         )
+        .route(
+            "/api/v1/chat/completions",
+            post(openai_compat::chat_completions),
+        )
+        .route(
+            "/api/chat/completions",
+            post(openai_compat::chat_completions),
+        )
         .route("/v1/models", get(openai_compat::list_models))
         .route("/models", get(openai_compat::list_models))
         .route("/v1/v1/models", get(openai_compat::list_models))
+        .route("/api/v1/models", get(openai_compat::list_models))
+        .route("/api/models", get(openai_compat::list_models))
         .route("/v1/embeddings", post(openai_compat::embeddings))
         .route("/embeddings", post(openai_compat::embeddings))
+        .route("/api/v1/embeddings", post(openai_compat::embeddings))
+        .route("/api/embeddings", post(openai_compat::embeddings))
         .route("/v1/messages", post(anthropic_compat::messages))
         .route("/messages", post(anthropic_compat::messages))
-        .route("/v1/v1/messages", post(anthropic_compat::messages));
+        .route("/v1/v1/messages", post(anthropic_compat::messages))
+        .route("/api/v1/messages", post(anthropic_compat::messages))
+        .route("/api/messages", post(anthropic_compat::messages));
 
     let api = Router::new()
         .route("/api/auth/signup", post(management::signup))

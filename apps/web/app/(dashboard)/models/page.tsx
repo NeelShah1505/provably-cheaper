@@ -11,6 +11,7 @@ import {
   Td,
   Th,
 } from "@/components/ui";
+import { SmartRoutingGuideModal } from "@/components/smart-routing-guide";
 
 // Wire values from `ModelTier::as_str()` (apps/gateway/src/types.rs) - must match exactly,
 // or a filter button silently matches nothing. Previously "economy"/"standard", which never
@@ -47,6 +48,7 @@ export default function ModelsPage() {
   const [tier, setTier] = useState<Tier>("all");
   const [showRetired, setShowRetired] = useState(false);
   const [reachableOnly, setReachableOnly] = useState(false);
+  const [showGuide, setShowGuide] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -103,7 +105,19 @@ export default function ModelsPage() {
         eyebrow="Catalogue"
         title="Models and pricing"
         description="Every model Aegis can route to, priced per million tokens at a 3:1 input-to-output blend. Models matching your configured provider API keys are highlighted as reachable."
+        action={
+          <button
+            type="button"
+            onClick={() => setShowGuide(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 text-xs font-bold text-[var(--color-ink)] shadow-[2px_2px_0_0_var(--color-ink)] hover:bg-[var(--color-surface2)] transition-all cursor-pointer"
+          >
+            <span className="flex h-4 w-4 items-center justify-center rounded-full bg-[var(--color-accent)] text-white font-mono text-[10px] font-black">?</span>
+            How Smart Routing Works
+          </button>
+        }
       />
+
+      {showGuide && <SmartRoutingGuideModal onClose={() => setShowGuide(false)} />}
 
       {error && (
         <div className="mb-6">

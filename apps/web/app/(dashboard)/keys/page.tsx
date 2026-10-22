@@ -29,6 +29,7 @@ import {
 import { formatRelative, formatUsd } from "@/lib/format";
 import { copyToClipboard } from "@/lib/clipboard";
 import { useAuth } from "@/lib/auth-context";
+import { exportToCsv, exportToJson } from "@/lib/export";
 
 const ROUTING_MODE_LABEL: Record<RoutingMode, string> = {
   auto: "Auto",
@@ -166,6 +167,11 @@ export default function KeysPage() {
   const [approvingId, setApprovingId] = useState<string | null>(null);
   const [rejectingId, setRejectingId] = useState<string | null>(null);
   const [rejectReason, setRejectReason] = useState("");
+
+  // ---- Inline Budget Top-Up State (Direct on Key) --------------------------
+  const [topupKeyId, setTopupKeyId] = useState<string | null>(null);
+  const [topupAmount, setTopupAmount] = useState<string>("");
+  const [savingTopup, setSavingTopup] = useState(false);
 
   async function load() {
     try {
@@ -307,6 +313,61 @@ export default function KeysPage() {
     if (!revealedKey) return;
     const ok = await copyToClipboard(revealedKey.key);
     setRevealCopied(ok);
+  }
+
+  // ---- Direct Inline Budget Top-Up ----------------------------------------
+  async function handleTopupSave(key: ApiKey) {
+    const clean = topupAmount.replace(/[$,_\s]/g, "");
+    const val = Number(clean);
+    if (!Number.isFinite(val) || val <= 0) {
+      setError("Please enter a valid top-up amount in USD (e.g. 50).");
+      return;
+    }
+    const additionalMc = Math.round(val * 1_000_000);
+    const newBudgetMc = (key.monthly_budget_mc ?? 0) + additionalMc;
+    setSavingTopup(true);
+    try {
+      const updated = await api.updateKey(key.id, { monthly_budget_mc: newBudgetMc });
+      setKeys((current) => current.map((k) => (k.id === key.id ? updated : k)));
+      setTopupKeyId(null);
+      setTopupAmount("");
+      setError(null);
+    } catch (caught) {
+      setError(caught instanceof ApiError ? caught.message : "Could not top up key budget.");
+    } finally {
+      setSavingTopup(false);
+    }
+  }
+
+  // ---- Export Handlers ----------------------------------------------------
+  function handleExportCsv() {
+    const headers = [
+      "Name",
+      "Prefix",
+      "Project",
+      "Assigned To",
+      "Rate Limit (/min)",
+      "Monthly Budget (USD)",
+      "Routing Mode",
+      "Last Used",
+      "Status",
+    ];
+    const rows = visibleKeys.map((k) => [
+      k.name,
+      k.key_prefix,
+      projectName(k.team_id) || "Shared / Org-wide",
+      k.assigned_to_user_id ? memberMap.get(k.assigned_to_user_id)?.email || "" : "Unassigned",
+      k.rate_limit_per_minute,
+      k.monthly_budget_mc !== null ? (k.monthly_budget_mc / 1_000_000).toFixed(2) : "Unlimited",
+      k.default_routing_mode || "auto",
+      k.last_used_at || "Never",
+      k.revoked_at ? "Revoked" : "Active",
+    ]);
+    exportToCsv("api_keys_export", headers, rows);
+  }
+
+  function handleExportJson() {
+    exportToJson("api_keys_export", visibleKeys);
   }
 
   // ---- Key Requests -------------------------------------------------------
@@ -484,6 +545,24 @@ export default function KeysPage() {
       <SectionHeader
         title="API keys"
         description="Use these in place of your provider key. The base URL change is the only other thing your application needs. Every key belongs to one project, chosen when it's created - or none, for a shared credential."
+        action={
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleExportCsv}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] px-2.5 py-1.5 text-xs font-bold text-[var(--color-ink)] shadow-[2px_2px_0_0_var(--color-ink)] hover:bg-[var(--color-surface2)] transition-all cursor-pointer"
+            >
+              Export CSV
+            </button>
+            <button
+              type="button"
+              onClick={handleExportJson}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] px-2.5 py-1.5 text-xs font-bold text-[var(--color-ink)] shadow-[2px_2px_0_0_var(--color-ink)] hover:bg-[var(--color-surface2)] transition-all cursor-pointer"
+            >
+              Export JSON
+            </button>
+          </div>
+        }
       />
 
       {error && (
@@ -920,8 +999,48 @@ export default function KeysPage() {
                         </span>
                       )}
                     </Td>
-                    <Td mono muted>
-                      {key.key_prefix}…
+                    <Td mono>
+                      {revealedKey?.id === key.id ? (
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <code className="text-xs font-mono font-bold text-[var(--color-ink)] bg-[var(--color-surface2)] px-2 py-0.5 rounded border border-[var(--color-line)] max-w-[200px] truncate" title={revealedKey.key}>
+                            {revealedKey.key}
+                          </code>
+                          <button
+                            type="button"
+                            onClick={copyRevealedKey}
+                            className="text-xs font-bold text-[var(--color-accent)] hover:underline cursor-pointer"
+                          >
+                            {revealCopied ? "Copied!" : "Copy"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => { setRevealedKey(null); setRevealCopied(false); }}
+                            className="text-xs text-[var(--color-muted-light)] hover:text-[var(--color-ink)] cursor-pointer"
+                            title="Hide"
+                          >
+                            ✕
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-2">
+                          <span className="text-[var(--color-muted)]">{key.key_prefix}…</span>
+                          {key.can_reveal && (
+                            <button
+                              type="button"
+                              disabled={revealing === key.id}
+                              onClick={() => handleReveal(key)}
+                              title="Reveal full key"
+                              className="inline-flex items-center gap-1 text-[11px] font-bold text-[var(--color-accent)] hover:underline disabled:opacity-50 cursor-pointer"
+                            >
+                              <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                                <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                                <circle cx="12" cy="12" r="3" />
+                              </svg>
+                              {revealing === key.id ? "…" : "Reveal"}
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </Td>
                     <Td>
                       {project ? (
@@ -1001,28 +1120,39 @@ export default function KeysPage() {
                       </div>
                     </Td>
                     <Td mono>
-                      {key.monthly_budget_mc === null ? (
-                        "-"
-                      ) : (
-                        <div className="flex flex-col max-w-[120px]">
+                      <div className="flex flex-col max-w-[140px]">
+                        <div className="flex items-center gap-1.5">
                           <span className="font-semibold text-[var(--color-ink)]">
-                            {formatUsd(key.monthly_budget_mc)}
+                            {key.monthly_budget_mc === null ? "Unlimited" : formatUsd(key.monthly_budget_mc)}
                           </span>
-                          {totalApprovedTopupMc > 0 && (
-                            <span
-                              className="text-[10px] text-[var(--color-accent)] font-sans font-medium leading-tight"
-                              title={`Original: ${formatUsd(Math.max(0, key.monthly_budget_mc - totalApprovedTopupMc))} + Approved Top-up: ${formatUsd(totalApprovedTopupMc)}`}
+                          {!revoked && canManageKeys && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTopupKeyId(topupKeyId === key.id ? null : key.id);
+                                setTopupAmount("");
+                              }}
+                              className="text-[10px] font-bold text-[var(--color-accent)] hover:underline cursor-pointer"
+                              title="Top up budget on this existing key without generating a new key"
                             >
-                              +{formatUsd(totalApprovedTopupMc)} top-up
-                            </span>
-                          )}
-                          {keyPendingTopup?.monthly_budget_mc && (
-                            <span className="text-[10px] text-yellow-600 dark:text-yellow-400 font-sans leading-tight">
-                              +{formatUsd(keyPendingTopup.monthly_budget_mc)} pending
-                            </span>
+                              {topupKeyId === key.id ? "Cancel" : "+ Top-up"}
+                            </button>
                           )}
                         </div>
-                      )}
+                        {totalApprovedTopupMc > 0 && (
+                          <span
+                            className="text-[10px] text-[var(--color-accent)] font-sans font-medium leading-tight"
+                            title={`Original: ${formatUsd(Math.max(0, (key.monthly_budget_mc ?? 0) - totalApprovedTopupMc))} + Approved Top-up: ${formatUsd(totalApprovedTopupMc)}`}
+                          >
+                            +{formatUsd(totalApprovedTopupMc)} top-up
+                          </span>
+                        )}
+                        {keyPendingTopup?.monthly_budget_mc && (
+                          <span className="text-[10px] text-yellow-600 dark:text-yellow-400 font-sans leading-tight">
+                            +{formatUsd(keyPendingTopup.monthly_budget_mc)} pending
+                          </span>
+                        )}
+                      </div>
                     </Td>
                     <Td>
                       <select
@@ -1046,23 +1176,12 @@ export default function KeysPage() {
                     <Td muted>{formatRelative(key.last_used_at)}</Td>
                     <Td align="right">
                       <div className="flex items-center justify-end gap-3">
-                        {key.can_reveal && (
-                          <button
-                            type="button"
-                            disabled={revealing === key.id}
-                            onClick={() => handleReveal(key)}
-                            title="Reveal your full API key"
-                            className="text-xs font-bold text-[var(--color-accent)] hover:underline disabled:opacity-50"
-                          >
-                            {revealing === key.id ? "…" : "Reveal"}
-                          </button>
-                        )}
                         {canManageKeys && (
                           !revoked ? (
                             <button
                               type="button"
                               onClick={() => handleRevoke(key)}
-                              className="text-sm text-[var(--color-muted-light)] transition-colors hover:text-[var(--color-red)]"
+                              className="text-sm text-[var(--color-muted-light)] transition-colors hover:text-[var(--color-red)] cursor-pointer"
                             >
                               Revoke
                             </button>
@@ -1070,7 +1189,7 @@ export default function KeysPage() {
                             <button
                               type="button"
                               onClick={() => handleDelete(key)}
-                              className="text-sm font-medium text-[var(--color-red)] transition-colors hover:underline"
+                              className="text-sm font-medium text-[var(--color-red)] transition-colors hover:underline cursor-pointer"
                             >
                               Delete
                             </button>
@@ -1079,6 +1198,52 @@ export default function KeysPage() {
                       </div>
                     </Td>
                   </tr>
+                  {topupKeyId === key.id && (
+                    <tr className="bg-[var(--color-surface2)]/80">
+                      <td colSpan={10} className="px-4 py-3 border-b border-[var(--color-line)]">
+                        <div className="flex items-center gap-3 flex-wrap">
+                          <span className="text-xs font-bold text-[var(--color-ink)]">
+                            Top-Up Budget for &ldquo;{key.name}&rdquo;:
+                          </span>
+                          <span className="text-xs text-[var(--color-muted)]">
+                            Current: {key.monthly_budget_mc !== null ? formatUsd(key.monthly_budget_mc) : "$0.00"}/mo
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-xs font-bold text-[var(--color-accent)]">+ $</span>
+                            <input
+                              type="number"
+                              min="1"
+                              step="1"
+                              placeholder="50"
+                              value={topupAmount}
+                              onChange={(e) => setTopupAmount(e.target.value)}
+                              className="w-24 rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-1 text-xs font-mono font-bold text-[var(--color-ink)]"
+                            />
+                            {topupAmount && Number(topupAmount) > 0 && (
+                              <span className="text-xs font-mono text-[var(--color-muted)]">
+                                &rarr; New: {formatUsd((key.monthly_budget_mc ?? 0) + Number(topupAmount) * 1_000_000)}/mo
+                              </span>
+                            )}
+                          </div>
+                          <Button
+                            variant="secondary"
+                            disabled={savingTopup || !topupAmount || Number(topupAmount) <= 0}
+                            onClick={() => handleTopupSave(key)}
+                            className="text-xs"
+                          >
+                            {savingTopup ? "Applying…" : "Apply Top-Up"}
+                          </Button>
+                          <button
+                            type="button"
+                            onClick={() => setTopupKeyId(null)}
+                            className="text-xs text-[var(--color-muted-light)] hover:text-[var(--color-ink)] cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  )}
                   {isEditingRate && (
                     <tr>
                       <td

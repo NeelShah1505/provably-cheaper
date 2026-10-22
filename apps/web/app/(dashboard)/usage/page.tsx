@@ -28,6 +28,7 @@ import {
   formatTokens,
   formatUsd,
 } from "@/lib/format";
+import { exportToCsv, exportToJson } from "@/lib/export";
 
 /**
  * Tooltip value formatter.
@@ -218,6 +219,44 @@ export default function UsagePage() {
   const selectedProjectName =
     teams.find((team) => team.id === teamId)?.name ?? null;
 
+  function handleExportCsv() {
+    const headers = [
+      "Day",
+      "Requests",
+      "Input Tokens",
+      "Output Tokens",
+      "Total Tokens",
+      "Baseline Cost ($)",
+      "Actual Cost ($)",
+      "Gross Savings ($)",
+    ];
+    const rows = daily.map((d) => [
+      d.day,
+      d.requests,
+      d.inputTokens,
+      d.outputTokens,
+      d.inputTokens + d.outputTokens,
+      d.baselineUsd.toFixed(4),
+      d.actualUsd.toFixed(4),
+      (d.grossSavings / 1_000_000).toFixed(4),
+    ]);
+    const scopeName = selectedProjectName
+      ? selectedProjectName.toLowerCase().replace(/\s+/g, "_")
+      : "organisation";
+    exportToCsv(`${scopeName}_usage_export`, headers, rows);
+  }
+
+  function handleExportJson() {
+    const scopeName = selectedProjectName
+      ? selectedProjectName.toLowerCase().replace(/\s+/g, "_")
+      : "organisation";
+    exportToJson(`${scopeName}_usage_export`, {
+      project: selectedProjectName || "All Projects",
+      totals,
+      daily,
+    });
+  }
+
   if (loading) {
     return <p className="text-sm text-[var(--color-muted-on-desk)]">Loading…</p>;
   }
@@ -230,6 +269,24 @@ export default function UsagePage() {
       <SectionHeader
         title="Usage & Tokens"
         description="What the organisation sent and received, and what it cost - the tenant total below, then a daily, per-project breakdown."
+        action={
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleExportCsv}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] px-2.5 py-1.5 text-xs font-bold text-[var(--color-ink)] shadow-[2px_2px_0_0_var(--color-ink)] hover:bg-[var(--color-surface2)] transition-all cursor-pointer"
+            >
+              Export CSV
+            </button>
+            <button
+              type="button"
+              onClick={handleExportJson}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] px-2.5 py-1.5 text-xs font-bold text-[var(--color-ink)] shadow-[2px_2px_0_0_var(--color-ink)] hover:bg-[var(--color-surface2)] transition-all cursor-pointer"
+            >
+              Export JSON
+            </button>
+          </div>
+        }
       />
 
       {teams.length > 0 && (

@@ -26,6 +26,7 @@ import {
   formatUsdCompact,
 } from "@/lib/format";
 import { copyToClipboard } from "@/lib/clipboard";
+import { SmartRoutingGuideModal } from "@/components/smart-routing-guide";
 
 /**
  * The overview.
@@ -41,6 +42,7 @@ export default function DashboardPage() {
   const [providers, setProviders] = useState<ProviderCredential[]>([]);
   const [models, setModels] = useState<ModelPrice[]>([]);
   const [copiedModelId, setCopiedModelId] = useState<string | null>(null);
+  const [showRoutingGuide, setShowRoutingGuide] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -120,7 +122,21 @@ export default function DashboardPage() {
             ? `${org.organization.name} · ${org.organization.plan} plan · last 30 days`
             : undefined
         }
+        action={
+          <button
+            type="button"
+            onClick={() => setShowRoutingGuide(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 text-xs font-bold text-[var(--color-ink)] shadow-[2px_2px_0_0_var(--color-ink)] hover:bg-[var(--color-surface2)] transition-all cursor-pointer"
+          >
+            <span className="flex h-4 w-4 items-center justify-center rounded-full bg-[var(--color-accent)] text-white font-mono text-[10px] font-black">?</span>
+            How Smart Routing Works
+          </button>
+        }
       />
+
+      {showRoutingGuide && (
+        <SmartRoutingGuideModal onClose={() => setShowRoutingGuide(false)} />
+      )}
 
       {/* Active Providers & Available Models Panel */}
       <Card className="mb-6 p-5">

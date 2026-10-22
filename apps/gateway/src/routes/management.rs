@@ -4867,6 +4867,8 @@ mod tests {
                 email: "new-user@example.com".into(),
                 password: "a-perfectly-fine-password".into(),
                 name: None,
+                plan: None,
+                org_name: None,
             }),
         )
         .await;
