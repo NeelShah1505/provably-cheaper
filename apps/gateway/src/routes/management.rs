@@ -119,8 +119,30 @@ async fn assert_project_access(
         return Err(AegisError::NotFound("project not found".into()));
     }
     if context.can_write() {
-        // Org owner/admin. `can_write` is false for a bare API key, so a leaked key can
-        // never claim project-lead authority it was never assigned.
+        // Org owner/admin.
+        return Ok(());
+    }
+    let Some(user_id) = context.user_id else {
+        return Err(AegisError::NotFound("project not found".into()));
+    };
+    match repo::role_in_team(pool, team_id, user_id).await? {
+        Some(_) => Ok(()),
+        None => Err(AegisError::NotFound("project not found".into())),
+    }
+}
+
+/// Project lead or organisation owner/admin authority. Used for actions like
+/// allocating project tokens or editing member limits.
+async fn assert_project_lead_or_writer(
+    state: &AppState,
+    context: &AuthContext,
+    team_id: Uuid,
+) -> Result<()> {
+    let pool = state.db()?;
+    if !repo::team_belongs_to_org(pool, team_id, context.org_id).await? {
+        return Err(AegisError::NotFound("project not found".into()));
+    }
+    if context.can_write() {
         return Ok(());
     }
     let Some(user_id) = context.user_id else {
@@ -128,7 +150,9 @@ async fn assert_project_access(
     };
     match repo::role_in_team(pool, team_id, user_id).await? {
         Some(role) if role == "lead" => Ok(()),
-        _ => Err(AegisError::NotFound("project not found".into())),
+        _ => Err(AegisError::Forbidden(
+            "only a project lead or organisation admin can manage member allocations".into(),
+        )),
     }
 }
 
@@ -3135,7 +3159,7 @@ pub async fn set_member_allocation(
 ) -> Response {
     match async {
         let context = require_reader(&state, &headers).await?;
-        assert_project_access(&state, &context, team_id).await?;
+        assert_project_lead_or_writer(&state, &context, team_id).await?;
         require_plan_feature(
             &state,
             context.org_id,
@@ -3221,7 +3245,7 @@ pub async fn clear_member_allocation(
 ) -> Response {
     match async {
         let context = require_reader(&state, &headers).await?;
-        assert_project_access(&state, &context, team_id).await?;
+        assert_project_lead_or_writer(&state, &context, team_id).await?;
         require_plan_feature(
             &state,
             context.org_id,

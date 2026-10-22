@@ -389,7 +389,7 @@ export default function ProvidersPage() {
                           <th className="px-2.5 sm:px-3 py-2 font-medium">Context</th>
                           <th className="px-2.5 sm:px-3 py-2 font-medium">Blended Price</th>
                           <th className="px-2.5 sm:px-3 py-2 font-medium">Capabilities</th>
-                          <th className="px-2.5 sm:px-3 py-2 font-medium text-right">Copy</th>
+                          <th className="px-2.5 sm:px-3 py-2 font-medium text-right">Copy Model ID</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[var(--color-line)] text-[var(--color-ink)]">
@@ -437,9 +437,10 @@ export default function ProvidersPage() {
                               <button
                                 type="button"
                                 onClick={() => copyToClipboard(m.model_id)}
+                                title="Copy model identifier for API calls"
                                 className="rounded border border-[var(--color-line)] bg-[var(--color-surface2)] px-2 py-0.5 text-[10px] hover:border-[var(--color-ink)] transition-colors"
                               >
-                                {copiedModelId === m.model_id ? "Copied!" : "Copy"}
+                                {copiedModelId === m.model_id ? "Copied ID!" : "Copy Model ID"}
                               </button>
                             </td>
                           </tr>
@@ -723,6 +724,7 @@ export default function ProvidersPage() {
                                 <button
                                   type="button"
                                   onClick={() => copyToClipboard(m.model_id)}
+                                  title="Copy exact model ID to paste into your API requests or code"
                                   className="font-mono text-[11px] font-medium text-[var(--color-accent)] hover:underline"
                                 >
                                   {copiedModelId === m.model_id ? (
@@ -730,10 +732,10 @@ export default function ProvidersPage() {
                                       <svg className="w-2.5 h-2.5 text-[var(--color-positive)]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="3">
                                         <polyline points="20 6 9 17 4 12" />
                                       </svg>
-                                      Copied
+                                      Copied Model ID
                                     </span>
                                   ) : (
-                                    "Copy ID"
+                                    "Copy Model ID"
                                   )}
                                 </button>
                               </div>

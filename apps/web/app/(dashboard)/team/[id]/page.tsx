@@ -70,8 +70,6 @@ export default function ProjectPage() {
   const [addMode, setAddMode] = useState<"existing" | "invite">("existing");
   const [newMemberId, setNewMemberId] = useState("");
   const [newMemberRole, setNewMemberRole] = useState<"lead" | "member">("member");
-  const [newMemberDollarAllocation, setNewMemberDollarAllocation] = useState("");
-  const [newMemberTokenAllocation, setNewMemberTokenAllocation] = useState("");
   const [addingMember, setAddingMember] = useState(false);
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteName, setInviteName] = useState("");
@@ -184,38 +182,8 @@ export default function ProjectPage() {
     setAddingMember(true);
     try {
       await api.addTeamMember(teamId, newMemberId, newMemberRole);
-
-      const dollarStr = newMemberDollarAllocation.replace(/[$,_\s]/g, "");
-      const tokenStr = newMemberTokenAllocation.replace(/[,_\s]/g, "");
-      const dollarVal = dollarStr ? Number(dollarStr) : null;
-      const tokenVal = tokenStr ? Number(tokenStr) : null;
-
-      if (dollarVal !== null && (!Number.isFinite(dollarVal) || dollarVal <= 0)) {
-        setError("Dollar budget must be a positive number.");
-        setAddingMember(false);
-        return;
-      }
-      if (tokenVal !== null && (!Number.isFinite(tokenVal) || tokenVal <= 0)) {
-        setError("Token allocation must be a positive number.");
-        setAddingMember(false);
-        return;
-      }
-
-      const hasDollar = dollarVal !== null && dollarVal > 0;
-      const hasToken = tokenVal !== null && tokenVal > 0;
-
-      if (hasDollar || hasToken) {
-        await api.setMemberAllocation(teamId, newMemberId, {
-          limit_mc: hasDollar ? Math.round(dollarVal! * 1_000_000) : null,
-          limit_tokens: hasToken ? Math.round(tokenVal!) : null,
-          hard_limit: true,
-        });
-      }
-
       await refreshRoster();
       setNewMemberId("");
-      setNewMemberDollarAllocation("");
-      setNewMemberTokenAllocation("");
       // Back to "member" once this project has a lead: the first person added usually
       // should be one, everyone after usually should not.
       setNewMemberRole("member");
@@ -242,22 +210,6 @@ export default function ProjectPage() {
 
       if (inviteRes.user_id) {
         await api.addTeamMember(teamId, inviteRes.user_id, newMemberRole);
-
-        const dollarStr = newMemberDollarAllocation.replace(/[$,_\s]/g, "");
-        const tokenStr = newMemberTokenAllocation.replace(/[,_\s]/g, "");
-        const dollarVal = dollarStr ? Number(dollarStr) : null;
-        const tokenVal = tokenStr ? Number(tokenStr) : null;
-
-        const hasDollar = dollarVal !== null && dollarVal > 0;
-        const hasToken = tokenVal !== null && tokenVal > 0;
-
-        if (hasDollar || hasToken) {
-          await api.setMemberAllocation(teamId, inviteRes.user_id, {
-            limit_mc: hasDollar ? Math.round(dollarVal! * 1_000_000) : null,
-            limit_tokens: hasToken ? Math.round(tokenVal!) : null,
-            hard_limit: true,
-          });
-        }
       }
 
       if (inviteRes.invite_url) {
@@ -289,8 +241,6 @@ export default function ProjectPage() {
 
       setInviteEmail("");
       setInviteName("");
-      setNewMemberDollarAllocation("");
-      setNewMemberTokenAllocation("");
       setNewMemberRole("member");
 
       await Promise.all([
@@ -402,12 +352,12 @@ export default function ProjectPage() {
       <>
         <SectionHeader
           title="Project not found"
-          description="Either it does not exist, or you have no standing in it. Only an organisation owner or admin, or this project's own lead, can open a project."
+          description="Either this project does not exist, or you have not been added to it yet. Ask an organisation admin or owner to add you to this project."
         />
         <Card>
           <EmptyState
             title="Nothing to show"
-            description="Ask an organisation admin to add you to this project, or pick one you lead."
+            description="Ask an organisation admin or owner to add you to this project, or select a project you belong to."
           />
         </Card>
         <div className="mt-4">
@@ -800,20 +750,6 @@ export default function ProjectPage() {
                           ))}
                       </select>
                     </div>
-                    <Field
-                      label="Dollar budget ($)"
-                      id="new-member-dollar-allocation"
-                      value={newMemberDollarAllocation}
-                      onChange={setNewMemberDollarAllocation}
-                      placeholder="Optional (e.g. 50.00)"
-                    />
-                    <Field
-                      label="Token allocation"
-                      id="new-member-token-allocation"
-                      value={newMemberTokenAllocation}
-                      onChange={setNewMemberTokenAllocation}
-                      placeholder="Optional (e.g. 100,000)"
-                    />
                     <div>
                       <label
                         htmlFor="new-member-role"
@@ -840,7 +776,7 @@ export default function ProjectPage() {
                 ) : (
                   <form
                     onSubmit={handleInviteAndAddToProject}
-                    className="grid gap-3 sm:grid-cols-[1.3fr_1.1fr_0.9fr_0.9fr_auto_auto] sm:items-end"
+                    className="grid gap-3 sm:grid-cols-[1.8fr_1.4fr_1fr_auto] sm:items-end"
                   >
                     <Field
                       label="Colleague's work email"
@@ -857,20 +793,6 @@ export default function ProjectPage() {
                       value={inviteName}
                       onChange={setInviteName}
                       placeholder="Alex Mercer"
-                    />
-                    <Field
-                      label="Dollar budget ($)"
-                      id="invite-member-dollar-allocation"
-                      value={newMemberDollarAllocation}
-                      onChange={setNewMemberDollarAllocation}
-                      placeholder="e.g. 50.00"
-                    />
-                    <Field
-                      label="Token allocation"
-                      id="invite-member-token-allocation"
-                      value={newMemberTokenAllocation}
-                      onChange={setNewMemberTokenAllocation}
-                      placeholder="e.g. 100,000"
                     />
                     <div>
                       <label
@@ -899,11 +821,7 @@ export default function ProjectPage() {
               </div>
             )}
             <p className="mt-2 text-xs font-medium leading-relaxed text-[var(--color-muted-light)]">
-              A <span className="font-bold">lead</span> may open this project and manage
-              its roster, allocations, and routing default without full organisation
-              admin. A <span className="font-bold">member</span> is an attribution and
-              allocation target: their spend here is tracked and capped, but reading this
-              page needs org admin or lead standing.
+              A <span className="font-bold">lead</span> may manage this project&apos;s roster and routing default. A <span className="font-bold">member</span> is an active team contributor whose usage and spend are attributed to this project. Monthly budgets are assigned when issuing API keys.
             </p>
           </Card>
 
