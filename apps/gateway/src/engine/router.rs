@@ -173,6 +173,12 @@ impl Router {
                 if let Some(anchor) = pricing.anchor_model_for(&request.model, inputs.plan_tier_ceiling) {
                     anchor
                 } else {
+                    if !is_allowed(&request.model, inputs) {
+                        return Err(AegisError::ModelNotAllowed(format!(
+                            "model {} is not permitted by this API key's allowed scope",
+                            request.model
+                        )));
+                    }
                     return Ok(RoutingDecision {
                         served_model: request.model.clone(),
                         provider: infer_provider(&request.model),
@@ -190,7 +196,14 @@ impl Router {
         };
 
         // [1] The caller's escape hatch outranks everything we might prefer.
+        // A passthrough hint cannot bypass the API key's explicit allowed model scope.
         if inputs.hint == RoutingHint::Passthrough {
+            if !is_allowed(&requested.model_id, inputs) && !is_allowed(&request.model, inputs) {
+                return Err(AegisError::ModelNotAllowed(format!(
+                    "model {} is not permitted by this API key's allowed scope",
+                    requested.model_id
+                )));
+            }
             return Ok(self.passthrough(requested, RoutingReason::UserOverride));
         }
 
@@ -338,14 +351,14 @@ impl Router {
         // is the one trade this product must never make silently, so it is expressed
         // twice on purpose.
         let Some(target_tier) = effective_hint.target_tier(classification.complexity) else {
-            return Ok(self.passthrough_capped(
+            return self.passthrough_capped(
                 requested,
                 pricing,
                 health,
                 requirements,
                 inputs,
                 Some(classification.score),
-            ));
+            );
         };
 
         // Budget pressure tightens the ceiling for requests that were already going to be
@@ -381,14 +394,14 @@ impl Router {
         }
 
         // [4] Nothing cheaper was both capable and available.
-        Ok(self.passthrough_capped(
+        self.passthrough_capped(
             requested,
             pricing,
             health,
             requirements,
             inputs,
             Some(classification.score),
-        ))
+        )
     }
 
     /// Classify without routing. Used by the request log and by the bandit's replay.
@@ -431,7 +444,7 @@ impl Router {
         requirements: Requirements,
         inputs: &RoutingInputs<'_>,
         score: Option<f32>,
-    ) -> RoutingDecision {
+    ) -> Result<RoutingDecision> {
         let allowed_by_plan = inputs
             .plan_tier_ceiling
             .is_none_or(|ceiling| requested.tier <= ceiling);
@@ -441,7 +454,7 @@ impl Router {
             is_provider_configured(&requested.provider, &requested.model_id, inputs);
 
         if allowed_by_plan && allowed_by_list && provider_up && provider_configured {
-            return RoutingDecision {
+            return Ok(RoutingDecision {
                 served_model: requested.model_id.clone(),
                 provider: requested.provider.clone(),
                 reason: RoutingReason::Passthrough,
@@ -451,7 +464,7 @@ impl Router {
                     "no cheaper model could serve this request without a quality downgrade; served on the model you asked for"
                         .to_string(),
                 ],
-            };
+            });
         }
 
         let ceiling = inputs.plan_tier_ceiling.unwrap_or(ModelTier::Frontier);
@@ -472,7 +485,7 @@ impl Router {
             });
 
         match fallback {
-            Some(model) => RoutingDecision {
+            Some(model) => Ok(RoutingDecision {
                 served_model: model.model_id.clone(),
                 provider: model.provider.clone(),
                 // Substitution, not policy. Recording an outage-driven substitution as
@@ -490,20 +503,28 @@ impl Router {
                     allowed_by_list,
                     provider_configured,
                 )],
-            },
-            // Nothing at all is available. Passing through gives the provider a chance to
-            // answer and the caller a real upstream error rather than one we invented.
-            None => RoutingDecision {
-                served_model: requested.model_id.clone(),
-                provider: requested.provider.clone(),
-                reason: RoutingReason::Passthrough,
-                complexity_score: score,
-                candidates_considered: 0,
-                explanation: vec![
-                    "no permitted model is currently available; sent to the requested model so the provider's own error reaches you rather than one we invented"
-                        .to_string(),
-                ],
-            },
+            }),
+            // Nothing at all is available. If the model was disallowed by the key's allowed scope,
+            // refuse rather than leaking access to a forbidden model.
+            None => {
+                if !allowed_by_list {
+                    return Err(AegisError::ModelNotAllowed(format!(
+                        "model {} is not permitted by this API key's allowed scope",
+                        requested.model_id
+                    )));
+                }
+                Ok(RoutingDecision {
+                    served_model: requested.model_id.clone(),
+                    provider: requested.provider.clone(),
+                    reason: RoutingReason::Passthrough,
+                    complexity_score: score,
+                    candidates_considered: 0,
+                    explanation: vec![
+                        "no permitted model is currently available; sent to the requested model so the provider's own error reaches you rather than one we invented"
+                            .to_string(),
+                    ],
+                })
+            }
         }
     }
 
@@ -818,8 +839,8 @@ fn is_provider_configured(provider: &str, _model_id: &str, inputs: &RoutingInput
     }
 }
 
-/// Whether a model is on the org's allowlist.
-fn is_allowed(model_id: &str, inputs: &RoutingInputs<'_>) -> bool {
+/// Whether a model is on the key / org's allowlist.
+pub(crate) fn is_allowed(model_id: &str, inputs: &RoutingInputs<'_>) -> bool {
     match &inputs.allowed_models {
         None => true,
         Some(allowed) => allowed.iter().any(|a| {
@@ -834,6 +855,11 @@ fn is_allowed(model_id: &str, inputs: &RoutingInputs<'_>) -> bool {
             }
             if let Some((provider, bare)) = model_id.split_once('/') {
                 if a == provider || a == bare {
+                    return true;
+                }
+            }
+            if let Some((_a_provider, a_bare)) = a.split_once('/') {
+                if a_bare == model_id {
                     return true;
                 }
             }
@@ -2111,5 +2137,59 @@ mod tests {
             "google/gemini-1.5-flash",
             &inputs_groq_wildcard
         ));
+    }
+
+    #[test]
+    fn is_allowed_supports_granular_model_scoping() {
+        let inputs_mixed = RoutingInputs {
+            allowed_models: Some(vec![
+                "anthropic/claude-3-5-sonnet".to_string(),
+                "anthropic/claude-3-5-haiku".to_string(),
+                "openai/*".to_string(),
+            ]),
+            ..RoutingInputs::default()
+        };
+        // Allowed exact models from anthropic (both canonical and bare)
+        assert!(is_allowed("anthropic/claude-3-5-sonnet", &inputs_mixed));
+        assert!(is_allowed("claude-3-5-sonnet", &inputs_mixed));
+        assert!(is_allowed("anthropic/claude-3-5-haiku", &inputs_mixed));
+        assert!(is_allowed("claude-3-5-haiku", &inputs_mixed));
+
+        // Disallowed expensive models from anthropic
+        assert!(!is_allowed("anthropic/claude-fable-5", &inputs_mixed));
+        assert!(!is_allowed("claude-fable-5", &inputs_mixed));
+        assert!(!is_allowed("anthropic/claude-opus-5", &inputs_mixed));
+        assert!(!is_allowed("claude-3-opus", &inputs_mixed));
+
+        // Allowed provider wildcard for openai
+        assert!(is_allowed("openai/gpt-4o", &inputs_mixed));
+        assert!(is_allowed("openai/gpt-4o-mini", &inputs_mixed));
+
+        // Disallowed unlisted provider google
+        assert!(!is_allowed("google/gemini-1.5-flash", &inputs_mixed));
+    }
+
+    #[test]
+    fn disallowed_model_refuses_passthrough_and_unpriced() {
+        let inputs_scoped = RoutingInputs {
+            allowed_models: Some(vec!["anthropic/claude-3-5-sonnet".to_string()]),
+            hint: RoutingHint::Passthrough,
+            ..RoutingInputs::default()
+        };
+
+        // Allowed model with passthrough succeeds
+        let req_allowed = NormalizedRequest::simple("anthropic/claude-3-5-sonnet", "hi");
+        let res_allowed = Router::new().route(&req_allowed, &pricing(), &healthy(), &inputs_scoped);
+        assert!(res_allowed.is_ok());
+
+        // Disallowed model with passthrough is rejected with ModelNotAllowed
+        let req_disallowed = NormalizedRequest::simple("openai/gpt-4o", "hi");
+        let res_disallowed = Router::new().route(&req_disallowed, &pricing(), &healthy(), &inputs_scoped);
+        assert!(matches!(res_disallowed, Err(AegisError::ModelNotAllowed(_))));
+
+        // Unpriced model outside allowed scope is rejected with ModelNotAllowed
+        let req_unpriced = NormalizedRequest::simple("unlisted-provider/custom-model", "hi");
+        let res_unpriced = Router::new().route(&req_unpriced, &pricing(), &healthy(), &inputs_scoped);
+        assert!(matches!(res_unpriced, Err(AegisError::ModelNotAllowed(_))));
     }
 }

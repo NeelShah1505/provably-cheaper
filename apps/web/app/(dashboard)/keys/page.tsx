@@ -9,6 +9,7 @@ import {
   type CreatedKey,
   type KeyRequest,
   type Member,
+  type ModelPrice,
   type OrgResponse,
   type ProviderCredential,
   type RoutingMode,
@@ -26,6 +27,10 @@ import {
   Td,
   Th,
 } from "@/components/ui";
+import {
+  ProviderModelScopePicker,
+  parseScope,
+} from "@/components/provider-model-scope-picker";
 import { formatRelative, formatUsd } from "@/lib/format";
 import { copyToClipboard } from "@/lib/clipboard";
 import { useAuth } from "@/lib/auth-context";
@@ -38,77 +43,6 @@ const ROUTING_MODE_LABEL: Record<RoutingMode, string> = {
   economy: "Economy",
   passthrough: "Passthrough",
 };
-
-/**
- * Every provider a key's `allowed_models` scope can name - the same bare-provider-name
- * convention `engine::router::is_allowed()` already matches (see `providers/page.tsx`'s
- * identical list). Deliberately not a full model picker: scoping to a provider is the
- * granularity customers actually ask for ("this key may only spend on Groq"), and a
- * hundred-model checklist would be a worse UI for that than a handful of provider chips.
- */
-const SCOPE_PROVIDERS = [
-  "openai",
-  "anthropic",
-  "google",
-  "vertex",
-  "bedrock",
-  "nvidia",
-  "grok",
-  "qwen",
-  "zai",
-  "minimax",
-  "openrouter",
-  "deepseek",
-  "mistral",
-  "groq",
-  "moonshot",
-] as const;
-
-/**
- * The provider multi-select used both at key creation and when editing an existing key's
- * scope - a set of toggle chips rather than a `<select multiple>`, which is desktop-only
- * usable and gives no visual sense of how many are already chosen.
- */
-function ScopeChips({
-  selected,
-  onToggle,
-  disabled,
-  allowedProviders,
-}: {
-  selected: Set<string>;
-  onToggle: (provider: string) => void;
-  disabled?: boolean;
-  allowedProviders?: string[];
-}) {
-  const providerOptions =
-    allowedProviders && allowedProviders.length > 0
-      ? Array.from(new Set([...allowedProviders, ...Array.from(selected)]))
-      : SCOPE_PROVIDERS;
-
-  return (
-    <div className="flex flex-wrap gap-1.5">
-      {providerOptions.map((provider) => {
-        const active = selected.has(provider);
-        return (
-          <button
-            key={provider}
-            type="button"
-            disabled={disabled}
-            onClick={() => onToggle(provider)}
-            aria-pressed={active}
-            className={`rounded-full border px-2.5 py-1 text-[11px] font-bold transition-colors disabled:opacity-50 ${
-              active
-                ? "border-[var(--color-accent-dark)] bg-[var(--color-accent)] text-[var(--color-surface)]"
-                : "border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-ink)] hover:border-[var(--color-accent)]"
-            }`}
-          >
-            {provider}
-          </button>
-        );
-      })}
-    </div>
-  );
-}
 
 /**
  * API key management.
@@ -129,6 +63,7 @@ export default function KeysPage() {
   const [teams, setTeams] = useState<Team[]>([]);
   const [members, setMembers] = useState<Member[]>([]);
   const [configuredProviders, setConfiguredProviders] = useState<string[]>([]);
+  const [allModels, setAllModels] = useState<ModelPrice[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -175,17 +110,19 @@ export default function KeysPage() {
 
   async function load() {
     try {
-      const [keysResponse, teamsResponse, membersResponse, provsResponse, orgResponse] = await Promise.all([
+      const [keysResponse, teamsResponse, membersResponse, provsResponse, orgResponse, modelsResponse] = await Promise.all([
         api.listKeys(),
         api.listTeams().catch(() => ({ teams: [] as Team[] })),
         api.listMembers().catch(() => ({ members: [] as Member[] })),
         api.listProviders().catch(() => ({ providers: [] as ProviderCredential[] })),
         api.org().catch(() => null),
+        api.models().catch(() => ({ models: [] as ModelPrice[] })),
       ]);
       setKeys(keysResponse.keys);
       setTeams(teamsResponse.teams);
       setMembers(membersResponse.members);
       setOrg(orgResponse);
+      setAllModels(modelsResponse.models);
       if (provsResponse?.providers && provsResponse.providers.length > 0) {
         const provs = Array.from(new Set(provsResponse.providers.map((p) => p.provider)));
         setConfiguredProviders(provs);
@@ -495,18 +432,6 @@ export default function KeysPage() {
     }
   }
 
-  function toggleDraftScope(provider: string) {
-    setDraftScope((current) => {
-      const next = new Set(current);
-      if (next.has(provider)) {
-        next.delete(provider);
-      } else {
-        next.add(provider);
-      }
-      return next;
-    });
-  }
-
   function startEditingRate(key: ApiKey) {
     setRateDraft(String(key.rate_limit_per_minute));
     setEditingRateFor(key.id);
@@ -700,29 +625,16 @@ export default function KeysPage() {
               </div>
             </div>
             <div className="sm:col-span-2">
-              <label className="mb-1 block text-sm font-medium text-[var(--color-muted)]">
-                Allowed scope
+              <label className="mb-1.5 block text-sm font-semibold text-[var(--color-ink)]">
+                Allowed scope &amp; model sub-options
               </label>
-              <ScopeChips
+              <ProviderModelScopePicker
                 selected={newKeyScope}
-                allowedProviders={configuredProviders}
-                onToggle={(provider) =>
-                  setNewKeyScope((current) => {
-                    const next = new Set(current);
-                    if (next.has(provider)) {
-                      next.delete(provider);
-                    } else {
-                      next.add(provider);
-                    }
-                    return next;
-                  })
-                }
+                onChange={setNewKeyScope}
+                configuredProviders={configuredProviders}
+                models={allModels}
+                disabled={creating}
               />
-              <p className="mt-1.5 text-xs text-[var(--color-muted)]">
-                {newKeyScope.size === 0
-                  ? "Nothing selected - the key may spend on any configured provider."
-                  : `Restricted to ${[...newKeyScope].join(", ")}.`}
-              </p>
             </div>
             <div className="sm:col-span-2 flex justify-end">
               <Button
@@ -1075,20 +987,28 @@ export default function KeysPage() {
                       )}
                     </Td>
                     <Td>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {key.allowed_models && key.allowed_models.length > 0 ? (
-                          <div className="flex flex-wrap gap-1">
-                            {key.allowed_models.map((m) => (
-                              <Badge key={m} tone="accent" size="sm">
-                                {m}
+                      <div className="flex flex-wrap items-center gap-1.5 max-w-[260px]">
+                        {(() => {
+                          const scopes = parseScope(key.allowed_models);
+                          if (scopes.length === 0) {
+                            return (
+                              <Badge tone="neutral" size="sm">
+                                All configured
                               </Badge>
-                            ))}
-                          </div>
-                        ) : (
-                          <span className="text-[11px] font-medium text-[var(--color-muted-light)]">
-                            All configured
-                          </span>
-                        )}
+                            );
+                          }
+                          return scopes.map((s) => (
+                            <span
+                              key={s.provider}
+                              title={s.isAll ? `All ${s.provider} models permitted` : s.models.join(", ")}
+                              className="inline-flex items-center gap-1"
+                            >
+                              <Badge tone={s.isAll ? "accent" : "warm"} size="sm">
+                                {s.provider}: {s.isAll ? "all" : `${s.models.length} model${s.models.length === 1 ? "" : "s"}`}
+                              </Badge>
+                            </span>
+                          ));
+                        })()}
                         {!revoked && canManageKeys && (
                           <button
                             type="button"
@@ -1097,7 +1017,7 @@ export default function KeysPage() {
                                 ? setEditingScopeFor(null)
                                 : startEditingScope(key)
                             }
-                            className="text-[11px] font-bold text-[var(--color-accent)] hover:underline"
+                            className="text-[11px] font-bold text-[var(--color-accent)] hover:underline cursor-pointer ml-1"
                           >
                             {isEditingScope ? "Cancel" : "Edit"}
                           </button>
@@ -1296,35 +1216,36 @@ export default function KeysPage() {
                         colSpan={9}
                         className="border-b border-[var(--color-line)] bg-[var(--color-surface2)] px-4 py-4"
                       >
-                        <div className="flex flex-wrap items-end gap-4">
-                          <div className="flex-1">
-                            <p className="mb-1.5 text-xs font-bold text-[var(--color-ink)]">
-                              Allowed scope for &ldquo;{key.name}&rdquo;
-                            </p>
-                            <ScopeChips
-                              selected={draftScope}
-                              allowedProviders={configuredProviders}
-                              onToggle={toggleDraftScope}
-                              disabled={savingScope}
-                            />
-                            <p className="mt-1.5 text-xs text-[var(--color-muted)]">
-                              {draftScope.size === 0
-                                ? "Nothing selected - saving will restore unrestricted access to every configured provider."
-                                : `Restricted to ${[...draftScope].join(", ")}.`}
-                            </p>
+                        <div className="space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              <p className="text-xs font-bold text-[var(--color-ink)]">
+                                Allowed scope for &ldquo;{key.name}&rdquo; ({key.key_prefix}&hellip;)
+                              </p>
+                              <p className="text-[11px] text-[var(--color-muted)]">
+                                Add or subtract allowed providers and models for this key at any time.
+                              </p>
+                            </div>
+                            <div className="flex gap-2">
+                              <Button
+                                variant="secondary"
+                                disabled={savingScope}
+                                onClick={() => setEditingScopeFor(null)}
+                              >
+                                Cancel
+                              </Button>
+                              <Button disabled={savingScope} onClick={() => saveScope(key)}>
+                                {savingScope ? "Saving…" : "Save scope"}
+                              </Button>
+                            </div>
                           </div>
-                          <div className="flex gap-2">
-                            <Button
-                              variant="secondary"
-                              disabled={savingScope}
-                              onClick={() => setEditingScopeFor(null)}
-                            >
-                              Cancel
-                            </Button>
-                            <Button disabled={savingScope} onClick={() => saveScope(key)}>
-                              {savingScope ? "Saving…" : "Save scope"}
-                            </Button>
-                          </div>
+                          <ProviderModelScopePicker
+                            selected={draftScope}
+                            onChange={setDraftScope}
+                            configuredProviders={configuredProviders}
+                            models={allModels}
+                            disabled={savingScope}
+                          />
                         </div>
                       </td>
                     </tr>

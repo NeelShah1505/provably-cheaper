@@ -909,7 +909,13 @@ pub async fn execute_with_headroom(
         &decision.provider,
         &requested_model,
         &requested_provider,
-        &alternates_for(state, &request, &decision, configured_providers.as_ref()),
+        &alternates_for(
+            state,
+            &request,
+            &decision,
+            configured_providers.as_ref(),
+            auth.allowed_models.as_ref(),
+        ),
     );
 
     clock.enter_provider();
@@ -1353,7 +1359,13 @@ pub(crate) async fn open_stream_for(
         &decision.provider,
         requested_model,
         &requested_provider,
-        &alternates_for(state, request, decision, configured.as_ref()),
+        &alternates_for(
+            state,
+            request,
+            decision,
+            configured.as_ref(),
+            auth.allowed_models.as_ref(),
+        ),
     );
     open_stream_with_fallback(state, auth, request, &chain).await
 }
@@ -1560,6 +1572,7 @@ fn alternates_for(
     request: &NormalizedRequest,
     decision: &crate::engine::router::RoutingDecision,
     configured_providers: Option<&std::collections::HashSet<String>>,
+    allowed_models: Option<&Vec<String>>,
 ) -> Vec<(String, String)> {
     let pricing = state.pricing();
     let Some(selected) = pricing.get(&decision.served_model) else {
@@ -1582,6 +1595,19 @@ fn alternates_for(
                     || (configured.contains("openrouter")
                         && (m.provider == "openrouter" || m.model_id.starts_with("openrouter/")))
             }
+            None => true,
+        })
+        .filter(|m| match allowed_models {
+            Some(allowed) => allowed.iter().any(|a| {
+                let a = a.trim();
+                a == "*"
+                    || a == m.model_id
+                    || a == m.bare_name()
+                    || a == m.provider
+                    || a == format!("{}/*", m.provider)
+                    || (a.ends_with("/*") && m.model_id.starts_with(&a[..a.len() - 1]))
+                    || a.split_once('/').map(|(_, b)| b == m.bare_name() || b == m.model_id).unwrap_or(false)
+            }),
             None => true,
         })
         .filter(|m| crate::metering::pricing::PricingTable::satisfies(m, requirements))
@@ -2273,7 +2299,13 @@ async fn stream_chat(
         &decision.provider,
         &requested_model,
         &requested_provider,
-        &alternates_for(state, &request, &decision, configured_providers.as_ref()),
+        &alternates_for(
+            state,
+            &request,
+            &decision,
+            configured_providers.as_ref(),
+            auth_context.allowed_models.as_ref(),
+        ),
     );
 
     let opened = match open_stream_with_fallback(state, auth_context, &request, &chain).await {
