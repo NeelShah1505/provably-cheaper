@@ -68,7 +68,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/models", get(openai_compat::list_models))
         .route("/v1/v1/models", get(openai_compat::list_models))
         .route("/api/v1/models", get(openai_compat::list_models))
-        .route("/api/models", get(openai_compat::list_models))
         .route("/v1/embeddings", post(openai_compat::embeddings))
         .route("/embeddings", post(openai_compat::embeddings))
         .route("/api/v1/embeddings", post(openai_compat::embeddings))
@@ -628,5 +627,11 @@ mod tests {
         config.app_url = "https://app.aegis.dev".into();
 
         assert!(config.validate_for_tests().is_ok());
+    }
+
+    #[tokio::test]
+    async fn router_constructs_without_route_collisions() {
+        let state = AppState::for_tests();
+        let _ = build_router(state);
     }
 }
