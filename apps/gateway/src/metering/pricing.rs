@@ -433,6 +433,51 @@ impl PricingTable {
         None
     }
 
+    /// Returns the anchor model pricing for a given requested model identifier, taking into account
+    /// an optional key-level `allowed_models` list.
+    ///
+    /// If `allowed_models` is provided and the requested model is virtual, it resolves to the highest
+    /// capable model *within* the permitted scope so dynamic smart routing operates over the member's
+    /// allowed models.
+    pub fn anchor_model_for_scoped(
+        &self,
+        requested: &str,
+        plan_ceiling: Option<crate::types::ModelTier>,
+        allowed_models: Option<&[String]>,
+    ) -> Option<&ModelPricing> {
+        if let Some(concrete) = self.get(requested) {
+            return Some(concrete);
+        }
+        let norm = requested.trim().to_ascii_lowercase();
+        if norm == "auto"
+            || norm == "balanced"
+            || norm == "quality"
+            || norm == "economy"
+            || norm == "speed"
+            || norm == "cheap"
+        {
+            if let Some(allowed) = allowed_models {
+                if !allowed.is_empty() {
+                    let scoped = self
+                        .all()
+                        .filter(|m| m.supports_chat && plan_ceiling.is_none_or(|c| m.tier <= c))
+                        .filter(|m| is_model_in_allowed_list(&m.model_id, allowed))
+                        .max_by(|a, b| {
+                            a.tier
+                                .cmp(&b.tier)
+                                .then_with(|| a.blended_per_mtok().cmp(&b.blended_per_mtok()))
+                                .then_with(|| b.model_id.cmp(&a.model_id))
+                        });
+                    if let Some(m) = scoped {
+                        return Some(m);
+                    }
+                }
+            }
+            return self.anchor_model_for(requested, plan_ceiling);
+        }
+        None
+    }
+
     /// Every active model.
     pub fn all(&self) -> impl Iterator<Item = &ModelPricing> {
         self.by_canonical.values().filter(|m| m.is_active)
@@ -2344,6 +2389,35 @@ fn strip_date_suffix(name: &str) -> Option<&str> {
         && digits[7] == '-'
         && digits[8..10].iter().all(|c| c.is_ascii_digit());
     shape_ok.then_some(base)
+}
+
+/// Match a model ID against an allowlist pattern.
+///
+/// Supports exact canonical matches (`anthropic/claude-3-5-sonnet`), exact bare matches (`claude-3-5-sonnet`),
+/// provider wildcards (`anthropic/*`), and provider shortcuts (`anthropic`).
+pub fn is_model_in_allowed_list(model_id: &str, allowed: &[String]) -> bool {
+    allowed.iter().any(|a| {
+        let a = a.trim();
+        if a == "*" || a == model_id {
+            return true;
+        }
+        if let Some(prefix) = a.strip_suffix("/*") {
+            if model_id.starts_with(&format!("{prefix}/")) {
+                return true;
+            }
+        }
+        if let Some((provider, bare)) = model_id.split_once('/') {
+            if a == provider || a == bare {
+                return true;
+            }
+        }
+        if let Some((_req_prov, req_bare)) = a.split_once('/') {
+            if req_bare == model_id {
+                return true;
+            }
+        }
+        false
+    })
 }
 
 #[cfg(test)]

@@ -964,7 +964,7 @@ pub async fn execute_with_headroom(
     };
 
     let baseline_cost = pricing
-        .anchor_model_for(&requested_model, plan_ceiling)
+        .anchor_model_for_scoped(&requested_model, plan_ceiling, auth.allowed_models.as_deref())
         .and_then(|m| pricing.cost_of(&m.model_id, &uncompressed_tokens))
         .or_else(|| {
             pricing.cost_of(&requested_model, &uncompressed_tokens)
@@ -2475,7 +2475,11 @@ async fn stream_chat(
             .unwrap_or(MicroCents::ZERO);
         let baseline_cost = state_for_stream
             .pricing()
-            .anchor_model_for(&requested_model, None)
+            .anchor_model_for_scoped(
+                &requested_model,
+                None,
+                auth_for_stream.allowed_models.as_deref(),
+            )
             .and_then(|m| state_for_stream.pricing().cost_of(&m.model_id, &tokens))
             .or_else(|| {
                 state_for_stream

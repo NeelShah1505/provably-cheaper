@@ -167,13 +167,58 @@ impl Router {
         // whether it exists.
         // Exception: virtual modes like "auto", "balanced", etc. resolve to an anchor model
         // and infer the effective hint.
+        let is_virtual = RoutingHint::from_model_str(&request.model).is_some()
+            || {
+                let norm = request.model.trim().to_ascii_lowercase();
+                norm == "auto"
+                    || norm == "balanced"
+                    || norm == "quality"
+                    || norm == "economy"
+                    || norm == "speed"
+                    || norm == "cheap"
+            };
+
         let requested = match pricing.get(&request.model) {
             Some(m) => m,
             None => {
-                if let Some(anchor) = pricing.anchor_model_for(&request.model, inputs.plan_tier_ceiling) {
-                    anchor
+                if is_virtual {
+                    // When routing a virtual model, resolve the anchor dynamically within
+                    // this API key's permitted, configured, and available models.
+                    let scoped_anchor = pricing
+                        .all()
+                        .filter(|m| m.supports_chat)
+                        .filter(|m| inputs.plan_tier_ceiling.is_none_or(|c| m.tier <= c))
+                        .filter(|m| is_allowed_model(&m.model_id, inputs, Some(pricing)))
+                        .filter(|m| is_provider_configured(&m.provider, &m.model_id, inputs))
+                        .filter(|m| health.is_available(&m.provider))
+                        .filter(|m| PricingTable::satisfies(m, requirements))
+                        .max_by(|a, b| {
+                            a.tier
+                                .cmp(&b.tier)
+                                .then_with(|| a.blended_per_mtok().cmp(&b.blended_per_mtok()))
+                                .then_with(|| b.model_id.cmp(&a.model_id))
+                        });
+
+                    if let Some(anchor) = scoped_anchor {
+                        anchor
+                    } else if inputs.allowed_models.is_none() {
+                        if let Some(fallback_anchor) =
+                            pricing.anchor_model_for(&request.model, inputs.plan_tier_ceiling)
+                        {
+                            fallback_anchor
+                        } else {
+                            return Err(AegisError::ModelNotAllowed(
+                                "no available models match provider configuration".to_string(),
+                            ));
+                        }
+                    } else {
+                        return Err(AegisError::ModelNotAllowed(
+                            "no active models permitted by this API key's allowed scope are currently available"
+                                .to_string(),
+                        ));
+                    }
                 } else {
-                    if !is_allowed(&request.model, inputs) {
+                    if !is_allowed_model(&request.model, inputs, Some(pricing)) {
                         return Err(AegisError::ModelNotAllowed(format!(
                             "model {} is not permitted by this API key's allowed scope",
                             request.model
@@ -198,7 +243,9 @@ impl Router {
         // [1] The caller's escape hatch outranks everything we might prefer.
         // A passthrough hint cannot bypass the API key's explicit allowed model scope.
         if inputs.hint == RoutingHint::Passthrough {
-            if !is_allowed(&requested.model_id, inputs) && !is_allowed(&request.model, inputs) {
+            if !is_allowed_model(&requested.model_id, inputs, Some(pricing))
+                && !is_allowed_model(&request.model, inputs, Some(pricing))
+            {
                 return Err(AegisError::ModelNotAllowed(format!(
                     "model {} is not permitted by this API key's allowed scope",
                     requested.model_id
@@ -274,6 +321,7 @@ impl Router {
                         inputs,
                         RoutingReason::Policy,
                         Some(&classification),
+                        false,
                     ) {
                         return Ok(decision);
                     }
@@ -351,6 +399,23 @@ impl Router {
         // is the one trade this product must never make silently, so it is expressed
         // twice on purpose.
         let Some(target_tier) = effective_hint.target_tier(classification.complexity) else {
+            if is_virtual {
+                let mut explanation = classification.explain();
+                explanation.push(format!(
+                    "smart-routed to {} ({} tier, score {:.2}) across permitted key models to preserve reasoning quality for complex prompt",
+                    requested.model_id,
+                    requested.tier.as_str(),
+                    classification.score
+                ));
+                return Ok(RoutingDecision {
+                    served_model: requested.model_id.clone(),
+                    provider: requested.provider.clone(),
+                    reason: RoutingReason::Complexity,
+                    complexity_score: Some(classification.score),
+                    candidates_considered: 1,
+                    explanation,
+                });
+            }
             return self.passthrough_capped(
                 requested,
                 pricing,
@@ -358,6 +423,7 @@ impl Router {
                 requirements,
                 inputs,
                 Some(classification.score),
+                is_virtual,
             );
         };
 
@@ -389,6 +455,7 @@ impl Router {
             inputs,
             RoutingReason::Complexity,
             Some(&classification),
+            is_virtual,
         ) {
             return Ok(decision);
         }
@@ -401,6 +468,7 @@ impl Router {
             requirements,
             inputs,
             Some(classification.score),
+            is_virtual,
         )
     }
 
@@ -422,14 +490,18 @@ impl Router {
             candidates_considered: 0,
             explanation: vec![match reason {
                 RoutingReason::UserOverride => {
-                    "the caller sent X-Aegis-Routing-Hint: passthrough, which overrides                      every other consideration"
-                        .to_string()
+                    format!(
+                        "caller sent X-Aegis-Routing-Hint: passthrough; served on requested model {} unchanged",
+                        requested.model_id
+                    )
                 }
                 RoutingReason::Policy => {
-                    "an organisation policy requires this request to pass through                      unchanged"
-                        .to_string()
+                    format!(
+                        "an organisation policy requires request for {} to pass through unchanged",
+                        requested.model_id
+                    )
                 }
-                _ => "served on the requested model unchanged".to_string(),
+                _ => format!("served on requested model {} unchanged", requested.model_id),
             }],
         }
     }
@@ -444,26 +516,41 @@ impl Router {
         requirements: Requirements,
         inputs: &RoutingInputs<'_>,
         score: Option<f32>,
+        is_virtual: bool,
     ) -> Result<RoutingDecision> {
         let allowed_by_plan = inputs
             .plan_tier_ceiling
             .is_none_or(|ceiling| requested.tier <= ceiling);
-        let allowed_by_list = is_allowed(&requested.model_id, inputs);
+        let allowed_by_list = is_allowed_model(&requested.model_id, inputs, Some(pricing));
         let provider_up = health.is_available(&requested.provider);
         let provider_configured =
             is_provider_configured(&requested.provider, &requested.model_id, inputs);
 
         if allowed_by_plan && allowed_by_list && provider_up && provider_configured {
+            let reason = if is_virtual {
+                RoutingReason::Complexity
+            } else {
+                RoutingReason::Passthrough
+            };
+            let explanation = if is_virtual {
+                vec![format!(
+                    "smart-routed to {} ({} tier) as the optimal capable model permitted by this API key",
+                    requested.model_id,
+                    requested.tier.as_str()
+                )]
+            } else {
+                vec![
+                    "no cheaper model could serve this request without a quality downgrade; served on the model you asked for"
+                        .to_string(),
+                ]
+            };
             return Ok(RoutingDecision {
                 served_model: requested.model_id.clone(),
                 provider: requested.provider.clone(),
-                reason: RoutingReason::Passthrough,
+                reason,
                 complexity_score: score,
                 candidates_considered: 0,
-                explanation: vec![
-                    "no cheaper model could serve this request without a quality downgrade; served on the model you asked for"
-                        .to_string(),
-                ],
+                explanation,
             });
         }
 
@@ -472,7 +559,7 @@ impl Router {
             .all()
             .filter(|m| m.tier <= ceiling)
             .filter(|m| PricingTable::satisfies(m, requirements))
-            .filter(|m| is_allowed(&m.model_id, inputs))
+            .filter(|m| is_allowed_model(&m.model_id, inputs, Some(pricing)))
             .filter(|m| is_provider_configured(&m.provider, &m.model_id, inputs))
             .filter(|m| health.is_available(&m.provider))
             // Best available, not cheapest: the caller asked for something they cannot
@@ -529,7 +616,7 @@ impl Router {
     }
 
     /// Best capable, available, permitted model at or below `tier`, strictly cheaper than
-    /// the requested model.
+    /// the requested model (or evaluated dynamically across all permitted models for virtual modes).
     ///
     /// "Best" is not simply "cheapest" any more. Three signals shape the order, each one
     /// closing a gap the enterprise readiness audit found:
@@ -557,21 +644,56 @@ impl Router {
         inputs: &RoutingInputs<'_>,
         reason: RoutingReason,
         classification: Option<&Classification>,
+        is_virtual: bool,
     ) -> Option<RoutingDecision> {
         let score = classification.map(|c| c.score);
-        let mut candidates: Vec<_> = pricing
-            .cheaper_alternatives(&requested.model_id, requirements)
-            .into_iter()
-            .filter(|m| m.tier <= tier)
-            .filter(|m| !requirements.tools || m.tier >= ModelTier::Mid)
-            .filter(|m| is_allowed(&m.model_id, inputs))
-            .filter(|m| is_provider_configured(&m.provider, &m.model_id, inputs))
-            .filter(|m| health.is_available(&m.provider))
-            .map(|model| {
-                let health_score = health.score(&model.provider);
-                (model, health_score)
-            })
-            .collect();
+        let mut candidates: Vec<_> = if is_virtual {
+            pricing
+                .all()
+                .filter(|m| PricingTable::satisfies(m, requirements))
+                .filter(|m| m.tier <= tier)
+                .filter(|m| !requirements.tools || m.tier >= ModelTier::Mid)
+                .filter(|m| is_allowed_model(&m.model_id, inputs, Some(pricing)))
+                .filter(|m| is_provider_configured(&m.provider, &m.model_id, inputs))
+                .filter(|m| health.is_available(&m.provider))
+                .map(|model| {
+                    let health_score = health.score(&model.provider);
+                    (model, health_score)
+                })
+                .collect()
+        } else {
+            pricing
+                .cheaper_alternatives(&requested.model_id, requirements)
+                .into_iter()
+                .filter(|m| m.tier <= tier)
+                .filter(|m| !requirements.tools || m.tier >= ModelTier::Mid)
+                .filter(|m| is_allowed_model(&m.model_id, inputs, Some(pricing)))
+                .filter(|m| is_provider_configured(&m.provider, &m.model_id, inputs))
+                .filter(|m| health.is_available(&m.provider))
+                .map(|model| {
+                    let health_score = health.score(&model.provider);
+                    (model, health_score)
+                })
+                .collect()
+        };
+
+        // Fallback for virtual models if no candidate exists in the exact requested tier (e.g. Cheap tier
+        // requested, but this key only has Mid or Premium models permitted): pick the most economical
+        // permitted candidate so we still pick the best/cheapest model available rather than failing.
+        if candidates.is_empty() && is_virtual {
+            candidates = pricing
+                .all()
+                .filter(|m| PricingTable::satisfies(m, requirements))
+                .filter(|m| !requirements.tools || m.tier >= ModelTier::Mid)
+                .filter(|m| is_allowed_model(&m.model_id, inputs, Some(pricing)))
+                .filter(|m| is_provider_configured(&m.provider, &m.model_id, inputs))
+                .filter(|m| health.is_available(&m.provider))
+                .map(|model| {
+                    let health_score = health.score(&model.provider);
+                    (model, health_score)
+                })
+                .collect();
+        }
 
         let considered = candidates.len();
         if candidates.is_empty() {
@@ -649,13 +771,24 @@ impl Router {
                 ));
             }
         }
-        explanation.push(format!(
-            "routed to {} instead of {} ({} cheaper capable alternative{} considered)",
-            model.model_id,
-            requested.model_id,
-            considered,
-            if considered == 1 { "" } else { "s" }
-        ));
+        if is_virtual {
+            explanation.push(format!(
+                "smart-routed to {} ({} tier, score {:.2}) across permitted key models ({} candidate{} evaluated)",
+                model.model_id,
+                model.tier.as_str(),
+                score.unwrap_or(0.0),
+                considered,
+                if considered == 1 { "" } else { "s" }
+            ));
+        } else {
+            explanation.push(format!(
+                "smart-routed to {} instead of {} ({} cheaper capable alternative{} considered)",
+                model.model_id,
+                requested.model_id,
+                considered,
+                if considered == 1 { "" } else { "s" }
+            ));
+        }
         if model_health.is_degraded() {
             explanation.push(format!(
                 "note: {} is currently degraded ({:.0}% recent success) but was still the \
@@ -839,36 +972,45 @@ fn is_provider_configured(provider: &str, _model_id: &str, inputs: &RoutingInput
     }
 }
 
-/// Whether a model is on the key / org's allowlist.
-pub(crate) fn is_allowed(model_id: &str, inputs: &RoutingInputs<'_>) -> bool {
+/// Whether a model is on the key / org's allowlist, optionally checking pricing table aliases.
+pub(crate) fn is_allowed_model(
+    model_id: &str,
+    inputs: &RoutingInputs<'_>,
+    pricing: Option<&PricingTable>,
+) -> bool {
     match &inputs.allowed_models {
         None => true,
-        Some(allowed) => allowed.iter().any(|a| {
-            let a = a.trim();
-            if a == "*" || a == model_id {
+        Some(allowed) => {
+            if crate::metering::pricing::is_model_in_allowed_list(model_id, allowed)
+                || allowed.iter().any(|a| a.trim() == infer_provider(model_id))
+            {
                 return true;
             }
-            if let Some(prefix) = a.strip_suffix("/*") {
-                if model_id.starts_with(&format!("{prefix}/")) {
-                    return true;
+            if let Some(table) = pricing {
+                let canonical_target = table.resolve(model_id).unwrap_or(model_id);
+                for a in allowed {
+                    let trimmed = a.trim();
+                    if let Some(resolved) = table.resolve(trimmed) {
+                        if resolved == model_id || resolved == canonical_target {
+                            return true;
+                        }
+                    }
+                    if let Some((_prov, bare)) = trimmed.split_once('/') {
+                        if let Some(resolved) = table.resolve(bare) {
+                            if resolved == model_id || resolved == canonical_target {
+                                return true;
+                            }
+                        }
+                    }
                 }
-            }
-            if let Some((provider, bare)) = model_id.split_once('/') {
-                if a == provider || a == bare {
-                    return true;
-                }
-            }
-            if let Some((_a_provider, a_bare)) = a.split_once('/') {
-                if a_bare == model_id {
-                    return true;
-                }
-            }
-            if a == infer_provider(model_id) {
-                return true;
             }
             false
-        }),
+        }
     }
+}
+
+pub(crate) fn is_allowed(model_id: &str, inputs: &RoutingInputs<'_>) -> bool {
+    is_allowed_model(model_id, inputs, None)
 }
 
 /// Best guess at the provider for an unpriced model, from its prefix.
@@ -2191,5 +2333,70 @@ mod tests {
         let req_unpriced = NormalizedRequest::simple("unlisted-provider/custom-model", "hi");
         let res_unpriced = Router::new().route(&req_unpriced, &pricing(), &healthy(), &inputs_scoped);
         assert!(matches!(res_unpriced, Err(AegisError::ModelNotAllowed(_))));
+    }
+
+    #[test]
+    fn virtual_auto_dynamically_routes_across_scoped_key_models() {
+        let inputs_scoped = RoutingInputs {
+            allowed_models: Some(vec![
+                "anthropic/claude-sonnet-4-5".to_string(),
+                "google/gemini-2.5-flash".to_string(),
+                "google/gemini-2.5-pro".to_string(),
+            ]),
+            hint: RoutingHint::Auto,
+            ..RoutingInputs::default()
+        };
+
+        // 1. Simple request -> should pick google/gemini-2.5-flash (cheap tier)
+        let simple_req = NormalizedRequest::simple("auto", "What is 2+2?");
+        let decision_simple = Router::new()
+            .route(&simple_req, &pricing(), &healthy(), &inputs_scoped)
+            .unwrap();
+        assert_eq!(decision_simple.served_model, "google/gemini-2.5-flash");
+        assert_eq!(decision_simple.reason, RoutingReason::Complexity);
+        assert!(decision_simple.explanation.iter().any(|e| e.contains("google/gemini-2.5-flash")));
+
+        // 2. Complex request -> should pick anthropic/claude-sonnet-4-5 (highest quality in allowed pool)
+        let complex_req = NormalizedRequest::simple(
+            "auto",
+            "Analyze this distributed stack trace, diagnose the root cause, and architect a fix that prevents the same class of bug across the entire codebase.",
+        );
+        let decision_complex = Router::new()
+            .route(&complex_req, &pricing(), &healthy(), &inputs_scoped)
+            .unwrap();
+        assert_eq!(decision_complex.served_model, "anthropic/claude-sonnet-4-5");
+        assert_eq!(decision_complex.reason, RoutingReason::Complexity);
+        assert!(decision_complex.explanation.iter().any(|e| e.contains("anthropic/claude-sonnet-4-5")));
+    }
+
+    #[test]
+    fn virtual_auto_with_single_provider_scoped_key_routes_within_scope() {
+        let inputs_anthropic = RoutingInputs {
+            allowed_models: Some(vec![
+                "claude-3-5-sonnet".to_string(), // alias for anthropic/claude-sonnet-4-5
+                "anthropic/claude-haiku-4-5".to_string(),
+            ]),
+            hint: RoutingHint::Auto,
+            ..RoutingInputs::default()
+        };
+
+        // Simple prompt -> selects claude-haiku-4-5 as the most cost-effective permitted model
+        let simple_req = NormalizedRequest::simple("auto", "hi");
+        let decision_simple = Router::new()
+            .route(&simple_req, &pricing(), &healthy(), &inputs_anthropic)
+            .unwrap();
+        assert_eq!(decision_simple.served_model, "anthropic/claude-haiku-4-5");
+        assert_eq!(decision_simple.reason, RoutingReason::Complexity);
+
+        // Complex prompt -> preserves quality on claude-sonnet-4-5
+        let complex_req = NormalizedRequest::simple(
+            "auto",
+            "Analyze this distributed stack trace, diagnose the root cause, and architect a fix that prevents the same class of bug across the entire codebase.",
+        );
+        let decision_complex = Router::new()
+            .route(&complex_req, &pricing(), &healthy(), &inputs_anthropic)
+            .unwrap();
+        assert_eq!(decision_complex.served_model, "anthropic/claude-sonnet-4-5");
+        assert_eq!(decision_complex.reason, RoutingReason::Complexity);
     }
 }

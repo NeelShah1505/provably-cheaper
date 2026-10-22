@@ -133,11 +133,24 @@ def test_passthrough_mode(target_model: str = "openai/gpt-4o"):
         log_warn(f"Passthrough request returned HTTP {status}: {data}")
         return False
 
-    served_model = resp_headers.get("x-aegis-model-served", data.get("model", "unknown"))
-    reason = resp_headers.get("x-aegis-routing-reason", "unknown")
+    served_model = (
+        resp_headers.get("x-aegis-model")
+        or resp_headers.get("x-aegis-model-served")
+        or data.get("model", "unknown")
+    )
+    reason = (
+        resp_headers.get("x-aegis-routing")
+        or resp_headers.get("x-aegis-routing-reason", "unknown")
+    )
+    explanation = resp_headers.get("x-aegis-routing-explanation", "")
+    cost = resp_headers.get("x-aegis-cost", "")
     content = data.get("choices", [{}])[0].get("message", {}).get("content", "").strip()
 
     log_pass(f"Served Model: {served_model} (Reason: {reason})")
+    if cost:
+        log_info(f"Cost: {cost}")
+    if explanation:
+        log_info(f"Routing Explanation: {explanation}")
     log_info(f"Response: '{content}' (Latency: {duration:.1f}ms)")
     return True
 
@@ -180,10 +193,29 @@ def test_auto_smart_routing():
             log_warn(f"Auto routing request returned HTTP {status}: {data}")
             continue
 
-        served_model = resp_headers.get("x-aegis-model-served", data.get("model", "unknown"))
-        score = resp_headers.get("x-aegis-complexity-score", "N/A")
-        reason = resp_headers.get("x-aegis-routing-reason", "complexity")
-        log_pass(f"Routed to: {served_model} | Complexity Score: {score} | Reason: {reason} ({duration:.1f}ms)")
+        served_model = (
+            resp_headers.get("x-aegis-model")
+            or resp_headers.get("x-aegis-model-served")
+            or data.get("model", "unknown")
+        )
+        reason = (
+            resp_headers.get("x-aegis-routing")
+            or resp_headers.get("x-aegis-routing-reason", "complexity")
+        )
+        explanation = resp_headers.get("x-aegis-routing-explanation", "")
+        cost = resp_headers.get("x-aegis-cost", "")
+        savings = resp_headers.get("x-aegis-savings", "")
+
+        metrics = []
+        if cost:
+            metrics.append(f"Cost: {cost}")
+        if savings:
+            metrics.append(f"Saved: {savings}")
+        metrics_str = f" | {' '.join(metrics)}" if metrics else ""
+
+        log_pass(f"Routed to: {served_model} | Reason: {reason}{metrics_str} ({duration:.1f}ms)")
+        if explanation:
+            log_info(f"Trace: {explanation}")
 
 
 def test_streaming():
