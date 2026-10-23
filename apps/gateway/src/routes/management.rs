@@ -2382,7 +2382,96 @@ fn infer_model_pricing_row(provider: &str, raw_id: &str) -> repo::PricingRow {
         .unwrap_or(raw_id);
     let lowered = bare_id.to_ascii_lowercase();
 
-    let (tier, input_mc, output_mc) = ("frontier", 2_500_000, 10_000_000);
+    let is_embedding = lowered.contains("embed") || lowered.contains("bge-");
+    let is_moderation = lowered.contains("moderation");
+    let is_legacy = lowered.contains("babbage") || lowered.contains("davinci");
+    let is_audio_stt = lowered.contains("whisper") || lowered.contains("transcribe");
+    let is_audio_tts = lowered.contains("tts") || lowered.contains("speech") || lowered.contains("lyria");
+    let is_image = lowered.contains("dall-e") || lowered.contains("image") || lowered.contains("imagen") || lowered.contains("flux");
+    let is_video = lowered.contains("sora") || lowered.contains("veo") || lowered.contains("video");
+    let is_non_chat = is_embedding || is_moderation || is_legacy || is_audio_stt || is_audio_tts || is_image || is_video;
+
+    let supports_chat = !is_non_chat;
+    let supports_tools = supports_chat && !lowered.contains("instruct") && !lowered.contains("nano");
+    let supports_vision = lowered.contains("vision")
+        || lowered.contains("4v")
+        || lowered.contains("vl")
+        || lowered.contains("omni")
+        || lowered.contains("image")
+        || lowered.contains("4o")
+        || lowered.contains("gemini")
+        || lowered.contains("sonnet")
+        || lowered.contains("opus")
+        || lowered.contains("gpt-5")
+        || lowered.contains("gpt-6");
+
+    let is_cheap = is_embedding
+        || is_moderation
+        || is_legacy
+        || lowered.contains("nano")
+        || lowered.contains("flash")
+        || lowered.contains("haiku")
+        || lowered.contains("small")
+        || lowered.contains("instant")
+        || lowered.contains("air")
+        || lowered.contains("gpt-3.5")
+        || lowered.contains("4o-mini")
+        || lowered.contains("lite")
+        || lowered.contains("turbo-1106")
+        || lowered.contains("turbo-0125")
+        || lowered.contains("turbo-16k")
+        || lowered.contains("ft:gpt-3.5")
+        || lowered.contains("ft:gpt-4o-mini")
+        || lowered.contains("ft:babbage")
+        || lowered.contains("ft:davinci");
+
+    let is_flagship = lowered.contains("opus")
+        || lowered.contains("fable")
+        || (lowered.contains("o1") && !lowered.contains("mini"))
+        || (lowered.contains("o3") && !lowered.contains("mini"))
+        || lowered.contains("deep-research")
+        || lowered.contains("argon")
+        || lowered.contains("kimi-k3")
+        || lowered.contains("qwen-max")
+        || (lowered.contains("glm-5") && !lowered.contains("flash"))
+        || (lowered.contains("gpt-5")
+            && !lowered.contains("mini")
+            && !lowered.contains("nano")
+            && !lowered.contains("image")
+            && !lowered.contains("audio")
+            && !lowered.contains("realtime"))
+        || (lowered.contains("gpt-6") && !lowered.contains("mini") && !lowered.contains("nano"));
+
+    let is_premium = lowered.contains("sonnet")
+        || (lowered.contains("gemini") && lowered.contains("pro") && !lowered.contains("image") && !lowered.contains("tts"))
+        || (lowered.contains("gpt-4o") && !lowered.contains("mini") && !lowered.contains("transcribe"))
+        || (lowered.contains("gpt-4.1") && !lowered.contains("mini") && !lowered.contains("nano"))
+        || lowered.contains("large");
+
+    let (tier, input_mc, output_mc) = if is_cheap {
+        let in_rate = if is_embedding {
+            20_000
+        } else if is_moderation {
+            0
+        } else {
+            150_000
+        };
+        let out_rate = if is_embedding || is_moderation {
+            0
+        } else {
+            600_000
+        };
+        ("cheap", in_rate, out_rate)
+    } else if is_video {
+        ("frontier", 5_000_000, 20_000_000)
+    } else if is_flagship {
+        ("frontier", 2_500_000, 10_000_000)
+    } else if is_premium {
+        ("premium", 2_000_000, 8_000_000)
+    } else {
+        // Workhorse Mid tier (minis, flashes, audio, transcribe, codestral, gemma, ft:gpt-4o, etc.)
+        ("mid", 600_000, 2_400_000)
+    };
 
     let context_window =
         if lowered.contains("long") || lowered.contains("1m") || lowered.contains("glm-5.3") {
@@ -2390,15 +2479,11 @@ fn infer_model_pricing_row(provider: &str, raw_id: &str) -> repo::PricingRow {
         } else if lowered.contains("128k") || lowered.contains("glm-4") || lowered.contains("glm-5")
         {
             128_000
+        } else if is_embedding {
+            8_192
         } else {
             131_072
         };
-
-    let supports_vision = lowered.contains("vision")
-        || lowered.contains("4v")
-        || lowered.contains("vl")
-        || lowered.contains("omni")
-        || lowered.contains("image");
 
     repo::PricingRow {
         model_id: canonical_id,
@@ -2408,18 +2493,12 @@ fn infer_model_pricing_row(provider: &str, raw_id: &str) -> repo::PricingRow {
         input_cost_per_mtok_mc: input_mc,
         output_cost_per_mtok_mc: output_mc,
         context_window,
-        supports_tools: true,
+        supports_tools,
         supports_vision,
-        supports_chat: true,
+        supports_chat,
         is_active: true,
-        // The exact `pricing::UNVERIFIED` text must appear verbatim: the admin pricing
-        // endpoint counts a row as unverified by substring-matching that const, and a
-        // discovered row that escapes the count is an invisible placeholder sitting in
-        // the production source of truth. The date makes the placeholder traceable per
-        // Part 13 #8 — every price owes a "when was this checked" answer.
         source: format!(
-            "Discovered via live {provider} /models endpoint {} — {} (placeholder frontier \
-             price until verified)",
+            "Discovered via live {provider} /models endpoint {} — {} (inferred {tier} tier)",
             Utc::now().format("%Y-%m-%d"),
             crate::metering::pricing::UNVERIFIED,
         ),
@@ -4254,6 +4333,7 @@ pub async fn model_catalogue(State(state): State<AppState>, headers: HeaderMap) 
                     "context_window": m.context_window,
                     "supports_vision": m.supports_vision,
                     "supports_tools": m.supports_tools,
+                    "supports_chat": m.supports_chat,
                     "is_active": m.is_active,
                     "is_reachable": is_reachable,
                     "within_plan_tier": within_plan_tier,
@@ -4830,25 +4910,24 @@ mod tests {
     }
 
     #[test]
-    fn discovered_models_get_one_expensive_placeholder_price_not_keyword_guesses() {
-        // The old keyword classes guessed "$0.01" for anything named *flash*, *mini*,
-        // *lite*… which made unpriceable models the router's favourite downgrade
-        // targets: any real price above the guess meant silently under-billed actual
-        // costs and inflated savings. One expensive placeholder flips both failure
-        // modes to the loud side — the router will not downgrade into it, and a
-        // customer who explicitly requests it sees an over-stated cost and asks.
-        let cheap_sounding = infer_model_pricing_row("zai", "glm-4.6-flash");
-        let premium_sounding = infer_model_pricing_row("openai", "gpt-6-pro-max");
+    fn discovered_models_segregate_accurately_into_tiers_and_capabilities() {
+        let cheap_flash = infer_model_pricing_row("zai", "glm-4.6-flash");
+        let cheap_mini = infer_model_pricing_row("openai", "gpt-4o-mini");
+        let embedding = infer_model_pricing_row("openai", "text-embedding-3-small");
+        let flagship = infer_model_pricing_row("openai", "gpt-6-pro-max");
+        let audio_tts = infer_model_pricing_row("openai", "tts-1-hd");
 
-        for row in [&cheap_sounding, &premium_sounding] {
-            assert_eq!(row.tier, "frontier");
-            assert_eq!(row.input_cost_per_mtok_mc, 2_500_000);
-            assert_eq!(row.output_cost_per_mtok_mc, 10_000_000);
-        }
-        assert_eq!(
-            cheap_sounding.input_cost_per_mtok_mc, premium_sounding.input_cost_per_mtok_mc,
-            "the placeholder must not vary with the model's name"
-        );
+        assert_eq!(cheap_flash.tier, "cheap");
+        assert_eq!(cheap_mini.tier, "cheap");
+        assert_eq!(embedding.tier, "cheap");
+        assert!(!embedding.supports_chat);
+        assert!(!embedding.supports_tools);
+
+        assert_eq!(audio_tts.tier, "mid");
+        assert!(!audio_tts.supports_chat);
+
+        assert_eq!(flagship.tier, "frontier");
+        assert!(flagship.supports_chat);
     }
 
     #[tokio::test]

@@ -12,6 +12,8 @@ import {
   Th,
 } from "@/components/ui";
 import { SmartRoutingGuideModal } from "@/components/smart-routing-guide";
+import { ModelModalityBadge } from "@/components/model-modality-badge";
+import { copyToClipboard as universalCopy } from "@/lib/clipboard";
 
 // Wire values from `ModelTier::as_str()` (apps/gateway/src/types.rs) - must match exactly,
 // or a filter button silently matches nothing. Previously "economy"/"standard", which never
@@ -49,6 +51,14 @@ export default function ModelsPage() {
   const [showRetired, setShowRetired] = useState(false);
   const [reachableOnly, setReachableOnly] = useState(false);
   const [showGuide, setShowGuide] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [copiedModelId, setCopiedModelId] = useState<string | null>(null);
+
+  function copyToClipboard(text: string) {
+    void universalCopy(text);
+    setCopiedModelId(text);
+    setTimeout(() => setCopiedModelId(null), 2000);
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -89,9 +99,15 @@ export default function ModelsPage() {
         if (tier !== "all" && model.tier !== tier) return false;
         if (!showRetired && !model.is_active) return false;
         if (reachableOnly && configuredProviders.length > 0 && !model.is_reachable) return false;
+        if (searchQuery.trim()) {
+          const q = searchQuery.toLowerCase().trim();
+          if (!model.model_id.toLowerCase().includes(q) && !model.provider.toLowerCase().includes(q)) {
+            return false;
+          }
+        }
         return true;
       }),
-    [models, tier, showRetired, reachableOnly, configuredProviders],
+    [models, tier, showRetired, reachableOnly, configuredProviders, searchQuery],
   );
 
   const retiredCount = models.filter((model) => !model.is_active).length;
@@ -246,7 +262,7 @@ export default function ModelsPage() {
       )}
 
       <Card className="mb-6 p-4">
-        <div className="flex flex-wrap items-center gap-4">
+        <div className="flex flex-wrap items-center gap-3">
           <div
             className="flex gap-1 rounded-xl border border-[var(--color-ink)] bg-[var(--color-surface2)] p-1"
             role="group"
@@ -258,7 +274,7 @@ export default function ModelsPage() {
                 type="button"
                 onClick={() => setTier(option)}
                 aria-pressed={tier === option}
-                className={`rounded-lg px-3 py-1.5 text-xs font-bold capitalize transition-colors ${
+                className={`rounded-lg px-3 py-1.5 text-xs font-bold capitalize transition-colors cursor-pointer ${
                   tier === option
                     ? "border border-[var(--color-ink)] bg-[var(--color-surface)] text-[var(--color-ink)] shadow-[3px_3px_0_var(--shadow-color)]"
                     : "text-[var(--color-muted)] hover:text-[var(--color-ink)]"
@@ -267,6 +283,25 @@ export default function ModelsPage() {
                 {TIER_LABELS[option]}
               </button>
             ))}
+          </div>
+
+          <div className="relative min-w-[200px] flex-1 max-w-xs">
+            <input
+              type="text"
+              placeholder="Search models or providers..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="w-full rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] px-2.5 py-1.5 text-xs text-[var(--color-ink)] placeholder:text-[var(--color-muted-light)] focus:border-[var(--color-ink)]"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery("")}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-xs font-bold text-[var(--color-muted)] hover:text-[var(--color-ink)] cursor-pointer"
+              >
+                Clear
+              </button>
+            )}
           </div>
 
           {configuredProviders.length > 0 && (
@@ -307,7 +342,7 @@ export default function ModelsPage() {
         <TableShell>
           <thead>
             <tr>
-              <Th>Model</Th>
+              <Th>Model &amp; Modality</Th>
               <Th>Provider</Th>
               <Th>Reachability</Th>
               <Th>Tier</Th>
@@ -324,24 +359,35 @@ export default function ModelsPage() {
               <tr key={`${model.provider}:${model.model_id}`}>
                 <Td>
                   <div className="flex items-center gap-2">
-                    <span className="font-mono font-bold">{model.model_id}</span>
+                    <span className="font-mono font-bold text-[var(--color-ink)]">{model.model_id}</span>
+                    <button
+                      type="button"
+                      onClick={() => copyToClipboard(model.model_id)}
+                      title="Copy Model ID for API calls"
+                      className="rounded p-0.5 text-[var(--color-muted-light)] hover:text-[var(--color-ink)] transition-colors cursor-pointer"
+                    >
+                      {copiedModelId === model.model_id ? (
+                        <span className="font-mono text-[9px] text-[var(--color-accent)] font-bold">Copied!</span>
+                      ) : (
+                        <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
+                        </svg>
+                      )}
+                    </button>
                     {!model.is_active && (
                       <Badge tone="warn" size="sm">
                         retired
                       </Badge>
                     )}
                   </div>
-                  <div className="mt-0.5 flex gap-1.5">
-                    {model.supports_tools && (
-                      <span className="text-[10px] font-bold text-[var(--color-muted-light)]">
-                        tools
-                      </span>
-                    )}
-                    {model.supports_vision && (
-                      <span className="text-[10px] font-bold text-[var(--color-muted-light)]">
-                        vision
-                      </span>
-                    )}
+                  <div className="mt-1">
+                    <ModelModalityBadge
+                      modelId={model.model_id}
+                      supportsChat={model.supports_chat}
+                      supportsVision={model.supports_vision}
+                      supportsTools={model.supports_tools}
+                      compact
+                    />
                   </div>
                 </Td>
                 <Td muted>{model.provider}</Td>

@@ -3,6 +3,7 @@
 import React, { useState, useMemo } from "react";
 import { ModelPrice } from "@/lib/api";
 import { Badge } from "@/components/ui";
+import { ModelModalityBadge } from "@/components/model-modality-badge";
 
 export const SCOPE_PROVIDERS = [
   "openai",
@@ -518,6 +519,12 @@ export function ProviderModelScopePicker({
                               <span className="font-mono text-[11px] font-medium text-[var(--color-ink)] truncate">
                                 {bareName}
                               </span>
+                              <ModelModalityBadge
+                                modelId={m.model_id}
+                                supportsChat={m.supports_chat}
+                                supportsVision={m.supports_vision}
+                                supportsTools={m.supports_tools}
+                              />
                             </div>
 
                             <div className="flex items-center gap-1.5 shrink-0">

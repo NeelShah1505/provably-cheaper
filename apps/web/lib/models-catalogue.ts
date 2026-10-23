@@ -13,6 +13,8 @@ export interface CatalogModel {
   blended_per_mtok_mc: number;
   supports_vision: boolean;
   supports_tools: boolean;
+  supports_chat?: boolean;
+  modality?: string;
   description?: string;
 }
 

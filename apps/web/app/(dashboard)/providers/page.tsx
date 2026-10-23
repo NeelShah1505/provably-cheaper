@@ -26,6 +26,7 @@ import { formatRelative } from "@/lib/format";
 import { copyToClipboard as universalCopy } from "@/lib/clipboard";
 import { useAuth } from "@/lib/auth-context";
 import { SmartRoutingGuideModal } from "@/components/smart-routing-guide";
+import { ModelModalityBadge } from "@/components/model-modality-badge";
 
 const PROVIDERS = [
   "openai",
@@ -119,6 +120,8 @@ export default function ProvidersPage() {
   const [showAddFormModels, setShowAddFormModels] = useState<boolean>(false);
   const [catalogFilter, setCatalogFilter] = useState<string>("all");
   const [catalogSearch, setCatalogSearch] = useState<string>("");
+  const [drawerTier, setDrawerTier] = useState<string>("all");
+  const [drawerSearch, setDrawerSearch] = useState<string>("");
   const [copiedModelId, setCopiedModelId] = useState<string | null>(null);
   const [showRoutingGuide, setShowRoutingGuide] = useState(false);
 
@@ -427,26 +430,13 @@ export default function ProvidersPage() {
                             <td className="px-2.5 sm:px-3 py-2">
                               {formatMc(m.blended_per_mtok_mc)} / Mtok
                             </td>
-                            <td className="px-2.5 sm:px-3 py-2 text-[10px] text-[var(--color-muted)]">
-                              <div className="flex items-center gap-2">
-                                {m.supports_vision && (
-                                  <span className="inline-flex items-center gap-1">
-                                    <svg className="w-3 h-3 text-[var(--color-muted)]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
-                                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
-                                    </svg>
-                                    Vision
-                                  </span>
-                                )}
-                                {m.supports_tools && (
-                                  <span className="inline-flex items-center gap-1">
-                                    <svg className="w-3 h-3 text-[var(--color-muted)]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
-                                    </svg>
-                                    Tools
-                                  </span>
-                                )}
-                              </div>
+                            <td className="px-2.5 sm:px-3 py-2">
+                              <ModelModalityBadge
+                                modelId={m.model_id}
+                                supportsVision={m.supports_vision}
+                                supportsTools={m.supports_tools}
+                                compact
+                              />
                             </td>
                             <td className="px-3 py-2 text-right">
                               <button
@@ -702,51 +692,132 @@ export default function ProvidersPage() {
                         </div>
                       </div>
 
-                      {credentialModels.length === 0 ? (
-                        <p className="text-xs font-mono text-[var(--color-muted)] py-2">
-                          No predefined model IDs catalogued for {credential.provider}. Custom endpoint models will pass through transparently.
-                        </p>
-                      ) : (
-                        <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-                          {credentialModels.map((m) => (
-                            <div
-                              key={m.model_id}
-                              className="flex flex-col justify-between rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] p-3 hover:border-[var(--color-ink)] transition-all shadow-[1px_1px_0_var(--shadow-color)]"
+                      {/* Filter Bar inside Reachable Models Drawer */}
+                      <div className="flex flex-wrap items-center justify-between gap-2.5 mb-3 bg-[var(--color-surface)] p-2.5 rounded-lg border border-[var(--color-line)]">
+                        <div className="flex flex-wrap items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setDrawerTier("all")}
+                            className={`rounded-md px-2 py-1 font-mono text-[10px] font-bold transition-colors cursor-pointer ${
+                              drawerTier === "all"
+                                ? "bg-[var(--color-ink)] text-[var(--color-surface)]"
+                                : "text-[var(--color-muted)] hover:text-[var(--color-ink)]"
+                            }`}
+                          >
+                            All ({credentialModels.length})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDrawerTier("cheap")}
+                            className={`rounded-md px-2 py-1 font-mono text-[10px] font-bold transition-colors cursor-pointer ${
+                              drawerTier === "cheap"
+                                ? "bg-[#3F6B34] text-white"
+                                : "text-[#3F6B34] hover:bg-[#DCE6CC]/50"
+                            }`}
+                          >
+                            Tier 1 · Economy ({t1})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDrawerTier("mid")}
+                            className={`rounded-md px-2 py-1 font-mono text-[10px] font-bold transition-colors cursor-pointer ${
+                              drawerTier === "mid"
+                                ? "bg-[#93630F] text-white"
+                                : "text-[#93630F] hover:bg-[#F1E0B4]/50"
+                            }`}
+                          >
+                            Tier 2 · Balanced ({t2})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDrawerTier("frontier")}
+                            className={`rounded-md px-2 py-1 font-mono text-[10px] font-bold transition-colors cursor-pointer ${
+                              drawerTier === "frontier"
+                                ? "bg-[#A8341E] text-white"
+                                : "text-[#A8341E] hover:bg-[#FBD5D5]/50"
+                            }`}
+                          >
+                            Tier 3 · Frontier ({t3})
+                          </button>
+                        </div>
+
+                        <div className="relative min-w-[160px] flex-1 max-w-xs">
+                          <input
+                            type="text"
+                            placeholder="Filter reachable models..."
+                            value={drawerSearch}
+                            onChange={(e) => setDrawerSearch(e.target.value)}
+                            className="w-full rounded-md border border-[var(--color-line)] bg-[var(--color-surface2)] px-2 py-1 text-xs text-[var(--color-ink)] placeholder:text-[var(--color-muted-light)]"
+                          />
+                          {drawerSearch && (
+                            <button
+                              type="button"
+                              onClick={() => setDrawerSearch("")}
+                              className="absolute right-2 top-1/2 -translate-y-1/2 text-xs font-bold text-[var(--color-muted)] hover:text-[var(--color-ink)] cursor-pointer"
                             >
-                              <div>
-                                <div className="flex items-start justify-between gap-1">
-                                  <span className="font-mono text-xs font-bold text-[var(--color-ink)] break-all">
-                                    {m.model_id}
-                                  </span>
-                                  <Badge size="sm" tone={tierTone(m.tier)}>{m.tier}</Badge>
-                                </div>
-                                <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] font-mono text-[var(--color-muted)]">
-                                  <span>{formatContext(m.context_window)} ctx</span>
-                                  <span>·</span>
-                                  <span className="font-bold text-[var(--color-ink)]">
-                                    {formatMc(m.blended_per_mtok_mc)} / Mtok
-                                  </span>
-                                </div>
-                                <div className="mt-1.5 flex flex-wrap gap-1 text-[10px] text-[var(--color-muted-light)]">
-                                  {m.supports_vision && (
-                                    <span className="inline-flex items-center gap-1 rounded bg-[var(--color-surface2)] px-1.5 py-0.5 border border-[var(--color-line)]">
-                                      <svg className="w-3 h-3 text-[var(--color-muted)]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
-                                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
-                                      </svg>
-                                      Vision
+                              Clear
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {(() => {
+                        const drawerFilteredModels = credentialModels.filter((m) => {
+                          if (drawerTier === "cheap" && m.tier !== "cheap") return false;
+                          if (drawerTier === "mid" && m.tier !== "mid") return false;
+                          if (drawerTier === "frontier" && m.tier !== "frontier" && m.tier !== "premium") return false;
+                          if (drawerSearch.trim() && !m.model_id.toLowerCase().includes(drawerSearch.toLowerCase().trim())) {
+                            return false;
+                          }
+                          return true;
+                        });
+
+                        if (credentialModels.length === 0) {
+                          return (
+                            <p className="text-xs font-mono text-[var(--color-muted)] py-2">
+                              No predefined model IDs catalogued for {credential.provider}. Custom endpoint models will pass through transparently.
+                            </p>
+                          );
+                        }
+
+                        if (drawerFilteredModels.length === 0) {
+                          return (
+                            <p className="text-xs font-mono text-[var(--color-muted)] py-4 text-center">
+                              No models matched the selected tier or search filter.
+                            </p>
+                          );
+                        }
+
+                        return (
+                          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                            {drawerFilteredModels.map((m) => (
+                              <div
+                                key={m.model_id}
+                                className="flex flex-col justify-between rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] p-3 hover:border-[var(--color-ink)] transition-all shadow-[1px_1px_0_var(--shadow-color)]"
+                              >
+                                <div>
+                                  <div className="flex items-start justify-between gap-1">
+                                    <span className="font-mono text-xs font-bold text-[var(--color-ink)] break-all">
+                                      {m.model_id}
                                     </span>
-                                  )}
-                                  {m.supports_tools && (
-                                    <span className="inline-flex items-center gap-1 rounded bg-[var(--color-surface2)] px-1.5 py-0.5 border border-[var(--color-line)]">
-                                      <svg className="w-3 h-3 text-[var(--color-muted)]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
-                                      </svg>
-                                      Tools
+                                    <Badge size="sm" tone={tierTone(m.tier)}>{m.tier}</Badge>
+                                  </div>
+                                  <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] font-mono text-[var(--color-muted)]">
+                                    <span>{formatContext(m.context_window)} ctx</span>
+                                    <span>·</span>
+                                    <span className="font-bold text-[var(--color-ink)]">
+                                      {formatMc(m.blended_per_mtok_mc)} / Mtok
                                     </span>
-                                  )}
+                                  </div>
+                                  <div className="mt-2">
+                                    <ModelModalityBadge
+                                      modelId={m.model_id}
+                                      supportsVision={m.supports_vision}
+                                      supportsTools={m.supports_tools}
+                                      compact
+                                    />
+                                  </div>
                                 </div>
-                              </div>
 
                               <div className="mt-3 pt-2 border-t border-[var(--color-line)] flex items-center justify-between">
                                 <span className="text-[10px] font-mono text-[var(--color-positive)] flex items-center gap-1">
@@ -774,7 +845,8 @@ export default function ProvidersPage() {
                             </div>
                           ))}
                         </div>
-                      )}
+                      );
+                    })()}
                     </div>
                   )}
                 </li>
@@ -912,22 +984,12 @@ export default function ProvidersPage() {
                         <td className="px-2.5 sm:px-3.5 py-2 sm:py-2.5 font-bold">
                           <div className="flex items-center gap-2">
                             <span>{m.model_id}</span>
-                            {m.supports_vision && (
-                              <span title="Supports Vision">
-                                <svg className="w-3.5 h-3.5 text-[var(--color-muted)]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
-                                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
-                                </svg>
-                              </span>
-                            )}
-                            {m.supports_tools && (
-                              <span title="Supports Tools">
-                                <svg className="w-3.5 h-3.5 text-[var(--color-muted)]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
-                                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
-                                </svg>
-                              </span>
-                            )}
+                            <ModelModalityBadge
+                              modelId={m.model_id}
+                              supportsChat={m.supports_chat}
+                              supportsVision={m.supports_vision}
+                              supportsTools={m.supports_tools}
+                            />
                           </div>
                         </td>
                         <td className="px-2.5 sm:px-3.5 py-2 sm:py-2.5">

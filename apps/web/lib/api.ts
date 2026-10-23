@@ -594,6 +594,8 @@ export interface ModelPrice {
   context_window: number;
   supports_vision: boolean;
   supports_tools: boolean;
+  supports_chat?: boolean;
+  modality?: string;
   is_active: boolean;
   /** Whether the caller's organisation has active provider credentials to reach this model.
    *  Independent of {@link within_plan_tier} — a Free-plan org has shared credentials for
