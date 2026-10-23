@@ -42,7 +42,7 @@ COPY apps/gateway/fixtures apps/gateway/fixtures
 COPY apps/gateway/benches apps/gateway/benches
 
 # Touch the entrypoints so cargo rebuilds them rather than reusing the stub artifacts.
-RUN touch apps/gateway/src/main.rs apps/gateway/src/lib.rs \
+RUN touch apps/gateway/src/main.rs apps/gateway/src/lib.rs apps/gateway/src/db/pool.rs \
     && if [ -n "$CARGO_FEATURES" ]; then \
          cargo build --release --locked --features "$CARGO_FEATURES" --bin aegis-gateway; \
        else \
