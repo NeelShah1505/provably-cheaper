@@ -340,15 +340,17 @@ export function Badge({
   children,
   tone = "neutral",
   size = "md",
+  className = "",
 }: {
   children: ReactNode;
   tone?: BadgeTone;
   size?: "sm" | "md";
+  className?: string;
 }) {
   const sizeClasses = size === "sm" ? "px-2 py-0.5 text-[10px]" : "px-3 py-1 text-xs";
   return (
     <span
-      className={`inline-flex items-center gap-1.5 font-bold rounded-full border ${BADGE_TONES[tone]} ${sizeClasses}`}
+      className={`inline-flex items-center gap-1.5 font-bold rounded-full border ${BADGE_TONES[tone]} ${sizeClasses} ${className}`}
     >
       {children}
     </span>

@@ -25,38 +25,75 @@ export const SCOPE_PROVIDERS = [
 
 export const RECOMMENDED_TEXT_MODELS: Record<string, string[]> = {
   anthropic: [
+    "anthropic/claude-sonnet-4-5",
+    "anthropic/claude-haiku-4-5",
+    "anthropic/claude-sonnet-4-6",
+    "anthropic/claude-opus-4-5",
+    "anthropic/claude-sonnet-5",
+    "anthropic/claude-haiku-5-5",
     "anthropic/claude-3-5-sonnet",
     "anthropic/claude-3-5-haiku",
     "anthropic/claude-3-7-sonnet",
-    "anthropic/claude-sonnet-4-5",
   ],
   openai: [
     "openai/gpt-4o",
     "openai/gpt-4o-mini",
     "openai/o3-mini",
+    "openai/gpt-4.1",
     "openai/gpt-4.1-mini",
+    "openai/o1-mini",
+    "openai/gpt-4-turbo",
   ],
   google: [
     "google/gemini-2.5-flash",
-    "google/gemini-2.5-pro",
     "google/gemini-2.5-flash-lite",
+    "google/gemini-2.5-pro",
+    "google/gemini-flash-latest",
+    "google/gemini-flash-lite-latest",
+    "google/gemini-pro-latest",
+    "google/gemini-3.5-flash",
     "google/gemini-1.5-flash",
   ],
   groq: [
     "groq/llama-3.3-70b-versatile",
     "groq/llama-3.1-8b-instant",
+    "groq/mixtral-8x7b-32768",
   ],
   deepseek: [
-    "deepseek/deepseek-v4.1-flash",
     "deepseek/deepseek-chat",
+    "deepseek/deepseek-reasoner",
+    "deepseek/deepseek-v4.1-flash",
   ],
   mistral: [
     "mistral/mistral-large-2411",
+    "mistral/mistral-large-2512",
     "mistral/codestral-2501",
+    "mistral/mistral-small-latest",
   ],
   vertex: [
     "vertex/gemini-2.5-flash",
     "vertex/gemini-2.5-pro",
+  ],
+  zai: [
+    "zai/glm-5",
+    "zai/glm-5.3",
+    "zai/glm-4.7-flashx",
+    "zai/glm-4.5v",
+  ],
+  qwen: [
+    "qwen/qwen-max",
+    "qwen/qwen-plus",
+    "qwen/qwen-turbo",
+    "qwen/qwen-long",
+  ],
+  bedrock: [
+    "bedrock/amazon.nova-lite-v1:0",
+    "bedrock/amazon.nova-pro-v1:0",
+    "bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0",
+  ],
+  moonshot: [
+    "moonshot/kimi-k3",
+    "moonshot/kimi-chat",
   ],
 };
 
@@ -105,6 +142,8 @@ interface ProviderModelScopePickerProps {
   configuredProviders?: string[];
   models?: ModelPrice[];
   disabled?: boolean;
+  onSave?: () => void;
+  isSaving?: boolean;
 }
 
 export function ProviderModelScopePicker({
@@ -113,9 +152,12 @@ export function ProviderModelScopePicker({
   configuredProviders = [],
   models = [],
   disabled = false,
+  onSave,
+  isSaving = false,
 }: ProviderModelScopePickerProps) {
   const [expandedProvider, setExpandedProvider] = useState<string | null>(null);
   const [searchQueries, setSearchQueries] = useState<Record<string, string>>({});
+  const [presetFeedback, setPresetFeedback] = useState<Record<string, "rec" | "all" | "none">>({});
 
   // Group models by provider
   const modelsByProvider = useMemo(() => {
@@ -171,25 +213,14 @@ export function ProviderModelScopePicker({
 
     if (mode === "all") {
       next.add(provider);
+      setPresetFeedback((prev) => ({ ...prev, [provider]: "all" }));
       setExpandedProvider(null);
     } else if (mode === "custom") {
-      // Pre-select recommended models or top 3 models
-      const rec = RECOMMENDED_TEXT_MODELS[provider] ?? [];
-      const provModels = modelsByProvider.get(provider) ?? [];
-      const recMatches = provModels.filter((m) =>
-        rec.includes(m.model_id) || rec.some((r) => r.endsWith(m.model_id))
-      );
-
-      if (recMatches.length > 0) {
-        for (const m of recMatches) next.add(m.model_id);
-      } else if (provModels.length > 0) {
-        for (const m of provModels.slice(0, 3)) next.add(m.model_id);
-      } else {
-        // Fallback placeholder model if models haven't loaded yet
-        next.add(`${provider}/*`);
-      }
+      selectRecommendedForProvider(provider);
       setExpandedProvider(provider);
+      return;
     } else {
+      setPresetFeedback((prev) => ({ ...prev, [provider]: "none" }));
       if (expandedProvider === provider) setExpandedProvider(null);
     }
 
@@ -198,7 +229,6 @@ export function ProviderModelScopePicker({
 
   function toggleSingleModel(provider: string, modelId: string) {
     const next = new Set(selected);
-    // If provider was set to "all", remove the wildcard/provider name first
     next.delete(provider);
     next.delete(`${provider}/*`);
 
@@ -207,6 +237,12 @@ export function ProviderModelScopePicker({
     } else {
       next.add(modelId);
     }
+
+    setPresetFeedback((prev) => {
+      const copy = { ...prev };
+      delete copy[provider];
+      return copy;
+    });
 
     onChange(next);
   }
@@ -224,16 +260,71 @@ export function ProviderModelScopePicker({
       }
     }
 
-    const matches = provModels.filter((m) =>
-      rec.includes(m.model_id) || rec.some((r) => r.endsWith(m.model_id))
-    );
-
-    if (matches.length > 0) {
-      for (const m of matches) next.add(m.model_id);
-    } else if (provModels.length > 0) {
-      for (const m of provModels.slice(0, 3)) next.add(m.model_id);
+    const matches: string[] = [];
+    for (const r of rec) {
+      const bareR = r.replace(`${provider}/`, "").toLowerCase();
+      const found = provModels.find(
+        (m) =>
+          m.model_id.toLowerCase() === r.toLowerCase() ||
+          m.model_id.toLowerCase().replace(`${provider}/`, "") === bareR
+      );
+      if (found && !matches.includes(found.model_id)) {
+        matches.push(found.model_id);
+      }
     }
 
+    // Always ensure at least 3-4 models are picked
+    if (matches.length < 4 && provModels.length > 0) {
+      const candidates = provModels.filter((m) => {
+        if (matches.includes(m.model_id)) return false;
+        if (m.supports_chat === false) return false;
+        const id = m.model_id.toLowerCase();
+        if (
+          id.includes("embed") ||
+          id.includes("bge-") ||
+          id.includes("whisper") ||
+          id.includes("tts") ||
+          id.includes("speech") ||
+          id.includes("moderation") ||
+          id.includes("dall-e") ||
+          id.includes("image") ||
+          id.includes("video") ||
+          id.includes("sora") ||
+          id.includes("realtime")
+        ) {
+          return false;
+        }
+        return true;
+      });
+
+      const cheapOrMid = candidates.filter((m) => m.tier === "cheap" || m.tier === "mid");
+      const frontier = candidates.filter((m) => m.tier === "frontier" || m.tier === "premium");
+
+      for (const m of cheapOrMid) {
+        if (matches.length >= 3) break;
+        matches.push(m.model_id);
+      }
+      for (const m of frontier) {
+        if (matches.length >= 4) break;
+        matches.push(m.model_id);
+      }
+      for (const m of candidates) {
+        if (matches.length >= 3) break;
+        matches.push(m.model_id);
+      }
+    }
+
+    if (matches.length === 0 && provModels.length > 0) {
+      for (const m of provModels.slice(0, 3)) {
+        matches.push(m.model_id);
+      }
+    }
+
+    for (const mId of matches) {
+      next.add(mId);
+    }
+
+    setPresetFeedback((prev) => ({ ...prev, [provider]: "rec" }));
     onChange(next);
   }
 
@@ -245,6 +336,7 @@ export function ProviderModelScopePicker({
       }
     }
     next.add(provider);
+    setPresetFeedback((prev) => ({ ...prev, [provider]: "all" }));
     onChange(next);
   }
 
@@ -257,7 +349,21 @@ export function ProviderModelScopePicker({
         next.delete(s);
       }
     }
+    setPresetFeedback((prev) => ({ ...prev, [provider]: "none" }));
     onChange(next);
+  }
+
+  function getActivePreset(
+    provider: string,
+    isAll: boolean,
+    selectedCount: number,
+    totalCount: number
+  ): "rec" | "all" | "none" | null {
+    if (presetFeedback[provider]) return presetFeedback[provider];
+    if (isAll || (totalCount > 0 && selectedCount === totalCount)) return "all";
+    if (selectedCount === 0) return "none";
+    if (selectedCount >= 3 && selectedCount <= 5) return "rec";
+    return null;
   }
 
   function applyStandardTextPresets() {
@@ -265,24 +371,71 @@ export function ProviderModelScopePicker({
     const activeProvs = configuredProviders.length > 0 ? configuredProviders : ["openai", "anthropic", "google"];
 
     for (const prov of activeProvs) {
-      const rec = RECOMMENDED_TEXT_MODELS[prov] ?? [];
       const provModels = modelsByProvider.get(prov) ?? [];
-      const matches = provModels.filter((m) =>
-        rec.includes(m.model_id) || rec.some((r) => r.endsWith(m.model_id))
-      );
+      const rec = RECOMMENDED_TEXT_MODELS[prov] ?? [];
+      const matches: string[] = [];
 
-      if (matches.length > 0) {
-        for (const m of matches) next.add(m.model_id);
-      } else {
-        for (const r of rec) next.add(r);
+      for (const r of rec) {
+        const bareR = r.replace(`${prov}/`, "").toLowerCase();
+        const found = provModels.find(
+          (m) =>
+            m.model_id.toLowerCase() === r.toLowerCase() ||
+            m.model_id.toLowerCase().replace(`${prov}/`, "") === bareR
+        );
+        if (found && !matches.includes(found.model_id)) {
+          matches.push(found.model_id);
+        }
+      }
+
+      if (matches.length < 4 && provModels.length > 0) {
+        const candidates = provModels.filter((m) => {
+          if (matches.includes(m.model_id)) return false;
+          if (m.supports_chat === false) return false;
+          const id = m.model_id.toLowerCase();
+          return !(
+            id.includes("embed") ||
+            id.includes("bge-") ||
+            id.includes("whisper") ||
+            id.includes("tts") ||
+            id.includes("speech") ||
+            id.includes("moderation") ||
+            id.includes("dall-e") ||
+            id.includes("image") ||
+            id.includes("video") ||
+            id.includes("sora") ||
+            id.includes("realtime")
+          );
+        });
+
+        const cheapOrMid = candidates.filter((m) => m.tier === "cheap" || m.tier === "mid");
+        const frontier = candidates.filter((m) => m.tier === "frontier" || m.tier === "premium");
+
+        for (const m of cheapOrMid) {
+          if (matches.length >= 3) break;
+          matches.push(m.model_id);
+        }
+        for (const m of frontier) {
+          if (matches.length >= 4) break;
+          matches.push(m.model_id);
+        }
+        for (const m of candidates) {
+          if (matches.length >= 3) break;
+          matches.push(m.model_id);
+        }
+      }
+
+      for (const mId of matches) {
+        next.add(mId);
       }
     }
 
+    setPresetFeedback({});
     onChange(next);
   }
 
   function clearAllScope() {
     onChange(new Set());
+    setPresetFeedback({});
     setExpandedProvider(null);
   }
 
@@ -303,7 +456,7 @@ export function ProviderModelScopePicker({
           </p>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 flex-wrap">
           <button
             type="button"
             disabled={disabled}
@@ -323,6 +476,16 @@ export function ProviderModelScopePicker({
               Reset to All Unrestricted
             </button>
           )}
+          {onSave && (
+            <button
+              type="button"
+              disabled={disabled || isSaving}
+              onClick={onSave}
+              className="rounded-lg border-[1.5px] border-[var(--color-ink)] bg-[var(--color-ink)] px-3 py-1 text-[11px] font-bold text-[var(--color-surface)] shadow-[2px_2px_0_var(--shadow-color)] hover:-translate-x-px hover:-translate-y-px transition-all cursor-pointer disabled:opacity-50"
+            >
+              {isSaving ? "Saving Scope…" : "Save Scope"}
+            </button>
+          )}
         </div>
       </div>
 
@@ -337,6 +500,7 @@ export function ProviderModelScopePicker({
           const provModels = modelsByProvider.get(provider) ?? [];
           const isExpanded = expandedProvider === provider;
           const query = searchQueries[provider] || "";
+          const activePreset = getActivePreset(provider, isAll, selectedModelCount, provModels.length);
 
           const filteredModels = provModels.filter((m) => {
             if (!query.trim()) return true;
@@ -376,7 +540,7 @@ export function ProviderModelScopePicker({
                   )}
                 </div>
 
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1.5 flex-wrap">
                   {!isActive ? (
                     <button
                       type="button"
@@ -428,6 +592,18 @@ export function ProviderModelScopePicker({
                         {isExpanded ? "Hide Models" : "Choose Models"}
                       </button>
 
+                      {onSave && (
+                        <button
+                          type="button"
+                          disabled={disabled || isSaving}
+                          onClick={onSave}
+                          className="rounded-md border border-[var(--color-ink)] bg-[var(--color-ink)] px-2 py-0.5 text-[10px] font-bold text-[var(--color-surface)] hover:bg-[var(--color-accent)] transition-colors cursor-pointer disabled:opacity-50"
+                          title={`Save scope including ${provider}`}
+                        >
+                          {isSaving ? "Saving…" : "Save Scope"}
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         disabled={disabled}
@@ -457,12 +633,17 @@ export function ProviderModelScopePicker({
                         className="w-full rounded-md border border-[var(--color-line)] bg-[var(--color-surface2)] px-2.5 py-1 text-xs text-[var(--color-ink)] placeholder:text-[var(--color-muted-light)]"
                       />
                     </div>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1.5 flex-wrap">
                       <button
                         type="button"
                         disabled={disabled}
                         onClick={() => selectRecommendedForProvider(provider)}
-                        className="rounded border border-[var(--color-line)] bg-[var(--color-surface2)] px-2 py-0.5 text-[10px] font-semibold text-[var(--color-ink)] hover:border-[var(--color-accent)] cursor-pointer"
+                        className={`rounded px-2.5 py-1 text-[10px] font-bold transition-all cursor-pointer ${
+                          activePreset === "rec"
+                            ? "border-2 border-[var(--color-accent)] bg-[var(--color-surface)] text-[var(--color-accent)] ring-1 ring-[var(--color-accent)] shadow-sm"
+                            : "border border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-ink)] hover:border-[var(--color-ink)]"
+                        }`}
+                        title="Select 3-4 standard text chat models for this provider"
                       >
                         Recommended Text (3-4)
                       </button>
@@ -470,7 +651,11 @@ export function ProviderModelScopePicker({
                         type="button"
                         disabled={disabled}
                         onClick={() => selectAllForProvider(provider)}
-                        className="rounded border border-[var(--color-line)] bg-[var(--color-surface2)] px-2 py-0.5 text-[10px] font-medium text-[var(--color-ink)] hover:border-[var(--color-accent)] cursor-pointer"
+                        className={`rounded px-2.5 py-1 text-[10px] font-bold transition-all cursor-pointer ${
+                          activePreset === "all"
+                            ? "border-2 border-[var(--color-accent)] bg-[var(--color-surface)] text-[var(--color-accent)] ring-1 ring-[var(--color-accent)] shadow-sm"
+                            : "border border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-ink)] hover:border-[var(--color-ink)]"
+                        }`}
                       >
                         Select All
                       </button>
@@ -478,10 +663,24 @@ export function ProviderModelScopePicker({
                         type="button"
                         disabled={disabled}
                         onClick={() => deselectAllForProvider(provider)}
-                        className="rounded border border-[var(--color-line)] bg-[var(--color-surface2)] px-2 py-0.5 text-[10px] font-medium text-[var(--color-muted)] hover:text-[var(--color-ink)] cursor-pointer"
+                        className={`rounded px-2.5 py-1 text-[10px] font-bold transition-all cursor-pointer ${
+                          activePreset === "none"
+                            ? "border-2 border-[var(--color-accent)] bg-[var(--color-surface)] text-[var(--color-accent)] ring-1 ring-[var(--color-accent)] shadow-sm"
+                            : "border border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-muted)] hover:text-[var(--color-ink)]"
+                        }`}
                       >
                         Deselect All
                       </button>
+                      {onSave && (
+                        <button
+                          type="button"
+                          disabled={disabled || isSaving}
+                          onClick={onSave}
+                          className="rounded border border-[var(--color-ink)] bg-[var(--color-ink)] px-2.5 py-1 text-[10px] font-bold text-[var(--color-surface)] hover:bg-[var(--color-accent)] transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          {isSaving ? "Saving…" : "Save Scope"}
+                        </button>
+                      )}
                     </div>
                   </div>
 

@@ -1,5 +1,7 @@
 "use client";
 
+export const dynamic = "force-dynamic";
+
 import { Fragment, useEffect, useMemo, useState } from "react";
 import {
   api,
@@ -866,19 +868,19 @@ export default function KeysPage() {
             }
           />
         ) : (
-          <TableShell>
+          <TableShell tableClassName="text-xs">
             <thead>
               <tr>
-                <Th>Name</Th>
-                <Th>Key</Th>
-                <Th>Project</Th>
-                <Th>Assigned to</Th>
-                <Th>Allowed Scope</Th>
-                <Th>Rate limit</Th>
-                <Th>Budget</Th>
-                <Th>Routing mode</Th>
-                <Th>Last used</Th>
-                <Th align="right">&nbsp;</Th>
+                <Th compact>Name</Th>
+                <Th compact>Key</Th>
+                <Th compact>Project</Th>
+                <Th compact>Assigned to</Th>
+                <Th compact>Allowed Scope</Th>
+                <Th compact>Rate limit</Th>
+                <Th compact>Budget</Th>
+                <Th compact>Routing mode</Th>
+                <Th compact>Last used</Th>
+                <Th compact align="right">&nbsp;</Th>
               </tr>
             </thead>
             <tbody>
@@ -903,18 +905,22 @@ export default function KeysPage() {
                 return (
                   <Fragment key={key.id}>
                   <tr className={revoked ? "opacity-50" : undefined}>
-                    <Td>
-                      <span className="text-[var(--color-ink)] font-bold">{key.name}</span>
-                      {revoked && (
-                        <span className="ml-2">
-                          <Badge tone="danger">revoked</Badge>
+                    <Td compact>
+                      <div className="flex items-center gap-1.5 max-w-[120px]">
+                        <span className="text-[var(--color-ink)] font-bold truncate" title={key.name}>
+                          {key.name}
                         </span>
-                      )}
+                        {revoked && (
+                          <span className="shrink-0">
+                            <Badge tone="danger">revoked</Badge>
+                          </span>
+                        )}
+                      </div>
                     </Td>
-                    <Td mono>
+                    <Td compact mono>
                       {revealedKey?.id === key.id ? (
                         <div className="flex items-center gap-1.5 flex-wrap">
-                          <code className="text-xs font-mono font-bold text-[var(--color-ink)] bg-[var(--color-surface2)] px-2 py-0.5 rounded border border-[var(--color-line)] max-w-[200px] truncate" title={revealedKey.key}>
+                          <code className="text-xs font-mono font-bold text-[var(--color-ink)] bg-[var(--color-surface2)] px-1.5 py-0.5 rounded border border-[var(--color-line)] max-w-[160px] truncate" title={revealedKey.key}>
                             {revealedKey.key}
                           </code>
                           <button
@@ -937,17 +943,17 @@ export default function KeysPage() {
                           </button>
                         </div>
                       ) : (
-                        <div className="flex items-center gap-2">
-                          <span className="text-[var(--color-muted)]">{key.key_prefix}…</span>
+                        <div className="flex items-center gap-1.5 whitespace-nowrap">
+                          <span className="text-[var(--color-muted)] font-mono text-[11px]">{key.key_prefix}…</span>
                           {key.can_reveal && (
                             <button
                               type="button"
                               disabled={revealing === key.id}
                               onClick={() => handleReveal(key)}
                               title="Reveal full key"
-                              className="inline-flex items-center gap-1 text-[11px] font-bold text-[var(--color-accent)] hover:underline disabled:opacity-50 cursor-pointer"
+                              className="inline-flex items-center gap-0.5 text-[10px] font-bold text-[var(--color-accent)] hover:underline disabled:opacity-50 cursor-pointer"
                             >
-                              <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                              <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
                                 <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
                                 <circle cx="12" cy="12" r="3" />
                               </svg>
@@ -957,20 +963,20 @@ export default function KeysPage() {
                         </div>
                       )}
                     </Td>
-                    <Td>
+                    <Td compact>
                       {project ? (
-                        <Badge tone="accent" size="sm">
+                        <Badge tone="accent" size="sm" className="truncate max-w-[95px] inline-block">
                           {project}
                         </Badge>
                       ) : (
-                        <span className="text-[11px] font-medium text-[var(--color-muted-light)]">
-                          Shared / org-wide
+                        <span className="text-[10px] font-medium text-[var(--color-muted-light)] whitespace-nowrap">
+                          Shared
                         </span>
                       )}
                     </Td>
-                    <Td>
+                    <Td compact>
                       {assignee ? (
-                        <div className="flex flex-col max-w-[130px]">
+                        <div className="flex flex-col max-w-[105px]">
                           <span className="truncate text-xs font-semibold text-[var(--color-ink)]" title={assignee.name ?? assignee.email}>
                             {assignee.name ?? assignee.email}
                           </span>
@@ -981,13 +987,13 @@ export default function KeysPage() {
                           )}
                         </div>
                       ) : (
-                        <span className="text-[11px] font-medium text-[var(--color-muted-light)]">
-                          Shared / service key
+                        <span className="text-[10px] font-medium text-[var(--color-muted-light)] whitespace-nowrap">
+                          Shared
                         </span>
                       )}
                     </Td>
-                    <Td>
-                      <div className="flex flex-wrap items-center gap-1.5 max-w-[260px]">
+                    <Td compact>
+                      <div className="flex flex-wrap items-center gap-1 max-w-[180px]">
                         {(() => {
                           const scopes = parseScope(key.allowed_models);
                           if (scopes.length === 0) {
@@ -1017,16 +1023,16 @@ export default function KeysPage() {
                                 ? setEditingScopeFor(null)
                                 : startEditingScope(key)
                             }
-                            className="text-[11px] font-bold text-[var(--color-accent)] hover:underline cursor-pointer ml-1"
+                            className="text-[11px] font-bold text-[var(--color-accent)] hover:underline cursor-pointer ml-0.5"
                           >
                             {isEditingScope ? "Cancel" : "Edit"}
                           </button>
                         )}
                       </div>
                     </Td>
-                    <Td>
-                      <div className="flex items-center gap-1.5">
-                        <span className="tabular font-mono">
+                    <Td compact>
+                      <div className="flex items-center gap-1 whitespace-nowrap">
+                        <span className="tabular font-mono text-xs">
                           {key.rate_limit_per_minute}/min
                         </span>
                         {!revoked && canManageKeys && (
@@ -1035,17 +1041,17 @@ export default function KeysPage() {
                             onClick={() =>
                               isEditingRate ? setEditingRateFor(null) : startEditingRate(key)
                             }
-                            className="text-[11px] font-bold text-[var(--color-accent)] hover:underline"
+                            className="text-[10px] font-bold text-[var(--color-accent)] hover:underline"
                           >
                             {isEditingRate ? "Cancel" : "Edit"}
                           </button>
                         )}
                       </div>
                     </Td>
-                    <Td mono>
-                      <div className="flex flex-col max-w-[140px]">
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-semibold text-[var(--color-ink)]">
+                    <Td compact mono>
+                      <div className="flex flex-col max-w-[115px]">
+                        <div className="flex items-center gap-1">
+                          <span className="font-semibold text-xs text-[var(--color-ink)] whitespace-nowrap">
                             {key.monthly_budget_mc === null ? "Unlimited" : formatUsd(key.monthly_budget_mc)}
                           </span>
                           {!revoked && canManageKeys && (
@@ -1055,7 +1061,7 @@ export default function KeysPage() {
                                 setTopupKeyId(topupKeyId === key.id ? null : key.id);
                                 setTopupAmount("");
                               }}
-                              className="text-[10px] font-bold text-[var(--color-accent)] hover:underline cursor-pointer"
+                              className="text-[9px] font-bold text-[var(--color-accent)] hover:underline cursor-pointer shrink-0"
                               title="Top up budget on this existing key without generating a new key"
                             >
                               {topupKeyId === key.id ? "Cancel" : "+ Top-up"}
@@ -1064,27 +1070,27 @@ export default function KeysPage() {
                         </div>
                         {totalApprovedTopupMc > 0 && (
                           <span
-                            className="text-[10px] text-[var(--color-accent)] font-sans font-medium leading-tight"
+                            className="text-[9px] text-[var(--color-accent)] font-sans font-medium leading-tight truncate"
                             title={`Original: ${formatUsd(Math.max(0, (key.monthly_budget_mc ?? 0) - totalApprovedTopupMc))} + Approved Top-up: ${formatUsd(totalApprovedTopupMc)}`}
                           >
                             +{formatUsd(totalApprovedTopupMc)} top-up
                           </span>
                         )}
                         {keyPendingTopup?.monthly_budget_mc && (
-                          <span className="text-[10px] text-yellow-600 dark:text-yellow-400 font-sans leading-tight">
+                          <span className="text-[9px] text-yellow-600 dark:text-yellow-400 font-sans leading-tight truncate">
                             +{formatUsd(keyPendingTopup.monthly_budget_mc)} pending
                           </span>
                         )}
                       </div>
                     </Td>
-                    <Td>
+                    <Td compact>
                       <select
                         value={key.default_routing_mode ?? ""}
                         disabled={revoked || !canManageKeys || savingModeFor === key.id}
                         onChange={(event) =>
                           handleModeChange(key, event.target.value as RoutingMode)
                         }
-                        className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface2)] px-2 py-1 text-xs text-[var(--color-ink)] disabled:opacity-50"
+                        className="rounded border border-[var(--color-line)] bg-[var(--color-surface2)] px-1.5 py-0.5 text-[11px] text-[var(--color-ink)] disabled:opacity-50 max-w-[95px]"
                       >
                         <option value="" disabled>
                           Inherit
@@ -1096,15 +1102,15 @@ export default function KeysPage() {
                         ))}
                       </select>
                     </Td>
-                    <Td muted>{formatRelative(key.last_used_at)}</Td>
-                    <Td align="right">
-                      <div className="flex items-center justify-end gap-3">
+                    <Td compact muted className="whitespace-nowrap text-[11px]">{formatRelative(key.last_used_at)}</Td>
+                    <Td compact align="right">
+                      <div className="flex items-center justify-end gap-2">
                         {canManageKeys && (
                           !revoked ? (
                             <button
                               type="button"
                               onClick={() => handleRevoke(key)}
-                              className="text-sm text-[var(--color-muted-light)] transition-colors hover:text-[var(--color-red)] cursor-pointer"
+                              className="text-xs text-[var(--color-muted-light)] transition-colors hover:text-[var(--color-red)] cursor-pointer"
                             >
                               Revoke
                             </button>
@@ -1112,7 +1118,7 @@ export default function KeysPage() {
                             <button
                               type="button"
                               onClick={() => handleDelete(key)}
-                              className="text-sm font-medium text-[var(--color-red)] transition-colors hover:underline cursor-pointer"
+                              className="text-xs font-medium text-[var(--color-red)] transition-colors hover:underline cursor-pointer"
                             >
                               Delete
                             </button>
@@ -1170,7 +1176,7 @@ export default function KeysPage() {
                   {isEditingRate && (
                     <tr>
                       <td
-                        colSpan={9}
+                        colSpan={10}
                         className="border-b border-[var(--color-line)] bg-[var(--color-surface2)] px-4 py-4"
                       >
                         <div className="flex flex-wrap items-end gap-3">
@@ -1213,7 +1219,7 @@ export default function KeysPage() {
                   {isEditingScope && (
                     <tr>
                       <td
-                        colSpan={9}
+                        colSpan={10}
                         className="border-b border-[var(--color-line)] bg-[var(--color-surface2)] px-4 py-4"
                       >
                         <div className="space-y-3">
@@ -1245,6 +1251,8 @@ export default function KeysPage() {
                             configuredProviders={configuredProviders}
                             models={allModels}
                             disabled={savingScope}
+                            onSave={() => saveScope(key)}
+                            isSaving={savingScope}
                           />
                         </div>
                       </td>
