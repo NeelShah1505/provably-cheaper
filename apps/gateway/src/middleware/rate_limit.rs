@@ -119,6 +119,9 @@ pub async fn check(store: &dyn KvStore, auth: &AuthContext) -> Result<RateLimitD
 ///
 /// Cloudflare handles volumetric abuse; this stops the credential-stuffing rate that
 /// stays under a WAF threshold but would still let someone grind through a password list.
+///
+/// `ip` must come from [`crate::middleware::client_ip::ClientIp`], never straight from a
+/// header. A key the caller can rewrite on every request is no limit at all (audit A-007).
 pub async fn check_ip(store: &dyn KvStore, ip: &str, limit: u32) -> Result<RateLimitDecision> {
     let outcome = store.rate_limit(&ip_window(ip), limit, WINDOW).await?;
     if !outcome.allowed {

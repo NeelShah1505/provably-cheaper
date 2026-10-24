@@ -15,6 +15,7 @@ use crate::crypto;
 use crate::db::repo;
 use crate::error::{AegisError, Result};
 use crate::middleware::auth::{self, AuthContext};
+use crate::middleware::client_ip::ClientIp;
 use crate::middleware::rate_limit;
 use crate::middleware::ssrf_guard;
 use crate::money::{savings_share_basis_points, MicroCents};
@@ -287,10 +288,10 @@ pub(crate) fn slug_from_name(name: &str, suffix: &str) -> String {
 /// `POST /api/auth/signup`
 pub async fn signup(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    client_ip: ClientIp,
     Json(request): Json<SignupRequest>,
 ) -> Response {
-    match do_signup(&state, &headers, request).await {
+    match do_signup(&state, client_ip, request).await {
         Ok(response) => response,
         Err(e) => e.into_response(),
     }
@@ -298,13 +299,14 @@ pub async fn signup(
 
 async fn do_signup(
     state: &AppState,
-    headers: &HeaderMap,
+    client_ip: ClientIp,
     request: SignupRequest,
 ) -> Result<Response> {
     // Unauthenticated endpoints are IP-limited: Cloudflare stops volumetric abuse, this
-    // stops the slow grind that stays under a WAF threshold.
-    let ip = client_ip(headers);
-    let limit = rate_limit::check_ip(state.store.as_ref(), &ip, 10).await?;
+    // stops the slow grind that stays under a WAF threshold. Keyed on the address
+    // `ClientIp` verified, never on a header the caller can rewrite per attempt (audit
+    // A-007).
+    let limit = rate_limit::check_ip(state.store.as_ref(), &client_ip.to_string(), 10).await?;
     if !limit.allowed {
         return Err(limit.into_error());
     }
@@ -409,10 +411,10 @@ pub struct LoginRequest {
 /// `POST /api/auth/login`
 pub async fn login(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    client_ip: ClientIp,
     Json(request): Json<LoginRequest>,
 ) -> Response {
-    match do_login(&state, &headers, request).await {
+    match do_login(&state, client_ip, request).await {
         Ok(response) => response,
         Err(e) => e.into_response(),
     }
@@ -420,11 +422,12 @@ pub async fn login(
 
 async fn do_login(
     state: &AppState,
-    headers: &HeaderMap,
+    client_ip: ClientIp,
     request: LoginRequest,
 ) -> Result<Response> {
-    let ip = client_ip(headers);
-    let limit = rate_limit::check_ip(state.store.as_ref(), &ip, 20).await?;
+    // Same reasoning as signup's limit. A caller that could name its own address here
+    // could guess passwords without ever meeting this limit (audit A-007).
+    let limit = rate_limit::check_ip(state.store.as_ref(), &client_ip.to_string(), 20).await?;
     if !limit.allowed {
         return Err(limit.into_error());
     }
@@ -729,21 +732,6 @@ async fn do_me(state: &AppState, headers: &HeaderMap) -> Result<Response> {
             "is_admin": context.is_admin,
         }),
     ))
-}
-
-/// Best-effort client IP for abuse limiting.
-///
-/// Trusts `x-forwarded-for` because Cloudflare terminates TLS in front of us and is the
-/// only thing that can reach the origin. In a deployment without that guarantee, this
-/// header is caller-controlled and must not be trusted — see `docs/runbooks/deploy.md`.
-fn client_ip(headers: &HeaderMap) -> String {
-    headers
-        .get("cf-connecting-ip")
-        .or_else(|| headers.get("x-forwarded-for"))
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(|v| v.trim().to_string())
-        .unwrap_or_else(|| "unknown".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -4975,7 +4963,7 @@ mod tests {
         let state = AppState::for_tests();
         let response = signup(
             State(state),
-            HeaderMap::new(),
+            ClientIp::unknown(),
             Json(SignupRequest {
                 email: "new-user@example.com".into(),
                 password: "a-perfectly-fine-password".into(),
@@ -5111,30 +5099,49 @@ mod tests {
         assert_eq!(signup_plan(Some("free"), "team"), ("free".into(), None));
     }
 
+    // These three used to assert the old, spoofable behaviour: the Cloudflare header from
+    // anyone, and the leftmost forwarded hop. The full rules and their tests now live in
+    // `middleware::client_ip` (audit A-007); these pin what the auth handlers receive.
     #[test]
-    fn client_ip_prefers_the_cloudflare_header() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-forwarded-for",
-            HeaderValue::from_static("10.0.0.1, 10.0.0.2"),
-        );
-        headers.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.5"));
-        assert_eq!(client_ip(&headers), "203.0.113.5");
-    }
-
-    #[test]
-    fn client_ip_takes_the_first_forwarded_hop() {
+    fn client_ip_ignores_forwarding_headers_from_an_untrusted_peer() {
+        use crate::middleware::client_ip::TrustedProxies;
         let mut headers = HeaderMap::new();
         headers.insert(
             "x-forwarded-for",
             HeaderValue::from_static("203.0.113.9, 10.0.0.1, 10.0.0.2"),
         );
-        assert_eq!(client_ip(&headers), "203.0.113.9");
+        headers.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.5"));
+        let peer = "198.51.100.20:40000".parse().expect("peer");
+        assert_eq!(
+            ClientIp::from_request(Some(peer), &headers, &TrustedProxies::none()).to_string(),
+            "198.51.100.20"
+        );
+    }
+
+    #[test]
+    fn client_ip_takes_the_rightmost_untrusted_hop_behind_a_trusted_proxy() {
+        use crate::middleware::client_ip::TrustedProxies;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.9, 198.51.100.7, 10.0.0.2"),
+        );
+        headers.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.5"));
+        let peer = "10.0.0.3:40000".parse().expect("peer");
+        let proxies = TrustedProxies::parse("10.0.0.0/8").expect("ranges");
+        assert_eq!(
+            ClientIp::from_request(Some(peer), &headers, &proxies).to_string(),
+            "198.51.100.7"
+        );
     }
 
     #[test]
     fn client_ip_falls_back_rather_than_failing() {
-        assert_eq!(client_ip(&HeaderMap::new()), "unknown");
+        use crate::middleware::client_ip::TrustedProxies;
+        assert_eq!(
+            ClientIp::from_request(None, &HeaderMap::new(), &TrustedProxies::none()).to_string(),
+            "unknown"
+        );
     }
 
     #[test]

@@ -109,6 +109,19 @@ services:
       AEGIS_DEFAULT_PLAN: ${AEGIS_DEFAULT_PLAN:-enterprise}
       PORT: "8080"
       AEGIS_BIND: 0.0.0.0:8080
+      # Which peers may tell the gateway the client's address (X-Forwarded-For /
+      # CF-Connecting-IP; audit A-007). Here requests arrive only through a reverse proxy:
+      # aaPanel's nginx over the `aapanel` Docker network, or the published port, which
+      # binds to 127.0.0.1 by default. The TCP peer is therefore always a private bridge or
+      # loopback address. Untrusted, it would make every user "the proxy", all sharing one
+      # login/signup throttle bucket. Private ranges are trusted because, with the port on
+      # loopback, only this host and its containers can connect at all.
+      # Narrow it to the proxy's real range once confirmed (`docker network inspect aapanel`
+      # shows the subnet). Anything inside these ranges is believed when it names a client.
+      # The proxy must append to X-Forwarded-For (nginx: `proxy_set_header X-Forwarded-For
+      # $proxy_add_x_forwarded_for;`). Set `none` if the port is exposed directly
+      # (GATEWAY_BIND=0.0.0.0) with no proxy in front. See infra/self-hosted.env.example.
+      AEGIS_TRUSTED_PROXIES: ${AEGIS_TRUSTED_PROXIES:-127.0.0.1/32,::1/128,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16}
       AEGIS_BASE_URL: ${AEGIS_API_PUBLIC_URL:-http://localhost:8080}
       # External, already-managed Postgres — not bundled in this stack.
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set — connection string for your external Postgres}

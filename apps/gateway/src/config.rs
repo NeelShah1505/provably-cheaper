@@ -6,6 +6,7 @@
 //! one that refuses to start.
 
 use crate::error::{AegisError, Result};
+use crate::middleware::client_ip::TrustedProxies;
 use std::env;
 use std::time::Duration;
 
@@ -81,6 +82,11 @@ pub struct Config {
     pub base_url: String,
     /// Public base URL of the dashboard.
     pub app_url: String,
+    /// Reverse proxies whose `X-Forwarded-For` / `CF-Connecting-IP` are believed
+    /// (`AEGIS_TRUSTED_PROXIES`, comma-separated CIDRs). Empty, the default, trusts
+    /// nobody: every client is its TCP peer address. An invalid entry fails startup.
+    /// See `middleware::client_ip` (audit A-007).
+    pub trusted_proxies: TrustedProxies,
 
     /// PostgreSQL connection string. `None` runs the gateway in stateless mode: the hot
     /// path still works (Redis-backed), but management endpoints that need persistence
@@ -258,6 +264,9 @@ impl Config {
             bind_address: opt("AEGIS_BIND").unwrap_or_else(|| "0.0.0.0:8080".to_string()),
             base_url: opt("AEGIS_BASE_URL").unwrap_or_else(|| "http://localhost:8080".to_string()),
             app_url: opt("AEGIS_APP_URL").unwrap_or_else(|| "http://localhost:3000".to_string()),
+            trusted_proxies: TrustedProxies::parse(
+                &opt("AEGIS_TRUSTED_PROXIES").unwrap_or_default(),
+            )?,
 
             database_url: opt("DATABASE_URL"),
             database_max_connections: num("DATABASE_MAX_CONNECTIONS", 20)?,
@@ -342,6 +351,7 @@ impl Config {
             bind_address: "127.0.0.1:0".to_string(),
             base_url: "http://localhost:8080".to_string(),
             app_url: "http://localhost:3000".to_string(),
+            trusted_proxies: TrustedProxies::none(),
             database_url: None,
             database_max_connections: 5,
             redis_url: None,
