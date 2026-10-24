@@ -4,7 +4,7 @@ What exists, where it is, and — the part most indexes omit — what does not e
 An investor finds the gaps regardless; finding them listed by us is a different
 conversation from finding them by accident.
 
-**Prepared: 2026-08-21 · Stage: pre-seed, pre-revenue**
+**Prepared: 2026-08-21 · Updated: 2026-10-25 · Stage: pre-seed, pre-revenue**
 
 ---
 
@@ -26,19 +26,24 @@ IP assignment in particular gets more awkward the longer it waits.
 
 | Document | Status | Location |
 |---|---|---|
-| Product specification | ✅ Complete | `MASTER_BUILD.md` |
-| Architecture decision records | ✅ 6 ADRs, incl. deviations and their reasons | `docs/adr/` |
-| Phase plan with acceptance evidence | ✅ Evidence marked ✅/⚠️/❌ per criterion | `docs/PHASES.md` |
-| Engineering handoff | ✅ Cold-start onboarding | `docs/HANDOFF.md`, `CLAUDE.md` |
-| Live project state | ✅ Continuously maintained | `MEMORY.md` |
-| API documentation | ✅ | `docs/API.md`, `/docs` on the marketing site |
-| Runbooks | ✅ Deploy, restore, pricing update, launch | `docs/runbooks/` |
-| Source code | ✅ ~700 tests, CI-gated | This repository |
+| Product overview | ✅ | `docs/product.md` |
+| How the AI pillars work, for investors | ✅ Plain language, measured numbers, caveats | `docs/investor/how-aegis-works.md` |
+| AI architecture (routing, caching, compression) | ✅ Old vs new designs, alternatives, results | `docs/ai-architecture.md` |
+| System architecture | ✅ Components, data, security model, deployment | `docs/architecture.md` |
+| Technical audit | ✅ 59 findings with evidence and fix status — written to be read by diligence | `docs/audit.md` |
+| Evaluation harness and results | ✅ Re-runnable (`scripts/eval.sh`); every run recorded with method and caveats | `docs/evals/` |
+| Decisions and assumptions | ✅ Including the business assumptions the founder must confirm | `docs/decisions.md` |
+| Specification (original) | ✅ | `MASTER_BUILD.md` |
+| Architecture decision records | ✅ ADR-0001..0013 | `docs/adr/` |
+| Engineering state and handoff | ✅ | `docs/progress.md`, `docs/roadmap.md`, `CLAUDE.md` |
+| Runbooks | ✅ Deploy, restore, master-key rotation, pricing update, launch | `docs/runbooks/` |
+| QA checklist | ✅ Automated gates + manual release pass | `docs/qa-checklist.md` |
+| Source code | ✅ ~1,170 unit and ~150 database-backed tests, browser end-to-end journeys; CI-gated deploy | This repository |
 
-This section is the strongest part of the data room, and unusually so for the stage. A
-technical diligence reviewer can read `MEMORY.md` and `docs/PHASES.md` and know exactly
-what is built, what is verified, and what is claimed but unproven — because those three
-categories are marked separately throughout.
+This section is the strongest part of the data room. A technical diligence reviewer can
+start at `docs/audit.md` (what was wrong, and what is fixed), then
+`docs/ai-architecture.md` and `docs/evals/HISTORY.md` (what the product's core claims rest
+on, measured, with the limits of the measurement stated).
 
 ## 3. Security and compliance
 
@@ -90,11 +95,12 @@ without anyone having to decide what they mean under pressure.
 
 ## Honest summary for a reader
 
-**What is real:** a complete, tested, deployable product. Roughly 700 automated tests
-covering tenant isolation, integer money arithmetic, rate limiting under concurrency,
-credential redaction, and the full request pipeline. A dashboard and marketing site that
-build clean. Deployment and self-hosting configuration. Documentation good enough that a
-new engineer — or a new AI agent — can resume work cold.
+**What is real:** a complete, tested, deployable product, independently audited in October
+2026: the audit's critical and high findings are fixed and pinned by regression tests,
+the production deploy is gated on the full test suite, and the three engines the value
+proposition rests on — routing, caching, compression — were rebuilt and measured against
+the previous versions on held-out data (quality setting: same answer quality as no
+optimisation at 39% lower cost; cache wrong-answer rate from 50% to ~0%).
 
 **What is not real yet:** the company. No incorporation, no customers, no revenue, no
 attestations, no legal review. The engineering is materially ahead of the corporate
@@ -102,9 +108,9 @@ formation, which is an unusual shape and worth naming rather than hiding.
 
 **The three things that most change this picture, cheapest first:**
 
-1. Execute the restore drill and the load test. Both scripted, neither run. Together they
-   convert the two largest ⚠️ marks in `docs/PHASES.md` into ✅ and remove the biggest
-   disclosure from the DPA. Days of work.
+1. Run the live-provider evaluation (founder action FA-001), the restore drill and the load
+   test. All scripted; together they turn the simulator-based quality claims and the two
+   largest unproven operational claims into measurements. Days of work.
 2. Incorporate and assign IP. Weeks, mostly waiting.
 3. Get the first paying customer. Everything in Section 4 and Section 5 is blocked on this
    and on nothing else.
