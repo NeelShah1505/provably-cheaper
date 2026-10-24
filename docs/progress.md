@@ -6,13 +6,14 @@ Resume protocol: read `CLAUDE.md`, this file, and `docs/roadmap.md`, then contin
 ## Current state
 
 - **Branch:** `claude-overhaul` (local only, never pushed)
-- **In progress:** (1) Stabilize: ST1–ST3 and ST6 merged; ST4, ST5, ST11 implemented and
-  under adversarial review; ST7–ST9 being finished in their worktrees (workflow
-  `wf_5c531290-c40`). (2) P1 routing: v2 engine built and measured
-  (`docs/evals/HISTORY.md`); not yet wired into the request path.
-- **Next:** merge ST4/5/7/8/9/11 as reviews approve → full real-DB suite → wire routing v2
-  into `openai_compat`/`anthropic_compat` (strategy switch, shadow/A-B, cascade execution,
-  explanation headers, health v2, feedback hooks) → P2 cache.
+- **In progress:** ST9 under its second adversarial review (workflow `wf_5c531290-c40`).
+  Pillar engines built and measured (routing v2, compression v2, cache v2 policy); next is
+  their request-path integration (workflow script ready:
+  scratchpad `w3_integrate.js`, tracks A–E).
+- **Next:** merge ST9 → launch integration + stabilize-2 workflow (A: pillars in the request
+  path; B: plan/billing should-fixes + A-050/A-057; C: key/secret should-fixes + A-056; D: web
+  CSP follow-ups + A-058; E: A-052/A-053/A-054 + ST4/ST9 follow-ups) → merge → full suite +
+  evals → U3 tooling (Playwright) → PP1/PP3 polish and browser E2E → D1–D3 → E1–E3 → L1 → F1.
 - **Blockers:** none for code work. Live-provider evals need keys (FA-001); offline evals don't.
 
 ## How to run things (verified 2026-10-24)
@@ -28,6 +29,22 @@ cd apps/web && npm run typecheck && npm run lint && npm run build
 ```
 
 ## Log
+
+### 2026-10-25 — session 2 (cont.)
+
+- Merged ST11 (`e20ecf4`), ST5 (`f916268`), ST4 (`f0041d5`), ST7 (`7741acd`, migration
+  renumbered to 0025 — the repo enforces sequential versions, D-017), ST8 (`636d038`). Full
+  real-DB suite green after each merge (auth_and_billing 39/39, membership_budgets 9/9 — the
+  11 baseline failures are gone). Docs: audit statuses, A-050..A-058 recorded, D-012..D-017,
+  FA-009..FA-011.
+- **Compression v2** (`5e4c624`): lossless-first, fit-only compaction; eval gained a pressure
+  view, corrected token counting and unmarked facts. Under pressure 93.8% facts / 100%
+  critical / 100% valid / 0% code damage (legacy 34.7 / 33.3 / 41.7 / 50).
+- **Cache v2 policy** (`f6c4d94`, held-out set `31323b6`): 0 false hits on the main set
+  (legacy 60); blind held-out run 4.0% (legacy 50%), 0% after fixing the two exposed gaps;
+  hit rate ~70%.
+- Docs: `ai-architecture.md` (`6419928`), `architecture.md` (`8856995`), `product.md`
+  (`2614038`).
 
 ### 2026-10-24 — session 2 (cont.)
 
