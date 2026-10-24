@@ -1,0 +1,70 @@
+# Live QA — defect register
+
+Severity: **P0** security breach, cross-tenant leak, secret exposure, major billing error,
+budget bypass, data loss · **P1** wrong routing/caching/compression result, cost mismatch,
+broken core flow · **P2** incorrect analytics, poor UX, missing explainability, non-blocking
+edge case · **P3** cosmetic or documentation.
+
+Evidence refers to request ids in `02-request-log.jsonl` (every id is also in the
+deployment's own request log and audit trail).
+
+| id | sev | title | status |
+|---|---|---|---|
+| LQ-001 | P0 | Direct OpenAI and Anthropic calls send the canonical `provider/model` id upstream; both providers reject it, so neither provider works with direct keys | fix in progress (hotfix track H) |
+| LQ-002 | P1 | A `passthrough` request for `openai/gpt-4.1-mini` was served by `google/gemini-pro-latest` through fallback, without `x-aegis-degraded` | fix in progress (H) |
+| LQ-003 | P1 | Circuit breaker counts client-class errors (400/404) and is keyed per provider across all tenants: six failing requests opened all three providers for ~30 s for everyone | fix in progress (H); full per-credential health is wave 3b (A-018) |
+| LQ-004 | P1 | Catalogue offers retired Google models (`gemini-2.5-flash`, `-flash-lite`, `-pro`); prices and ids of several entries unverified against official pages | audit in progress (pricing track Q) |
+| LQ-005 | P2 | An empty fallback answer (0 completion tokens, no content) was returned as HTTP 200 and billed; thinking models return empty text at small `max_tokens` with `completion_tokens: 0` while the provider bills thinking tokens | H (acceptance) + Q (thinking-token billing) |
+| LQ-006 | P2 | Upstream 400/404 are relayed as 400/404 `provider_error` to the client although the catalogue offered the model | H |
+| LQ-007 | P2 | The gateway is not reachable on `:8080` from outside the office network; the working public base URL is `https://aegis.aitglobalindia.com/api/v1` (nginx). Customer-facing docs and SDK snippets must say so, or the port must be opened | founder decision (FA-014) |
+| LQ-008 | P3 | Two `Strict-Transport-Security` headers on dashboard responses (nginx `max-age=31536000` and the app's `max-age=63072000; includeSubDomains`); browsers honour the first | founder: remove the nginx header or make them identical |
+| LQ-009 | P3 | Auto-generated catalogue display names such as `OPENAI (gpt-5.1)`, `ANTHROPIC (claude-haiku-5-5)` | Q |
+| LQ-010 | P3 | `GET /api/v1/models` answers without authentication (generic catalogue with prices). Prices are public information; noted for the security review | open |
+| LQ-011 | P3 | A model that does not exist (`nosuch/model-x`) is reported as "not permitted by this API key's allowed scope" (403) instead of "unknown model"; the scope check runs before existence. Harmless, but misleading when debugging | open |
+| LQ-012 | info | `x-api-key: <aegis key>` is accepted as authentication on the OpenAI-shaped endpoint (Anthropic SDK compatibility); worth stating in the API docs | open |
+
+Phase 1 authentication and validation checks (no spend, requests 17–25): missing key → 401
+`unauthorized`; malformed key → 401; well-formed unknown key → 401 "invalid or revoked";
+invalid JSON → 400 `invalid_request` with the parser position only; empty `messages` → 400;
+unknown model and a model of an unconfigured provider → 403 `model_not_allowed` with no
+upstream call. No response leaked internals. **All pass.**
+
+## Details
+
+### LQ-001 — provider-prefixed model ids reach OpenAI and Anthropic (P0)
+
+- Evidence: requests 1, 2 and 8 (`openai/gpt-4o-mini`, `gpt-4o-mini`, `openai/gpt-5.1`) →
+  400 "provider error: invalid model ID" from OpenAI; requests 4 and 9 (`openai/gpt-5`,
+  `openai/gpt-6-astra`) → OpenAI failed, Anthropic fallback → 404 "model:
+  anthropic/claude-fable-5-1", which is Anthropic echoing the id it received.
+- Root cause: `providers/mod.rs` `Provider::chat`/`chat_stream` pass the canonical id to
+  `build_body`; `providers/openai.rs` and `providers/anthropic.rs` send it verbatim.
+  `providers/google.rs` strips the prefix itself, which is why Google answers.
+- Impact: with direct provider keys, two of the three configured providers never answer; every
+  such request also feeds the breaker (LQ-003) and triggers cross-provider fallback (LQ-002).
+- Predates the overhaul (same code on the pre-overhaul `main`); the previous deployments must
+  have used OpenRouter, whose ids are `vendor/model`.
+
+### LQ-002 — passthrough served by another provider (P1)
+
+- Evidence: request 3: `x-aegis-model: google/gemini-pro-latest`, `x-aegis-routing: fallback`,
+  cost $0.000010 against a baseline of $0.000003, `completion_tokens: 0`.
+- `alternates_for()` picks same-or-higher-tier models from other providers regardless of the
+  passthrough hint or a policy pin.
+
+### LQ-003 — breaker fed by client errors, shared across tenants (P1)
+
+- Evidence: requests 11–15 (`claude-sonnet-4-6`, `anthropic/claude-opus-4-5`,
+  `google/gemini-3.8-flash`, `google/gemini-flash-latest`, Anthropic-native
+  `claude-sonnet-4-6`) → 503 `all_providers_failed` in 37–115 ms; request 16 to
+  `google/gemini-flash-latest` 90 s later → 200.
+- `engine/fallback.rs`: 5 consecutive failures → Open for 30 s; `record_failure` is called for
+  every provider error regardless of status.
+
+### LQ-004 — stale catalogue (P1)
+
+- Evidence: requests 5–7 and 10: Google 404 "This model … is no longer available to new users.
+  Please update your code to use models/gemini-3.8-flash / gemini-3.5-flash-lite /
+  gemini-3.1-pro-preview".
+- The pricing track audits every entry against the official pricing pages and produces the
+  corrective migration.
