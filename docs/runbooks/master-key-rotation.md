@@ -226,8 +226,43 @@ never modifies one. Common causes:
   ```
 
   Rows under that key were never confidential. Rotate the credentials in them (step 9).
+- **An organisation email secret in a form this build does not know.** The two
+  `organizations.settings.email.*` columns are unreadable when the stored JSON value is
+  neither a string (pre-A-056 plaintext) nor `{"v": 1, "ciphertext": ...}`, or when the
+  ciphertext opens under no provided key. The gateway treats such a value as "not
+  configured" (mail falls back to the deployment's own provider) and the organisation's
+  owner re-enters the credential in Settings → Email, which replaces it.
 - **A key that is truly lost.** Those rows cannot be recovered by anyone. Durable-cache rows
-  can be deleted safely. Any other row means the customer re-enters that credential.
+  can be deleted safely, and only those: see below. Any other row means the customer
+  re-enters that credential.
+
+### Deleting unreadable durable-cache rows
+
+Only when the key is truly lost (the dry run still lists `cache_entries.encrypted_response`
+rows after every old key, including the development key, has been tried). Nothing else is
+ever deleted this way: every other unreadable row is a customer credential that no
+statement brings back.
+
+The tool prints the exact statement after its row list, scoped to the ids it could not
+read and nothing else, for example:
+
+```
+Durable-cache rows are regenerable. If their key is truly lost, this deletes exactly the
+unreadable ones listed above and nothing else (docs/runbooks/master-key-rotation.md):
+  DELETE FROM cache_entries WHERE id IN ('6f1c…', '9b02…');
+```
+
+Copy it as printed (it is `DELETE FROM cache_entries WHERE id IN (<those ids>);` and
+never a bare `DELETE FROM cache_entries`), then run it against the database:
+
+```bash
+docker exec -i aegis-self-hosted-postgres-1 psql -U aegis -d aegis -v ON_ERROR_STOP=1 \
+  -c "DELETE FROM cache_entries WHERE id IN ('<id>', '<id>');"
+```
+
+`psql` answers `DELETE <n>` with `n` equal to the number of ids listed. Then run the dry
+run again: it must report `unreadable 0` for that column. Entries refill as traffic
+repeats; expect a short dip in durable-cache hits.
 
 ---
 

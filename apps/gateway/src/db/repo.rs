@@ -1472,10 +1472,14 @@ pub async fn remove_member(pool: &PgPool, org_id: Uuid, user_id: Uuid) -> Result
 /// the purge and survive — "off" would no longer mean nothing recoverable is kept. Reading
 /// the setting here `FOR SHARE` queues the insert behind [`set_allow_key_reveal`]'s
 /// row lock: it either commits before the purge (which then removes it) or re-reads the
-/// committed `false` and stores no copy.
+/// committed `false` and stores no copy. A caller that reports whether a copy was kept
+/// (the warning, the audit line) therefore reads it from the returned row, never from what
+/// it passed in.
+///
+/// Takes any executor, so the insert can also run inside a caller's transaction.
 #[allow(clippy::too_many_arguments)]
-pub async fn create_api_key(
-    pool: &PgPool,
+pub async fn create_api_key<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
     org_id: Uuid,
     created_by: Option<Uuid>,
     name: &str,
@@ -1520,7 +1524,7 @@ pub async fn create_api_key(
     // Bound explicitly, NULL without a copy: the column's default (1, legacy) exists only
     // for gateways still running pre-0025 code during a rolling deploy.
     .bind(encrypted_key.map(|_| KeyCopyScheme::Tenant.as_i16()))
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await
     .map_err(AegisError::Database)
 }
@@ -1621,7 +1625,17 @@ pub async fn count_api_key_copies(pool: &PgPool, org_id: Uuid) -> Result<i64> {
 /// The organisation row is updated *before* the purge on purpose: its row lock, held to
 /// commit, is what [`create_api_key`] queues behind, so no key minted concurrently can slip
 /// a copy in after the purge has run.
-pub async fn set_allow_key_reveal(pool: &PgPool, org_id: Uuid, allow: bool) -> Result<u64> {
+///
+/// The change is audited in the same transaction (`org.key_reveal_enabled` /
+/// `org.key_reveal_disabled`, by `actor`), not afterwards on a best-effort basis: if the
+/// audit row cannot be written, the setting does not change. Turning reveal on decides
+/// whether any key in the organisation can be read back, so it must never go unrecorded.
+pub async fn set_allow_key_reveal(
+    pool: &PgPool,
+    org_id: Uuid,
+    allow: bool,
+    actor: Option<Uuid>,
+) -> Result<u64> {
     let mut tx = pool.begin().await.map_err(AegisError::Database)?;
 
     sqlx::query("UPDATE organizations SET allow_key_reveal = $2, updated_at = NOW() WHERE id = $1")
@@ -1644,6 +1658,24 @@ pub async fn set_allow_key_reveal(pool: &PgPool, org_id: Uuid, allow: bool) -> R
         .map_err(AegisError::Database)?
         .rows_affected()
     };
+
+    write_audit_log(
+        &mut *tx,
+        org_id,
+        actor,
+        if allow {
+            "org.key_reveal_enabled"
+        } else {
+            "org.key_reveal_disabled"
+        },
+        "organization",
+        Some(org_id),
+        Some(serde_json::json!({
+            "allow_key_reveal": allow,
+            "purged_key_copies": purged,
+        })),
+    )
+    .await?;
 
     tx.commit().await.map_err(AegisError::Database)?;
     Ok(purged)
@@ -3248,8 +3280,11 @@ pub async fn upsert_daily_aggregate(
 /// Failures are returned but callers generally log and continue: an audit write must not
 /// undo the action it describes, and a gap is recoverable while a rolled-back key
 /// rotation is not.
-pub async fn write_audit_log(
-    pool: &PgPool,
+///
+/// Takes any executor, so a change that must never go unrecorded can write its audit row
+/// inside its own transaction (`set_allow_key_reveal`): both commit, or neither does.
+pub async fn write_audit_log<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
     org_id: Uuid,
     user_id: Option<Uuid>,
     action: &str,
@@ -3268,7 +3303,7 @@ pub async fn write_audit_log(
     .bind(resource_type)
     .bind(resource_id)
     .bind(metadata)
-    .execute(pool)
+    .execute(executor)
     .await
     .map(|_| ())
     .map_err(AegisError::Database)

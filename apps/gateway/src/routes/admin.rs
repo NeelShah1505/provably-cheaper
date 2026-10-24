@@ -524,7 +524,14 @@ pub async fn org_detail(
         // `default_routing_mode` — the fields staff actually need to answer "which
         // project is this key scoped to, and what's its limit," which the org's own
         // `/keys` page narrows away for anyone who isn't an owner or admin.
-        let keys = repo::list_api_keys(pool, org_id).await?;
+        let mut keys = repo::list_api_keys(pool, org_id).await?;
+        // `list_api_keys` sets `can_reveal` wherever a copy is stored: a fact about the
+        // row, not a permission. Staff can never reveal a customer's key (reveal belongs
+        // to the key's assignee, or the organisation's own owners and admins for a shared
+        // key, audit A-008), so the console is never told otherwise.
+        for key in &mut keys {
+            key.can_reveal = false;
+        }
 
         Ok::<_, AegisError>(
             Json(serde_json::json!({

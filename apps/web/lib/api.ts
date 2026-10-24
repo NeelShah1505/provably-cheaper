@@ -898,8 +898,11 @@ export const api = {
     }),
 
   /**
-   * `api_key` is the new key's plaintext (null for a budget top-up). Unless the
-   * organisation allows key reveal, this response is the only place it ever appears.
+   * `api_key` is the new key's plaintext only when the organisation kept no recoverable
+   * copy of it (key reveal off): this response is then the only place it ever appears, and
+   * the approver hands it over. With key reveal on it is null, because the key is the
+   * requester's to reveal from their own Keys page (audit A-008); `warning` says so. Null
+   * for a budget top-up too, which mints no key.
    */
   approveKeyRequest: (id: string) =>
     apiRequest<{

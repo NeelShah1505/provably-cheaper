@@ -1298,7 +1298,9 @@ mod a008_key_reveal {
             (None, None)
         );
 
-        // On: a tenant-key copy the member — and only the member — can reveal.
+        // On: a tenant-key copy the member — and only the member — can reveal. The approver
+        // is not handed the key as well: that would let an owner or admin act as the
+        // member, the harm A-008 closed (ST7 review).
         assert_eq!(
             set_reveal(&state, &owner, true).await.status(),
             StatusCode::OK
@@ -1309,6 +1311,14 @@ mod a008_key_reveal {
                 .unwrap();
         let approved = approve(&state, &owner, request.id).await;
         let on_id = key_id(&approved["key"]);
+        assert!(
+            approved["api_key"].is_null(),
+            "the approver received a key its requester can reveal: {approved}"
+        );
+        assert!(
+            approved["warning"].as_str().unwrap().contains("Keys page"),
+            "{approved}"
+        );
         assert_eq!(
             approved["key"]["can_reveal"], false,
             "not for the approving owner"
@@ -1316,7 +1326,24 @@ mod a008_key_reveal {
         assert_eq!(stored_copy(&pool, on_id).await.1, Some(2));
         let (status, body) = reveal(&state, &member, on_id).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["api_key"], approved["api_key"]);
+        // What the member reveals is the key that was minted for them.
+        let revealed = body["api_key"].as_str().expect("revealed key");
+        let resolved = repo::resolve_key(&pool, &crypto::hash_token(revealed))
+            .await
+            .unwrap()
+            .expect("the revealed key authenticates");
+        assert_eq!(resolved.api_key_id, on_id);
+        let audit = repo::list_audit_logs(&pool, org.org_id, 100, 0)
+            .await
+            .unwrap();
+        let approval = audit
+            .iter()
+            .find(|e| e.action == "key_request.approved" && e.resource_id == Some(request.id))
+            .expect("the approval is audited");
+        assert_eq!(
+            approval.metadata.clone().unwrap_or_default()["recoverable_copy"],
+            true
+        );
 
         delete_users(&pool, &[member_id]).await;
         cleanup(&pool, &org).await;
@@ -1362,7 +1389,7 @@ mod a008_key_reveal {
         // owner's `set_allow_key_reveal(false)` has already purged but not yet committed.
         // Before the fix the insert went straight in after the purge, and the copy survived
         // with reveal off.
-        repo::set_allow_key_reveal(&pool, org.org_id, true)
+        repo::set_allow_key_reveal(&pool, org.org_id, true, Some(org.user_id))
             .await
             .unwrap();
         let mut turning_off = pool.begin().await.unwrap();
@@ -1415,6 +1442,308 @@ mod a008_key_reveal {
         );
 
         cleanup(&pool, &org).await;
+    }
+
+    /// Wait (up to ~5 s) until some backend is queued on a lock that backend `holder`
+    /// holds: proof the concurrent statement under test reached the database and is
+    /// waiting on exactly the transaction the test controls, not on another test's.
+    async fn blocked_by(pool: &sqlx::PgPool, holder: i32) -> bool {
+        for _ in 0..500 {
+            let (waiting,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+            )
+            .bind(holder)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    async fn backend_pid(conn: &mut sqlx::PgConnection) -> i32 {
+        let (pid,): (i32,) = sqlx::query_as("SELECT pg_backend_pid()")
+            .fetch_one(conn)
+            .await
+            .unwrap();
+        pid
+    }
+
+    #[tokio::test]
+    async fn a008_a_new_key_reports_the_copy_it_stored_not_the_one_it_offered() {
+        let Some((state, pool)) = setup().await else {
+            return skip("a008_a_new_key_reports_the_copy_it_stored_not_the_one_it_offered");
+        };
+        let org = create_org(&pool, "a008-offered").await;
+        let owner = session(&pool, org.user_id).await;
+        repo::set_allow_key_reveal(&pool, org.org_id, true, Some(org.user_id))
+            .await
+            .unwrap();
+
+        // An owner is turning reveal off and holds the organisation row. The handler still
+        // reads "on", so it encrypts a copy and offers it to `create_api_key`, which queues
+        // behind the toggle, re-reads "off" and stores none. Before the ST7 fix the warning
+        // and the audit line described the copy offered, not the row stored.
+        let mut turning_off = pool.begin().await.unwrap();
+        let toggle = backend_pid(&mut turning_off).await;
+        sqlx::query("UPDATE organizations SET allow_key_reveal = false WHERE id = $1")
+            .bind(org.org_id)
+            .execute(&mut *turning_off)
+            .await
+            .unwrap();
+
+        let creating = tokio::spawn({
+            let (state, owner) = (state.clone(), owner.clone());
+            async move {
+                management::create_key(
+                    State(state),
+                    owner,
+                    Json(serde_json::from_value(json!({ "name": "offered a copy" })).unwrap()),
+                )
+                .await
+            }
+        });
+        let queued = blocked_by(&pool, toggle).await;
+        turning_off.commit().await.unwrap();
+        let response = creating.await.unwrap();
+        assert!(
+            queued,
+            "the insert never queued behind the toggle, so this run proved nothing"
+        );
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let created = body_json(response).await;
+
+        let id = key_id(&created["metadata"]);
+        assert_eq!(stored_copy(&pool, id).await, (None, None));
+        assert_eq!(created["metadata"]["can_reveal"], false);
+        assert!(
+            created["warning"]
+                .as_str()
+                .unwrap()
+                .contains("cannot be retrieved"),
+            "the warning promised a reveal that cannot happen: {created}"
+        );
+        let audit = repo::list_audit_logs(&pool, org.org_id, 100, 0)
+            .await
+            .unwrap();
+        let entry = audit
+            .iter()
+            .find(|e| e.action == "key.created" && e.resource_id == Some(id))
+            .expect("key creation is audited");
+        assert_eq!(
+            entry.metadata.clone().unwrap_or_default()["recoverable_copy"],
+            false,
+            "the audit line claimed a recoverable copy that was never stored"
+        );
+
+        cleanup(&pool, &org).await;
+    }
+
+    #[tokio::test]
+    async fn a008_the_reveal_setting_never_changes_without_its_audit_line() {
+        let Some((_state, pool)) = setup().await else {
+            return skip("a008_the_reveal_setting_never_changes_without_its_audit_line");
+        };
+        let org = create_org(&pool, "a008-unaudited").await;
+
+        // Fault injection: every audit write for this one organisation fails. A fixed
+        // trigger name, dropped first, so a run that died half-way cannot leave a stale one.
+        sqlx::raw_sql(
+            "CREATE OR REPLACE FUNCTION a008_refuse_audit() RETURNS trigger LANGUAGE plpgsql
+             AS $$ BEGIN RAISE EXCEPTION 'audit log unavailable (a008 fault injection)'; END $$;
+             DROP TRIGGER IF EXISTS a008_refuse_audit ON audit_logs;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(&format!(
+            "CREATE TRIGGER a008_refuse_audit BEFORE INSERT ON audit_logs FOR EACH ROW
+             WHEN (NEW.org_id = '{}') EXECUTE FUNCTION a008_refuse_audit()",
+            org.org_id
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let refused = repo::set_allow_key_reveal(&pool, org.org_id, true, Some(org.user_id)).await;
+        sqlx::raw_sql("DROP TRIGGER IF EXISTS a008_refuse_audit ON audit_logs")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Before the ST7 fix the change committed first and the audit line was best effort.
+        assert!(refused.is_err(), "the change went through unaudited");
+        assert!(
+            !repo::key_reveal_allowed(&pool, org.org_id).await.unwrap(),
+            "key reveal was turned on with no audit record"
+        );
+
+        // With the audit log writable, the change and its line land together, from the
+        // repository call alone, naming who made it.
+        repo::set_allow_key_reveal(&pool, org.org_id, true, Some(org.user_id))
+            .await
+            .unwrap();
+        assert!(repo::key_reveal_allowed(&pool, org.org_id).await.unwrap());
+        // A stored copy for turning reveal off to purge; which key sealed it is irrelevant.
+        let (_, legacy_id) = legacy_key(&pool, &org, &rand::random()).await;
+        assert_eq!(
+            repo::set_allow_key_reveal(&pool, org.org_id, false, Some(org.user_id))
+                .await
+                .unwrap(),
+            1,
+            "turning reveal off purges the stored copy"
+        );
+        assert_eq!(stored_copy(&pool, legacy_id).await, (None, None));
+
+        let audit = repo::list_audit_logs(&pool, org.org_id, 100, 0)
+            .await
+            .unwrap();
+        let enabled = audit
+            .iter()
+            .find(|e| e.action == "org.key_reveal_enabled")
+            .expect("turning reveal on is recorded");
+        assert_eq!(enabled.user_id, Some(org.user_id));
+        assert_eq!(enabled.resource_id, Some(org.org_id));
+        assert_eq!(
+            enabled.metadata.clone().unwrap_or_default()["allow_key_reveal"],
+            true
+        );
+        let disabled = audit
+            .iter()
+            .find(|e| e.action == "org.key_reveal_disabled")
+            .expect("turning reveal off is recorded");
+        assert_eq!(
+            disabled.metadata.clone().unwrap_or_default()["purged_key_copies"],
+            1
+        );
+        assert_eq!(
+            audit
+                .iter()
+                .filter(|e| e.action.starts_with("org.key_reveal_"))
+                .count(),
+            2,
+            "the refused change left an audit line behind"
+        );
+
+        cleanup(&pool, &org).await;
+    }
+
+    #[tokio::test]
+    async fn a008_turning_reveal_off_during_an_in_flight_create_leaves_no_copy() {
+        let Some((state, pool)) = setup().await else {
+            return skip("a008_turning_reveal_off_during_an_in_flight_create_leaves_no_copy");
+        };
+        let org = create_org(&pool, "a008-in-flight").await;
+        repo::set_allow_key_reveal(&pool, org.org_id, true, Some(org.user_id))
+            .await
+            .unwrap();
+        let tenant_key =
+            crypto::derive_tenant_key(&state.config.master_key, &org.org_id.to_string());
+        let generated = crypto::generate_api_key();
+        let copy = crypto::encrypt(&tenant_key, generated.plaintext.as_bytes()).unwrap();
+
+        // The real `create_api_key`, inside a transaction that has not committed: it holds
+        // the organisation row FOR SHARE, as a create does between its insert and commit.
+        let mut creating = pool.begin().await.unwrap();
+        let create = backend_pid(&mut creating).await;
+        let key = repo::create_api_key(
+            &mut *creating,
+            org.org_id,
+            None,
+            "in flight",
+            &generated.prefix,
+            &generated.hash,
+            None,
+            60,
+            None,
+            None,
+            None,
+            None,
+            Some(&copy),
+        )
+        .await
+        .expect("key");
+        assert!(
+            key.encrypted_key.is_some(),
+            "reveal is still on, so it keeps a copy"
+        );
+
+        // The real `set_allow_key_reveal(false)` meanwhile: it must queue behind that lock,
+        // so its purge runs after the insert commits and removes the copy with the rest.
+        let turning_off = tokio::spawn({
+            let pool = pool.clone();
+            async move { repo::set_allow_key_reveal(&pool, org.org_id, false, Some(org.user_id)).await }
+        });
+        let queued = blocked_by(&pool, create).await;
+        creating.commit().await.unwrap();
+        let purged = turning_off.await.unwrap().expect("reveal turned off");
+        assert!(
+            queued,
+            "the toggle did not queue behind the in-flight create, so this run proved nothing"
+        );
+
+        assert_eq!(purged, 1, "the copy committed mid-toggle was purged");
+        assert_eq!(
+            stored_copy(&pool, key.id).await,
+            (None, None),
+            "a copy survived turning reveal off"
+        );
+        assert_eq!(
+            repo::count_api_key_copies(&pool, org.org_id).await.unwrap(),
+            0
+        );
+        assert!(!repo::key_reveal_allowed(&pool, org.org_id).await.unwrap());
+
+        cleanup(&pool, &org).await;
+    }
+
+    #[tokio::test]
+    async fn a008_the_staff_console_never_offers_to_reveal_a_customer_key() {
+        let Some((state, pool)) = setup().await else {
+            return skip("a008_the_staff_console_never_offers_to_reveal_a_customer_key");
+        };
+        let staff = create_org(&pool, "a008-staff").await;
+        sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+            .bind(staff.user_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let staff_session = session(&pool, staff.user_id).await;
+
+        let customer = create_org(&pool, "a008-customer").await;
+        let owner = session(&pool, customer.user_id).await;
+        assert_eq!(
+            set_reveal(&state, &owner, true).await.status(),
+            StatusCode::OK
+        );
+        let created = create_key(&state, &owner, json!({ "name": "shared, recoverable" })).await;
+        let id = key_id(&created["metadata"]);
+        // The organisation's own owner may reveal it, and a copy really is stored...
+        assert_eq!(created["metadata"]["can_reveal"], true);
+        assert!(stored_copy(&pool, id).await.0.is_some());
+
+        // ...but staff never can, so the console is never told they could.
+        let response = aegis_gateway::routes::admin::org_detail(
+            State(state.clone()),
+            staff_session,
+            Path(customer.org_id),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let detail = body_json(response).await;
+        let keys = detail["keys"].as_array().expect("keys");
+        let listed = keys
+            .iter()
+            .find(|k| k["id"] == id.to_string())
+            .expect("the key is listed for staff");
+        assert_eq!(listed["can_reveal"], false, "{listed}");
+        assert!(keys.iter().all(|k| k["can_reveal"] == false), "{detail}");
+        assert!(listed.get("encrypted_key").is_none(), "{listed}");
+
+        cleanup(&pool, &customer).await;
+        cleanup(&pool, &staff).await;
     }
 }
 
@@ -1538,7 +1867,7 @@ mod a039_master_key_rotation {
 
         // A tenant-key copy only exists in an organisation that allows reveal (A-008);
         // `create_api_key` drops the copy otherwise.
-        repo::set_allow_key_reveal(pool, org.org_id, true)
+        repo::set_allow_key_reveal(pool, org.org_id, true, Some(org.user_id))
             .await
             .expect("allow key reveal");
         let current = crypto::generate_api_key();
