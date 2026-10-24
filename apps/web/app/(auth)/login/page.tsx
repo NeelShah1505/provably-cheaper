@@ -155,7 +155,7 @@ export default function LoginPage() {
           </p>
           <Link
             href="/signup?plan=enterprise"
-            className="mt-2.5 inline-flex items-center justify-center gap-1.5 w-full rounded-xl bg-[var(--color-surface2)] px-4 py-2.5 text-xs font-bold text-[var(--color-ink)] border border-[var(--color-ink)] shadow-[2px_2px_0_var(--shadow-color)] hover:bg-[var(--color-accent)] hover:text-white transition-all"
+            className="mt-2.5 inline-flex items-center justify-center gap-1.5 w-full rounded-xl bg-[var(--color-surface2)] px-4 py-2.5 text-xs font-bold text-[var(--color-ink)] border border-[var(--color-ink)] shadow-[2px_2px_0_var(--shadow-color)] hover:bg-[var(--color-accent)] hover:text-[var(--color-surface)] transition-all"
           >
             <span>Create New Organization &amp; Choose Plan Tier</span>
             <span aria-hidden="true">&rarr;</span>

@@ -189,13 +189,13 @@ export default function ModelsPage() {
           onClick={() => setTier(tier === "cheap" ? "all" : "cheap")}
           className={`text-left rounded-xl border-2 p-3.5 transition-all cursor-pointer ${
             tier === "cheap"
-              ? "border-[#3F6B34] bg-[#DCE6CC]/50 shadow-[3px_3px_0_0_#3F6B34]"
-              : "border-[#3F6B34]/30 bg-[#DCE6CC]/20 hover:border-[#3F6B34] hover:bg-[#DCE6CC]/30"
+              ? "border-[var(--color-positive)] bg-[var(--color-positive-bg)]/50 shadow-[3px_3px_0_0_var(--color-positive)]"
+              : "border-[var(--color-positive)]/30 bg-[var(--color-positive-bg)]/20 hover:border-[var(--color-positive)] hover:bg-[var(--color-positive-bg)]/30"
           }`}
         >
           <div className="flex items-center justify-between">
-            <span className="font-mono text-[10px] font-black uppercase tracking-wider text-[#3F6B34]">Tier 1 · Economy</span>
-            <span className="rounded-full bg-[#3F6B34] px-1.5 py-0.5 font-mono text-[10px] font-bold text-white">
+            <span className="font-mono text-[10px] font-black uppercase tracking-wider text-[var(--color-positive)]">Tier 1 · Economy</span>
+            <span className="rounded-full bg-[var(--color-positive)] px-1.5 py-0.5 font-mono text-[10px] font-bold text-[var(--color-surface)]">
               {tier1Reachable} Live / {tier1Models.length}
             </span>
           </div>
@@ -210,13 +210,13 @@ export default function ModelsPage() {
           onClick={() => setTier(tier === "mid" ? "all" : "mid")}
           className={`text-left rounded-xl border-2 p-3.5 transition-all cursor-pointer ${
             tier === "mid"
-              ? "border-[#93630F] bg-[#F1E0B4]/50 shadow-[3px_3px_0_0_#93630F]"
-              : "border-[#93630F]/30 bg-[#F1E0B4]/20 hover:border-[#93630F] hover:bg-[#F1E0B4]/30"
+              ? "border-[var(--color-amber)] bg-[var(--color-amber-bg)]/50 shadow-[3px_3px_0_0_var(--color-amber)]"
+              : "border-[var(--color-amber)]/30 bg-[var(--color-amber-bg)]/20 hover:border-[var(--color-amber)] hover:bg-[var(--color-amber-bg)]/30"
           }`}
         >
           <div className="flex items-center justify-between">
-            <span className="font-mono text-[10px] font-black uppercase tracking-wider text-[#93630F]">Tier 2 · Balanced</span>
-            <span className="rounded-full bg-[#93630F] px-1.5 py-0.5 font-mono text-[10px] font-bold text-white">
+            <span className="font-mono text-[10px] font-black uppercase tracking-wider text-[var(--color-amber)]">Tier 2 · Balanced</span>
+            <span className="rounded-full bg-[var(--color-amber)] px-1.5 py-0.5 font-mono text-[10px] font-bold text-[var(--color-surface)]">
               {tier2Reachable} Live / {tier2Models.length}
             </span>
           </div>
@@ -231,13 +231,13 @@ export default function ModelsPage() {
           onClick={() => setTier(tier === "frontier" || tier === "premium" ? "all" : "frontier")}
           className={`text-left rounded-xl border-2 p-3.5 transition-all cursor-pointer ${
             tier === "frontier" || tier === "premium"
-              ? "border-[#A8341E] bg-[#FBD5D5]/50 shadow-[3px_3px_0_0_#A8341E]"
-              : "border-[#A8341E]/30 bg-[#FBD5D5]/20 hover:border-[#A8341E] hover:bg-[#FBD5D5]/30"
+              ? "border-[var(--color-accent)] bg-[var(--color-accent-bg)]/50 shadow-[3px_3px_0_0_var(--color-accent)]"
+              : "border-[var(--color-accent)]/30 bg-[var(--color-accent-bg)]/20 hover:border-[var(--color-accent)] hover:bg-[var(--color-accent-bg)]/30"
           }`}
         >
           <div className="flex items-center justify-between">
-            <span className="font-mono text-[10px] font-black uppercase tracking-wider text-[#A8341E]">Tier 3 · Frontier</span>
-            <span className="rounded-full bg-[#A8341E] px-1.5 py-0.5 font-mono text-[10px] font-bold text-white">
+            <span className="font-mono text-[10px] font-black uppercase tracking-wider text-[var(--color-accent)]">Tier 3 · Frontier</span>
+            <span className="rounded-full bg-[var(--color-accent)] px-1.5 py-0.5 font-mono text-[10px] font-bold text-[var(--color-surface)]">
               {tier3Reachable} Live / {tier3Models.length}
             </span>
           </div>

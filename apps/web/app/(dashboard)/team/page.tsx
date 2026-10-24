@@ -896,7 +896,7 @@ export default function TeamPage() {
 
       {/* UPDATE MODAL: Edit Person & Manage Projects */}
       {editingMember && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--color-ink)]/50 p-4 backdrop-blur-xs">
           <div className="w-full max-w-xl rounded-2xl border-2 border-[var(--color-line-dark)] bg-[var(--color-surface)] p-6 shadow-[6px_6px_0_var(--shadow-color)] animate-in fade-in zoom-in-95 duration-150">
             <div className="flex items-center justify-between border-b border-[var(--color-line)] pb-4 mb-5">
               <div>
@@ -1056,8 +1056,8 @@ export default function TeamPage() {
 
       {/* DELETE CONFIRMATION MODAL */}
       {removingMember && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-md rounded-2xl border-2 border-[var(--color-danger,red)] bg-[var(--color-surface)] p-6 shadow-[6px_6px_0_var(--shadow-color)] animate-in fade-in zoom-in-95 duration-150">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--color-ink)]/50 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-md rounded-2xl border-2 border-[var(--color-accent)] bg-[var(--color-surface)] p-6 shadow-[6px_6px_0_var(--shadow-color)] animate-in fade-in zoom-in-95 duration-150">
             <h3 className="text-base font-bold text-[var(--color-ink)] mb-2">
               Remove {removingMember.name || removingMember.email}?
             </h3>

@@ -336,9 +336,9 @@ export function PipelineVisualizer() {
 
       {/* Result Card */}
       {activeStage >= 5 && (
-        <div className="rounded-2xl border-[1.5px] border-[var(--color-ink)] bg-[#201B14] p-5 shadow-[4px_4px_0_var(--shadow-color)] text-[#F7F1E4]">
+        <div className="rounded-2xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-terminal)] p-5 shadow-[4px_4px_0_var(--shadow-color)] text-[var(--color-ink-on-terminal)]">
           <div className="flex items-center justify-between mb-3">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-[#B8AC8E]">Pipeline Result</span>
+            <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--color-muted-on-terminal)]">Pipeline Result</span>
             <span
               className="rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider"
               style={{
@@ -351,20 +351,20 @@ export function PipelineVisualizer() {
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono">
             <div>
-              <span className="text-[#B8AC8E]">Baseline</span>
-              <div className="text-[#F7F1E4] font-bold">{formatMicroCents(current.baselineCostMc)}</div>
+              <span className="text-[var(--color-muted-on-terminal)]">Baseline</span>
+              <div className="text-[var(--color-ink-on-terminal)] font-bold">{formatMicroCents(current.baselineCostMc)}</div>
             </div>
             <div>
-              <span className="text-[#B8AC8E]">Actual</span>
-              <div className="text-[#D9855E] font-bold">{formatMicroCents(current.actualCostMc)}</div>
+              <span className="text-[var(--color-muted-on-terminal)]">Actual</span>
+              <div className="text-[var(--color-accent-on-terminal)] font-bold">{formatMicroCents(current.actualCostMc)}</div>
             </div>
             <div>
-              <span className="text-[#B8AC8E]">Overhead</span>
-              <div className="text-[#F7F1E4] font-bold">{current.overheadMs}ms</div>
+              <span className="text-[var(--color-muted-on-terminal)]">Overhead</span>
+              <div className="text-[var(--color-ink-on-terminal)] font-bold">{current.overheadMs}ms</div>
             </div>
             <div>
-              <span className="text-[#B8AC8E]">Route</span>
-              <div className="text-[#D9855E] font-bold">{current.routedModel}</div>
+              <span className="text-[var(--color-muted-on-terminal)]">Route</span>
+              <div className="text-[var(--color-accent-on-terminal)] font-bold">{current.routedModel}</div>
             </div>
           </div>
         </div>

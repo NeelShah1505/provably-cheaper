@@ -92,16 +92,16 @@ export function UsageMatrix({ data }: { data: UsageMatrixData }) {
 
           <div className="mt-3 space-y-2.5">
             {/* Cache Hits */}
-            <div className="flex items-center justify-between rounded-lg border border-[#B7CCA0] bg-[#DCE6CC]/50 px-3 py-1.5 text-xs">
-              <div className="flex items-center gap-1.5 text-[#2F5226] font-medium">
-                <svg className="w-3.5 h-3.5 shrink-0 text-[#2F5226]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <div className="flex items-center justify-between rounded-lg border border-[var(--color-positive)]/30 bg-[var(--color-positive-bg)]/50 px-3 py-1.5 text-xs">
+              <div className="flex items-center gap-1.5 text-[var(--color-positive)] font-medium">
+                <svg className="w-3.5 h-3.5 shrink-0 text-[var(--color-positive)]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 10V3L4 14h7v7l9-11h-7z" />
                 </svg>
                 <span>Cache Handled</span>
               </div>
               <div className="font-mono text-right">
-                <span className="font-bold text-[#2F5226]">{formatCount(cacheCount)}</span>
-                <span className="ml-1.5 text-[11px] text-[#4F6E36]">
+                <span className="font-bold text-[var(--color-positive)]">{formatCount(cacheCount)}</span>
+                <span className="ml-1.5 text-[11px] text-[var(--color-positive)]">
                   ({formatPercent(cachePct)})
                 </span>
               </div>
@@ -124,16 +124,16 @@ export function UsageMatrix({ data }: { data: UsageMatrixData }) {
             </div>
 
             {/* Policy Governed */}
-            <div className="flex items-center justify-between rounded-lg border border-[#E8AEA2] bg-[#F7DDD7]/60 px-3 py-1.5 text-xs">
-              <div className="flex items-center gap-1.5 text-[#A8341E] font-medium">
-                <svg className="w-3.5 h-3.5 shrink-0 text-[#A8341E]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <div className="flex items-center justify-between rounded-lg border border-[var(--color-accent)]/30 bg-[var(--color-accent-bg)] px-3 py-1.5 text-xs">
+              <div className="flex items-center gap-1.5 text-[var(--color-accent)] font-medium">
+                <svg className="w-3.5 h-3.5 shrink-0 text-[var(--color-accent)]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
                 </svg>
                 <span>Policy Governed</span>
               </div>
               <div className="font-mono text-right">
-                <span className="font-bold text-[#A8341E]">{formatCount(policyCount)}</span>
-                <span className="ml-1.5 text-[11px] text-[#A8341E]/80">
+                <span className="font-bold text-[var(--color-accent)]">{formatCount(policyCount)}</span>
+                <span className="ml-1.5 text-[11px] text-[var(--color-accent)]/80">
                   ({formatPercent(policyPct)})
                 </span>
               </div>
@@ -230,15 +230,17 @@ export function UsageMatrix({ data }: { data: UsageMatrixData }) {
             )}
 
             {/* Credits Info */}
+            {/* Credits are a balance, not an event: the same neutral row as Budget Status
+                above it, rather than the purple it used to borrow from outside the palette. */}
             {(data.creditsBalanceMc !== undefined && data.creditsBalanceMc !== null) && (
-              <div className="flex items-center justify-between rounded-lg border border-[#D8C7E8] bg-[#EFE8F5]/60 px-3 py-1.5 text-xs">
-                <span className="text-[#5C3B82] font-medium flex items-center gap-1.5">
-                  <svg className="w-3.5 h-3.5 shrink-0 text-[#5C3B82]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <div className="flex items-center justify-between rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 text-xs">
+                <span className="text-[var(--color-muted)] font-medium flex items-center gap-1.5">
+                  <svg aria-hidden="true" className="w-3.5 h-3.5 shrink-0 text-[var(--color-muted)]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8v13m0-13V6a2 2 0 112 2h-2zm0 0V6a2 2 0 10-2 2h2zm2-2H8m12 5H4v11a2 2 0 002 2h12a2 2 0 002-2V11z" />
                   </svg>
                   <span>Available Credits</span>
                 </span>
-                <span className="font-mono font-bold text-[#5C3B82]">
+                <span className="font-mono font-bold text-[var(--color-ink)]">
                   {formatUsd(data.creditsBalanceMc)}
                 </span>
               </div>

@@ -13,19 +13,12 @@ export default function HomePage() {
     <div className="-mt-4 space-y-16 pb-10 text-[var(--color-paper-on-desk)]">
       {/* --- HERO SECTION --- */}
       <section className="relative overflow-hidden rounded-3xl border border-[var(--color-ink)] bg-[var(--color-surface)] px-6 py-14 text-[var(--color-ink)] sm:px-10 shadow-[3px_3px_0_var(--shadow-color)]">
-        <div
-          className="pointer-events-none absolute inset-0"
-          style={{
-            background:
-              "radial-gradient(680px 300px at 82% -10%, rgba(168,52,30,.22), transparent 60%), radial-gradient(520px 280px at -8% 120%, rgba(60,51,36,.35), transparent 60%)",
-          }}
-        />
+        <div className="wash-hero pointer-events-none absolute inset-0" />
         <div className="relative mx-auto max-w-3xl text-center">
           {/* Aegis Sleek Emblem with Subtle Ambient Warm Glow */}
           <div className="mx-auto mb-4 flex justify-center">
             <div
-              className="relative flex h-24 w-24 sm:h-28 sm:w-28 items-center justify-center rounded-3xl bg-[var(--color-surface2)] border-2 border-[var(--color-ink)] shadow-[6px_6px_0_var(--shadow-color)] transition-transform hover:scale-105"
-              style={{ filter: "drop-shadow(0 10px 25px rgba(168,52,30,.35))" }}
+              className="glow-accent relative flex h-24 w-24 sm:h-28 sm:w-28 items-center justify-center rounded-3xl bg-[var(--color-surface2)] border-2 border-[var(--color-ink)] shadow-[6px_6px_0_var(--shadow-color)] transition-transform hover:scale-105"
             >
               <AegisLogo className="w-14 h-14 text-[var(--color-ink)]" />
             </div>
@@ -74,13 +67,7 @@ export default function HomePage() {
 
       {/* --- LIVE EXPERIENCE TEASER --- */}
       <section className="rounded-3xl border-[1.5px] border-[var(--color-accent)] bg-[var(--color-surface)] px-6 py-10 text-[var(--color-ink)] sm:px-10 shadow-[4px_4px_0_var(--shadow-color)] relative overflow-hidden">
-        <div
-          className="pointer-events-none absolute inset-0"
-          style={{
-            background:
-              "radial-gradient(500px 250px at 90% 0%, rgba(168,52,30,.15), transparent 60%)",
-          }}
-        />
+        <div className="wash-accent pointer-events-none absolute inset-0" />
         <div className="relative mx-auto max-w-3xl text-center">
           <div className="inline-flex items-center gap-1.5 font-mono text-[11px] font-bold uppercase tracking-[0.2em] text-[var(--color-accent)]">
             <svg className="w-3.5 h-3.5 text-[var(--color-accent)]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">

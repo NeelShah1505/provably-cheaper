@@ -403,7 +403,7 @@ export default function SavingsPage() {
               would have, the saving floors at zero and no fee applies - that overspend is
               ours to absorb.
             </p>
-            <pre className="tabular mt-4 overflow-x-auto rounded-[var(--radius)] border border-[#3C3324] bg-[#201B14] p-4 text-xs text-[#B8AC8E]">
+            <pre className="tabular mt-4 overflow-x-auto rounded-[var(--radius)] border border-[var(--color-terminal-line)] bg-[var(--color-terminal)] p-4 text-xs text-[var(--color-muted-on-terminal)]">
               <code>{`baseline_cost  = ${formatUsd(summary?.baseline_cost_mc ?? 0)}
 actual_cost    = ${formatUsd(summary?.actual_cost_mc ?? 0)}
 gross_savings  = ${formatUsd(summary?.gross_savings_mc ?? 0)}

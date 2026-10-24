@@ -109,9 +109,9 @@ export function DecisionTrace({
     <div className="space-y-4">
       {/* Failover / Fallback Alert Banner */}
       {isFallback && (
-        <div className="rounded-xl border border-amber-600/40 bg-amber-500/10 p-3.5 text-xs text-[var(--color-ink)] shadow-[2px_2px_0_0_var(--color-ink)]">
-          <div className="flex items-center gap-2 font-bold text-amber-700 dark:text-amber-400 font-mono uppercase tracking-wider text-[11px]">
-            <span className="inline-block h-2 w-2 rounded-full bg-amber-500 animate-pulse" />
+        <div className="rounded-xl border border-[var(--color-amber)]/40 bg-[var(--color-amber-bg)] p-3.5 text-xs text-[var(--color-ink)] shadow-[2px_2px_0_0_var(--color-ink)]">
+          <div className="flex items-center gap-2 font-bold text-[var(--color-amber)] font-mono uppercase tracking-wider text-[11px]">
+            <span className="inline-block h-2 w-2 rounded-full bg-[var(--color-amber)] motion-safe:animate-pulse" />
             Failover Circuit Engaged (Model Fallback)
           </div>
           <p className="mt-1.5 text-xs leading-relaxed text-[var(--color-ink)]">
@@ -158,9 +158,9 @@ export function DecisionTrace({
             <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-[var(--color-surface2)] border border-[var(--color-line)]">
               {/* Tiers background */}
               <div className="absolute inset-0 flex">
-                <div className="w-[30%] bg-[#DCE6CC] opacity-60" title="Simple Tier (0.00 - 0.29)" />
-                <div className="w-[40%] bg-[#F1E0B4] opacity-60" title="Moderate Tier (0.30 - 0.69)" />
-                <div className="w-[30%] bg-[#FBD5D5] opacity-60" title="Complex Tier (0.70 - 1.00)" />
+                <div className="w-[30%] bg-[var(--color-positive-bg)] opacity-60" title="Simple Tier (0.00 - 0.29)" />
+                <div className="w-[40%] bg-[var(--color-amber-bg)] opacity-60" title="Moderate Tier (0.30 - 0.69)" />
+                <div className="w-[30%] bg-[var(--color-accent-bg)] opacity-60" title="Complex Tier (0.70 - 1.00)" />
               </div>
               {/* Score Fill Marker */}
               <div
@@ -192,8 +192,11 @@ export function DecisionTrace({
                   >
                     <span
                       className={`font-mono font-bold text-[11px] ${
+                        // The score bar above reads positive = simple, amber = moderate,
+                        // accent = complex; a dampener pushes toward simple, so it wears
+                        // the same colour. The signed weight carries the meaning on its own.
                         factor.type === "sub"
-                          ? "text-blue-600 dark:text-blue-400"
+                          ? "text-[var(--color-positive)]"
                           : factor.type === "floor"
                             ? "text-[var(--color-amber)]"
                             : "text-[var(--color-accent)]"

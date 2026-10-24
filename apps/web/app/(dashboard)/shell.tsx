@@ -274,7 +274,7 @@ export default function DashboardShell({
                   <span
                     className={`shrink-0 font-mono text-[9px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full border ${
                       org.plan === "enterprise"
-                        ? "bg-[var(--color-accent)] text-white border-[var(--color-accent-dark)]"
+                        ? "bg-[var(--color-accent)] text-[var(--color-surface)] border-[var(--color-accent-dark)]"
                         : org.plan === "team"
                           ? "bg-[var(--color-amber-bg)] text-[var(--color-amber)] border-[var(--color-amber)]"
                           : org.plan === "pro"

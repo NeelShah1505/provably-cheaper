@@ -130,7 +130,7 @@ export function SmartRoutingGuideModal({
   }, [activeModels, selectedProviderFilter, searchQuery]);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs animate-in fade-in duration-150">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--color-ink)]/50 p-4 backdrop-blur-xs animate-in fade-in duration-150">
       <div className="w-full max-w-4xl rounded-xl border-2 border-[var(--color-line)] bg-[var(--color-surface)] p-6 shadow-[6px_6px_0_0_var(--color-ink)] max-h-[92vh] flex flex-col overflow-hidden">
         {/* Modal Header without emojis */}
         <div className="flex items-start justify-between border-b border-[var(--color-line)] pb-4 shrink-0">
@@ -175,7 +175,7 @@ export function SmartRoutingGuideModal({
             onClick={() => setActiveTab("modes")}
             className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-all whitespace-nowrap cursor-pointer ${
               activeTab === "modes"
-                ? "bg-[var(--color-ink)] text-white shadow-[2px_2px_0_0_var(--color-accent)]"
+                ? "bg-[var(--color-ink)] text-[var(--color-surface)] shadow-[2px_2px_0_0_var(--color-accent)]"
                 : "text-[var(--color-muted)] hover:bg-[var(--color-surface2)]"
             }`}
           >
@@ -186,7 +186,7 @@ export function SmartRoutingGuideModal({
             onClick={() => setActiveTab("logic")}
             className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-all whitespace-nowrap cursor-pointer ${
               activeTab === "logic"
-                ? "bg-[var(--color-ink)] text-white shadow-[2px_2px_0_0_var(--color-accent)]"
+                ? "bg-[var(--color-ink)] text-[var(--color-surface)] shadow-[2px_2px_0_0_var(--color-accent)]"
                 : "text-[var(--color-muted)] hover:bg-[var(--color-surface2)]"
             }`}
           >
@@ -197,7 +197,7 @@ export function SmartRoutingGuideModal({
             onClick={() => setActiveTab("tiers")}
             className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-all whitespace-nowrap cursor-pointer ${
               activeTab === "tiers"
-                ? "bg-[var(--color-ink)] text-white shadow-[2px_2px_0_0_var(--color-accent)]"
+                ? "bg-[var(--color-ink)] text-[var(--color-surface)] shadow-[2px_2px_0_0_var(--color-accent)]"
                 : "text-[var(--color-muted)] hover:bg-[var(--color-surface2)]"
             }`}
           >
@@ -208,7 +208,7 @@ export function SmartRoutingGuideModal({
             onClick={() => setActiveTab("setup")}
             className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-all whitespace-nowrap cursor-pointer ${
               activeTab === "setup"
-                ? "bg-[var(--color-ink)] text-white shadow-[2px_2px_0_0_var(--color-accent)]"
+                ? "bg-[var(--color-ink)] text-[var(--color-surface)] shadow-[2px_2px_0_0_var(--color-accent)]"
                 : "text-[var(--color-muted)] hover:bg-[var(--color-surface2)]"
             }`}
           >
@@ -442,10 +442,10 @@ export function SmartRoutingGuideModal({
               {/* 3 Tier Dynamic Cards */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                 {/* Economy Tier */}
-                <div className="rounded-xl border-2 border-[#3F6B34]/30 bg-[#DCE6CC]/40 p-3.5 flex flex-col justify-between">
+                <div className="rounded-xl border-2 border-[var(--color-positive)]/30 bg-[var(--color-positive-bg)]/40 p-3.5 flex flex-col justify-between">
                   <div>
                     <div className="flex items-center justify-between">
-                      <span className="font-mono text-xs font-bold text-[#3F6B34]">&lt; 0.35 Score</span>
+                      <span className="font-mono text-xs font-bold text-[var(--color-positive)]">&lt; 0.35 Score</span>
                       <Stamp tone="other">Tier 1 · Economy</Stamp>
                     </div>
                     <h3 className="mt-1.5 text-sm font-bold text-[var(--color-ink)]">
@@ -454,23 +454,23 @@ export function SmartRoutingGuideModal({
                     <p className="mt-1 text-[11px] text-[var(--color-muted)]">
                       Ultra-low latency, sub-$1/Mtok. High-throughput classification, parsing, entity extraction, and fast chat.
                     </p>
-                    <div className="mt-3 space-y-1 border-t border-[#3F6B34]/20 pt-2 font-mono text-[10px] text-[#2F5226]">
+                    <div className="mt-3 space-y-1 border-t border-[var(--color-positive)]/20 pt-2 font-mono text-[10px] text-[var(--color-positive)]">
                       <div>OpenAI: gpt-4o-mini, gpt-4.1-nano, 3.5-turbo</div>
                       <div>Anthropic: claude-3-5-haiku, claude-3-haiku</div>
                       <div>Google: gemini-2.5-flash-lite, 2.0-flash</div>
                       <div>Groq / Open: llama-3.1-8b, deepseek-v4-flash</div>
                     </div>
                   </div>
-                  <div className="mt-3 rounded bg-white/70 p-2 font-mono text-[10px] text-[#2F5226] border border-[#3F6B34]/20">
+                  <div className="mt-3 rounded bg-[var(--color-surface)]/70 p-2 font-mono text-[10px] text-[var(--color-positive)] border border-[var(--color-positive)]/20">
                     Blended Target: $0.05 – $0.80 / Mtok (80%–95% savings)
                   </div>
                 </div>
 
                 {/* Balanced Tier */}
-                <div className="rounded-xl border-2 border-[#93630F]/30 bg-[#F1E0B4]/40 p-3.5 flex flex-col justify-between">
+                <div className="rounded-xl border-2 border-[var(--color-amber)]/30 bg-[var(--color-amber-bg)]/40 p-3.5 flex flex-col justify-between">
                   <div>
                     <div className="flex items-center justify-between">
-                      <span className="font-mono text-xs font-bold text-[#93630F]">0.35 – 0.70 Score</span>
+                      <span className="font-mono text-xs font-bold text-[var(--color-amber)]">0.35 – 0.70 Score</span>
                       <Stamp tone="pending">Tier 2 · Balanced</Stamp>
                     </div>
                     <h3 className="mt-1.5 text-sm font-bold text-[var(--color-ink)]">
@@ -479,23 +479,23 @@ export function SmartRoutingGuideModal({
                     <p className="mt-1 text-[11px] text-[var(--color-muted)]">
                       Enterprise production workhorses. Multi-turn reasoning, single-file code drafting, and structured JSON output.
                     </p>
-                    <div className="mt-3 space-y-1 border-t border-[#93630F]/20 pt-2 font-mono text-[10px] text-[#6D490B]">
+                    <div className="mt-3 space-y-1 border-t border-[var(--color-amber)]/20 pt-2 font-mono text-[10px] text-[var(--color-amber)]">
                       <div>OpenAI: o3-mini, o1-mini, gpt-4.1-mini</div>
                       <div>Anthropic: claude-haiku-4-5, sonnet snapshots</div>
                       <div>Google: gemini-2.5-flash, gemini-3.6-flash</div>
                       <div>Groq / Open: llama-3.3-70b, deepseek-v3, qwen-72b</div>
                     </div>
                   </div>
-                  <div className="mt-3 rounded bg-white/70 p-2 font-mono text-[10px] text-[#6D490B] border border-[#93630F]/20">
+                  <div className="mt-3 rounded bg-[var(--color-surface)]/70 p-2 font-mono text-[10px] text-[var(--color-amber)] border border-[var(--color-amber)]/20">
                     Blended Target: $0.25 – $2.50 / Mtok (50%–70% savings)
                   </div>
                 </div>
 
                 {/* Frontier Tier */}
-                <div className="rounded-xl border-2 border-[#A8341E]/30 bg-[#FBD5D5]/40 p-3.5 flex flex-col justify-between">
+                <div className="rounded-xl border-2 border-[var(--color-accent)]/30 bg-[var(--color-accent-bg)]/40 p-3.5 flex flex-col justify-between">
                   <div>
                     <div className="flex items-center justify-between">
-                      <span className="font-mono text-xs font-bold text-[#A8341E]">&gt; 0.70 Score</span>
+                      <span className="font-mono text-xs font-bold text-[var(--color-accent)]">&gt; 0.70 Score</span>
                       <Stamp tone="agent">Tier 3 · Frontier</Stamp>
                     </div>
                     <h3 className="mt-1.5 text-sm font-bold text-[var(--color-ink)]">
@@ -504,14 +504,14 @@ export function SmartRoutingGuideModal({
                     <p className="mt-1 text-[11px] text-[var(--color-muted)]">
                       Flagship foundation models. Complex multi-file architecture, tool execution, math, and autonomous agent loops.
                     </p>
-                    <div className="mt-3 space-y-1 border-t border-[#A8341E]/20 pt-2 font-mono text-[10px] text-[#7A2414]">
+                    <div className="mt-3 space-y-1 border-t border-[var(--color-accent)]/20 pt-2 font-mono text-[10px] text-[var(--color-accent-dark)]">
                       <div>OpenAI: gpt-4o, o1, o3, gpt-5, gpt-4.1</div>
                       <div>Anthropic: claude-3-7-sonnet, claude-3-5-sonnet, opus</div>
                       <div>Google: gemini-2.5-pro, gemini-3.1-pro</div>
                       <div>Frontier Open: llama-3.1-405b, deepseek-r1, grok-4</div>
                     </div>
                   </div>
-                  <div className="mt-3 rounded bg-white/70 p-2 font-mono text-[10px] text-[#7A2414] border border-[#A8341E]/20">
+                  <div className="mt-3 rounded bg-[var(--color-surface)]/70 p-2 font-mono text-[10px] text-[var(--color-accent-dark)] border border-[var(--color-accent)]/20">
                     Blended Target: $1.25 – $15.00+ / Mtok (Full Intelligence)
                   </div>
                 </div>
@@ -540,7 +540,7 @@ export function SmartRoutingGuideModal({
                     onClick={() => setSelectedProviderFilter("all")}
                     className={`rounded px-2 py-0.5 font-mono text-[10px] font-bold transition-colors cursor-pointer ${
                       selectedProviderFilter === "all"
-                        ? "bg-[var(--color-ink)] text-white"
+                        ? "bg-[var(--color-ink)] text-[var(--color-surface)]"
                         : "border border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-muted)] hover:text-[var(--color-ink)]"
                     }`}
                   >
@@ -556,7 +556,7 @@ export function SmartRoutingGuideModal({
                         onClick={() => setSelectedProviderFilter(p)}
                         className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-mono text-[10px] font-bold transition-colors cursor-pointer ${
                           selectedProviderFilter === p
-                            ? "bg-[var(--color-ink)] text-white"
+                            ? "bg-[var(--color-ink)] text-[var(--color-surface)]"
                             : "border border-[var(--color-line)] bg-[var(--color-surface2)] text-[var(--color-muted)] hover:text-[var(--color-ink)]"
                         }`}
                       >
@@ -672,7 +672,7 @@ response = client.chat.completions.create(
           <button
             type="button"
             onClick={onClose}
-            className="rounded border border-[var(--color-line-dark)] bg-[var(--color-surface2)] px-3 py-1 font-bold text-[var(--color-ink)] hover:bg-[var(--color-ink)] hover:text-white transition-colors cursor-pointer"
+            className="rounded border border-[var(--color-line-dark)] bg-[var(--color-surface2)] px-3 py-1 font-bold text-[var(--color-ink)] hover:bg-[var(--color-ink)] hover:text-[var(--color-surface)] transition-colors cursor-pointer"
           >
             Close Guide
           </button>

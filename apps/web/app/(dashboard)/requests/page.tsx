@@ -415,7 +415,7 @@ export default function RequestsPage() {
                           </span>
                         ) : null}
                         {row.tokens_saved_by_compression && row.tokens_saved_by_compression > 0 ? (
-                          <span className="text-[9px] text-amber-600 dark:text-amber-400 font-sans font-medium whitespace-nowrap mt-0.5" title={`Compressed from ${(row.input_tokens + row.tokens_saved_by_compression).toLocaleString()} tok`}>
+                          <span className="text-[9px] text-[var(--color-amber)] font-sans font-medium whitespace-nowrap mt-0.5" title={`Compressed from ${(row.input_tokens + row.tokens_saved_by_compression).toLocaleString()} tok`}>
                             -{formatTokens(row.tokens_saved_by_compression)} saved
                           </span>
                         ) : null}

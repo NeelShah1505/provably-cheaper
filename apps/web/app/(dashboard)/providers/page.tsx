@@ -679,13 +679,13 @@ export default function ProvidersPage() {
                           </p>
                         </div>
                         <div className="flex items-center gap-1.5">
-                          <span className="rounded bg-[#DCE6CC] text-[#3F6B34] border border-[#3F6B34]/30 px-2 py-0.5 font-mono text-[10px] font-bold">
+                          <span className="rounded bg-[var(--color-positive-bg)] text-[var(--color-positive)] border border-[var(--color-positive)]/30 px-2 py-0.5 font-mono text-[10px] font-bold">
                             Tier 1: {t1}
                           </span>
-                          <span className="rounded bg-[#F1E0B4] text-[#93630F] border border-[#93630F]/30 px-2 py-0.5 font-mono text-[10px] font-bold">
+                          <span className="rounded bg-[var(--color-amber-bg)] text-[var(--color-amber)] border border-[var(--color-amber)]/30 px-2 py-0.5 font-mono text-[10px] font-bold">
                             Tier 2: {t2}
                           </span>
-                          <span className="rounded bg-[#FBD5D5] text-[#A8341E] border border-[#A8341E]/30 px-2 py-0.5 font-mono text-[10px] font-bold">
+                          <span className="rounded bg-[var(--color-accent-bg)] text-[var(--color-accent)] border border-[var(--color-accent)]/30 px-2 py-0.5 font-mono text-[10px] font-bold">
                             Tier 3: {t3}
                           </span>
                           <Badge tone="success">
@@ -713,8 +713,8 @@ export default function ProvidersPage() {
                             onClick={() => setDrawerTier("cheap")}
                             className={`rounded-md px-2 py-1 font-mono text-[10px] font-bold transition-colors cursor-pointer ${
                               drawerTier === "cheap"
-                                ? "bg-[#3F6B34] text-white"
-                                : "text-[#3F6B34] hover:bg-[#DCE6CC]/50"
+                                ? "bg-[var(--color-positive)] text-[var(--color-surface)]"
+                                : "text-[var(--color-positive)] hover:bg-[var(--color-positive-bg)]/50"
                             }`}
                           >
                             Tier 1 · Economy ({t1})
@@ -724,8 +724,8 @@ export default function ProvidersPage() {
                             onClick={() => setDrawerTier("mid")}
                             className={`rounded-md px-2 py-1 font-mono text-[10px] font-bold transition-colors cursor-pointer ${
                               drawerTier === "mid"
-                                ? "bg-[#93630F] text-white"
-                                : "text-[#93630F] hover:bg-[#F1E0B4]/50"
+                                ? "bg-[var(--color-amber)] text-[var(--color-surface)]"
+                                : "text-[var(--color-amber)] hover:bg-[var(--color-amber-bg)]/50"
                             }`}
                           >
                             Tier 2 · Balanced ({t2})
@@ -735,8 +735,8 @@ export default function ProvidersPage() {
                             onClick={() => setDrawerTier("frontier")}
                             className={`rounded-md px-2 py-1 font-mono text-[10px] font-bold transition-colors cursor-pointer ${
                               drawerTier === "frontier"
-                                ? "bg-[#A8341E] text-white"
-                                : "text-[#A8341E] hover:bg-[#FBD5D5]/50"
+                                ? "bg-[var(--color-accent)] text-[var(--color-surface)]"
+                                : "text-[var(--color-accent)] hover:bg-[var(--color-accent-bg)]/50"
                             }`}
                           >
                             Tier 3 · Frontier ({t3})

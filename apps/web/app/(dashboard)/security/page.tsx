@@ -389,7 +389,7 @@ export default function SecurityPage() {
               Copy this token now - it will not be shown again
             </p>
             <div className="mt-2 flex flex-wrap items-center gap-2">
-              <code className="tabular flex-1 overflow-x-auto rounded-lg border border-[#3C3324] bg-[#201B14] px-3 py-2 text-xs text-[#F7F1E4]">
+              <code className="tabular flex-1 overflow-x-auto rounded-lg border border-[var(--color-terminal-line)] bg-[var(--color-terminal)] px-3 py-2 text-xs text-[var(--color-ink-on-terminal)]">
                 {justIssued}
               </code>
               <Button variant="secondary" onClick={() => copyText(justIssued)}>

@@ -552,11 +552,11 @@ export default function UsagePage() {
                             </span>
                           ) : (
                             <span
-                              className="inline-flex items-center gap-1 font-mono text-xs text-amber-600 dark:text-amber-400"
+                              className="inline-flex items-center gap-1 font-mono text-xs text-[var(--color-amber)]"
                               title="Routing chose a model that cost more than the one you requested. Aegis absorbs this overspend — you are not charged the difference."
                             >
                               $0.00
-                              <span className="rounded bg-amber-100 dark:bg-amber-900/40 px-1 py-0.5 text-[9px] text-amber-700 dark:text-amber-300 font-semibold">
+                              <span className="rounded bg-[var(--color-amber-bg)] px-1 py-0.5 text-[9px] text-[var(--color-amber)] font-semibold">
                                 Overspend
                               </span>
                             </span>

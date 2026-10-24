@@ -24,9 +24,11 @@ things, use a different token.
 
 ## Tokens (`app/globals.css`, `@theme` block)
 
-All existing token *names* were kept — only values changed — so `scripts/check-design-tokens.mjs`
-(which asserts every `var(--color-*)` reference resolves to something declared) needed no
-changes and nothing else in the app had to be touched to pick up the new palette.
+All existing token *names* were kept when the palette was re-skinned — only values changed
+— so nothing in the app had to be touched to pick up the new palette.
+`scripts/check-design-tokens.mjs` asserts every `var(--color-*)` reference resolves to
+something declared, and (since PP1) that no page carries a raw colour at all; see "Raw
+colours are lint errors" below.
 
 | Token | Role |
 |---|---|
@@ -39,7 +41,56 @@ changes and nothing else in the app had to be touched to pick up the new palette
 | `--color-accent` (= `--color-red`) | The agent / primary action / danger. One hue, one meaning. |
 | `--color-amber` | Pending, staged, needs attention. |
 | `--color-positive` | A settled good outcome — savings realized, spend back to normal, a verdict. Not a general "success" color; don't reach for it for anything that isn't actually resolved. |
-| `--color-ochre` | A third party — an upstream provider, something outside Aegis's own decision. |
+| `--color-ochre` / `--color-ochre-dark` | A third party — an upstream provider, something outside Aegis's own decision. `ochre` is the fill and mark (the logo's core, a rail, a chart segment); it measures 3.7:1 on paper, so ochre *text* always uses `ochre-dark` — the same fill/text split as `accent` / `accent-dark`. |
+| `--color-{accent,amber,positive,ochre}-bg` | The tint behind a badge, notice or callout in that colour. Each semantic colour meets AA on its own tint, and so does ink. |
+| `--color-series-1` / `-2` / `-3` (+ `-bg`) | Categorical **identity, never meaning**: which kind of model (the modality badges), which series in a chart. Three slots in a fixed order, all pairwise distinguishable (also under protan/deutan simulation), deliberately clear of red/amber/positive/ochre. The label always wears ink; the series colour marks the icon, border or stroke. Do not add a fourth slot — group instead, as the modality badge groups eleven modalities into text / embedding / reasoning / media. |
+| `--color-terminal` / `-bar` / `-raised` / `-line` / `-line-strong` | The one deliberately dark voice on a light page: code blocks, the audit-header receipt, the fee arithmetic, a key on display. |
+| `--color-ink-on-terminal` / `--color-muted-on-terminal` / `--color-accent-on-terminal` / `--color-amber-on-terminal` / `--color-positive-on-terminal` | Text on the terminal — the same "what is it sitting on" grammar as `*-on-desk`. Never use `--color-ink` or `--color-accent` on a terminal surface; they do not reach AA there. |
+
+Washes (`.wash-hero`, `.wash-accent`, `.glow-accent` in `globals.css`) are the soft pools of
+colour behind the landing hero and the experience teaser. They are mixed from tokens with
+`color-mix()`, so a page never carries its own `rgba()` copy of the accent.
+
+### Light only
+
+Deskwork is one light palette. `app/layout.tsx` declares `colorScheme: "light"` and
+`globals.css` scopes Tailwind's `dark:` variant to a `data-theme="dark"` attribute the app
+never sets, so a stray `dark:` class is a no-op rather than a pale tint on a light surface
+(which is what the few that had crept in produced: amber-400 on cream, about 2:1). The
+lint below refuses new ones. A real dark theme, if one is ever designed, redefines the
+token *values* under that attribute; it does not add `dark:` classes to pages.
+
+### Raw colours are lint errors
+
+`scripts/check-design-tokens.mjs` (part of `npm run lint`) fails on any Tailwind palette
+class (`text-red-600`, `bg-gray-100`, `bg-black/50`, `text-white`), any hex, `rgb()`,
+`rgba()`, `hsl()` or other colour-function literal, and any `dark:` variant in
+`app/` and `components/` `.ts`/`.tsx` files — `globals.css` is the one place a literal
+belongs. The detector is `lib/design-tokens.mjs` (tests in `lib/design-tokens.test.mjs`).
+The script's `ALLOWLIST` names the exceptions, one file per entry with a reason; the two
+that are permanent (`app/layout.tsx`'s `themeColor` meta and `app/global-error.tsx`'s
+`var(--color-x, #literal)` fallbacks — it renders without the root layout, so the
+stylesheet may never arrive) are also checked for drift against the token values.
+
+### Contrast
+
+Every text token meets WCAG AA (4.5:1) on every surface it is used on, and every mark
+(focus ring, rail, chart stroke, series icon) meets 3:1. `lib/contrast.mjs` lists the
+sanctioned pairs — a pair that is not listed is not a sanctioned combination; add it there
+before using it — and `npm test` measures them from the values in `globals.css`.
+`node scripts/check-contrast.mjs` prints the table. Two values moved to get there:
+`--color-muted-light` / `--color-faint-on-desk` (`#8A7C5C` → `#6E6142`, was 3.2:1 on the
+desk) and `--color-amber` (`#93630F` → `#8C5604`, was 4.0:1 on its own tint).
+
+### Page states
+
+Every data page has four states, all from `components/ui.tsx`: `LoadingState` (a
+`role="status"` with an accessible name, skeleton bars under `motion-safe`), `EmptyState`
+(always with a next action), and `LoadFailureState`, which turns the failure described
+by `lib/load-failure.ts` into the right thing: `UpgradeRequired` for a 403
+`plan_restricted`/402, `AccessNotice` for any other 403, a sign-in link for a 401, and an
+`ErrorState` (`role="alert"`, a plain sentence, a *Try again* that re-requests) for
+everything else — never raw error text, and never an empty state under a failed load.
 
 ### Gotcha: text color depends on what's behind it, not what the text says
 
