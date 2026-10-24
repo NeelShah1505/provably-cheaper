@@ -136,10 +136,14 @@ pub async fn probe_reachable(
 ) -> Option<bool> {
     let provider = state.providers.get(&credential.provider)?;
 
-    let plaintext = crate::crypto::decrypt(&state.config.master_key, &credential.encrypted_key)
+    let plaintext = state
+        .config
+        .master_keys()
+        .decrypt(crate::crypto::KeyScope::Global, &credential.encrypted_key)
         .inspect_err(|_| {
             // Worth a warning: a credential whose ciphertext will not open is a real
-            // problem (a rotated master key, a corrupted row), just not a provider problem.
+            // problem (a master key rotated without its predecessor in
+            // AEGIS_MASTER_KEY_PREVIOUS, a corrupted row), just not a provider problem.
             tracing::warn!(
                 org_id = %credential.org_id,
                 provider = %credential.provider,

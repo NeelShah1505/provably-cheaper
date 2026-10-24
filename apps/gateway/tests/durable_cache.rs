@@ -8,6 +8,7 @@
 mod common;
 
 use aegis_gateway::cache::durable::DurableCache;
+use aegis_gateway::crypto::MasterKeys;
 use aegis_gateway::types::{NormalizedResponse, TokenUsage};
 use common::{create_org, skip, test_pool};
 
@@ -35,7 +36,7 @@ async fn a_promoted_entry_can_be_retrieved_and_decrypted() {
     };
     let fixture = create_org(&pool, "durable-cache").await;
     let master_key = [3u8; 32];
-    let cache = DurableCache::new(&pool, &master_key, 30);
+    let cache = DurableCache::new(&pool, MasterKeys::single(&master_key), 30);
 
     assert!(cache
         .get("fp-1", fixture.org_id, false)
@@ -65,7 +66,7 @@ async fn promoting_the_same_fingerprint_twice_updates_rather_than_duplicates() {
     };
     let fixture = create_org(&pool, "durable-cache-upsert").await;
     let master_key = [3u8; 32];
-    let cache = DurableCache::new(&pool, &master_key, 30);
+    let cache = DurableCache::new(&pool, MasterKeys::single(&master_key), 30);
 
     cache
         .promote("fp-2", fixture.org_id, false, &response("first"), "m")
@@ -107,7 +108,7 @@ async fn one_orgs_durable_cache_never_serves_another() {
     let org_a = create_org(&pool, "durable-cache-tenant-a").await;
     let org_b = create_org(&pool, "durable-cache-tenant-b").await;
     let master_key = [3u8; 32];
-    let cache = DurableCache::new(&pool, &master_key, 30);
+    let cache = DurableCache::new(&pool, MasterKeys::single(&master_key), 30);
 
     cache
         .promote(
@@ -137,7 +138,7 @@ async fn zero_retention_orgs_are_never_promoted() {
     };
     let fixture = create_org(&pool, "durable-cache-zero-retention").await;
     let master_key = [3u8; 32];
-    let cache = DurableCache::new(&pool, &master_key, 30);
+    let cache = DurableCache::new(&pool, MasterKeys::single(&master_key), 30);
 
     cache
         .promote("fp-zr", fixture.org_id, true, &response("x"), "m")
@@ -159,7 +160,7 @@ async fn an_expired_entry_is_a_miss_even_though_the_row_still_exists() {
     };
     let fixture = create_org(&pool, "durable-cache-expiry").await;
     let master_key = [3u8; 32];
-    let cache = DurableCache::new(&pool, &master_key, 30);
+    let cache = DurableCache::new(&pool, MasterKeys::single(&master_key), 30);
 
     cache
         .promote(
@@ -203,7 +204,7 @@ async fn purge_removes_only_expired_rows() {
     };
     let fixture = create_org(&pool, "durable-cache-purge").await;
     let master_key = [3u8; 32];
-    let cache = DurableCache::new(&pool, &master_key, 30);
+    let cache = DurableCache::new(&pool, MasterKeys::single(&master_key), 30);
 
     cache
         .promote("fp-live", fixture.org_id, false, &response("keep"), "m")

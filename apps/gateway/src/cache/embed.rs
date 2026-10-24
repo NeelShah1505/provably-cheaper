@@ -55,8 +55,6 @@ pub struct ProviderEmbedder {
     http: reqwest::Client,
     /// Optional database pool for BYOK credential fallback.
     db: Option<sqlx::PgPool>,
-    /// Master key for decrypting stored credentials.
-    master_key: [u8; 32],
 }
 
 impl ProviderEmbedder {
@@ -70,7 +68,6 @@ impl ProviderEmbedder {
         http: reqwest::Client,
         db: Option<sqlx::PgPool>,
     ) -> ProviderEmbedder {
-        let master_key = config.master_key;
         ProviderEmbedder {
             pricing,
             providers,
@@ -78,7 +75,6 @@ impl ProviderEmbedder {
             config,
             http,
             db,
-            master_key,
         }
     }
 
@@ -101,7 +97,12 @@ impl ProviderEmbedder {
         .ok()
         .flatten()?;
 
-        let plaintext = crate::crypto::decrypt(&self.master_key, &rows.0).ok()?;
+        // Every configured master key, current first (audit A-039).
+        let plaintext = self
+            .config
+            .master_keys()
+            .decrypt(crate::crypto::KeyScope::Global, &rows.0)
+            .ok()?;
         let key = String::from_utf8(plaintext).ok()?;
         tracing::debug!(
             provider = provider_id,

@@ -85,6 +85,13 @@ pub struct Organization {
     #[sqlx(default)]
     #[serde(default)]
     pub default_key_budget_mc: Option<i64>,
+    /// Whether new API keys keep an encrypted copy so they can be revealed later (audit
+    /// A-008; off by default). `None` when the query that built this row did not select
+    /// the column, and then left out of the JSON rather than reported as `false` —
+    /// decisions read [`key_reveal_allowed`], never this field's absence.
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_key_reveal: Option<bool>,
 }
 
 impl Organization {
@@ -128,7 +135,12 @@ pub struct ApiKey {
     #[sqlx(default)]
     #[serde(skip)]
     pub encrypted_key: Option<Vec<u8>>,
-    /// True when this key has an encrypted backup and can be revealed/copied by authorized users.
+    /// Whether *the caller* may reveal this key.
+    ///
+    /// The queries here only know whether a stored copy exists; who may open it depends on
+    /// the organisation's `allow_key_reveal` setting and on the caller (audit A-008), so the
+    /// management handlers narrow this with `routes::management::reveal_permitted` before
+    /// it reaches a client.
     #[sqlx(default)]
     #[serde(default)]
     pub can_reveal: bool,
@@ -790,7 +802,8 @@ pub async fn find_org(pool: &PgPool, org_id: Uuid) -> Result<Option<Organization
     sqlx::query_as::<_, Organization>(
         "SELECT id, name, slug, plan, savings_share_bp, billing_email, zero_retention,
                 content_capture, region, stripe_customer_id, created_at,
-                default_routing_mode, default_rate_limit_per_minute, default_key_budget_mc
+                default_routing_mode, default_rate_limit_per_minute, default_key_budget_mc,
+                allow_key_reveal
          FROM organizations WHERE id = $1",
     )
     .bind(org_id)
@@ -965,7 +978,8 @@ pub async fn update_org_settings(
          WHERE id = $1
          RETURNING id, name, slug, plan, savings_share_bp, billing_email, zero_retention,
                    content_capture, region, stripe_customer_id, created_at,
-                   default_routing_mode, default_rate_limit_per_minute, default_key_budget_mc",
+                   default_routing_mode, default_rate_limit_per_minute, default_key_budget_mc,
+                   allow_key_reveal",
     )
     .bind(org_id)
     .bind(name)
@@ -1125,6 +1139,10 @@ pub async fn remove_member(pool: &PgPool, org_id: Uuid, user_id: Uuid) -> Result
 // ---------------------------------------------------------------------------
 
 /// Create an API key. The plaintext is never passed in or stored — only its hash.
+///
+/// `encrypted_key` is the one exception, and only for an organisation that allows key
+/// reveal (audit A-008): a copy the caller has already encrypted under the organisation's
+/// HKDF-derived key, recorded as [`KeyCopyScheme::Tenant`]. `None` stores no copy at all.
 #[allow(clippy::too_many_arguments)]
 pub async fn create_api_key(
     pool: &PgPool,
@@ -1145,8 +1163,8 @@ pub async fn create_api_key(
         "INSERT INTO api_keys
             (org_id, team_id, created_by, name, key_prefix, key_hash,
              rate_limit_per_minute, monthly_budget_mc, allowed_models, expires_at,
-             assigned_to_user_id, encrypted_key)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+             assigned_to_user_id, encrypted_key, encrypted_key_version)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
          RETURNING id, org_id, team_id, assigned_to_user_id, name, key_prefix, key_hash,
                    rate_limit_per_minute, monthly_budget_mc, allowed_models, last_used_at,
                    expires_at, revoked_at, created_at, default_routing_mode, encrypted_key,
@@ -1164,9 +1182,132 @@ pub async fn create_api_key(
     .bind(expires_at)
     .bind(assigned_to_user_id)
     .bind(encrypted_key)
+    // Bound explicitly, NULL without a copy: the column's default (1, legacy) exists only
+    // for gateways still running pre-0027 code during a rolling deploy.
+    .bind(encrypted_key.map(|_| KeyCopyScheme::Tenant.as_i16()))
     .fetch_one(pool)
     .await
     .map_err(AegisError::Database)
+}
+
+/// How `api_keys.encrypted_key` was produced — `api_keys.encrypted_key_version`
+/// (migration 0027, audit A-008).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyCopyScheme {
+    /// AES-256-GCM under the global master key: every copy migration 0018 wrote.
+    LegacyGlobal,
+    /// AES-256-GCM under `crypto::derive_tenant_key(master key, org_id)`.
+    Tenant,
+}
+
+impl KeyCopyScheme {
+    /// The stored value.
+    pub fn as_i16(self) -> i16 {
+        match self {
+            KeyCopyScheme::LegacyGlobal => 1,
+            KeyCopyScheme::Tenant => 2,
+        }
+    }
+
+    /// `None` for anything this build does not know how to read.
+    pub fn from_i16(value: i16) -> Option<KeyCopyScheme> {
+        match value {
+            1 => Some(KeyCopyScheme::LegacyGlobal),
+            2 => Some(KeyCopyScheme::Tenant),
+            _ => None,
+        }
+    }
+}
+
+/// The stored, encrypted copy of one API key.
+#[derive(Debug, Clone, FromRow)]
+pub struct ApiKeyCopy {
+    pub ciphertext: Vec<u8>,
+    /// Raw `encrypted_key_version`; see [`KeyCopyScheme::from_i16`].
+    pub scheme: Option<i16>,
+}
+
+/// Fetch a key's stored copy **within an organisation**, if it has one.
+///
+/// Separate from [`find_api_key`] on purpose: only the reveal handler ever needs the
+/// ciphertext together with its scheme, so nothing else can decrypt by accident.
+pub async fn get_api_key_copy(
+    pool: &PgPool,
+    org_id: Uuid,
+    key_id: Uuid,
+) -> Result<Option<ApiKeyCopy>> {
+    sqlx::query_as::<_, ApiKeyCopy>(
+        "SELECT encrypted_key AS ciphertext, encrypted_key_version AS scheme
+         FROM api_keys
+         WHERE id = $1 AND org_id = $2 AND encrypted_key IS NOT NULL",
+    )
+    .bind(key_id)
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(AegisError::Database)
+}
+
+/// Whether an organisation keeps reversible copies of its API keys (audit A-008).
+///
+/// `false` for an organisation that does not exist: the safe answer, and the one every
+/// caller wants.
+pub async fn key_reveal_allowed(pool: &PgPool, org_id: Uuid) -> Result<bool> {
+    let row: Option<(bool,)> =
+        sqlx::query_as("SELECT allow_key_reveal FROM organizations WHERE id = $1")
+            .bind(org_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(AegisError::Database)?;
+    Ok(row.is_some_and(|(allowed,)| allowed))
+}
+
+/// How many of an organisation's keys still have a stored copy — what turning reveal off
+/// would delete.
+pub async fn count_api_key_copies(pool: &PgPool, org_id: Uuid) -> Result<i64> {
+    let row: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM api_keys WHERE org_id = $1 AND encrypted_key IS NOT NULL",
+    )
+    .bind(org_id)
+    .fetch_one(pool)
+    .await
+    .map_err(AegisError::Database)?;
+    Ok(row.0)
+}
+
+/// Turn key reveal on or off for an organisation (audit A-008).
+///
+/// Turning it off also deletes every stored copy the organisation has, legacy ones
+/// included, in the same transaction, and returns how many: "off" has to mean nothing
+/// recoverable is kept, not merely that the button is hidden. That is irreversible by
+/// design — the plaintext exists nowhere else, so turning reveal back on only affects keys
+/// created afterwards. Turning it on deletes nothing and returns 0.
+pub async fn set_allow_key_reveal(pool: &PgPool, org_id: Uuid, allow: bool) -> Result<u64> {
+    let mut tx = pool.begin().await.map_err(AegisError::Database)?;
+
+    sqlx::query("UPDATE organizations SET allow_key_reveal = $2, updated_at = NOW() WHERE id = $1")
+        .bind(org_id)
+        .bind(allow)
+        .execute(&mut *tx)
+        .await
+        .map_err(AegisError::Database)?;
+
+    let purged = if allow {
+        0
+    } else {
+        sqlx::query(
+            "UPDATE api_keys SET encrypted_key = NULL, encrypted_key_version = NULL
+             WHERE org_id = $1 AND encrypted_key IS NOT NULL",
+        )
+        .bind(org_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(AegisError::Database)?
+        .rows_affected()
+    };
+
+    tx.commit().await.map_err(AegisError::Database)?;
+    Ok(purged)
 }
 
 /// Resolve a key hash to everything the hot path needs, in one round trip.
@@ -3563,6 +3704,217 @@ pub async fn purge_expired_cache_entries(pool: &PgPool) -> Result<u64> {
 }
 
 // ---------------------------------------------------------------------------
+// Master-key rotation (audit A-039)
+//
+// The walk `key_rotation` makes over every stored ciphertext. Cross-tenant by design, like
+// `purge_expired_cache_entries`: it is a platform maintenance command run by an operator
+// (`aegis-gateway rotate-master-key`), never reachable from a route, and it reads nothing
+// out — every row is decrypted and re-encrypted in place. Each write is still keyed by the
+// row's own org_id where the table has one.
+// ---------------------------------------------------------------------------
+
+/// A column holding ciphertext under the master key or a key derived from it.
+///
+/// [`EncryptedColumn::ALL`] is the complete list a rotation walks. A new encrypted column
+/// anywhere in the schema has to be added here, or rotating the master key silently leaves
+/// it readable only by the old key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncryptedColumn {
+    /// `provider_credentials.encrypted_key` — global master key.
+    ProviderCredentialKey,
+    /// `api_keys.encrypted_key` — global (legacy) or per-tenant, by `encrypted_key_version`.
+    ApiKeyCopy,
+    /// `sso_connections.client_secret_encrypted` — global master key.
+    SsoClientSecret,
+    /// `users.totp_secret_encrypted` — per-user HKDF key.
+    TotpSecret,
+    /// `cache_entries.encrypted_response` — per-tenant HKDF key.
+    DurableCacheResponse,
+    /// `captured_content.prompt_encrypted` — per-tenant HKDF key (schema comment, 0001).
+    CapturedPrompt,
+    /// `captured_content.response_encrypted` — per-tenant HKDF key (schema comment, 0001).
+    CapturedResponse,
+}
+
+impl EncryptedColumn {
+    /// Every encrypted column, in the order a rotation walks them.
+    pub const ALL: [EncryptedColumn; 7] = [
+        EncryptedColumn::ProviderCredentialKey,
+        EncryptedColumn::ApiKeyCopy,
+        EncryptedColumn::SsoClientSecret,
+        EncryptedColumn::TotpSecret,
+        EncryptedColumn::DurableCacheResponse,
+        EncryptedColumn::CapturedPrompt,
+        EncryptedColumn::CapturedResponse,
+    ];
+
+    /// `table.column`, for reports.
+    pub fn name(self) -> &'static str {
+        match self {
+            EncryptedColumn::ProviderCredentialKey => "provider_credentials.encrypted_key",
+            EncryptedColumn::ApiKeyCopy => "api_keys.encrypted_key",
+            EncryptedColumn::SsoClientSecret => "sso_connections.client_secret_encrypted",
+            EncryptedColumn::TotpSecret => "users.totp_secret_encrypted",
+            EncryptedColumn::DurableCacheResponse => "cache_entries.encrypted_response",
+            EncryptedColumn::CapturedPrompt => "captured_content.prompt_encrypted",
+            EncryptedColumn::CapturedResponse => "captured_content.response_encrypted",
+        }
+    }
+}
+
+/// One stored ciphertext, as the rotation walk sees it.
+#[derive(Debug, Clone, FromRow)]
+pub struct EncryptedValue {
+    pub id: Uuid,
+    /// What the column's derived key is derived from: the row's org_id, or the user's own
+    /// id for a TOTP secret. Unused for the global-key columns.
+    pub owner_id: Uuid,
+    pub ciphertext: Vec<u8>,
+    /// `api_keys.encrypted_key_version`; NULL for every other column.
+    pub scheme: Option<i16>,
+}
+
+/// The next batch of non-NULL ciphertexts in `column`, in primary-key order after `after`
+/// (`None` starts from the beginning) — keyset pagination, so a run interrupted halfway
+/// resumes cleanly and a concurrent insert never shifts the batches.
+pub async fn encrypted_values_after(
+    conn: &mut sqlx::PgConnection,
+    column: EncryptedColumn,
+    after: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<EncryptedValue>> {
+    let sql = match column {
+        EncryptedColumn::ProviderCredentialKey => {
+            "SELECT id, org_id AS owner_id, encrypted_key AS ciphertext, NULL::smallint AS scheme
+             FROM provider_credentials
+             WHERE ($1::uuid IS NULL OR id > $1)
+             ORDER BY id LIMIT $2"
+        }
+        EncryptedColumn::ApiKeyCopy => {
+            "SELECT id, org_id AS owner_id, encrypted_key AS ciphertext,
+                    encrypted_key_version AS scheme
+             FROM api_keys
+             WHERE encrypted_key IS NOT NULL AND ($1::uuid IS NULL OR id > $1)
+             ORDER BY id LIMIT $2"
+        }
+        EncryptedColumn::SsoClientSecret => {
+            "SELECT id, org_id AS owner_id, client_secret_encrypted AS ciphertext,
+                    NULL::smallint AS scheme
+             FROM sso_connections
+             WHERE client_secret_encrypted IS NOT NULL AND ($1::uuid IS NULL OR id > $1)
+             ORDER BY id LIMIT $2"
+        }
+        EncryptedColumn::TotpSecret => {
+            "SELECT id, id AS owner_id, totp_secret_encrypted AS ciphertext,
+                    NULL::smallint AS scheme
+             FROM users
+             WHERE totp_secret_encrypted IS NOT NULL AND ($1::uuid IS NULL OR id > $1)
+             ORDER BY id LIMIT $2"
+        }
+        EncryptedColumn::DurableCacheResponse => {
+            "SELECT id, org_id AS owner_id, encrypted_response AS ciphertext,
+                    NULL::smallint AS scheme
+             FROM cache_entries
+             WHERE ($1::uuid IS NULL OR id > $1)
+             ORDER BY id LIMIT $2"
+        }
+        EncryptedColumn::CapturedPrompt => {
+            "SELECT id, org_id AS owner_id, prompt_encrypted AS ciphertext,
+                    NULL::smallint AS scheme
+             FROM captured_content
+             WHERE prompt_encrypted IS NOT NULL AND ($1::uuid IS NULL OR id > $1)
+             ORDER BY id LIMIT $2"
+        }
+        EncryptedColumn::CapturedResponse => {
+            "SELECT id, org_id AS owner_id, response_encrypted AS ciphertext,
+                    NULL::smallint AS scheme
+             FROM captured_content
+             WHERE response_encrypted IS NOT NULL AND ($1::uuid IS NULL OR id > $1)
+             ORDER BY id LIMIT $2"
+        }
+    };
+    sqlx::query_as::<_, EncryptedValue>(sql)
+        .bind(after)
+        .bind(limit)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(AegisError::Database)
+}
+
+/// Replace one stored ciphertext — compare-and-swap: only while the row still holds the
+/// exact ciphertext that was read, so a value the live gateway rewrote mid-rotation is
+/// never clobbered. `false` means it changed underneath (or is gone); a re-run sees it.
+pub async fn replace_encrypted_value(
+    conn: &mut sqlx::PgConnection,
+    column: EncryptedColumn,
+    value: &EncryptedValue,
+    ciphertext: &[u8],
+) -> Result<bool> {
+    let sql = match column {
+        EncryptedColumn::ProviderCredentialKey => {
+            "UPDATE provider_credentials SET encrypted_key = $4
+             WHERE id = $1 AND org_id = $2 AND encrypted_key = $3"
+        }
+        EncryptedColumn::ApiKeyCopy => {
+            "UPDATE api_keys SET encrypted_key = $4
+             WHERE id = $1 AND org_id = $2 AND encrypted_key = $3"
+        }
+        EncryptedColumn::SsoClientSecret => {
+            "UPDATE sso_connections SET client_secret_encrypted = $4
+             WHERE id = $1 AND org_id = $2 AND client_secret_encrypted = $3"
+        }
+        // `owner_id` is the user's own id for this column.
+        EncryptedColumn::TotpSecret => {
+            "UPDATE users SET totp_secret_encrypted = $4, updated_at = NOW()
+             WHERE id = $1 AND id = $2 AND totp_secret_encrypted = $3"
+        }
+        EncryptedColumn::DurableCacheResponse => {
+            "UPDATE cache_entries SET encrypted_response = $4
+             WHERE id = $1 AND org_id = $2 AND encrypted_response = $3"
+        }
+        EncryptedColumn::CapturedPrompt => {
+            "UPDATE captured_content SET prompt_encrypted = $4
+             WHERE id = $1 AND org_id = $2 AND prompt_encrypted = $3"
+        }
+        EncryptedColumn::CapturedResponse => {
+            "UPDATE captured_content SET response_encrypted = $4
+             WHERE id = $1 AND org_id = $2 AND response_encrypted = $3"
+        }
+    };
+    let result = sqlx::query(sql)
+        .bind(value.id)
+        .bind(value.owner_id)
+        .bind(&value.ciphertext)
+        .bind(ciphertext)
+        .execute(&mut *conn)
+        .await
+        .map_err(AegisError::Database)?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Delete one durable-cache row, compare-and-swap like [`replace_encrypted_value`].
+///
+/// What a rotation does with cache rows instead of re-encrypting them: they are
+/// regenerable (a deleted entry costs one upstream call the next time the question
+/// repeats), and cached customer prompts and answers sealed under a key being retired —
+/// usually because it leaked — are data worth shedding, not carrying forward.
+pub async fn delete_cache_entry_if_unchanged(
+    conn: &mut sqlx::PgConnection,
+    value: &EncryptedValue,
+) -> Result<bool> {
+    let result = sqlx::query(
+        "DELETE FROM cache_entries WHERE id = $1 AND org_id = $2 AND encrypted_response = $3",
+    )
+    .bind(value.id)
+    .bind(value.owner_id)
+    .bind(&value.ciphertext)
+    .execute(&mut *conn)
+    .await
+    .map_err(AegisError::Database)?;
+    Ok(result.rows_affected() > 0)
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -3747,6 +4099,7 @@ mod tests {
             default_routing_mode: None,
             default_rate_limit_per_minute: None,
             default_key_budget_mc: None,
+            allow_key_reveal: None,
         };
         assert_eq!(org.savings_share_basis_points(), 0);
         assert!(org.caching_allowed());
@@ -3769,8 +4122,70 @@ mod tests {
             default_routing_mode: None,
             default_rate_limit_per_minute: None,
             default_key_budget_mc: None,
+            allow_key_reveal: Some(false),
         };
         assert!(!org.caching_allowed());
+    }
+
+    #[test]
+    fn an_unloaded_reveal_setting_is_omitted_not_reported_as_off() {
+        // Most organisation queries do not select allow_key_reveal; a response built from
+        // one of them must not tell the dashboard "reveal is off" when it simply does not
+        // know (audit A-008).
+        let mut org = Organization {
+            id: Uuid::new_v4(),
+            name: "n".into(),
+            slug: "s".into(),
+            plan: "team".into(),
+            savings_share_bp: 1500,
+            billing_email: None,
+            zero_retention: false,
+            content_capture: false,
+            region: "eu-central".into(),
+            stripe_customer_id: None,
+            created_at: Utc::now(),
+            default_routing_mode: None,
+            default_rate_limit_per_minute: None,
+            default_key_budget_mc: None,
+            allow_key_reveal: None,
+        };
+        let json = serde_json::to_value(&org).unwrap();
+        assert!(json.get("allow_key_reveal").is_none(), "{json}");
+
+        org.allow_key_reveal = Some(true);
+        let json = serde_json::to_value(&org).unwrap();
+        assert_eq!(json["allow_key_reveal"], true);
+    }
+
+    #[test]
+    fn key_copy_schemes_round_trip_and_reject_unknown_values() {
+        for scheme in [KeyCopyScheme::LegacyGlobal, KeyCopyScheme::Tenant] {
+            assert_eq!(KeyCopyScheme::from_i16(scheme.as_i16()), Some(scheme));
+        }
+        // The values migration 0027 documents and its CHECK constraint admits.
+        assert_eq!(KeyCopyScheme::LegacyGlobal.as_i16(), 1);
+        assert_eq!(KeyCopyScheme::Tenant.as_i16(), 2);
+        assert_eq!(KeyCopyScheme::from_i16(0), None);
+        assert_eq!(KeyCopyScheme::from_i16(3), None);
+    }
+
+    #[test]
+    fn every_encrypted_column_is_walked_once_with_a_distinct_name() {
+        let names: std::collections::HashSet<&str> =
+            EncryptedColumn::ALL.iter().map(|c| c.name()).collect();
+        assert_eq!(names.len(), EncryptedColumn::ALL.len());
+        // The columns the schema declares encrypted (migrations 0001, 0004, 0018).
+        for expected in [
+            "provider_credentials.encrypted_key",
+            "api_keys.encrypted_key",
+            "sso_connections.client_secret_encrypted",
+            "users.totp_secret_encrypted",
+            "cache_entries.encrypted_response",
+            "captured_content.prompt_encrypted",
+            "captured_content.response_encrypted",
+        ] {
+            assert!(names.contains(expected), "{expected} is not rotated");
+        }
     }
 
     #[test]
@@ -3801,6 +4216,9 @@ mod tests {
             "fn find_org_for_user",
             "fn get_cache_entry",
             "fn upsert_cache_entry",
+            "fn get_api_key_copy",
+            "fn count_api_key_copies",
+            "fn set_allow_key_reveal",
         ];
         for name in scoped_fns {
             let start = source

@@ -28,7 +28,7 @@
 //! `docs/adr/0008-tiered-durable-cache.md` for the full design and the promotion timeline.
 
 use crate::cache::exact::CachedResponse;
-use crate::crypto;
+use crate::crypto::{KeyScope, MasterKeys};
 use crate::db::repo;
 use crate::error::{AegisError, Result};
 use crate::types::NormalizedResponse;
@@ -38,26 +38,30 @@ use uuid::Uuid;
 /// The durable cache tier.
 pub struct DurableCache<'a> {
     pool: &'a PgPool,
-    master_key: &'a [u8; 32],
+    keys: MasterKeys<'a>,
     ttl_days: i64,
 }
 
 impl<'a> DurableCache<'a> {
-    /// Construct with a database pool, the platform master key, and the sliding TTL.
-    pub fn new(pool: &'a PgPool, master_key: &'a [u8; 32], ttl_days: i64) -> DurableCache<'a> {
+    /// Construct with a database pool, the platform master keys
+    /// ([`crate::config::Config::master_keys`]), and the sliding TTL.
+    ///
+    /// The whole keyring rather than one key, so an entry written before a master-key
+    /// rotation still hits until `rotate-master-key` clears it (audit A-039).
+    pub fn new(pool: &'a PgPool, keys: MasterKeys<'a>, ttl_days: i64) -> DurableCache<'a> {
         DurableCache {
             pool,
-            master_key,
+            keys,
             ttl_days,
         }
     }
 
     /// Look up a fingerprint that may have been promoted here.
     ///
-    /// A decryption failure (the master key changed since this row was written, or the
-    /// row is corrupt) is treated as a miss and logged, never a failed request — a stale
-    /// cache row must cost at most one upstream call, the same guarantee the hot tier
-    /// already makes for a malformed entry.
+    /// A decryption failure (no configured master key wrote this row, or the row is
+    /// corrupt) is treated as a miss and logged, never a failed request — a stale cache
+    /// row must cost at most one upstream call, the same guarantee the hot tier already
+    /// makes for a malformed entry.
     pub async fn get(
         &self,
         fingerprint: &str,
@@ -71,8 +75,11 @@ impl<'a> DurableCache<'a> {
             return Ok(None);
         };
 
-        let key = crypto::derive_tenant_key(self.master_key, &org_id.to_string());
-        let plaintext = match crypto::decrypt(&key, &row.encrypted_response) {
+        let org = org_id.to_string();
+        let plaintext = match self
+            .keys
+            .decrypt(KeyScope::Tenant(&org), &row.encrypted_response)
+        {
             Ok(plaintext) => plaintext,
             Err(_) => {
                 tracing::warn!(%org_id, "durable cache entry could not be decrypted, treating as a miss");
@@ -113,8 +120,9 @@ impl<'a> DurableCache<'a> {
         let plaintext = serde_json::to_vec(&entry)
             .map_err(|e| AegisError::Internal(format!("durable cache encode: {e}")))?;
 
-        let key = crypto::derive_tenant_key(self.master_key, &org_id.to_string());
-        let ciphertext = crypto::encrypt(&key, &plaintext)?;
+        let ciphertext = self
+            .keys
+            .encrypt(KeyScope::Tenant(&org_id.to_string()), &plaintext)?;
 
         repo::upsert_cache_entry(self.pool, org_id, fingerprint, &ciphertext, self.ttl_days).await
     }
@@ -123,6 +131,7 @@ impl<'a> DurableCache<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto;
     use crate::types::{NormalizedResponse, TokenUsage};
 
     fn master_key() -> [u8; 32] {
@@ -181,5 +190,26 @@ mod tests {
         let ciphertext = crypto::encrypt(&key_a, &serde_json::to_vec(&entry).unwrap()).unwrap();
 
         assert!(crypto::decrypt(&key_b, &ciphertext).is_err());
+    }
+
+    #[test]
+    fn an_entry_sealed_before_a_rotation_still_opens_with_the_old_key_as_previous() {
+        // What `get` relies on mid-rotation (audit A-039): the tenant key is re-derived
+        // from each configured master key, not just the current one.
+        let old = master_key();
+        let new = [8u8; 32];
+        let previous = [old];
+        let org = "11111111-1111-1111-1111-111111111111";
+        let sealed = crypto::encrypt(&crypto::derive_tenant_key(&old, org), b"cached").unwrap();
+
+        assert!(MasterKeys::single(&new)
+            .decrypt(KeyScope::Tenant(org), &sealed)
+            .is_err());
+        assert_eq!(
+            MasterKeys::new(&new, &previous)
+                .decrypt(KeyScope::Tenant(org), &sealed)
+                .unwrap(),
+            b"cached"
+        );
     }
 }

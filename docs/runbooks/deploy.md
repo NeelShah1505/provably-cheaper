@@ -57,9 +57,10 @@ arbitrary containers, so it is effectively root on this machine.
 In Coolify's environment configuration, not in a file on disk:
 
 ```bash
-# Generate the master key. This encrypts every customer BYOK credential; rotating it
-# makes all stored credentials undecryptable, so store it in the password manager as
-# well as here.
+# Generate the master key. This encrypts every customer BYOK credential; replacing it
+# outright makes all stored credentials undecryptable (rotate it only with
+# docs/runbooks/master-key-rotation.md), so store it in the password manager as well
+# as here.
 openssl rand -base64 32
 ```
 

@@ -113,6 +113,7 @@ PROD_deploy:
       # --- secrets (required) -------------------------------------------------
       REDIS_PASSWORD="$PROD_REDIS_PASSWORD"
       AEGIS_MASTER_KEY="$PROD_AEGIS_MASTER_KEY"
+      AEGIS_MASTER_KEY_PREVIOUS="$PROD_AEGIS_MASTER_KEY_PREVIOUS"
 
       # --- urls (required) -----------------------------------------------------
       AEGIS_APP_URL="$PROD_AEGIS_APP_URL"

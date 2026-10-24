@@ -17,6 +17,7 @@ pub mod db;
 pub mod engine;
 pub mod enterprise;
 pub mod error;
+pub mod key_rotation;
 pub mod metering;
 pub mod metrics;
 pub mod middleware;

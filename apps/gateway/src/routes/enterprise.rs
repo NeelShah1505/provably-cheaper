@@ -545,8 +545,12 @@ async fn do_sso_callback(state: &AppState, query: SsoCallbackQuery) -> Result<Re
         .ok_or_else(|| AegisError::Internal("OIDC connection is missing a client_id".into()))?;
     let client_secret = match &connection.client_secret_encrypted {
         Some(ciphertext) => {
-            let plaintext =
-                crypto::decrypt(&state.config.master_key, ciphertext).map_err(|_| {
+            // Any configured master key, current first (audit A-039).
+            let plaintext = state
+                .config
+                .master_keys()
+                .decrypt(crypto::KeyScope::Global, ciphertext)
+                .map_err(|_| {
                     AegisError::Internal("SSO client secret could not be decrypted".into())
                 })?;
             String::from_utf8(plaintext).map_err(|_| AegisError::Crypto)?

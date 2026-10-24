@@ -93,6 +93,16 @@ pub enum AegisError {
     #[error("a valid TOTP code is required")]
     TotpRequired,
 
+    /// This organisation keeps no recoverable copies of its API keys, so there is nothing
+    /// to reveal (audit A-008). A 403 with its own type, distinct from `Forbidden`: the
+    /// fix is an org setting, not a different role, and the dashboard says which.
+    #[error(
+        "API key reveal is turned off for this organisation, so no recoverable copy of a key \
+         is kept: a key is shown once, when it is created. An owner or admin can allow \
+         reveal in Settings; otherwise revoke a lost key and create a new one."
+    )]
+    KeyRevealDisabled,
+
     // ---- 5xx / upstream: our problem or the provider's ----
     /// An upstream provider returned an error we could not recover from.
     #[error("provider error: {message}")]
@@ -159,6 +169,7 @@ impl AegisError {
             AegisError::PlanRestricted { .. } => "plan_restricted",
             AegisError::PayloadTooLarge => "payload_too_large",
             AegisError::TotpRequired => "totp_required",
+            AegisError::KeyRevealDisabled => "key_reveal_disabled",
             AegisError::Provider { .. } => "provider_error",
             AegisError::AllProvidersFailed(_) => "all_providers_failed",
             AegisError::ServiceUnavailable(_) => "service_unavailable",
@@ -188,6 +199,7 @@ impl AegisError {
             // status code becomes an account-enumeration and 2FA-detection oracle. A
             // client tells the two apart from the `error.type` in the body instead.
             AegisError::TotpRequired => StatusCode::UNAUTHORIZED,
+            AegisError::KeyRevealDisabled => StatusCode::FORBIDDEN,
             AegisError::Provider { status, .. } => {
                 StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_GATEWAY)
             }
@@ -501,6 +513,25 @@ mod tests {
         let msg = err.client_message();
         assert!(msg.contains("budgets"), "{msg}");
         assert!(msg.contains("team"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn key_reveal_disabled_is_a_403_with_its_own_type_and_no_upgrade_link() {
+        // The dashboard branches on this type to explain the org setting (audit A-008); a
+        // generic `forbidden` would read as "you lack the role", which is not the fix.
+        let err = AegisError::KeyRevealDisabled;
+        assert_eq!(err.error_type(), "key_reveal_disabled");
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+        assert!(!err.is_our_fault());
+        assert!(err.client_message().contains("Settings"));
+
+        let body = axum::body::to_bytes(err.into_response().into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"]["type"], "key_reveal_disabled");
+        // A setting, not a plan: nothing to buy.
+        assert!(json["error"]["upgrade_url"].is_null());
     }
 
     #[tokio::test]
