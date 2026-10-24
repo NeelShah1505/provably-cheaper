@@ -69,7 +69,7 @@ running log; this file is the checklist. Status: `todo` · `doing` · `done` · 
 |----|------|--------|
 | PP1 | Loading/empty/error/success/permission states on core flows | todo |
 | PP2 | Design-token lint failures (12 undeclared tokens) | done (ST11) |
-| PP3 | Browser E2E of every journey incl. edge cases | todo |
+| PP3 | Browser E2E of every journey incl. edge cases | doing — harness + smoke + 4 core journeys green (`scripts/e2e.sh`); more journeys after integration |
 
 ## 8. Enterprise readiness
 
