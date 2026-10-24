@@ -6,25 +6,21 @@ Resume protocol: read `CLAUDE.md`, this file, and `docs/roadmap.md`, then contin
 ## Current state
 
 - **Branch:** `claude-overhaul` (local only, never pushed)
-- **In progress (2026-10-25):**
-  - ST9 (budget reservations for `auto`, abandoned-stream release) in its second repair
-    round (workflow `wf_5c531290-c40`).
-  - Wave 3a (workflow `wf_a57d58c9-733`, base `07901f1`), five tracks in worktrees, each
-    adversarially reviewed: **B** plan/billing (A-050, A-057, plan floor, BYOK catalogue,
-    run docs, test hygiene); **C** secrets (A-056, ST7 should-fixes); **D** dashboard CSP
-    follow-ups, A-058, retire the GitHub `memory` job; **G** registry and hygiene (A-029,
-    A-042, A-048, legacy scripts); **P** design tokens (~370 raw colours), lint rule, page
-    states, contrast (PP1).
-  - Track **L**, the live-testing kit (workflow `wf_9e77192a-5a8`, base `b41cb13`):
-    `scripts/live-test.sh` + `aegis-eval live` — real providers through a local gateway,
-    founder-held keys in a gitignored `.env.live`, upper-bound cost estimate, spend cap,
-    pairwise judge, results without secrets (FA-001).
-- **Next:** merge ST9 → wave 3b from the post-ST9 head: **A** pillars in the request path
-  (stage 1 routing + compression v2, A-049, A-051, A-020; stage 2 cache v2, A-031, A-033,
-  A-023, A-055; stage 3 A-037, A-038, A-026, A-024, A-018, A-047) and **E** (A-052, A-053,
-  A-054, ONNX id, ST9 follow-ups) → merge everything → full suite + evals + E2E → wave 4
-  (D1–D3 dependability, E1–E3 enterprise, PP3 journeys, A-046, P4 joint tuning, L1 README
-  and demo script) → F1 final verification → final report.
+- **Deployed:** the founder deployed the branch to `https://aegis.aitglobalindia.com` on
+  2026-10-25 02:09 IST (`origin/main` = `da4176b`, Release A: security fixes, legacy engines).
+- **Live QA started** (`docs/qa/2026-10-25-live/`): 25 requests, spend $0.000011. Found a P0
+  (LQ-001: direct OpenAI/Anthropic calls send the `provider/model` id upstream, so neither
+  provider answers), LQ-002 passthrough served by another provider, LQ-003 breaker fed by
+  client errors across tenants, LQ-004 retired Google models in the catalogue. Auth and input
+  validation checks all pass.
+- **In progress (workflows):** `wf_847e4ca6-9f2` ST9 finish; `wf_a499ad0c-f80` wave-3a
+  resume (B review, C/D/G/P continue — the first attempt died at the session limit with work
+  uncommitted); `wf_ea3a1eb1-b39` hotfix H (model ids, breaker, passthrough fallback, empty
+  answers) + pricing/catalogue audit Q against official prices; `wf_e5e4253c-775` live QA
+  harness L (`aegis-eval live-qa`, remote gateway, founder-held key, evidence log).
+- **Next:** merge H → founder deploys (FA-015) → run the paid live phases (routing matrix,
+  cache, compression, PII, cost accuracy; ≤ $5) → merge Q, ST9, 3a tracks → wave 3b (pillars in
+  the request path) → wave 4 → final QA package (`docs/qa/2026-10-25-live/10-final-report.md`).
 - **Blockers:** none for code work. Live-provider evals need keys (FA-001); offline evals don't.
 
 ## How to run things (verified 2026-10-24)

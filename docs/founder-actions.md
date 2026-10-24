@@ -186,6 +186,36 @@ Correction (2026-10-25): an earlier version of this entry named `OPENAI_API_KEY`
 variables and a `scripts/eval.sh --live` flag. Neither exists; the gateway reads pooled keys
 from `SHARED_<PROVIDER>_KEYS`.
 
+## FA-014 — Public gateway URL: open port 8080 or document the nginx path
+
+From outside the office network `https://aegis.aitglobalindia.com:8080` does not connect (TCP
+connect times out), while nginx already proxies the gateway at
+`https://aegis.aitglobalindia.com/api/…`. Customers' SDKs must use ONE of these:
+
+- `base_url = https://aegis.aitglobalindia.com/api/v1` (OpenAI SDKs) and
+  `https://aegis.aitglobalindia.com/api` for Anthropic SDKs (they append `/v1/messages`) — works
+  today, no infrastructure change; or
+- open 8080 on the firewall/router and front it with TLS, then keep `…:8080/v1`.
+
+Pick one, and make the dashboard's "Connect" page, README and docs print that URL. Until then the
+live QA uses the nginx path. (LQ-007 in `docs/qa/2026-10-25-live/03-defect-register.md`.)
+
+## FA-015 — Deploy the hotfix for the P0 provider bug as soon as it lands on the branch
+
+Live QA found that direct OpenAI and Anthropic calls fail because the gateway sends the
+`provider/model` id upstream (LQ-001), and that a few failing requests open the circuit breaker
+for every tenant for 30 s (LQ-003). The hotfix is being built and reviewed on `claude-overhaul`;
+`docs/progress.md` says when it is merged. Deploy it with
+`docs/runbooks/deploy-claude-overhaul.md`. Also remove the duplicate `Strict-Transport-Security`
+header nginx adds in front of the dashboard (LQ-008): the app already sends the correct one.
+
+## FA-016 — Provider usage exports for cost reconciliation
+
+For the reconciliation phase of the live QA, export each provider's usage/cost for the test
+window (UTC day) from the OpenAI, Anthropic and Google Cloud consoles and share the exports
+(they contain no keys). Without them the platform's costs can only be checked against the
+official price lists, not against what the providers actually billed.
+
 ## FA-012 — Decide whether the "99% uptime SLA" is a real commitment
 
 The pricing page's Enterprise tier promises "99% uptime SLA & dedicated architect". Nothing in
