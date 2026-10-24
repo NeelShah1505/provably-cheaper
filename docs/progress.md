@@ -15,6 +15,10 @@ Resume protocol: read `CLAUDE.md`, this file, and `docs/roadmap.md`, then contin
     follow-ups, A-058, retire the GitHub `memory` job; **G** registry and hygiene (A-029,
     A-042, A-048, legacy scripts); **P** design tokens (~370 raw colours), lint rule, page
     states, contrast (PP1).
+  - Track **L**, the live-testing kit (workflow `wf_9e77192a-5a8`, base `b41cb13`):
+    `scripts/live-test.sh` + `aegis-eval live` — real providers through a local gateway,
+    founder-held keys in a gitignored `.env.live`, upper-bound cost estimate, spend cap,
+    pairwise judge, results without secrets (FA-001).
 - **Next:** merge ST9 → wave 3b from the post-ST9 head: **A** pillars in the request path
   (stage 1 routing + compression v2, A-049, A-051, A-020; stage 2 cache v2, A-031, A-033,
   A-023, A-055; stage 3 A-037, A-038, A-026, A-024, A-018, A-047) and **E** (A-052, A-053,

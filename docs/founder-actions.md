@@ -148,16 +148,32 @@ paid features by itself. In your local `.env` (never committed), make sure it ha
 `AEGIS_ENV=dev`, and add `AEGIS_PLAN_FLOOR=enterprise` if you want every local org to have
 every feature. `scripts/seed_scenario` needs `AEGIS_ENV=dev` too.
 
-## FA-001 — Provider API keys for live evaluation
+## FA-001 — Provider API keys for live testing
 
-The eval harness (`npm run eval` / `scripts/eval.sh`) runs offline today, against simulated
-providers (decision D-006). To also measure *real* answer quality and real latency:
+The evals so far run offline, against simulated providers (decision D-006). The live-testing
+kit measures real answers, latency and spend: `scripts/live-test.sh`, documented in
+`docs/runbooks/live-testing.md` (being built — wave 4, track L). The keys never pass through
+Claude or the chat; the kit exports them only into the local gateway process it starts, and
+its results contain no secrets.
 
-1. Put keys in your local, gitignored `.env` only (never commit, never paste into chat):
-   `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY` (minimum), optionally
-   `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `MISTRAL_API_KEY`.
-2. Set a hard monthly spend cap on each provider dashboard (about $20 is enough).
-3. Run `scripts/eval.sh --live`.
+1. `cp .env.live.example .env.live` (gitignored) and fill at least `SHARED_OPENAI_KEYS`,
+   `SHARED_ANTHROPIC_KEYS`, `SHARED_GOOGLE_KEYS` (comma-separated when you have several keys
+   for one provider). Never paste a key into chat, a commit, an issue or a screenshot.
+2. Set a hard spend cap on each provider's dashboard. The kit also prints an upper-bound cost
+   estimate before it spends anything, asks you to confirm, and stops before `--budget-usd`.
+3. Run `bash scripts/live-test.sh --sample 30` first, then `bash scripts/live-test.sh --suite all`.
+4. Share the results directory it prints (`docs/evals/results/<date>-live/`); Claude analyses it.
+
+Correction (2026-10-25): an earlier version of this entry named `OPENAI_API_KEY`-style
+variables and a `scripts/eval.sh --live` flag. Neither exists; the gateway reads pooled keys
+from `SHARED_<PROVIDER>_KEYS`.
+
+## FA-012 — Decide whether the "99% uptime SLA" is a real commitment
+
+The pricing page's Enterprise tier promises "99% uptime SLA & dedicated architect". Nothing in
+the product or the operations setup (one office host, no redundancy) backs an SLA yet. Decide
+whether you will contract for it. Until then the final copy pass words it as "SLA available on
+Enterprise — terms on request".
 
 ## FA-003 — Confirm the self-hosted default plan
 
