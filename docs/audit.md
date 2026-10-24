@@ -80,8 +80,8 @@ correctness/hardening gap with limited blast radius · **Low** = hygiene.
 | A-012 | High | Compression | Multi-part content (images, tool_use/tool_result) flattened to text and lost | open |
 | A-013 | High | Compression | Indentation destroyed outside ``` fences, including tool output | open |
 | A-014 | High | Compression | History truncation orphans tool results → provider 400, no fallback | open |
-| A-015 | High | Reliability | Streaming refusal/empty gate re-calls the same model until the deadline | open |
-| A-016 | High | Reliability | 30 s per-request timeout applies to the whole stream body | open |
+| A-015 | High | Reliability | Streaming refusal/empty gate re-calls the same model until the deadline | fixed (ST8) |
+| A-016 | High | Reliability | 30 s per-request timeout applies to the whole stream body | fixed (ST8) |
 | A-017 | High | Routing | "Mid" target behaves as a ceiling: balanced ≈ economy; `max_model_tier` acts as a target | open |
 | A-018 | High | Routing | Circuit breaker is per-provider, cross-tenant, and fed by client errors | open |
 | A-019 | High | Routing/Billing | Hard budgets not reserved for `auto`; unscoped complex `auto` picks the priciest model | open |

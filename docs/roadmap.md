@@ -38,7 +38,7 @@ running log; this file is the checklist. Status: `todo` · `doing` · `done` · 
 | ST5 | Plan gating independent of environment; fix DB tests (A-006, A-021, A-043, A-044) | done (`f916268`) |
 | ST6 | Trusted-proxy client IP (A-007) | done (`02e7eb7`, `c05ffc5`) |
 | ST7 | API key reveal off by default, per-tenant key (A-008) | done (`7741acd`) |
-| ST8 | Streaming runaway retry + whole-body timeout (A-015, A-016) | todo |
+| ST8 | Streaming runaway retry + whole-body timeout (A-015, A-016) | done |
 | ST9 | Budget reservation for `auto`; timeout releases reservation (A-019, A-034) | todo |
 | ST10 | Master-key rotation tool + `docs/runbooks/master-key-rotation.md` (A-039) | done (with ST7, `7741acd`) |
 | ST11 | CSP + HSTS on the dashboard (A-035); design-token lint (A-040) | done (`e20ecf4`) |
