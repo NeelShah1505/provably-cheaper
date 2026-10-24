@@ -123,6 +123,7 @@ correctness/hardening gap with limited blast radius · **Low** = hygiene.
 | A-056 | High | Security | Org email settings store `smtp_password` and `resend_api_key` in plaintext JSONB | open |
 | A-057 | Medium | Billing | `AEGIS_DEFAULT_PLAN` above `free` is accepted in staging/prod (every signup would get a paid plan) | open |
 | A-058 | Low | Frontend | `/compress` demo calls `http://localhost:8080` in production (now also refused by CSP) | open |
+| A-059 | Critical | Frontend | Dashboard on Next 15.5.23: unauthenticated RCE in image optimisation (AVIF/SVG), cache poisoning, DoS advisories | fixed (Next 15.5.28, D-019) |
 | A-049 | High | Metering/Routing | Token estimator counts Anthropic `tool_use`/`tool_result` blocks and images as zero | open |
 
 ---

@@ -161,3 +161,25 @@ danger and map to the accent family; `--color-positive*` map to the positive tok
 
 A repository test requires sequential migration versions, so tasks do not pre-reserve gaps.
 ST7's migration landed as 0025; the next merge takes 0026.
+
+## D-018 · 2026-10-25 · decided — Project tooling: Playwright, Playwright MCP, two project skills
+
+Installed project-scoped only, from official publishers:
+- `@playwright/test` **1.64.0** (Microsoft), exact-pinned dev dependency of `apps/web`; the
+  newest release older than two weeks. Chromium headless shell downloaded to the user's
+  Playwright cache by `npx playwright install chromium`. Config `apps/web/playwright.config.ts`,
+  tests in `apps/web/e2e/` (`npm run test:e2e`).
+- `@playwright/mcp` **0.0.83** (Microsoft) in the repository's `.mcp.json`, headless and
+  isolated, for driving the dashboard from future agent sessions. No credentials configured.
+- Project skills `.claude/skills/run-evals` and `.claude/skills/release-checklist`.
+
+## D-019 · 2026-10-25 · decided — Next.js upgraded to 15.5.28 for a critical advisory; postcss overridden
+
+`npm audit` reported a critical Next.js RCE in the Image Optimization API (GHSA-2xp9-vwfh-vxw4,
+SVG variant GHSA-2464-fhr4-w9xw ≤ 15.5.27), cache-poisoning and DoS advisories, and five high
+transitive issues. Upgraded `next` to **15.5.28** (exact pin; 11 days old — an exception to
+the two-week rule because it is the security patch) and ran `npm audit fix` within semver.
+Next 15 pins `postcss` 8.4.31, whose remaining advisories are build-time only; an npm
+`overrides` entry moves Next's copy to 8.5.26 (no major Next upgrade). Lint, typecheck, unit
+tests, build, header check and the Playwright smoke suite pass; `npm audit`: 0
+vulnerabilities. Recorded as audit A-059.

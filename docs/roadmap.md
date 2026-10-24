@@ -9,7 +9,7 @@ running log; this file is the checklist. Status: `todo` · `doing` · `done` · 
 |----|------|--------|
 | U1 | Explore repo, stack, schema, pillars; get build + tests running locally | done |
 | U2 | Revise CLAUDE.md for the new resume protocol | done |
-| U3 | Project tooling: Playwright (E2E), project skills, `.mcp.json` | todo |
+| U3 | Project tooling: Playwright (E2E), project skills, `.mcp.json` | done (D-018) |
 
 ## 2. Audit
 

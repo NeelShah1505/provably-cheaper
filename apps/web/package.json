@@ -11,16 +11,18 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test \"lib/**/*.test.mjs\"",
     "check:tokens": "node scripts/check-design-tokens.mjs",
-    "check:headers": "node scripts/check-security-headers.mjs"
+    "check:headers": "node scripts/check-security-headers.mjs",
+    "test:e2e": "playwright test"
   },
   "dependencies": {
-    "next": "^15.1.0",
+    "next": "15.5.28",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "recharts": "^3.0.0"
   },
   "devDependencies": {
     "@eslint/eslintrc": "^3.3.6",
+    "@playwright/test": "1.64.0",
     "@tailwindcss/postcss": "^4.0.0",
     "@types/node": "^22.10.0",
     "@types/react": "^19.0.0",
@@ -29,5 +31,10 @@
     "eslint-config-next": "^15.1.0",
     "tailwindcss": "^4.0.0",
     "typescript": "^5.7.0"
+  },
+  "overrides": {
+    "next": {
+      "postcss": "8.5.26"
+    }
   }
 }
