@@ -492,7 +492,7 @@ export default function SettingsPage() {
               </span>
             )}
             {keyDefaultsError && (
-              <span className="text-xs font-bold text-[var(--color-negative)]">
+              <span className="text-xs font-bold text-[var(--color-accent)]">
                 {keyDefaultsError}
               </span>
             )}
@@ -715,7 +715,7 @@ export default function SettingsPage() {
                       </span>
                     )}
                     {emailError && (
-                      <span className="text-xs font-bold text-[var(--color-negative)]">
+                      <span className="text-xs font-bold text-[var(--color-accent)]">
                         {emailError}
                       </span>
                     )}
@@ -767,7 +767,7 @@ export default function SettingsPage() {
                       </span>
                     )}
                     {emailError && (
-                      <span className="text-xs font-bold text-[var(--color-negative)]">
+                      <span className="text-xs font-bold text-[var(--color-accent)]">
                         {emailError}
                       </span>
                     )}
@@ -828,8 +828,8 @@ export default function SettingsPage() {
                 <div
                   className={`mt-3 rounded-xl border p-3.5 text-xs font-medium ${
                     testResult.sent
-                      ? "border-[var(--color-positive-line)] bg-[var(--color-positive-surface)] text-[var(--color-positive)]"
-                      : "border-[var(--color-negative-line)] bg-[var(--color-negative-surface)] text-[var(--color-negative)]"
+                      ? "border-[var(--color-positive)] bg-[var(--color-positive-bg)] text-[var(--color-positive)]"
+                      : "border-[var(--color-accent)] bg-[var(--color-accent-bg)] text-[var(--color-accent)]"
                   }`}
                 >
                   <div className="font-bold mb-0.5">

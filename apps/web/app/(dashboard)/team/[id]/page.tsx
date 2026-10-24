@@ -430,7 +430,7 @@ export default function ProjectPage() {
       )}
 
       {notice && (
-        <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-[var(--color-positive-line)] bg-[var(--color-positive-surface)] p-3.5 text-xs font-medium text-[var(--color-positive)]">
+        <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-[var(--color-positive)] bg-[var(--color-positive-bg)] p-3.5 text-xs font-medium text-[var(--color-positive)]">
           <span>{notice}</span>
           <button
             type="button"

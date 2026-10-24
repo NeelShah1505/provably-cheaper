@@ -555,7 +555,7 @@ export default function TeamPage() {
             </div>
             <div className="flex items-center gap-2">
               {emailConfig?.configured ? (
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--color-positive-surface)] border border-[var(--color-positive-line)] px-2.5 py-0.5 text-[11px] font-bold text-[var(--color-positive)]">
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--color-positive-bg)] border border-[var(--color-positive)] px-2.5 py-0.5 text-[11px] font-bold text-[var(--color-positive)]">
                   <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-positive)]" />
                   Auto-Email: {emailConfig.provider.toUpperCase()}
                 </span>
