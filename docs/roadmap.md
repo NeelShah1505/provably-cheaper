@@ -36,7 +36,7 @@ running log; this file is the checklist. Status: `todo` · `doing` · `done` · 
 | ST3 | Remove secret-printing CI step; add a test gate before deploy (A-003, A-022) | done |
 | ST4 | Embedding credentials never cross orgs (A-004) | todo |
 | ST5 | Plan gating independent of environment; fix DB tests (A-006, A-021, A-043, A-044) | todo |
-| ST6 | Trusted-proxy client IP (A-007) | todo |
+| ST6 | Trusted-proxy client IP (A-007) | done (`02e7eb7`, `c05ffc5`) |
 | ST7 | API key reveal off by default, per-tenant key (A-008) | todo |
 | ST8 | Streaming runaway retry + whole-body timeout (A-015, A-016) | todo |
 | ST9 | Budget reservation for `auto`; timeout releases reservation (A-019, A-034) | todo |
@@ -48,7 +48,7 @@ running log; this file is the checklist. Status: `todo` · `doing` · `done` · 
 
 | ID | Task | Status |
 |----|------|--------|
-| P1 | Routing: registry, classifier, policy objectives, cascade/escalation, health, budgets, observability, shadow/A-B, feedback | todo |
+| P1 | Routing: registry, classifier, policy objectives, cascade/escalation, health, budgets, observability, shadow/A-B, feedback | doing — engine + eval done (`210fc7c`); request-path integration next |
 | P2 | Caching: layered exact→semantic, full namespace keys, per-task thresholds, verification, invalidation, never-cache rules, poisoning protection, metrics | todo |
 | P3 | Compression: structured state, layered summarisation, retrieval, importance scoring, budget-aware to routed model, safe fallback | todo |
 | P4 | Joint tuning: router accounts for cache + compressed size; iterate to plateau | todo |

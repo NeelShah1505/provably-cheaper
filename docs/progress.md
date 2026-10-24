@@ -6,10 +6,13 @@ Resume protocol: read `CLAUDE.md`, this file, and `docs/roadmap.md`, then contin
 ## Current state
 
 - **Branch:** `claude-overhaul` (local only, never pushed)
-- **In progress:** Stabilize. ST1–ST3 done; ST4–ST11 running as a parallel workflow (one
-  git worktree per fix, adversarial review per fix), to be merged into this branch.
-- **Next:** merge ST4–ST11 → full real-DB test run → U2 (CLAUDE.md) → pillar rebuilds (P1
-  routing first)
+- **In progress:** (1) Stabilize: ST1–ST3 and ST6 merged; ST4, ST5, ST11 implemented and
+  under adversarial review; ST7–ST9 being finished in their worktrees (workflow
+  `wf_5c531290-c40`). (2) P1 routing: v2 engine built and measured
+  (`docs/evals/HISTORY.md`); not yet wired into the request path.
+- **Next:** merge ST4/5/7/8/9/11 as reviews approve → full real-DB suite → wire routing v2
+  into `openai_compat`/`anthropic_compat` (strategy switch, shadow/A-B, cascade execution,
+  explanation headers, health v2, feedback hooks) → P2 cache.
 - **Blockers:** none for code work. Live-provider evals need keys (FA-001); offline evals don't.
 
 ## How to run things (verified 2026-10-24)
@@ -25,6 +28,19 @@ cd apps/web && npm run typecheck && npm run lint && npm run build
 ```
 
 ## Log
+
+### 2026-10-24 — session 2 (cont.)
+
+- First stabilize workflow hit the session limit: ST4, ST5, ST6, ST11 finished; ST7–ST9
+  interrupted mid-way (work kept in their worktrees). ST6 reviewed (approve) and merged
+  (`02e7eb7`), plus its review should-fixes (`c05ffc5`, FA-008, D-011).
+- **Routing v2** (`218ce24`, `210fc7c`): `engine::routing` — task profile, registry,
+  planner, checks, per-credential health, ability-offset feedback. Eval: `fit` (train
+  split only), `routing-tune` (5-fold cross-fitted, train only), stream/drift scenarios,
+  ablations. Test split, balanced: 97.5% pass at 47.8% of passthrough cost (legacy 86.6% at
+  34.8%), 0 critical downgrades (legacy 4); quality mode beats legacy on quality and cost.
+  Honest caveats in HISTORY.md (test split viewed 4 times during development; balanced
+  costs more than legacy's balanced).
 
 ### 2026-10-24 — session 2
 
