@@ -1143,6 +1143,15 @@ pub async fn remove_member(pool: &PgPool, org_id: Uuid, user_id: Uuid) -> Result
 /// `encrypted_key` is the one exception, and only for an organisation that allows key
 /// reveal (audit A-008): a copy the caller has already encrypted under the organisation's
 /// HKDF-derived key, recorded as [`KeyCopyScheme::Tenant`]. `None` stores no copy at all.
+///
+/// The copy is kept only if the organisation *still* allows reveal when the row is
+/// written, not merely when the caller looked. The handler reads the setting first (to
+/// know whether to encrypt at all), so without this an owner turning reveal off between
+/// that read and this insert would purge every copy, and then this one would land after
+/// the purge and survive — "off" would no longer mean nothing recoverable is kept. Reading
+/// the setting here `FOR SHARE` queues the insert behind [`set_allow_key_reveal`]'s
+/// row lock: it either commits before the purge (which then removes it) or re-reads the
+/// committed `false` and stores no copy.
 #[allow(clippy::too_many_arguments)]
 pub async fn create_api_key(
     pool: &PgPool,
@@ -1164,7 +1173,12 @@ pub async fn create_api_key(
             (org_id, team_id, created_by, name, key_prefix, key_hash,
              rate_limit_per_minute, monthly_budget_mc, allowed_models, expires_at,
              assigned_to_user_id, encrypted_key, encrypted_key_version)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+         SELECT o.id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+                CASE WHEN o.allow_key_reveal THEN $12 END,
+                CASE WHEN o.allow_key_reveal THEN $13 END
+         FROM organizations o
+         WHERE o.id = $1
+         FOR SHARE OF o
          RETURNING id, org_id, team_id, assigned_to_user_id, name, key_prefix, key_hash,
                    rate_limit_per_minute, monthly_budget_mc, allowed_models, last_used_at,
                    expires_at, revoked_at, created_at, default_routing_mode, encrypted_key,
@@ -1282,6 +1296,10 @@ pub async fn count_api_key_copies(pool: &PgPool, org_id: Uuid) -> Result<i64> {
 /// recoverable is kept, not merely that the button is hidden. That is irreversible by
 /// design — the plaintext exists nowhere else, so turning reveal back on only affects keys
 /// created afterwards. Turning it on deletes nothing and returns 0.
+///
+/// The organisation row is updated *before* the purge on purpose: its row lock, held to
+/// commit, is what [`create_api_key`] queues behind, so no key minted concurrently can slip
+/// a copy in after the purge has run.
 pub async fn set_allow_key_reveal(pool: &PgPool, org_id: Uuid, allow: bool) -> Result<u64> {
     let mut tx = pool.begin().await.map_err(AegisError::Database)?;
 

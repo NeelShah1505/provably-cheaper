@@ -704,6 +704,101 @@ mod a008_key_reveal {
         delete_users(&pool, &[member_id]).await;
         cleanup(&pool, &org).await;
     }
+
+    #[tokio::test]
+    async fn a008_a_key_minted_while_reveal_is_being_turned_off_keeps_no_copy() {
+        let Some((state, pool)) = setup().await else {
+            return skip("a008_a_key_minted_while_reveal_is_being_turned_off_keeps_no_copy");
+        };
+        let org = create_org(&pool, "a008-race").await;
+        let tenant_key =
+            crypto::derive_tenant_key(&state.config.master_key, &org.org_id.to_string());
+        let mint = |pool: sqlx::PgPool, org_id: Uuid| {
+            let generated = crypto::generate_api_key();
+            let copy = crypto::encrypt(&tenant_key, generated.plaintext.as_bytes()).unwrap();
+            async move {
+                repo::create_api_key(
+                    &pool,
+                    org_id,
+                    None,
+                    "minted mid-toggle",
+                    &generated.prefix,
+                    &generated.hash,
+                    None,
+                    60,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&copy),
+                )
+                .await
+            }
+        };
+
+        // The setting is checked when the row is written, whatever the caller read.
+        let stale = mint(pool.clone(), org.org_id).await.expect("key");
+        assert_eq!(stored_copy(&pool, stale.id).await, (None, None));
+        assert!(!stale.can_reveal);
+
+        // The race: `create_key` read "reveal on" and is about to insert its copy while an
+        // owner's `set_allow_key_reveal(false)` has already purged but not yet committed.
+        // Before the fix the insert went straight in after the purge, and the copy survived
+        // with reveal off.
+        repo::set_allow_key_reveal(&pool, org.org_id, true)
+            .await
+            .unwrap();
+        let mut turning_off = pool.begin().await.unwrap();
+        sqlx::query("UPDATE organizations SET allow_key_reveal = false WHERE id = $1")
+            .bind(org.org_id)
+            .execute(&mut *turning_off)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE api_keys SET encrypted_key = NULL, encrypted_key_version = NULL
+             WHERE org_id = $1 AND encrypted_key IS NOT NULL",
+        )
+        .bind(org.org_id)
+        .execute(&mut *turning_off)
+        .await
+        .unwrap();
+
+        let racing = tokio::spawn(mint(pool.clone(), org.org_id));
+        // Let the insert reach the database and queue behind the toggle's row lock (or,
+        // without the fix, simply finish) before the toggle commits.
+        for _ in 0..300 {
+            if racing.is_finished() {
+                break;
+            }
+            let (queued,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'
+                   AND query LIKE '%INSERT INTO api_keys%'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if queued > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        turning_off.commit().await.unwrap();
+
+        let key = racing.await.unwrap().expect("the insert still succeeds");
+        assert_eq!(
+            stored_copy(&pool, key.id).await,
+            (None, None),
+            "a copy written across the toggle survived with reveal off"
+        );
+        assert!(!key.can_reveal);
+        assert_eq!(
+            repo::count_api_key_copies(&pool, org.org_id).await.unwrap(),
+            0
+        );
+
+        cleanup(&pool, &org).await;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -810,6 +905,11 @@ mod a039_master_key_rotation {
         .await
         .expect("legacy copy");
 
+        // A tenant-key copy only exists in an organisation that allows reveal (A-008);
+        // `create_api_key` drops the copy otherwise.
+        repo::set_allow_key_reveal(pool, org.org_id, true)
+            .await
+            .expect("allow key reveal");
         let current = crypto::generate_api_key();
         let tenant_copy = repo::create_api_key(
             pool,
