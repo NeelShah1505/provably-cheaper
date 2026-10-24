@@ -6,14 +6,21 @@ Resume protocol: read `CLAUDE.md`, this file, and `docs/roadmap.md`, then contin
 ## Current state
 
 - **Branch:** `claude-overhaul` (local only, never pushed)
-- **In progress:** ST9 under its second adversarial review (workflow `wf_5c531290-c40`).
-  Pillar engines built and measured (routing v2, compression v2, cache v2 policy); next is
-  their request-path integration (workflow script ready:
-  scratchpad `w3_integrate.js`, tracks A–E).
-- **Next:** merge ST9 → launch integration + stabilize-2 workflow (A: pillars in the request
-  path; B: plan/billing should-fixes + A-050/A-057; C: key/secret should-fixes + A-056; D: web
-  CSP follow-ups + A-058; E: A-052/A-053/A-054 + ST4/ST9 follow-ups) → merge → full suite +
-  evals → U3 tooling (Playwright) → PP1/PP3 polish and browser E2E → D1–D3 → E1–E3 → L1 → F1.
+- **In progress (2026-10-25):**
+  - ST9 (budget reservations for `auto`, abandoned-stream release) in its second repair
+    round (workflow `wf_5c531290-c40`).
+  - Wave 3a (workflow `wf_a57d58c9-733`, base `07901f1`), five tracks in worktrees, each
+    adversarially reviewed: **B** plan/billing (A-050, A-057, plan floor, BYOK catalogue,
+    run docs, test hygiene); **C** secrets (A-056, ST7 should-fixes); **D** dashboard CSP
+    follow-ups, A-058, retire the GitHub `memory` job; **G** registry and hygiene (A-029,
+    A-042, A-048, legacy scripts); **P** design tokens (~370 raw colours), lint rule, page
+    states, contrast (PP1).
+- **Next:** merge ST9 → wave 3b from the post-ST9 head: **A** pillars in the request path
+  (stage 1 routing + compression v2, A-049, A-051, A-020; stage 2 cache v2, A-031, A-033,
+  A-023, A-055; stage 3 A-037, A-038, A-026, A-024, A-018, A-047) and **E** (A-052, A-053,
+  A-054, ONNX id, ST9 follow-ups) → merge everything → full suite + evals + E2E → wave 4
+  (D1–D3 dependability, E1–E3 enterprise, PP3 journeys, A-046, P4 joint tuning, L1 README
+  and demo script) → F1 final verification → final report.
 - **Blockers:** none for code work. Live-provider evals need keys (FA-001); offline evals don't.
 
 ## How to run things (verified 2026-10-24)
