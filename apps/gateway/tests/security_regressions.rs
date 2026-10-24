@@ -1424,12 +1424,21 @@ mod a008_key_reveal {
 // it cannot read.
 // ---------------------------------------------------------------------------
 
+/// Serialises the tests that leave an organisation email secret in plaintext, the way a
+/// pre-A-056 gateway stored it, against the tests that run `rotate-master-key --apply`.
+///
+/// Every other row a test writes is sealed under a key no other test holds, so a rotation
+/// in a parallel test can only ever change its own rows. Plaintext needs no key: `--apply`
+/// seals every plaintext secret it finds, another test's included, under its own throwaway
+/// key, and that test would then fail mid-assertion.
+static PLAINTEXT_EMAIL_SECRETS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 mod a039_master_key_rotation {
     use super::*;
     use crate::common::{cleanup, create_org, Fixture};
     use aegis_gateway::cache::durable::DurableCache;
     use aegis_gateway::crypto::{self, KeyScope, MasterKeys};
-    use aegis_gateway::db::repo::EncryptedColumn;
+    use aegis_gateway::db::repo::{EncryptedColumn, OrgEmailSettings, StoredEmailSecret};
     use aegis_gateway::key_rotation::{self, RotationOptions, RotationReport};
     use uuid::Uuid;
 
@@ -1446,8 +1455,11 @@ mod a039_master_key_rotation {
     const CACHED_ANSWER: &[u8] = b"{\"cached\":\"answer\"}";
     const PROMPT: &[u8] = b"captured prompt";
     const ANSWER: &[u8] = b"captured response";
+    const SMTP_PASSWORD: &str = "smtp-password-for-a039";
+    const RESEND_KEY: &str = "re_resend_key_for_a039";
 
-    /// One row in every encrypted column, all sealed under one key.
+    /// One row in every encrypted column, all sealed under one key. The organisation's own
+    /// row carries its two email secrets (audit A-056).
     struct Seeded {
         org: Fixture,
         credential: Uuid,
@@ -1471,6 +1483,8 @@ mod a039_master_key_rotation {
                 (EncryptedColumn::DurableCacheResponse, self.cache),
                 (EncryptedColumn::CapturedPrompt, self.captured),
                 (EncryptedColumn::CapturedResponse, self.captured),
+                (EncryptedColumn::OrgSmtpPassword, self.org.org_id),
+                (EncryptedColumn::OrgResendApiKey, self.org.org_id),
             ]
         }
     }
@@ -1595,6 +1609,22 @@ mod a039_master_key_rotation {
         .await
         .expect("captured content");
 
+        // Through the real writer, so the stored form is exactly what the gateway writes.
+        repo::save_org_email_settings(
+            pool,
+            MasterKeys::single(key),
+            org.org_id,
+            &OrgEmailSettings {
+                provider: Some("smtp".into()),
+                smtp_host: Some("smtp.a039.test".into()),
+                smtp_password: Some(SMTP_PASSWORD.into()),
+                resend_api_key: Some(RESEND_KEY.into()),
+                ..OrgEmailSettings::default()
+            },
+        )
+        .await
+        .expect("email settings");
+
         Seeded {
             org,
             credential,
@@ -1644,6 +1674,17 @@ mod a039_master_key_rotation {
                 "SELECT response_encrypted FROM captured_content WHERE id = $1",
                 seeded.captured,
             ),
+            // The stored JSON value's text, exactly as the rotation walk reads it.
+            (
+                "SELECT convert_to((settings->'email'->'smtp_password')::text, 'UTF8')
+                 FROM organizations WHERE id = $1",
+                seeded.org.org_id,
+            ),
+            (
+                "SELECT convert_to((settings->'email'->'resend_api_key')::text, 'UTF8')
+                 FROM organizations WHERE id = $1",
+                seeded.org.org_id,
+            ),
         ];
         let mut out = Vec::new();
         for (sql, id) in queries {
@@ -1673,6 +1714,7 @@ mod a039_master_key_rotation {
         let Some((_state, pool)) = setup().await else {
             return skip("a039_rotation_reencrypts_every_column_and_a_rerun_changes_nothing");
         };
+        let _serial = PLAINTEXT_EMAIL_SECRETS.lock().await;
         let (old, new) = (random_key(), random_key());
         let seeded = seed_rows_under(&pool, &old).await;
         let previous = [old];
@@ -1694,6 +1736,9 @@ mod a039_master_key_rotation {
         );
         assert_eq!(counts(EncryptedColumn::CapturedPrompt), (1, 0));
         assert_eq!(counts(EncryptedColumn::CapturedResponse), (1, 0));
+        // A-056: the organisation's SMTP password and Resend key rotate with the rest.
+        assert_eq!(counts(EncryptedColumn::OrgSmtpPassword), (1, 0));
+        assert_eq!(counts(EncryptedColumn::OrgResendApiKey), (1, 0));
         for (column, id) in seeded.rows() {
             let c = report.column(column).unwrap();
             assert!(
@@ -1727,6 +1772,19 @@ mod a039_master_key_rotation {
         assert!(rows[5].is_none(), "the durable cache row was dropped");
         assert_eq!(open(6, KeyScope::Tenant(&org)), PROMPT);
         assert_eq!(open(7, KeyScope::Tenant(&org)), ANSWER);
+        let email_secret = |index: usize| {
+            StoredEmailSecret::from_json(rows[index].as_deref().expect("secret present"))
+                .expect("stored as a sealed JSON value")
+        };
+        assert_eq!(
+            email_secret(8).open(alone, &org).as_deref(),
+            Some(SMTP_PASSWORD)
+        );
+        assert_eq!(
+            email_secret(9).open(alone, &org).as_deref(),
+            Some(RESEND_KEY)
+        );
+        assert_eq!(email_secret(8).open(MasterKeys::single(&old), &org), None);
         assert!(crypto::decrypt(&old, rows[0].as_deref().unwrap()).is_err());
         // A rotation changes the key, never the scheme.
         let (version,): (Option<i16>,) =
@@ -1756,6 +1814,7 @@ mod a039_master_key_rotation {
         let Some((_state, pool)) = setup().await else {
             return skip("a039_a_wrong_previous_key_reports_every_row_and_modifies_nothing");
         };
+        let _serial = PLAINTEXT_EMAIL_SECRETS.lock().await;
         let (old, new, wrong) = (random_key(), random_key(), random_key());
         let seeded = seed_rows_under(&pool, &old).await;
         let before = snapshot(&pool, &seeded).await;
@@ -1807,6 +1866,17 @@ mod a039_master_key_rotation {
             .column(EncryptedColumn::DurableCacheResponse)
             .unwrap();
         assert_eq!(c.deleted, 1, "and what it would delete");
+        for column in [
+            EncryptedColumn::OrgSmtpPassword,
+            EncryptedColumn::OrgResendApiKey,
+        ] {
+            assert_eq!(
+                report.column(column).unwrap().rotated,
+                1,
+                "{}",
+                column.name()
+            );
+        }
         assert_eq!(
             snapshot(&pool, &seeded).await,
             before,
@@ -1932,6 +2002,446 @@ mod a039_master_key_rotation {
             .bind(user.id)
             .execute(&pool)
             .await;
+        cleanup(&pool, &org).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A-056: an organisation's SMTP password and Resend key are sealed under its tenant key,
+// never returned to the dashboard, upgraded from plaintext, and covered by rotation.
+// ---------------------------------------------------------------------------
+
+mod a056_email_secrets {
+    use super::*;
+    use crate::common::{cleanup, create_org};
+    use aegis_gateway::crypto;
+    use aegis_gateway::db::repo::EncryptedColumn;
+    use aegis_gateway::key_rotation::{self, RotationOptions};
+    use serde_json::json;
+    use uuid::Uuid;
+
+    const SMTP_PASSWORD: &str = "smtp-app-password-a056";
+    const RESEND_KEY: &str = "re_resend_key_a056_never_shown";
+
+    async fn session(pool: &sqlx::PgPool, user_id: Uuid) -> HeaderMap {
+        let generated = crypto::generate_session_token();
+        repo::create_session(
+            pool,
+            user_id,
+            &generated.hash,
+            chrono::Utc::now() + chrono::Duration::days(1),
+        )
+        .await
+        .expect("session");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            axum::http::HeaderValue::from_str(&format!("aegis_session={}", generated.plaintext))
+                .unwrap(),
+        );
+        headers
+    }
+
+    async fn get_settings(
+        state: &AppState,
+        headers: &HeaderMap,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = management::get_email_settings(State(state.clone()), headers.clone()).await;
+        let status = response.status();
+        (status, body_json(response).await)
+    }
+
+    async fn save_settings(
+        state: &AppState,
+        headers: &HeaderMap,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = management::save_email_settings(
+            State(state.clone()),
+            headers.clone(),
+            Json(serde_json::from_value(body).unwrap()),
+        )
+        .await;
+        let status = response.status();
+        (status, body_json(response).await)
+    }
+
+    /// `organizations.settings -> 'email'` exactly as stored.
+    async fn stored_document(pool: &sqlx::PgPool, org_id: Uuid) -> serde_json::Value {
+        let (document,): (Option<serde_json::Value>,) =
+            sqlx::query_as("SELECT settings->'email' FROM organizations WHERE id = $1")
+                .bind(org_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        document.unwrap_or(serde_json::Value::Null)
+    }
+
+    /// The whole `settings` column as text: where a leaked secret would be found.
+    async fn settings_text(pool: &sqlx::PgPool, org_id: Uuid) -> String {
+        let (text,): (String,) =
+            sqlx::query_as("SELECT settings::text FROM organizations WHERE id = $1")
+                .bind(org_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        text
+    }
+
+    /// Store a document exactly as a pre-A-056 gateway wrote one: every key present, the
+    /// secrets in plaintext, `null` for what is unset.
+    async fn store_legacy_plaintext(
+        pool: &sqlx::PgPool,
+        org_id: Uuid,
+        smtp_password: &str,
+        resend_api_key: &str,
+    ) {
+        sqlx::query(
+            "UPDATE organizations SET settings = jsonb_set(settings, '{email}', $2::jsonb, true)
+             WHERE id = $1",
+        )
+        .bind(org_id)
+        .bind(json!({
+            "provider": "smtp",
+            "smtp_host": "smtp.legacy.test",
+            "smtp_port": 587,
+            "smtp_username": "mailer",
+            "smtp_password": smtp_password,
+            "smtp_secure": "starttls",
+            "from_email": "Aegis <noreply@legacy.test>",
+            "resend_api_key": resend_api_key,
+        }))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// The stored secret `field` of `document`, opened with the tenant key the test
+    /// configuration derives. Panics unless it is sealed.
+    fn sealed_secret(
+        state: &AppState,
+        org_id: Uuid,
+        document: &serde_json::Value,
+        field: &str,
+    ) -> String {
+        let stored = &document[field];
+        assert_eq!(stored["v"], 1, "{field} is not sealed: {document}");
+        let blob = base64_decode(stored["ciphertext"].as_str().expect("ciphertext"));
+        let tenant_key = crypto::derive_tenant_key(&state.config.master_key, &org_id.to_string());
+        assert!(
+            crypto::decrypt(&state.config.master_key, &blob).is_err(),
+            "{field} is sealed under the raw master key, not the tenant key"
+        );
+        String::from_utf8(crypto::decrypt(&tenant_key, &blob).expect("opens under the tenant key"))
+            .unwrap()
+    }
+
+    fn base64_decode(text: &str) -> Vec<u8> {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(text)
+            .expect("base64")
+    }
+
+    #[tokio::test]
+    async fn a056_saved_email_secrets_are_sealed_under_the_tenant_key_and_never_returned() {
+        let Some((state, pool)) = setup().await else {
+            return skip(
+                "a056_saved_email_secrets_are_sealed_under_the_tenant_key_and_never_returned",
+            );
+        };
+        let org = create_org(&pool, "a056-sealed").await;
+        let owner = session(&pool, org.user_id).await;
+
+        // An organisation that never saved email settings has no `email` key at all. Reading
+        // that used to fail outright, and with it every first save.
+        let (status, body) = get_settings(&state, &owner).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_ne!(body["source"], "database");
+
+        let (status, body) = save_settings(
+            &state,
+            &owner,
+            json!({
+                "provider": "smtp",
+                "smtp_host": "smtp.a056.test",
+                "smtp_port": 587,
+                "smtp_username": "mailer",
+                "smtp_password": SMTP_PASSWORD,
+                "smtp_secure": "starttls",
+                "from_email": "Aegis <noreply@a056.test>",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.to_string().contains(SMTP_PASSWORD), "{body}");
+
+        // Stored sealed under the organisation's tenant key, nowhere in plaintext.
+        assert!(!settings_text(&pool, org.org_id)
+            .await
+            .contains(SMTP_PASSWORD));
+        let document = stored_document(&pool, org.org_id).await;
+        assert_eq!(
+            sealed_secret(&state, org.org_id, &document, "smtp_password"),
+            SMTP_PASSWORD
+        );
+
+        // The dashboard is told the secret is configured, and nothing more.
+        let (status, body) = get_settings(&state, &owner).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["configured"], true, "{body}");
+        assert_eq!(body["source"], "database");
+        assert_eq!(body["has_password"], true);
+        assert!(!body.to_string().contains(SMTP_PASSWORD), "{body}");
+        assert!(body.get("smtp_password").is_none(), "{body}");
+
+        // Switching to Resend seals the new key and keeps the SMTP password, untouched.
+        let (status, _) = save_settings(
+            &state,
+            &owner,
+            json!({
+                "provider": "resend",
+                "resend_api_key": RESEND_KEY,
+                "from_email": "Aegis <noreply@a056.test>",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let document = stored_document(&pool, org.org_id).await;
+        assert_eq!(
+            sealed_secret(&state, org.org_id, &document, "resend_api_key"),
+            RESEND_KEY
+        );
+        assert_eq!(
+            sealed_secret(&state, org.org_id, &document, "smtp_password"),
+            SMTP_PASSWORD
+        );
+        let (_, body) = get_settings(&state, &owner).await;
+        assert_eq!(body["has_api_key"], true, "{body}");
+        assert!(!body.to_string().contains(RESEND_KEY), "{body}");
+
+        // Re-saving with the dashboard's placeholder keeps both secrets exactly as stored.
+        let (status, _) = save_settings(
+            &state,
+            &owner,
+            json!({
+                "provider": "resend",
+                "resend_api_key": "re_•••••••• (stored securely)",
+                "smtp_password": "",
+                "from_email": "Aegis <noreply@a056.test>",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let unchanged = stored_document(&pool, org.org_id).await;
+        assert_eq!(unchanged["resend_api_key"], document["resend_api_key"]);
+        assert_eq!(unchanged["smtp_password"], document["smtp_password"]);
+
+        // What sends the mail gets both back, decrypted.
+        let settings = repo::get_org_email_settings(&pool, state.config.master_keys(), org.org_id)
+            .await
+            .unwrap()
+            .expect("settings");
+        assert_eq!(settings.smtp_password.as_deref(), Some(SMTP_PASSWORD));
+        assert_eq!(settings.resend_api_key.as_deref(), Some(RESEND_KEY));
+
+        // The audit trail says which credential changed, never what it is.
+        let audit = repo::list_audit_logs(&pool, org.org_id, 100, 0)
+            .await
+            .unwrap();
+        let updates: Vec<_> = audit
+            .iter()
+            .filter(|e| e.action == "org.email_settings_updated")
+            .map(|e| e.metadata.clone().unwrap_or_default())
+            .collect();
+        assert_eq!(updates.len(), 3);
+        for metadata in &updates {
+            let text = metadata.to_string();
+            assert!(
+                !text.contains(SMTP_PASSWORD) && !text.contains(RESEND_KEY),
+                "{text}"
+            );
+        }
+        assert!(updates.iter().any(|m| m["smtp_password_replaced"] == true));
+        assert!(updates.iter().any(|m| m["resend_api_key_replaced"] == true));
+        assert!(
+            updates
+                .iter()
+                .any(|m| m["smtp_password_replaced"] == false
+                    && m["resend_api_key_replaced"] == false)
+        );
+
+        cleanup(&pool, &org).await;
+    }
+
+    #[tokio::test]
+    async fn a056_plaintext_email_secrets_from_before_the_fix_still_work_and_get_sealed() {
+        let Some((state, pool)) = setup().await else {
+            return skip(
+                "a056_plaintext_email_secrets_from_before_the_fix_still_work_and_get_sealed",
+            );
+        };
+        let _serial = PLAINTEXT_EMAIL_SECRETS.lock().await;
+        let keys = state.config.master_keys();
+
+        // Read path: the first read uses the plaintext and seals it in place.
+        let read = create_org(&pool, "a056-legacy-read").await;
+        store_legacy_plaintext(&pool, read.org_id, "legacy-smtp-read", "re_legacy_read").await;
+        let settings = repo::get_org_email_settings(&pool, keys, read.org_id)
+            .await
+            .unwrap()
+            .expect("legacy settings still read");
+        assert_eq!(settings.smtp_password.as_deref(), Some("legacy-smtp-read"));
+        assert_eq!(settings.resend_api_key.as_deref(), Some("re_legacy_read"));
+        assert_eq!(settings.smtp_host.as_deref(), Some("smtp.legacy.test"));
+
+        let text = settings_text(&pool, read.org_id).await;
+        assert!(
+            !text.contains("legacy-smtp-read") && !text.contains("re_legacy_read"),
+            "the plaintext was not sealed by the read: {text}"
+        );
+        let document = stored_document(&pool, read.org_id).await;
+        assert_eq!(
+            sealed_secret(&state, read.org_id, &document, "smtp_password"),
+            "legacy-smtp-read"
+        );
+        assert_eq!(
+            sealed_secret(&state, read.org_id, &document, "resend_api_key"),
+            "re_legacy_read"
+        );
+        assert_eq!(document["smtp_host"], "smtp.legacy.test", "{document}");
+
+        // And it reads the same from then on, through the dashboard too.
+        let again = repo::get_org_email_settings(&pool, keys, read.org_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.smtp_password.as_deref(), Some("legacy-smtp-read"));
+        let owner = session(&pool, read.user_id).await;
+        let (status, body) = get_settings(&state, &owner).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["has_password"], true, "{body}");
+        assert!(!body.to_string().contains("legacy-smtp-read"), "{body}");
+
+        // Save path: a save that does not retype the secret seals the plaintext it keeps.
+        let saved = create_org(&pool, "a056-legacy-save").await;
+        store_legacy_plaintext(&pool, saved.org_id, "legacy-smtp-save", "re_legacy_save").await;
+        let owner = session(&pool, saved.user_id).await;
+        let (status, body) = save_settings(
+            &state,
+            &owner,
+            json!({
+                "provider": "smtp",
+                "smtp_host": "smtp.legacy.test",
+                "smtp_password": "•••••••• (stored securely)",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!settings_text(&pool, saved.org_id)
+            .await
+            .contains("legacy-smtp-save"));
+        let document = stored_document(&pool, saved.org_id).await;
+        assert_eq!(
+            sealed_secret(&state, saved.org_id, &document, "smtp_password"),
+            "legacy-smtp-save"
+        );
+        assert_eq!(
+            sealed_secret(&state, saved.org_id, &document, "resend_api_key"),
+            "re_legacy_save"
+        );
+
+        cleanup(&pool, &read).await;
+        cleanup(&pool, &saved).await;
+    }
+
+    #[tokio::test]
+    async fn a056_rotate_master_key_seals_plaintext_email_secrets_and_a_rerun_changes_nothing() {
+        let Some((state, pool)) = setup().await else {
+            return skip(
+                "a056_rotate_master_key_seals_plaintext_email_secrets_and_a_rerun_changes_nothing",
+            );
+        };
+        let _serial = PLAINTEXT_EMAIL_SECRETS.lock().await;
+        // The deployment's own key and no previous one: the plain "after upgrading, run it
+        // once" case. Rows under any other key are unreadable to it and left alone.
+        let keys = state.config.master_keys();
+        let org = create_org(&pool, "a056-rotate").await;
+        store_legacy_plaintext(&pool, org.org_id, "legacy-smtp-rotate", "re_legacy_rotate").await;
+        let before = stored_document(&pool, org.org_id).await;
+        let run = |apply: bool| {
+            let pool = pool.clone();
+            async move {
+                key_rotation::rotate(
+                    &pool,
+                    keys,
+                    &RotationOptions {
+                        apply,
+                        ..RotationOptions::default()
+                    },
+                )
+                .await
+                .expect("rotation runs")
+            }
+        };
+
+        // A dry run counts the plaintext and writes nothing.
+        let dry = run(false).await;
+        for column in [
+            EncryptedColumn::OrgSmtpPassword,
+            EncryptedColumn::OrgResendApiKey,
+        ] {
+            let c = dry.column(column).unwrap();
+            assert!(c.sealed >= 1, "{}: nothing to seal", column.name());
+            assert!(!c.unreadable.contains(&org.org_id));
+        }
+        assert!(dry.render().contains("to seal"));
+        assert_eq!(stored_document(&pool, org.org_id).await, before);
+
+        // --apply seals both secrets under the current key; the values are unchanged.
+        let applied = run(true).await;
+        for column in [
+            EncryptedColumn::OrgSmtpPassword,
+            EncryptedColumn::OrgResendApiKey,
+        ] {
+            assert!(
+                applied.column(column).unwrap().sealed >= 1,
+                "{}",
+                column.name()
+            );
+        }
+        let text = settings_text(&pool, org.org_id).await;
+        assert!(
+            !text.contains("legacy-smtp-rotate") && !text.contains("re_legacy_rotate"),
+            "{text}"
+        );
+        let after = stored_document(&pool, org.org_id).await;
+        assert_eq!(
+            sealed_secret(&state, org.org_id, &after, "smtp_password"),
+            "legacy-smtp-rotate"
+        );
+        assert_eq!(
+            sealed_secret(&state, org.org_id, &after, "resend_api_key"),
+            "re_legacy_rotate"
+        );
+        assert_eq!(after["smtp_host"], before["smtp_host"]);
+        let settings = repo::get_org_email_settings(&pool, keys, org.org_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            settings.smtp_password.as_deref(),
+            Some("legacy-smtp-rotate")
+        );
+
+        // Sealed values are current from now on: a rerun leaves them exactly as they are.
+        run(true).await;
+        assert_eq!(
+            stored_document(&pool, org.org_id).await,
+            after,
+            "a rerun rewrote a sealed secret"
+        );
+
         cleanup(&pool, &org).await;
     }
 }

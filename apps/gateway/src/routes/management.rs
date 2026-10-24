@@ -1475,11 +1475,17 @@ pub async fn update_org(
 }
 
 /// `GET /api/org/settings/email`
+///
+/// Never returns a secret (audit A-056): `has_password` and `has_api_key` say whether the
+/// SMTP password and the Resend key are configured and readable, nothing more. The
+/// dashboard shows a placeholder for a stored secret and sends a new one only when it is
+/// retyped.
 pub async fn get_email_settings(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match async {
         let context = require_writer(&state, &headers).await?;
         let pool = state.db()?;
-        let db_settings = repo::get_org_email_settings(pool, context.org_id).await?;
+        let db_settings =
+            repo::get_org_email_settings(pool, state.config.master_keys(), context.org_id).await?;
 
         let (
             configured,
@@ -1637,7 +1643,19 @@ pub struct UpdateEmailSettingsRequest {
     pub resend_api_key: Option<String>,
 }
 
+/// A secret field from the email settings form: `Some` only when a new value was typed.
+/// Empty, or the masked placeholder the dashboard shows for a stored secret, means "keep
+/// what is stored": the form never holds the stored value, because it is never sent one.
+fn replacement_secret(submitted: Option<String>) -> Option<String> {
+    submitted
+        .map(|secret| secret.trim().to_string())
+        .filter(|secret| !secret.is_empty() && !secret.contains('•'))
+}
+
 /// `POST /api/org/settings/email`
+///
+/// The SMTP password and Resend key are sealed under the organisation's tenant key before
+/// they are stored, and a secret not retyped keeps its stored value (audit A-056).
 pub async fn save_email_settings(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1653,30 +1671,19 @@ pub async fn save_email_settings(
             ));
         }
 
-        let existing = repo::get_org_email_settings(pool, context.org_id).await?;
-
-        // Merge password and api key so masked placeholders or empty strings preserve previous secret
-        let smtp_password = match request.smtp_password {
-            Some(p) if !p.trim().is_empty() && !p.contains('•') => Some(p.trim().to_string()),
-            _ => existing.as_ref().and_then(|e| e.smtp_password.clone()),
-        };
-        let resend_api_key = match request.resend_api_key {
-            Some(k) if !k.trim().is_empty() && !k.contains('•') => Some(k.trim().to_string()),
-            _ => existing.as_ref().and_then(|e| e.resend_api_key.clone()),
-        };
-
         let settings = repo::OrgEmailSettings {
             provider: Some(request.provider.clone()),
             smtp_host: request.smtp_host.filter(|s| !s.trim().is_empty()),
             smtp_port: request.smtp_port,
             smtp_username: request.smtp_username.filter(|s| !s.trim().is_empty()),
-            smtp_password,
+            smtp_password: replacement_secret(request.smtp_password),
             smtp_secure: request.smtp_secure.filter(|s| !s.trim().is_empty()),
             from_email: request.from_email.filter(|s| !s.trim().is_empty()),
-            resend_api_key,
+            resend_api_key: replacement_secret(request.resend_api_key),
         };
 
-        repo::save_org_email_settings(pool, context.org_id, &settings).await?;
+        repo::save_org_email_settings(pool, state.config.master_keys(), context.org_id, &settings)
+            .await?;
 
         audit(
             &state,
@@ -1690,6 +1697,9 @@ pub async fn save_email_settings(
                 "smtp_port": settings.smtp_port,
                 "smtp_username": settings.smtp_username,
                 "from_email": settings.from_email,
+                // Which credential changed, never what it is.
+                "smtp_password_replaced": settings.smtp_password.is_some(),
+                "resend_api_key_replaced": settings.resend_api_key.is_some(),
             })),
         )
         .await;

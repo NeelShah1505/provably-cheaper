@@ -33,6 +33,9 @@ the gateway itself, and it:
 - **deletes** durable-cache rows instead of re-encrypting them. They are regenerable, and
   cached customer prompts and answers sealed under a retired, possibly leaked key are not
   worth carrying forward. Expect a short dip in durable-cache hits afterwards;
+- **seals** an organisation SMTP password or Resend API key that is still stored in
+  plaintext (written by a gateway from before audit A-056), under the current key, whether
+  or not a rotation is under way. The report counts these under `sealed` / `to seal`;
 - lists, by table and row id, any row that no provided key opens, leaves it untouched, and
   exits non-zero;
 - never prints a plaintext, a key or a ciphertext. It prints counts, column names and row ids.
@@ -45,10 +48,27 @@ the gateway itself, and it:
 | `users.totp_secret_encrypted` | the user's HKDF key |
 | `cache_entries.encrypted_response` (durable cache) | the org's HKDF key (deleted, not re-encrypted) |
 | `captured_content.prompt_encrypted` / `response_encrypted` | the org's HKDF key |
+| `organizations.settings -> 'email' -> 'smtp_password'` (org SMTP password, see A-056) | the org's HKDF key, as `{"v": 1, "ciphertext": "<base64>"}` inside the JSON document; or plaintext if written before A-056 (sealed by the tool, or by the gateway the first time it reads it) |
+| `organizations.settings -> 'email' -> 'resend_api_key'` (org Resend API key, see A-056) | likewise |
 
 HKDF keys are derived from the master key, so they rotate with it. Nothing else is stored
-under the master key. Organisation SMTP and Resend credentials are not encrypted at all, so
-rotation does not cover them.
+under the master key.
+
+### After upgrading to the build that fixes A-056
+
+Before A-056, organisation SMTP passwords and Resend API keys were stored in plaintext.
+The upgraded gateway seals each one the first time it reads it (when that organisation's
+settings page is opened or one of its alert emails is sent). To seal every remaining one
+at once, without changing any key, run the tool once with `AEGIS_MASTER_KEY` alone:
+
+```bash
+docker exec aegis-self-hosted-gateway-1 aegis-gateway rotate-master-key          # expect "to seal" counts
+docker exec aegis-self-hosted-gateway-1 aegis-gateway rotate-master-key --apply
+docker exec aegis-self-hosted-gateway-1 aegis-gateway rotate-master-key          # expect nothing left
+```
+
+A database dump taken before this run holds those credentials in plaintext. Treat them as
+exposed to whoever had that dump: rotate them at the mail provider (step 9).
 
 Exit status: `0` means every row is readable (and, with `--apply`, now under the current
 key). `1` means a row was unreadable, a row changed during the run, or the run failed. `2`
@@ -177,6 +197,12 @@ can still decrypt that copy. Treat everything in the table above as exposed:
 - **Two-factor secrets**: ask affected users to disable and re-enrol two-factor.
 - **Aegis API keys with a stored copy** (legacy copies, or orgs that allowed key reveal):
   revoke and reissue them.
+- **Organisation SMTP passwords and Resend API keys** (Settings → Email in each
+  organisation that configured its own mail provider): the organisation's owner rotates
+  the credential at the mail provider and re-enters it. The report's `scanned` count for
+  the two `organizations.settings.email.*` columns says how many organisations have one;
+  `SELECT id, name FROM organizations WHERE settings->'email'->'smtp_password' IS NOT NULL
+  OR settings->'email'->'resend_api_key' IS NOT NULL;` names them (it reads no secret).
 - **Durable-cache content**: cached prompts and answers in an old dump are readable with
   the old key. Factor that into any customer notification.
 
