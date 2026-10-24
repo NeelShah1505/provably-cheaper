@@ -1380,6 +1380,15 @@ pub(crate) async fn open_stream_for(
 /// content reaches the client, so a failure is invisible and failover is safe. Circuit
 /// state is updated on both outcomes, which is what lets streaming traffic participate in
 /// provider health at all.
+///
+/// # Every open counts
+///
+/// Each `chat_stream` call is a billable upstream request, whatever it returns. So each
+/// one counts against its candidate's budget of `1 + MAX_RETRIES` opens and against the
+/// request-wide [`FallbackChain::max_upstream_calls`]; a refusal or an empty stream ends
+/// the candidate and moves on to the next one. Before audit A-015 both re-opened the
+/// *same* candidate with a `continue` that counted nothing, so a model that refused every
+/// time was called again and again, bounded only by the 180 s request deadline.
 async fn open_stream_with_fallback(
     state: &AppState,
     auth: &AuthContext,
@@ -1387,8 +1396,10 @@ async fn open_stream_with_fallback(
     chain: &FallbackChain,
 ) -> Result<StreamAttempt> {
     let mut last_error = None;
+    let max_opens = chain.max_upstream_calls();
+    let mut opens = 0usize;
 
-    for (index, attempt) in chain.attempts.iter().enumerate() {
+    'candidates: for (index, attempt) in chain.attempts.iter().enumerate() {
         let Some(provider) = state.providers.for_model(&attempt.model_id) else {
             continue;
         };
@@ -1425,9 +1436,22 @@ async fn open_stream_with_fallback(
         // same reasoning as `call_with_retries`'s idempotency key, applied to opening a
         // stream instead of a non-streaming call.
         let idempotency_key = format!("aegis-{}", uuid::Uuid::new_v4());
+        // Opens of this candidate so far, whatever each returned (see the doc comment).
         let mut tries = 0;
         let opened_at = Instant::now();
         loop {
+            if opens >= max_opens {
+                // Unreachable while every path below either retries within the budget or
+                // moves on; kept so a future change cannot quietly reintroduce A-015.
+                tracing::warn!(
+                    opens,
+                    "upstream open budget for this request exhausted; abandoning the fallback chain"
+                );
+                break 'candidates;
+            }
+            opens += 1;
+            tries += 1;
+
             match actual_provider
                 .chat_stream(
                     &state.http,
@@ -1444,21 +1468,32 @@ async fn open_stream_with_fallback(
 
                     // TTFT Verification Gate: buffer the first chunk to catch immediate empty streams,
                     // upstream network truncations, or model refusals before committing to the client.
+                    // Only while a later candidate exists: the last one's reply, whatever it
+                    // is, is the answer. Whichever way the gate rejects a candidate, it moves
+                    // on to the next one — never back to the same model (A-015).
                     let final_stream: crate::providers::ChunkStream = if index + 1
                         < chain.attempts.len()
                     {
                         match upstream.next().await {
                             Some(Ok(first_chunk)) => {
-                                let text = first_chunk.delta.trim_start();
-                                let is_refusal = text.starts_with("I cannot")
-                                    || text.starts_with("I am unable")
-                                    || text.starts_with("As an AI");
-                                if is_refusal {
+                                if looks_like_refusal(&first_chunk.delta) {
                                     tracing::info!(
                                         model = %attempt.model_id,
                                         "TTFT buffer gate detected refusal from candidate; cascading to next tier"
                                     );
-                                    continue;
+                                    // The provider answered; it is the reply that was not
+                                    // wanted. Recording the success also returns a
+                                    // half-open circuit's probe slot, claimed above.
+                                    state.health.record_success_with_latency(
+                                        actual_provider.id(),
+                                        elapsed_ms,
+                                    );
+                                    last_error = Some(AegisError::AllProvidersFailed(format!(
+                                        "{} declined the request and no later fallback \
+                                         candidate could serve it",
+                                        attempt.model_id
+                                    )));
+                                    continue 'candidates;
                                 }
                                 Box::pin(
                                     futures::stream::once(async move { Ok(first_chunk) })
@@ -1473,14 +1508,24 @@ async fn open_stream_with_fallback(
                                 );
                                 record_provider_failure(state, actual_provider.id(), &e);
                                 last_error = Some(e);
-                                break;
+                                continue 'candidates;
                             }
                             None => {
                                 tracing::warn!(
                                     model = %attempt.model_id,
                                     "upstream stream closed immediately without producing tokens; advancing fallback chain"
                                 );
-                                continue;
+                                // A 200 that carries nothing is a broken response, so the
+                                // circuit breaker hears about it like any other failure.
+                                let e = AegisError::Provider {
+                                    provider: actual_provider.id().to_string(),
+                                    status: 502,
+                                    message: "upstream closed the stream without sending any data"
+                                        .to_string(),
+                                };
+                                record_provider_failure(state, actual_provider.id(), &e);
+                                last_error = Some(e);
+                                continue 'candidates;
                             }
                         }
                     } else {
@@ -1513,7 +1558,8 @@ async fn open_stream_with_fallback(
                     });
                 }
                 Err(e) => {
-                    tries += 1;
+                    // `tries` already counts this open, so this allows `MAX_RETRIES` retries
+                    // after the first try, exactly as before.
                     if tries <= fallback::MAX_RETRIES && fallback::is_retryable(&e) {
                         tokio::time::sleep(fallback::retry_delay(tries)).await;
                         continue;
@@ -1669,6 +1715,18 @@ async fn call_with_retries(
             }
         }
     }
+}
+
+/// Whether a stream's first chunk reads like the model declining to answer.
+///
+/// The time-to-first-token gate in [`open_stream_with_fallback`] uses this to cascade to
+/// the next candidate before anything reaches the client. A prefix check on one chunk is a
+/// crude signal: it misses a refusal that streams word by word, and it flags "I cannot
+/// stress enough…". That is why a hit only ever moves on to the next candidate, and why the
+/// last candidate's reply is never screened at all.
+fn looks_like_refusal(first_delta: &str) -> bool {
+    let text = first_delta.trim_start();
+    text.starts_with("I cannot") || text.starts_with("I am unable") || text.starts_with("As an AI")
 }
 
 /// Reasoning models think for far longer, and cutting them off at 30 seconds turns a
@@ -3111,7 +3169,7 @@ pub async fn embeddings(
 mod tests {
     use super::*;
     use crate::db::repo::KeyContext;
-    use crate::providers::mock::MockProvider;
+    use crate::providers::mock::{MockBehavior, MockProvider};
     use crate::providers::ProviderRegistry;
     use crate::types::{ModelTier, ToolCallDelta};
     use std::sync::Arc;
@@ -3819,6 +3877,19 @@ mod tests {
     }
 
     #[test]
+    fn the_refusal_screen_matches_the_declining_prefixes_only() {
+        assert!(looks_like_refusal("I cannot help with that."));
+        assert!(looks_like_refusal("  I am unable to do that"));
+        assert!(looks_like_refusal("As an AI, I"));
+        assert!(!looks_like_refusal("Paris is the capital of France."));
+        assert!(
+            !looks_like_refusal("I"),
+            "a first chunk of one word is never screened"
+        );
+        assert!(!looks_like_refusal(""));
+    }
+
+    #[test]
     fn plan_ceilings_match_the_business_model() {
         assert_eq!(plan_tier_ceiling("free"), Some(ModelTier::Cheap));
         assert_eq!(plan_tier_ceiling("pro"), None);
@@ -4433,6 +4504,312 @@ mod tests {
             hit_event["cache_hit"],
             serde_json::Value::Bool(true),
             "the cached streaming request must be recorded as a cache hit"
+        );
+    }
+
+    // -----------------------------------------------------------------------------
+    // A-015: opening a stream is bounded
+    //
+    // The time-to-first-token gate in `open_stream_with_fallback` answered a refusal or
+    // an empty stream with a `continue` inside the retry loop, which re-opened the *same*
+    // candidate without counting an attempt. Every re-open is a billable upstream call,
+    // and nothing but the 180 s request deadline stopped them.
+    // -----------------------------------------------------------------------------
+
+    /// Generous for a correct run, which never waits on these paths; there only so the
+    /// pre-fix runaway fails the test instead of hanging it.
+    const RUNAWAY_GUARD: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// A chain of exactly these models, in this order, all served by the mock provider.
+    fn mock_chain(models: &[&str]) -> FallbackChain {
+        FallbackChain {
+            attempts: models
+                .iter()
+                .enumerate()
+                .map(|(index, model)| fallback::FallbackAttempt {
+                    model_id: model.to_string(),
+                    provider: "mock".to_string(),
+                    is_fallback: index > 0,
+                })
+                .collect(),
+        }
+    }
+
+    /// The bound the fix promises, stated independently of the implementation.
+    fn opens_allowed(chain: &FallbackChain) -> usize {
+        chain.len() * (1 + fallback::MAX_RETRIES as usize)
+    }
+
+    /// Every model the mock was asked to serve, in call order.
+    fn opened_models(mock: &MockProvider) -> Vec<String> {
+        mock.calls().into_iter().map(|call| call.model).collect()
+    }
+
+    fn refusal() -> MockBehavior {
+        MockBehavior::Refuse {
+            message: "I cannot help with that request.".to_string(),
+        }
+    }
+
+    fn streaming_request() -> NormalizedRequest {
+        let mut request = NormalizedRequest::simple("mock/mock-premium", "hi");
+        request.stream = true;
+        request
+    }
+
+    #[tokio::test]
+    async fn a015_a_refusing_candidate_is_opened_once_and_the_chain_moves_on() {
+        let mock = Arc::new(MockProvider::new());
+        mock.set_behavior(refusal());
+        let state = test_state(Arc::clone(&mock));
+        let chain = mock_chain(&["mock/mock-cheap", "mock/mock-model", "mock/mock-premium"]);
+
+        let opened = tokio::time::timeout(
+            RUNAWAY_GUARD,
+            open_stream_with_fallback(&state, &auth_context("pro"), &streaming_request(), &chain),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "a refusing candidate must not be re-opened until the deadline: {} upstream \
+                 calls in {RUNAWAY_GUARD:?}",
+                mock.call_count()
+            )
+        })
+        .expect("the last candidate answers");
+
+        assert_eq!(
+            opened_models(&mock),
+            ["mock/mock-cheap", "mock/mock-model", "mock/mock-premium"],
+            "every candidate is opened exactly once, in chain order"
+        );
+        assert_eq!(opened.model_id, "mock/mock-premium");
+        assert!(opened.used_fallback);
+
+        // The last candidate has nothing to cascade to, so its reply is the answer: the
+        // gateway never turns the requested model's own response into an error.
+        let mut upstream = opened.upstream;
+        let first = upstream
+            .next()
+            .await
+            .expect("a chunk")
+            .expect("not an error");
+        assert!(first.delta.starts_with("I cannot"), "{first:?}");
+    }
+
+    #[tokio::test]
+    async fn a015_a_provider_that_always_refuses_costs_one_open_per_candidate_then_a_clean_error() {
+        let mock = Arc::new(MockProvider::new());
+        mock.set_behavior(refusal());
+        let state = test_state(Arc::clone(&mock));
+        // The last candidate has no provider at all, so both candidates that can be
+        // opened are followed by another one and go through the gate.
+        let chain = mock_chain(&[
+            "mock/mock-cheap",
+            "mock/mock-premium",
+            "nonexistent/model-x",
+        ]);
+
+        let result = tokio::time::timeout(
+            RUNAWAY_GUARD,
+            open_stream_with_fallback(&state, &auth_context("pro"), &streaming_request(), &chain),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "a provider that refuses every time must not be re-opened until the deadline: \
+                 {} upstream calls in {RUNAWAY_GUARD:?}",
+                mock.call_count()
+            )
+        });
+
+        let Err(error) = result else {
+            panic!("no candidate could serve this request, so it must fail");
+        };
+        assert!(
+            matches!(error, AegisError::AllProvidersFailed(_)),
+            "a clean all-providers-failed error, not a deadline: {error:?}"
+        );
+        assert_eq!(
+            opened_models(&mock),
+            ["mock/mock-cheap", "mock/mock-premium"]
+        );
+        assert!(mock.call_count() as usize <= opens_allowed(&chain));
+    }
+
+    #[tokio::test]
+    async fn a015_an_empty_stream_moves_to_the_next_candidate_instead_of_reopening() {
+        let mock = Arc::new(MockProvider::new());
+        mock.set_behavior(MockBehavior::EmptyStream);
+        let state = test_state(Arc::clone(&mock));
+        let chain = mock_chain(&[
+            "mock/mock-cheap",
+            "mock/mock-premium",
+            "nonexistent/model-x",
+        ]);
+
+        let result = tokio::time::timeout(
+            RUNAWAY_GUARD,
+            open_stream_with_fallback(&state, &auth_context("pro"), &streaming_request(), &chain),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "an empty stream must not be re-opened until the deadline: {} upstream calls \
+                 in {RUNAWAY_GUARD:?}",
+                mock.call_count()
+            )
+        });
+
+        let Err(error) = result else {
+            panic!("no candidate produced anything, so the request must fail");
+        };
+        assert_eq!(error.status(), StatusCode::BAD_GATEWAY, "{error:?}");
+        assert_eq!(
+            opened_models(&mock),
+            ["mock/mock-cheap", "mock/mock-premium"]
+        );
+        assert_eq!(
+            state.health.consecutive_failures("mock"),
+            2,
+            "a 200 that carries nothing is an upstream failure the circuit breaker must hear about"
+        );
+    }
+
+    #[tokio::test]
+    async fn a015_a_refusal_after_a_retry_moves_on_rather_than_reopening_the_same_model() {
+        // Every open counts against the candidate's budget, whatever it returned: a
+        // retried 503 and then a refusal send the request on to the next candidate, never
+        // back to the one that just refused.
+        let mock = Arc::new(MockProvider::new());
+        mock.set_behavior(MockBehavior::Sequence(vec![
+            MockBehavior::Fail {
+                status: 503,
+                message: "overloaded".to_string(),
+            },
+            refusal(),
+            MockBehavior::Succeed {
+                content: "a real answer".to_string(),
+                input_tokens: 10,
+                output_tokens: 5,
+            },
+        ]));
+        let state = test_state(Arc::clone(&mock));
+        let chain = mock_chain(&["mock/mock-cheap", "mock/mock-premium"]);
+
+        let opened = tokio::time::timeout(
+            RUNAWAY_GUARD,
+            open_stream_with_fallback(&state, &auth_context("pro"), &streaming_request(), &chain),
+        )
+        .await
+        .expect("bounded")
+        .expect("the second candidate answers");
+
+        assert_eq!(
+            opened_models(&mock),
+            ["mock/mock-cheap", "mock/mock-cheap", "mock/mock-premium"]
+        );
+        assert_eq!(opened.model_id, "mock/mock-premium");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a015_a_failing_chain_is_opened_at_most_chain_length_times_one_plus_retries() {
+        let mock = Arc::new(MockProvider::failing(503, "overloaded"));
+        let state = test_state(Arc::clone(&mock));
+        let chain = mock_chain(&["mock/mock-cheap", "mock/mock-model", "mock/mock-premium"]);
+
+        let Err(error) =
+            open_stream_with_fallback(&state, &auth_context("pro"), &streaming_request(), &chain)
+                .await
+        else {
+            panic!("every candidate fails");
+        };
+
+        assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(mock.call_count() as usize, opens_allowed(&chain));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a015_the_non_streaming_chain_is_bounded_the_same_way() {
+        // Checked for the same pattern and found sound — every call increments the retry
+        // count and there is no refusal gate — so this pins it rather than fixing it.
+        let mock = Arc::new(MockProvider::failing(503, "overloaded"));
+        let state = test_state(Arc::clone(&mock));
+        let chain = mock_chain(&["mock/mock-cheap", "mock/mock-model", "mock/mock-premium"]);
+
+        let error = execute_with_fallback(
+            &state,
+            &auth_context("pro"),
+            &NormalizedRequest::simple("mock/mock-premium", "hi"),
+            &chain,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(mock.call_count() as usize, opens_allowed(&chain));
+    }
+
+    #[tokio::test]
+    async fn a015_the_streaming_endpoints_answer_a_refusing_model_without_a_runaway() {
+        use axum::body::to_bytes;
+
+        // Through the real handlers, on both wire formats: `/v1/messages` opens its stream
+        // through the same shared chain, so it had the same runaway.
+        let mock = Arc::new(MockProvider::new());
+        mock.set_behavior(refusal());
+        let state = test_state(Arc::clone(&mock));
+        let token = seed_key(&state, "test");
+
+        let openai_body = axum::body::Bytes::from(
+            serde_json::json!({
+                "model": "mock/mock-premium",
+                "messages": [{"role": "user", "content": "What is the capital of France?"}],
+                "stream": true
+            })
+            .to_string(),
+        );
+        let response = tokio::time::timeout(
+            RUNAWAY_GUARD,
+            chat_completions(State(state.clone()), bearer_headers(&token), openai_body),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("runaway: {} upstream calls", mock.call_count()));
+        assert_eq!(response.status(), StatusCode::OK);
+        let sse = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&sse).contains("I cannot help"));
+        assert_eq!(
+            opened_models(&mock),
+            ["mock/mock-cheap", "mock/mock-premium"],
+            "the cheap model refused, so the request cascaded once to the requested model"
+        );
+
+        mock.reset();
+        let anthropic_body = axum::body::Bytes::from(
+            serde_json::json!({
+                "model": "mock/mock-premium",
+                "max_tokens": 100,
+                "messages": [{"role": "user", "content": "What is the capital of Spain?"}],
+                "stream": true
+            })
+            .to_string(),
+        );
+        let response = tokio::time::timeout(
+            RUNAWAY_GUARD,
+            crate::routes::anthropic_compat::messages(
+                State(state.clone()),
+                bearer_headers(&token),
+                anthropic_body,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("runaway: {} upstream calls", mock.call_count()));
+        assert_eq!(response.status(), StatusCode::OK);
+        let sse = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&sse).contains("I cannot help"));
+        assert_eq!(
+            opened_models(&mock),
+            ["mock/mock-cheap", "mock/mock-premium"]
         );
     }
 }
