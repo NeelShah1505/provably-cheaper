@@ -87,7 +87,9 @@ web_checks:
           npm ci --no-audit --no-fund
           npm run lint
           npm run typecheck
+          npm test
           npm run build
+          npm run check:headers
         '
 
 PROD_deploy:

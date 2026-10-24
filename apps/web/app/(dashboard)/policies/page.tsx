@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { api, ApiError, type Policy, type PolicyRule } from "@/lib/api";
 import {
   Badge,
@@ -111,8 +111,11 @@ export default function PoliciesPage() {
   const [rawJson, setRawJson] = useState("");
   const [jsonError, setJsonError] = useState<string | null>(null);
 
-  // Build the Rule object from visual form controls
-  function buildVisualRule(): PolicyRule {
+  // The rule the visual form controls describe. Memoised on exactly the controls it reads
+  // (audit A-040): it used to be a function the sync effect below called without listing
+  // it as a dependency, which react-hooks/exhaustive-deps flags because nothing stops the
+  // two lists drifting apart.
+  const visualRule = useMemo((): PolicyRule => {
     const when: PolicyRule["when"] = {};
     if (condComplexity && condComplexity !== "any") {
       when.complexity = condComplexity;
@@ -140,16 +143,15 @@ export default function PoliciesPage() {
     }
 
     return { when, then };
-  }
+  }, [condComplexity, condModel, condTools, actionType, actionTier, actionPinModel]);
 
   // Synchronize visual state to raw JSON when visual controls change
   useEffect(() => {
     if (!showAdvancedJson) {
-      const rule = buildVisualRule();
-      setRawJson(JSON.stringify([rule], null, 2));
+      setRawJson(JSON.stringify([visualRule], null, 2));
       setJsonError(null);
     }
-  }, [condComplexity, condModel, condTools, actionType, actionTier, actionPinModel, showAdvancedJson]);
+  }, [visualRule, showAdvancedJson]);
 
   async function load() {
     try {
@@ -227,7 +229,7 @@ export default function PoliciesPage() {
         return;
       }
     } else {
-      rules = [buildVisualRule()];
+      rules = [visualRule];
     }
 
     setSaving(true);
@@ -299,7 +301,7 @@ export default function PoliciesPage() {
     };
   }
 
-  const currentSummary = describeRule(buildVisualRule());
+  const currentSummary = describeRule(visualRule);
 
   if (!hasPolicies) {
     return (
