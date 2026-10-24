@@ -61,12 +61,25 @@ Set `zero_retention` if this is not acceptable.**
 
 **API keys.** Generated with a CSPRNG using base62 rejection sampling — not modulo
 reduction, which biases the output distribution (`crypto.rs::generate_api_key`). Stored as
-a SHA-256 hash; the plaintext is displayed once at creation and is not recoverable. Lookup
-is constant-time (`crypto.rs::secure_compare`), so response timing does not leak how much
-of a guessed key was correct.
+a SHA-256 hash for authentication; lookup is constant-time (`crypto.rs::secure_compare`),
+so response timing does not leak how much of a guessed key was correct. By default the
+plaintext is shown once at creation and not recoverable. An organisation may opt in to
+key reveal (`allow_key_reveal`, off by default): a recoverable copy is then encrypted with
+that organisation's HKDF-derived key, only the person a key is assigned to may reveal it
+(owners and admins only unassigned keys), every reveal is written to the audit log before
+the key is returned, and turning the setting off deletes every stored copy (audit A-008).
 
-**Dashboard sessions.** HTTP-only, `SameSite`, `Secure` cookies. No token ever reaches
-JavaScript, which removes session theft from the consequences of an XSS.
+**Dashboard sessions.** HTTP-only, `SameSite=Lax`, `Secure` cookies. No token ever reaches
+JavaScript, which removes session theft from the consequences of an XSS. Sign-in and
+sign-up are throttled per client address, taken from the TCP peer and from forwarding
+headers only when they come from a configured trusted proxy (`AEGIS_TRUSTED_PROXIES`;
+IPv6 clients are throttled per /64; audit A-007).
+
+**Plans and features.** Feature gates read one effective plan — the billed plan, raised
+only by an explicit `AEGIS_PLAN_FLOOR` that cloud deployments are not allowed to set. Self-
+service signup always starts on Free; paid plans come only from billing or a platform admin
+(audit A-002, A-006). SCIM token management is being brought under the Enterprise gate
+(audit A-050, in progress).
 
 **Passwords.** argon2id with parameters set for interactive login. Never logged, never
 returned.
@@ -95,23 +108,33 @@ This is the control that matters most, and it is enforced structurally.
   on; the build enforces it.
 - `apps/gateway/tests/tenant_isolation.rs` attempts real cross-tenant reads against a live
   database and requires each to fail.
-- Cache fingerprints hash `org_id`, so two tenants sending byte-identical prompts get
-  different cache keys. Cross-tenant cache collision is not possible even in principle.
+- Cache keys hash `org_id`, so two tenants sending byte-identical prompts get different
+  keys. Semantic-cache vectors live in per-organisation collections, separated again by
+  embedding model and dimension, and an organisation's prompts are embedded only with the
+  deployment's own key or that organisation's own key — never another organisation's
+  (audit A-004, fixed). The audit also found that the cache key ignored images and tool
+  blocks, so two *users of the same organisation* could receive each other's answers about
+  different screenshots or documents (A-005); the rebuilt cache keys every content part and
+  scopes personal requests to their user, and ships with the v2 request pipeline.
 - Rate limit, budget, and spend counters are all keyed by tenant. A regional spend counter
   keyed by region alone would aggregate every tenant in that region — that specific mistake
   has a test against it.
 
 ## 5. Credential handling
 
-Provider keys are encrypted with AES-256-GCM. The encryption key is derived per tenant from
-`AEGIS_MASTER_KEY` via HKDF, so compromising one tenant's derived key does not yield
-another's. Ciphertext is stored in a column marked non-serialisable in Rust, meaning it
-cannot be returned through an API response even by an accidental `SELECT *` reaching a JSON
-encoder.
+Provider credentials are encrypted with AES-256-GCM under `AEGIS_MASTER_KEY`. Durable cache
+entries, captured content and opt-in API-key copies are encrypted with per-organisation keys
+derived from it via HKDF, so one tenant's derived key yields nothing about another's.
+Ciphertext is stored in a column marked non-serialisable in Rust, meaning it cannot be
+returned through an API response even by an accidental `SELECT *` reaching a JSON encoder.
 
 `AEGIS_MASTER_KEY` is supplied by the environment and never written to disk by the
-application. Losing it renders every stored credential permanently unreadable. This is
-intended: a recovery path for us is a recovery path for an attacker.
+application. It can be rotated without re-entering credentials: the new key encrypts, the
+old one is supplied as `AEGIS_MASTER_KEY_PREVIOUS` for decryption, and `aegis-gateway
+rotate-master-key --apply` re-encrypts every protected column in resumable batches
+(`docs/runbooks/master-key-rotation.md`, audit A-039). Losing every copy of the key renders
+stored credentials unreadable; this is intended — a recovery path for us is a recovery path
+for an attacker.
 
 ## 6. Logging, Redaction, and Data Loss Prevention (DLP)
 
@@ -129,6 +152,11 @@ The application runs a **self-check at startup** (`init()`) that asserts redacti
 
 ### Inbound Prompt DLP Shield (`engine::pii`)
 For enterprise compliance (e.g. GDPR, DPDP Act 2023, HIPAA, PCI-DSS), organisations can enforce routing policies with `redact_pii: true`. The gateway inspects prompt messages across both OpenAI-compatible and Anthropic-compatible endpoints, replacing sensitive entities with typed redaction tokens (e.g., `[REDACTED:AADHAAR]`, `[REDACTED:PAN]`, `[REDACTED:CARD]`, `[REDACTED:PHONE]`, `[REDACTED:EMAIL]`) before dispatching payloads to external AI model providers.
+
+**Known limits (audit A-031, open):** redaction currently runs after the cache lookup and
+the semantic-cache embedding, so unredacted text is hashed and, if remote embeddings are
+enabled, embedded; it applies the first rule with `redact_pii` regardless of that rule's
+conditions; and it does not yet inspect multi-part (image + text, tool-block) content.
 
 ## 7. Transport and network
 
@@ -155,10 +183,16 @@ The failure modes are chosen deliberately, and they are not all "fail closed":
   and surfaced by the reconciliation worker.
 - **Licence validation fails open.** An expired or unreachable licence degrades to a
   warning. A licensing problem must never be an outage.
-- **Provider circuit breakers fail over.** Five consecutive failures open a provider's
-  circuit for 30 seconds, then a single probe request tests recovery.
-- **Routing fails conservative.** Any doubt routes to the model the caller asked for. Aegis
-  never downgrades a request classified complex, and never downgrades a tool-using request.
+- **Provider circuit breakers fail over.** Today a provider's circuit opens after five
+  consecutive failures for 30 seconds. The audit found that this breaker was shared across
+  tenants and fed by callers' own errors (A-018); the v2 pipeline keys health per
+  credential and counts only provider-side failures, with expiring half-open probes.
+- **Routing is quality-floored.** The v2 router (shipping with the v2 pipeline) never
+  serves a critical request — explicit, or detected from medical, legal, financial,
+  security, durability or live-incident language — below the quality of the model the
+  caller asked for without flagging the response `x-aegis-degraded`, and never replaces a
+  named model with one more than a mode-specific margin less able. Measured results are in
+  `docs/ai-architecture.md`.
 
 ## 9. Data residency
 
@@ -180,6 +214,14 @@ find them here.
 | Backups never restored | Restore path unproven | Runbook + script exist; drill not run |
 | No formal incident response exercise | Response time unknown | Runbooks exist |
 | Load test never executed | P99 overhead claim unverified at scale | Script committed |
+| Production secrets were printed in CI job logs before the fix (audit A-003) | Anyone with log access could read the master key and database password | Printing removed; rotation and log erasure are an operator action |
+| Seeded demo accounts shipped in a migration (A-001) | Account takeover on deployments that have not applied the fix | Disabled by migration 0024 on next deploy; manual SQL until then |
+| Org email settings store SMTP / Resend secrets in plaintext (A-056) | Database read exposes them | Fix in progress |
+| Qdrant runs without an API key (A-046) | Reachable only on the internal network | Open |
+| PII redaction ordering and coverage (A-031) | See §6 | Open |
+| New CI gate never run on the production runner | Deploy gate unproven | Operator action |
+
+The full list, with evidence and status for every finding, is `docs/audit.md`.
 
 ## 11. Reporting a vulnerability
 
