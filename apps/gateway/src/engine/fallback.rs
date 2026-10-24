@@ -431,6 +431,18 @@ impl FallbackChain {
     pub fn is_empty(&self) -> bool {
         self.attempts.is_empty()
     }
+
+    /// The most upstream calls one request may make while walking this chain: one per
+    /// attempt, plus that attempt's retries.
+    ///
+    /// Each attempt's retry loop is bounded on its own; this is the request-wide total
+    /// behind it. The streaming path counts every open against it, so a future `continue`
+    /// that re-opens without counting cannot turn one request into an unbounded run of
+    /// billable calls — which is exactly what the streaming refusal gate did (audit
+    /// A-015).
+    pub fn max_upstream_calls(&self) -> usize {
+        self.attempts.len() * (1 + MAX_RETRIES as usize)
+    }
 }
 
 #[cfg(test)]
@@ -655,6 +667,19 @@ mod tests {
             &[("openai/gpt-4o".to_string(), "openai".to_string())],
         );
         assert_eq!(chain.len(), 1);
+    }
+
+    #[test]
+    fn a015_a_chain_allows_each_attempt_its_retries_and_nothing_more() {
+        let chain = FallbackChain::build(
+            "openai/gpt-4o-mini",
+            "openai",
+            "openai/gpt-4o",
+            "openai",
+            &[("google/gemini-2.5-flash".to_string(), "google".to_string())],
+        );
+        assert_eq!(chain.max_upstream_calls(), 3 * (1 + MAX_RETRIES as usize));
+        assert_eq!(FallbackChain { attempts: vec![] }.max_upstream_calls(), 0);
     }
 
     #[test]

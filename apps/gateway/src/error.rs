@@ -21,6 +21,24 @@ pub struct BudgetBreach {
     pub limit_micro_cents: i64,
 }
 
+/// Which streaming limit cut a stream off. See [`AegisError::StreamTimeout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamLimit {
+    /// Nothing arrived from the provider for longer than the idle timeout.
+    Idle,
+    /// The stream ran past its overall maximum duration, however steadily it was flowing.
+    MaxDuration,
+}
+
+impl std::fmt::Display for StreamLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            StreamLimit::Idle => "the provider sent nothing for longer than the idle timeout",
+            StreamLimit::MaxDuration => "the stream ran past its maximum duration",
+        })
+    }
+}
+
 /// The one error type crossing every module boundary in the gateway.
 #[derive(Debug, thiserror::Error)]
 pub enum AegisError {
@@ -134,6 +152,17 @@ pub enum AegisError {
     #[error("provider timeout after {0}s")]
     ProviderTimeout(u64),
 
+    /// A stream that had already started was cut off by one of the streaming limits: the
+    /// provider sent nothing for longer than the idle timeout, or the stream ran past its
+    /// overall maximum duration (audit A-016).
+    ///
+    /// Same machine-readable type as [`AegisError::ProviderTimeout`], so a client that
+    /// already branches on `provider_timeout` needs no change. The message names the limit
+    /// that fired, because "provider timeout after 60s" alone sends whoever is debugging a
+    /// cut-off stream to the wrong setting.
+    #[error("stream cut off: {limit} ({secs}s)")]
+    StreamTimeout { limit: StreamLimit, secs: u64 },
+
     /// Database failure.
     #[error("database error")]
     Database(#[from] sqlx::Error),
@@ -173,7 +202,7 @@ impl AegisError {
             AegisError::Provider { .. } => "provider_error",
             AegisError::AllProvidersFailed(_) => "all_providers_failed",
             AegisError::ServiceUnavailable(_) => "service_unavailable",
-            AegisError::ProviderTimeout(_) => "provider_timeout",
+            AegisError::ProviderTimeout(_) | AegisError::StreamTimeout { .. } => "provider_timeout",
             AegisError::Database(_) => "internal_error",
             AegisError::Store(_) => "internal_error",
             AegisError::Crypto => "internal_error",
@@ -205,7 +234,9 @@ impl AegisError {
             }
             AegisError::AllProvidersFailed(_) => StatusCode::SERVICE_UNAVAILABLE,
             AegisError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
-            AegisError::ProviderTimeout(_) => StatusCode::GATEWAY_TIMEOUT,
+            AegisError::ProviderTimeout(_) | AegisError::StreamTimeout { .. } => {
+                StatusCode::GATEWAY_TIMEOUT
+            }
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -441,6 +472,25 @@ mod tests {
             AegisError::BadRequest("x".into()).error_type(),
             "invalid_request"
         );
+    }
+
+    #[test]
+    fn a016_a_cut_off_stream_is_a_provider_timeout_that_names_the_limit() {
+        let idle = AegisError::StreamTimeout {
+            limit: StreamLimit::Idle,
+            secs: 60,
+        };
+        assert_eq!(idle.error_type(), "provider_timeout");
+        assert_eq!(idle.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(idle.to_string().contains("idle timeout"), "{idle}");
+        assert!(idle.to_string().contains("60s"), "{idle}");
+
+        let max = AegisError::StreamTimeout {
+            limit: StreamLimit::MaxDuration,
+            secs: 900,
+        };
+        assert!(max.to_string().contains("maximum duration"), "{max}");
+        assert!(max.client_message().contains("900s"));
     }
 
     #[test]

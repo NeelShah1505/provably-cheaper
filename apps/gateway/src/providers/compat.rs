@@ -85,7 +85,7 @@ macro_rules! openai_compatible_provider {
                 request: &$crate::types::NormalizedRequest,
                 model: &str,
                 credential: &$crate::providers::Credential,
-                timeout: ::std::time::Duration,
+                timeouts: $crate::providers::StreamTimeouts,
                 idempotency_key: Option<&str>,
             ) -> $crate::error::Result<$crate::providers::ChunkStream> {
                 let base = credential
@@ -106,7 +106,7 @@ macro_rules! openai_compatible_provider {
                         idempotency_key,
                     ),
                     $id,
-                    timeout,
+                    timeouts,
                     $crate::providers::openai::parse_stream_chunk,
                 )
                 .await

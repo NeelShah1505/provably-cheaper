@@ -147,6 +147,9 @@ services:
       AEGIS_MASTER_KEY_PREVIOUS: ${AEGIS_MASTER_KEY_PREVIOUS:-}
       AEGIS_APP_URL: ${AEGIS_APP_URL:?AEGIS_APP_URL must be set, e.g. https://aegis.internal}
       AEGIS_LICENSE_KEY: ${AEGIS_LICENSE_KEY:-}
+      # Streaming limits (audit A-016): see infra/self-hosted.env.example.
+      AEGIS_STREAM_IDLE_TIMEOUT_SECS: ${AEGIS_STREAM_IDLE_TIMEOUT_SECS:-60}
+      AEGIS_STREAM_MAX_SECS: ${AEGIS_STREAM_MAX_SECS:-900}
       # Email delivery (SMTP or Resend)
       RESEND_API_KEY: ${RESEND_API_KEY:-}
       AEGIS_EMAIL_FROM: ${AEGIS_EMAIL_FROM:-}

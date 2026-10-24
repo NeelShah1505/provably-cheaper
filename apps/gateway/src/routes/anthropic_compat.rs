@@ -868,31 +868,38 @@ async fn stream_messages(
             }
         }
 
-        // Close whatever block was still open when the stream ended — there may be none
-        // at all (an empty response), exactly one (the common case), or several.
-        if let Some((event, data)) = tracker.close() {
-            yield Ok(axum::body::Bytes::from(sse_event(event, &data)));
-        }
-
         let final_output = if output_tokens > 0 {
             output_tokens
         } else {
             (output_chars / 4).max(1)
         };
 
-        yield Ok(axum::body::Bytes::from(sse_event(
-            "message_delta",
-            &serde_json::json!({
-                "type": "message_delta",
-                "delta": {"stop_reason": stop_reason, "stop_sequence": serde_json::Value::Null},
-                "usage": {"output_tokens": final_output}
-            }),
-        )));
+        // A stream that failed partway ends on its `error` event, as Anthropic's own API
+        // ends one. It gets no closing `message_delta`, whose `end_turn` would claim the
+        // answer finished, and no `message_stop`. That covers an upstream error and a
+        // stream cut off by the idle or maximum-duration limit (A-016); either must reach
+        // the client as a failure, not a clean end.
+        if stream_error.is_none() {
+            // Close whatever block was still open when the stream ended — there may be
+            // none at all (an empty response), exactly one (the common case), or several.
+            if let Some((event, data)) = tracker.close() {
+                yield Ok(axum::body::Bytes::from(sse_event(event, &data)));
+            }
 
-        yield Ok(axum::body::Bytes::from(sse_event(
-            "message_stop",
-            &serde_json::json!({"type": "message_stop"}),
-        )));
+            yield Ok(axum::body::Bytes::from(sse_event(
+                "message_delta",
+                &serde_json::json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": stop_reason, "stop_sequence": serde_json::Value::Null},
+                    "usage": {"output_tokens": final_output}
+                }),
+            )));
+
+            yield Ok(axum::body::Bytes::from(sse_event(
+                "message_stop",
+                &serde_json::json!({"type": "message_stop"}),
+            )));
+        }
 
         // Meter after the stream closes. This runs even if the client disconnected: the
         // provider produced those tokens and they are billable.

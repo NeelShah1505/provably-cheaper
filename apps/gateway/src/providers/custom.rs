@@ -13,7 +13,7 @@
 //! * A missing base URL is an error rather than a silent fall back to `api.openai.com`,
 //!   which would send a customer's request — and their key — to the wrong company.
 
-use super::{ChunkStream, Credential, Provider};
+use super::{ChunkStream, Credential, Provider, StreamTimeouts};
 use crate::error::{AegisError, Result};
 use crate::types::{NormalizedRequest, NormalizedResponse, StreamChunk};
 use async_trait::async_trait;
@@ -140,7 +140,7 @@ impl Provider for CustomProvider {
         request: &NormalizedRequest,
         model: &str,
         credential: &Credential,
-        timeout: Duration,
+        timeouts: StreamTimeouts,
         idempotency_key: Option<&str>,
     ) -> Result<ChunkStream> {
         let base = CustomProvider::base_url(credential)?;
@@ -155,7 +155,7 @@ impl Provider for CustomProvider {
             body,
             super::with_idempotency_key(self.auth_headers(credential), idempotency_key),
             "custom",
-            timeout,
+            timeouts,
             super::openai::parse_stream_chunk,
         )
         .await

@@ -29,9 +29,13 @@ pub mod openrouter;
 pub mod pool;
 pub mod qwen;
 pub mod sse;
+pub mod stream_timeouts;
 pub mod vertex;
 pub mod zai;
 
+pub use stream_timeouts::StreamTimeouts;
+
+use crate::config::Config;
 use crate::error::{AegisError, Result};
 use crate::types::{NormalizedRequest, NormalizedResponse, StreamChunk};
 use async_trait::async_trait;
@@ -196,15 +200,46 @@ pub trait Provider: Send + Sync {
     /// here too: `open_stream_with_fallback` retries opening a stream exactly like
     /// `call_with_retries` retries a non-streaming call, so the same double-billing risk
     /// exists on this path.
+    ///
+    /// `timeouts` rather than `chat`'s single whole-request timeout: one deadline on the
+    /// whole exchange cut every long stream off mid-answer (audit A-016). See
+    /// [`stream_timeouts`] for the three limits a stream gets instead. Every HTTP adapter
+    /// enforces them through [`openai::open_stream`].
     async fn chat_stream(
         &self,
         http: &reqwest::Client,
         request: &NormalizedRequest,
         model: &str,
         credential: &Credential,
-        timeout: Duration,
+        timeouts: StreamTimeouts,
         idempotency_key: Option<&str>,
     ) -> Result<ChunkStream>;
+}
+
+/// Build the shared HTTP client every provider call goes through.
+///
+/// One client for the whole process, so connections to each provider are pooled across
+/// requests. A fresh client per request would add a TLS handshake to every upstream call
+/// and blow the latency budget entirely.
+///
+/// The client-wide `timeout` is only a default for requests that set none of their own.
+/// Every provider call sets one: a non-streaming call its provider timeout, a streaming
+/// call its overall ceiling ([`StreamTimeouts::max`]). The streaming one must replace the
+/// default, not inherit it. A reqwest timeout spans the whole response body, so this
+/// default (the reasoning timeout, 120 s) would otherwise cut every stream that ran past
+/// it, which is audit A-016 again with a longer fuse.
+///
+/// In the library rather than `main.rs` so that tests can build the exact client
+/// production uses: a test on `reqwest::Client::new()`, which has no timeout at all, can
+/// never see that interaction.
+pub fn build_http_client(config: &Config) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .pool_max_idle_per_host(32)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .timeout(config.provider_timeout_reasoning)
+        .connect_timeout(Duration::from_secs(10))
+        .user_agent(concat!("aegis-gateway/", env!("CARGO_PKG_VERSION")))
+        .build()
 }
 
 /// Append an `Idempotency-Key` header when the caller supplied one.

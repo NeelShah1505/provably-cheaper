@@ -8,7 +8,7 @@
 //! ensuring API keys created on either portal work seamlessly without cryptic 401 errors.
 
 use super::openai;
-use super::{ChunkStream, Credential, Provider};
+use super::{ChunkStream, Credential, Provider, StreamTimeouts};
 use crate::error::{AegisError, Result};
 use crate::types::{NormalizedRequest, NormalizedResponse, StreamChunk};
 use async_trait::async_trait;
@@ -237,7 +237,7 @@ impl Provider for ZaiProvider {
         request: &NormalizedRequest,
         model: &str,
         credential: &Credential,
-        timeout: Duration,
+        timeouts: StreamTimeouts,
         idempotency_key: Option<&str>,
     ) -> Result<ChunkStream> {
         let explicit_base = credential.base_url.as_deref();
@@ -263,7 +263,7 @@ impl Provider for ZaiProvider {
                 body.clone(),
                 headers.clone(),
                 self.id(),
-                timeout,
+                timeouts,
                 openai::parse_stream_chunk,
             )
             .await

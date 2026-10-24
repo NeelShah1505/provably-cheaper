@@ -462,7 +462,7 @@ mod tests {
             _request: &NormalizedRequest,
             _model: &str,
             _credential: &Credential,
-            _timeout: std::time::Duration,
+            _timeouts: crate::providers::StreamTimeouts,
             _idempotency_key: Option<&str>,
         ) -> Result<crate::providers::ChunkStream> {
             Err(crate::error::AegisError::Internal(

@@ -311,6 +311,15 @@ pub fn build_router(state: AppState) -> Router {
         //
         // 504 rather than 500: the caller needs to know this was a timeout, because that
         // is the difference between "retry" and "do not retry".
+        //
+        // What it does not bound is a stream's body. `TimeoutLayer` races the handler's
+        // response future, and for a stream that future resolves as soon as a fallback
+        // candidate has opened and the headers go out; hyper polls the body afterwards,
+        // outside the race. So this deadline covers opening a stream, fallback chain and
+        // first-chunk gate included, and nothing after it. A stream's body is bounded by
+        // AEGIS_STREAM_IDLE_TIMEOUT_SECS and AEGIS_STREAM_MAX_SECS instead (see
+        // `providers::stream_timeouts`, audit A-016). Both halves are pinned by the
+        // `a016_*` tests in `routes::openai_compat`.
         .layer(TimeoutLayer::with_status_code(
             axum::http::StatusCode::REQUEST_TIMEOUT,
             deadline,

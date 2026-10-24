@@ -41,7 +41,7 @@
 //! already uses it for.
 
 use super::google;
-use super::{ChunkStream, Credential, Provider};
+use super::{ChunkStream, Credential, Provider, StreamTimeouts};
 use crate::error::{AegisError, Result};
 use crate::types::{NormalizedRequest, NormalizedResponse, StreamChunk};
 use async_trait::async_trait;
@@ -389,7 +389,7 @@ impl Provider for VertexProvider {
         request: &NormalizedRequest,
         model: &str,
         credential: &Credential,
-        timeout: Duration,
+        timeouts: StreamTimeouts,
         idempotency_key: Option<&str>,
     ) -> Result<ChunkStream> {
         let sa = Self::parse_credential(credential)?;
@@ -405,7 +405,7 @@ impl Provider for VertexProvider {
                 idempotency_key,
             ),
             "vertex",
-            timeout,
+            timeouts,
             parse_stream_chunk_free,
         )
         .await

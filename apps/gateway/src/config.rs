@@ -194,16 +194,30 @@ pub struct Config {
 
     /// Hard ceiling on request body size. Part 9 item 7.
     pub max_body_bytes: usize,
-    /// Hard ceiling on an upstream provider call.
+    /// Hard ceiling on an upstream provider call. For a streaming call, the ceiling on the
+    /// wait for the response headers only; see `stream_idle_timeout` and
+    /// `stream_max_duration` for what bounds the rest of a stream.
     pub provider_timeout: Duration,
     /// Longer ceiling for reasoning models.
     pub provider_timeout_reasoning: Duration,
+    /// The longest silence a stream may keep, once it has started, before it is cut off
+    /// with an error (audit A-016). Reasoning models get at least
+    /// `provider_timeout_reasoning`, because they think silently. See
+    /// `providers::stream_timeouts`.
+    pub stream_idle_timeout: Duration,
+    /// The ceiling on a whole stream, however steadily it flows. The only bound on a
+    /// stream's body besides `stream_idle_timeout`: `request_deadline` stops at the
+    /// response headers.
+    pub stream_max_duration: Duration,
     /// Outer deadline on a whole request, applied at the router.
     ///
     /// Bounds the worst case that `provider_timeout` alone cannot: retries multiply it,
     /// and the fallback chain multiplies it again. Set above
     /// `provider_timeout_reasoning` or a reasoning model can never finish; the default of
     /// 180s leaves room for one 120s reasoning call plus a failover attempt.
+    ///
+    /// For a stream, it ends when the response headers go out, once a candidate has
+    /// opened: it never cuts a stream's body (see `providers::stream_timeouts`).
     pub request_deadline: Duration,
 
     /// Default per-key rate limit, requests/minute.
@@ -373,6 +387,8 @@ impl Config {
                 "AEGIS_PROVIDER_TIMEOUT_REASONING_SECS",
                 120,
             )?),
+            stream_idle_timeout: Duration::from_secs(num("AEGIS_STREAM_IDLE_TIMEOUT_SECS", 60)?),
+            stream_max_duration: Duration::from_secs(num("AEGIS_STREAM_MAX_SECS", 900)?),
             request_deadline: Duration::from_secs(num("AEGIS_REQUEST_DEADLINE_SECS", 180)?),
 
             default_rate_limit_per_minute: num("AEGIS_DEFAULT_RATE_LIMIT", 60)?,
@@ -443,6 +459,8 @@ impl Config {
             max_body_bytes: 10 * 1024 * 1024,
             provider_timeout: Duration::from_secs(30),
             provider_timeout_reasoning: Duration::from_secs(120),
+            stream_idle_timeout: Duration::from_secs(60),
+            stream_max_duration: Duration::from_secs(900),
             request_deadline: Duration::from_secs(180),
             default_rate_limit_per_minute: 60,
             cache_ttl: Duration::from_secs(86_400),
@@ -536,6 +554,17 @@ impl Config {
                  it or set AEGIS_PLAN_FLOOR=free (a self-hosted install sets \
                  AEGIS_ENV=self-hosted)"
                     .into(),
+            ));
+        }
+        // Zero would cut every stream off before its first byte.
+        if self.stream_idle_timeout.is_zero() {
+            return Err(AegisError::Config(
+                "AEGIS_STREAM_IDLE_TIMEOUT_SECS must be at least 1".into(),
+            ));
+        }
+        if self.stream_max_duration.is_zero() {
+            return Err(AegisError::Config(
+                "AEGIS_STREAM_MAX_SECS must be at least 1".into(),
             ));
         }
         if self.environment.requires_real_secrets() {
@@ -966,6 +995,33 @@ mod tests {
             let err = config.validate().expect_err(refused);
             assert!(err.to_string().contains("AEGIS_EMBEDDING_MODEL"), "{err}");
         }
+    }
+
+    #[test]
+    fn a016_stream_limits_default_to_a_minute_idle_and_fifteen_minutes_overall() {
+        let config = Config::for_tests();
+        assert_eq!(config.stream_idle_timeout, Duration::from_secs(60));
+        assert_eq!(config.stream_max_duration, Duration::from_secs(900));
+        assert!(
+            config.stream_max_duration > config.request_deadline,
+            "a stream may outlive the request deadline, which ends at the response headers"
+        );
+    }
+
+    #[test]
+    fn a016_a_zero_stream_limit_is_rejected() {
+        let mut config = Config::for_tests();
+        config.stream_idle_timeout = Duration::ZERO;
+        let err = config.validate().unwrap_err();
+        assert!(
+            format!("{err}").contains("AEGIS_STREAM_IDLE_TIMEOUT_SECS"),
+            "{err}"
+        );
+
+        let mut config = Config::for_tests();
+        config.stream_max_duration = Duration::ZERO;
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err}").contains("AEGIS_STREAM_MAX_SECS"), "{err}");
     }
 
     #[test]
