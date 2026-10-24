@@ -21,11 +21,11 @@ running log; this file is the checklist. Status: `todo` · `doing` · `done` · 
 
 | ID | Task | Status |
 |----|------|--------|
-| S1 | `scripts/test-integration.sh`: integration tests against an isolated real DB by default | todo |
-| S2a | Eval crate `apps/eval` + routing dataset (198 items) + world model | doing |
-| S2b | Routing baseline (legacy router) recorded | todo |
-| S2c | Cache eval dataset + baseline (legacy fingerprint + semantic) recorded | todo |
-| S2d | Compression eval dataset + baseline (legacy compressor) recorded | todo |
+| S1 | `scripts/test-integration.sh`: integration tests against an isolated real DB by default | done |
+| S2a | Eval crate `apps/eval` + routing dataset (198 items) + world model | done |
+| S2b | Routing baseline (legacy router) recorded | done |
+| S2c | Cache eval dataset + baseline (legacy fingerprint + semantic) recorded | done |
+| S2d | Compression eval dataset + baseline (legacy compressor) recorded | done |
 
 ## 4. Stabilize (all Critical + High)
 

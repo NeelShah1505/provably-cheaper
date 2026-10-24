@@ -20,6 +20,7 @@ tokio = { version = "1", features = ["full"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 async-trait = "0.1"
+sha2 = "0.10"
 
 [features]
 # Real 384-dim bge-small embeddings for the semantic-cache eval. Without it the cache eval

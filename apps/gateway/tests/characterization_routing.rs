@@ -24,7 +24,9 @@ fn realistic_12k_extension_system_prompt() -> String {
     prompt.push_str("When asked to write code, provide full implementations with no omissions or placeholders.\n");
     prompt.push_str("Always format responses using markdown. Code must be enclosed in fenced code blocks with language tags.\n");
     prompt.push_str("You have access to tools for interacting with the workspace: read_file, edit_file, execute_command, git_diff.\n");
-    prompt.push_str("Always analyze errors, stack traces, and compiler diagnostics before suggesting fixes.\n");
+    prompt.push_str(
+        "Always analyze errors, stack traces, and compiler diagnostics before suggesting fixes.\n",
+    );
     prompt.push_str("Guidelines on summaries: provide brief tl;dr overviews, convert representations accurately, and explain rationale.\n");
     while prompt.len() < 12_000 {
         prompt.push_str("Inspect code for concurrency defects, memory leaks, null references, async deadlocks, and performance bottlenecks.\n");
@@ -246,9 +248,7 @@ fn test_e6_auto_mode_baseline_anchor_and_savings() {
 
     assert!(
         baseline_cost > actual_cost,
-        "Baseline cost ({:?}) must exceed actual cost ({:?}) to show savings",
-        baseline_cost,
-        actual_cost
+        "Baseline cost ({baseline_cost:?}) must exceed actual cost ({actual_cost:?}) to show savings"
     );
 
     let gross_savings = baseline_cost - actual_cost;

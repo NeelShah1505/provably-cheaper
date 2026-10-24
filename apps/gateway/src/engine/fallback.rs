@@ -390,7 +390,7 @@ impl FallbackChain {
         }];
 
         for (model, provider) in alternates {
-            let is_allowed = allowed_models.map_or(true, |allowed| {
+            let is_allowed = allowed_models.is_none_or(|allowed| {
                 crate::metering::pricing::is_model_in_allowed_list(model, allowed)
             });
             if is_allowed && !attempts.iter().any(|a| a.model_id == *model) {
@@ -407,7 +407,7 @@ impl FallbackChain {
                 requested_model.trim().to_ascii_lowercase().as_str(),
                 "auto" | "balanced" | "quality" | "economy" | "speed" | "cheap"
             );
-            let is_allowed = allowed_models.map_or(true, |allowed| {
+            let is_allowed = allowed_models.is_none_or(|allowed| {
                 crate::metering::pricing::is_model_in_allowed_list(requested_model, allowed)
             });
             if !is_virtual && !requested_model.is_empty() && is_allowed {
@@ -680,8 +680,14 @@ mod tests {
             "anthropic/claude-haiku-4-5".to_string(),
         ];
         let alternates = vec![
-            ("anthropic/claude-haiku-4-5".to_string(), "anthropic".to_string()),
-            ("bedrock/claude-haiku-4-5".to_string(), "bedrock".to_string()),
+            (
+                "anthropic/claude-haiku-4-5".to_string(),
+                "anthropic".to_string(),
+            ),
+            (
+                "bedrock/claude-haiku-4-5".to_string(),
+                "bedrock".to_string(),
+            ),
             ("google/gemini-2.5-flash".to_string(), "google".to_string()),
         ];
         let chain = FallbackChain::build_scoped(

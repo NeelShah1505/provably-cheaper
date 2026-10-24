@@ -965,11 +965,13 @@ pub async fn execute_with_headroom(
     };
 
     let baseline_cost = pricing
-        .anchor_model_for_scoped(&requested_model, plan_ceiling, auth.allowed_models.as_deref())
+        .anchor_model_for_scoped(
+            &requested_model,
+            plan_ceiling,
+            auth.allowed_models.as_deref(),
+        )
         .and_then(|m| pricing.cost_of(&m.model_id, &uncompressed_tokens))
-        .or_else(|| {
-            pricing.cost_of(&requested_model, &uncompressed_tokens)
-        })
+        .or_else(|| pricing.cost_of(&requested_model, &uncompressed_tokens))
         .unwrap_or_else(|| {
             // Model not found in the pricing table. Falling back to actual_cost
             // silently zeros out gross_savings (baseline == actual → saved $0.00),
@@ -2652,7 +2654,7 @@ async fn stream_chat(
     // been sent.
     response_headers.insert(
         HeaderName::from_static("x-aegis-ttft-ms"),
-        HeaderValue::from_str(&format!("{:.0}", ttft_ms))
+        HeaderValue::from_str(&format!("{ttft_ms:.0}"))
             .unwrap_or_else(|_| HeaderValue::from_static("0")),
     );
     if compression.tokens_saved() > 0 {

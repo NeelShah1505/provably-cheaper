@@ -275,7 +275,10 @@ impl Features {
         let turns = request.messages.len() as f32;
 
         let code_block = if last_user.contains("```") { 1.0 } else { 0.0 };
-        let code_hits = CODE_TERMS.iter().filter(|t| user_lowered.contains(**t)).count() as f32;
+        let code_hits = CODE_TERMS
+            .iter()
+            .filter(|t| user_lowered.contains(**t))
+            .count() as f32;
         let reasoning_hits = REASONING_TERMS
             .iter()
             .filter(|t| user_lowered.contains(**t))

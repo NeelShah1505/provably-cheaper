@@ -335,14 +335,7 @@ async fn do_signup(
         .filter(|p| matches!(p.as_str(), "free" | "pro" | "team" | "enterprise"))
         .unwrap_or_else(|| state.config.default_org_plan.clone());
 
-    let org = repo::create_org_with_owner(
-        pool,
-        &org_name,
-        &slug,
-        &plan,
-        user.id,
-    )
-    .await?;
+    let org = repo::create_org_with_owner(pool, &org_name, &slug, &plan, user.id).await?;
 
     let session = crypto::generate_session_token();
     repo::create_session(
@@ -2386,13 +2379,24 @@ fn infer_model_pricing_row(provider: &str, raw_id: &str) -> repo::PricingRow {
     let is_moderation = lowered.contains("moderation");
     let is_legacy = lowered.contains("babbage") || lowered.contains("davinci");
     let is_audio_stt = lowered.contains("whisper") || lowered.contains("transcribe");
-    let is_audio_tts = lowered.contains("tts") || lowered.contains("speech") || lowered.contains("lyria");
-    let is_image = lowered.contains("dall-e") || lowered.contains("image") || lowered.contains("imagen") || lowered.contains("flux");
+    let is_audio_tts =
+        lowered.contains("tts") || lowered.contains("speech") || lowered.contains("lyria");
+    let is_image = lowered.contains("dall-e")
+        || lowered.contains("image")
+        || lowered.contains("imagen")
+        || lowered.contains("flux");
     let is_video = lowered.contains("sora") || lowered.contains("veo") || lowered.contains("video");
-    let is_non_chat = is_embedding || is_moderation || is_legacy || is_audio_stt || is_audio_tts || is_image || is_video;
+    let is_non_chat = is_embedding
+        || is_moderation
+        || is_legacy
+        || is_audio_stt
+        || is_audio_tts
+        || is_image
+        || is_video;
 
     let supports_chat = !is_non_chat;
-    let supports_tools = supports_chat && !lowered.contains("instruct") && !lowered.contains("nano");
+    let supports_tools =
+        supports_chat && !lowered.contains("instruct") && !lowered.contains("nano");
     let supports_vision = lowered.contains("vision")
         || lowered.contains("4v")
         || lowered.contains("vl")
@@ -2443,8 +2447,13 @@ fn infer_model_pricing_row(provider: &str, raw_id: &str) -> repo::PricingRow {
         || (lowered.contains("gpt-6") && !lowered.contains("mini") && !lowered.contains("nano"));
 
     let is_premium = lowered.contains("sonnet")
-        || (lowered.contains("gemini") && lowered.contains("pro") && !lowered.contains("image") && !lowered.contains("tts"))
-        || (lowered.contains("gpt-4o") && !lowered.contains("mini") && !lowered.contains("transcribe"))
+        || (lowered.contains("gemini")
+            && lowered.contains("pro")
+            && !lowered.contains("image")
+            && !lowered.contains("tts"))
+        || (lowered.contains("gpt-4o")
+            && !lowered.contains("mini")
+            && !lowered.contains("transcribe"))
         || (lowered.contains("gpt-4.1") && !lowered.contains("mini") && !lowered.contains("nano"))
         || lowered.contains("large");
 

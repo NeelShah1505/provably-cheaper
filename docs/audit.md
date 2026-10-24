@@ -114,6 +114,7 @@ correctness/hardening gap with limited blast radius · **Low** = hygiene.
 | A-046 | Low | Infra | Qdrant runs without an API key (internal network only) | open |
 | A-047 | Low | Code quality | Virtual model names duplicated in 5 places; `model_aliases` table unused | open |
 | A-048 | Low | Docs | `MEMORY.md` is 300 KB; several ADRs contradict the code | open |
+| A-049 | High | Metering/Routing | Token estimator counts Anthropic `tool_use`/`tool_result` blocks and images as zero | open |
 
 ---
 
@@ -358,6 +359,13 @@ the bandit records `success = true` for every HTTP 200 (`openai_compat.rs` ~L106
 - **A-047** (Low) Virtual model names (`auto|balanced|quality|economy|speed|cheap`) are
   listed separately in `router.rs`, `fallback.rs`, `pricing.rs` (twice) and `types.rs`;
   the `model_aliases` table is never read.
+- **A-049** (High) `NormalizedRequest::estimated_input_tokens` (`types.rs` ~L220-229)
+  counts only `text` fields via `Content::as_text`, so Anthropic `tool_use` input,
+  `tool_result` content and images contribute **zero** tokens. Measured in the compression
+  eval: identical conversations estimate ~3× smaller in Anthropic shape than OpenAI shape.
+  The estimate feeds context-window checks, budget reservations and the classifier, so
+  Claude Code traffic (tool_result-heavy) is under-reserved and can be routed to a model
+  whose window it does not fit.
 - **A-048** (Low) `MEMORY.md` (300 KB) is too large to serve as a handoff; ADR-0011 and the
   code disagree on cache temperature cut-off (0.7 vs 0.85) and threshold (0.95 vs 0.80).
 

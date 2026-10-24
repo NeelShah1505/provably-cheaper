@@ -43,9 +43,9 @@ use crate::engine::bandit::RoutingBandit;
 use crate::engine::classifier::{Classification, Classifier, TaskDomain};
 use crate::engine::fallback::{HealthScore, ProviderHealth};
 use crate::engine::policy::{PolicyContext, RoutingPolicy};
-use crate::types::Complexity;
 use crate::error::{AegisError, Result};
 use crate::metering::pricing::{PricingTable, Requirements};
+use crate::types::Complexity;
 use crate::types::{ModelTier, NormalizedRequest, RoutingHint, RoutingReason};
 
 /// The outcome of routing one request.
@@ -167,16 +167,15 @@ impl Router {
         // whether it exists.
         // Exception: virtual modes like "auto", "balanced", etc. resolve to an anchor model
         // and infer the effective hint.
-        let is_virtual = RoutingHint::from_model_str(&request.model).is_some()
-            || {
-                let norm = request.model.trim().to_ascii_lowercase();
-                norm == "auto"
-                    || norm == "balanced"
-                    || norm == "quality"
-                    || norm == "economy"
-                    || norm == "speed"
-                    || norm == "cheap"
-            };
+        let is_virtual = RoutingHint::from_model_str(&request.model).is_some() || {
+            let norm = request.model.trim().to_ascii_lowercase();
+            norm == "auto"
+                || norm == "balanced"
+                || norm == "quality"
+                || norm == "economy"
+                || norm == "speed"
+                || norm == "cheap"
+        };
 
         let requested = match pricing.get(&request.model) {
             Some(m) => m,
@@ -508,6 +507,7 @@ impl Router {
 
     /// Passthrough, unless the org's plan forbids the requested model outright — in which
     /// case fall to the best model the plan does allow rather than returning an error.
+    #[allow(clippy::too_many_arguments)]
     fn passthrough_capped(
         &self,
         requested: &crate::metering::pricing::ModelPricing,
@@ -2326,12 +2326,17 @@ mod tests {
 
         // Disallowed model with passthrough is rejected with ModelNotAllowed
         let req_disallowed = NormalizedRequest::simple("openai/gpt-4o", "hi");
-        let res_disallowed = Router::new().route(&req_disallowed, &pricing(), &healthy(), &inputs_scoped);
-        assert!(matches!(res_disallowed, Err(AegisError::ModelNotAllowed(_))));
+        let res_disallowed =
+            Router::new().route(&req_disallowed, &pricing(), &healthy(), &inputs_scoped);
+        assert!(matches!(
+            res_disallowed,
+            Err(AegisError::ModelNotAllowed(_))
+        ));
 
         // Unpriced model outside allowed scope is rejected with ModelNotAllowed
         let req_unpriced = NormalizedRequest::simple("unlisted-provider/custom-model", "hi");
-        let res_unpriced = Router::new().route(&req_unpriced, &pricing(), &healthy(), &inputs_scoped);
+        let res_unpriced =
+            Router::new().route(&req_unpriced, &pricing(), &healthy(), &inputs_scoped);
         assert!(matches!(res_unpriced, Err(AegisError::ModelNotAllowed(_))));
     }
 
@@ -2354,7 +2359,10 @@ mod tests {
             .unwrap();
         assert_eq!(decision_simple.served_model, "google/gemini-2.5-flash");
         assert_eq!(decision_simple.reason, RoutingReason::Complexity);
-        assert!(decision_simple.explanation.iter().any(|e| e.contains("google/gemini-2.5-flash")));
+        assert!(decision_simple
+            .explanation
+            .iter()
+            .any(|e| e.contains("google/gemini-2.5-flash")));
 
         // 2. Complex request -> should pick anthropic/claude-sonnet-4-5 (highest quality in allowed pool)
         let complex_req = NormalizedRequest::simple(
@@ -2366,7 +2374,10 @@ mod tests {
             .unwrap();
         assert_eq!(decision_complex.served_model, "anthropic/claude-sonnet-4-5");
         assert_eq!(decision_complex.reason, RoutingReason::Complexity);
-        assert!(decision_complex.explanation.iter().any(|e| e.contains("anthropic/claude-sonnet-4-5")));
+        assert!(decision_complex
+            .explanation
+            .iter()
+            .any(|e| e.contains("anthropic/claude-sonnet-4-5")));
     }
 
     #[test]
