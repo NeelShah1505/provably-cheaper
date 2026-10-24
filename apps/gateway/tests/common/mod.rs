@@ -101,11 +101,22 @@ pub struct Fixture {
     pub email: String,
 }
 
-/// Create an isolated organisation and owner.
+/// Create an isolated organisation and owner on the Free plan — what a real signup gets.
 ///
 /// Every fixture gets a unique email and slug so tests can run concurrently and repeatedly
 /// against the same database without colliding or needing a truncate between runs.
+///
+/// Free, not Enterprise: every fixture used to be created on `enterprise` (commit
+/// `2f66682`), so no test exercised Free/Pro/Team gating unless it remembered to downgrade
+/// first (audit A-044). A test that genuinely needs a paid plan asks for one with
+/// [`create_org_on_plan`].
 pub async fn create_org(pool: &PgPool, label: &str) -> Fixture {
+    create_org_on_plan(pool, label, "free").await
+}
+
+/// [`create_org`] on a named plan. The savings share follows the plan exactly as it does
+/// for a real organisation (`repo::create_org_with_owner`).
+pub async fn create_org_on_plan(pool: &PgPool, label: &str, plan: &str) -> Fixture {
     use aegis_gateway::db::repo;
 
     let unique = Uuid::new_v4().simple().to_string();
@@ -119,7 +130,7 @@ pub async fn create_org(pool: &PgPool, label: &str) -> Fixture {
         pool,
         &format!("{label} org"),
         &format!("{label}-{}", &unique[..12]),
-        "enterprise",
+        plan,
         user.id,
     )
     .await
@@ -130,6 +141,14 @@ pub async fn create_org(pool: &PgPool, label: &str) -> Fixture {
         user_id: user.id,
         email,
     }
+}
+
+/// The savings-share rate a real organisation on `plan` is billed at, as the `i32`
+/// `repo::update_org_plan` takes. A test that changes a plan mid-test uses this rather than
+/// typing a rate: three once passed a price (29_900) here, which the database's
+/// 0..=10_000 CHECK rejected (audit A-021).
+pub fn savings_share_bp(plan: &str) -> i32 {
+    aegis_gateway::money::savings_share_basis_points(plan) as i32
 }
 
 /// Create a shared (unassigned) API key for an organisation, returning the plaintext and

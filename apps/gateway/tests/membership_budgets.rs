@@ -12,7 +12,7 @@
 mod common;
 
 use aegis_gateway::metering::usage::UsageEvent;
-use common::{cleanup, create_key, create_org, repo, setup, skip};
+use common::{cleanup, create_key, create_org, create_org_on_plan, repo, setup, skip};
 use uuid::Uuid;
 
 #[tokio::test]
@@ -413,10 +413,7 @@ async fn a_writer_sets_and_clears_an_allocation_through_the_handler() {
         return skip("a_writer_sets_and_clears_an_allocation_through_the_handler");
     };
 
-    let org = create_org(&pool, "allocation-writer").await;
-    repo::update_org_plan(&pool, org.org_id, "team", 29_900)
-        .await
-        .expect("plan upgrade");
+    let org = create_org_on_plan(&pool, "allocation-writer", "team").await;
     let headers = session_headers(&pool, org.user_id).await;
     let team = repo::create_team(&pool, org.org_id, "gateway", None, None)
         .await
@@ -521,20 +518,30 @@ async fn a_writer_sets_and_clears_an_allocation_through_the_handler() {
 #[tokio::test]
 async fn a_lead_of_one_project_cannot_allocate_in_another() {
     // Project-scoped standing, not org-wide: a lead may allocate inside the project they
-    // lead, and gets 404 — not 403 — for any other, so a project they have no standing
-    // to know about does not even confirm it exists.
+    // lead, and nowhere else. Another project in the same organisation answers 403: since
+    // commit eb60f73 any project member may view a project and every org reader can list
+    // them all, so inside the org a project's existence is no secret and
+    // `assert_project_lead_or_writer` is a plain authority check. A project in another
+    // organisation still answers 404 — that one must not even be confirmed to exist.
+    //
+    // This test asserted 404 for both, from before eb60f73, and nobody noticed because it
+    // crashed earlier on its own plan set-up (a price passed as basis points; audit A-021).
     let Some((state, pool)) = setup().await else {
         return skip("a_lead_of_one_project_cannot_allocate_in_another");
     };
 
-    let org = create_org(&pool, "allocation-lead").await;
-    repo::update_org_plan(&pool, org.org_id, "team", 29_900)
-        .await
-        .expect("plan upgrade");
+    let org = create_org_on_plan(&pool, "allocation-lead", "team").await;
 
-    let lead = repo::create_user(&pool, "lead@test.invalid", Some("$argon2id$fake"), None)
-        .await
-        .expect("user creation");
+    // Unique, like every fixture: a fixed address left behind by one failed run would make
+    // every later run fail at this line instead of at the assertion that matters.
+    let lead = repo::create_user(
+        &pool,
+        &format!("lead-{}@test.invalid", Uuid::new_v4().simple()),
+        Some("$argon2id$fake"),
+        None,
+    )
+    .await
+    .expect("user creation");
     repo::add_member(&pool, org.org_id, lead.id, "member", None)
         .await
         .expect("org membership");
@@ -572,9 +579,31 @@ async fn a_lead_of_one_project_cannot_allocate_in_another() {
     .await;
     assert_eq!(
         response.status(),
-        axum::http::StatusCode::NOT_FOUND,
-        "a lead of one project must not even learn another project exists"
+        axum::http::StatusCode::FORBIDDEN,
+        "a lead of one project must not allocate in another project of the same org"
     );
+
+    // A project in a different organisation: not even confirmed to exist.
+    let other = create_org_on_plan(&pool, "allocation-lead-other", "team").await;
+    let foreign = repo::create_team(&pool, other.org_id, "foreign", None, None)
+        .await
+        .expect("team creation");
+    repo::add_team_member(&pool, foreign.id, other.user_id, "member")
+        .await
+        .expect("membership");
+    let response = management::set_member_allocation(
+        State(state.clone()),
+        headers.clone(),
+        Path((foreign.id, other.user_id)),
+        Json(allocation()),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::NOT_FOUND,
+        "another organisation's project must answer 404, not 403"
+    );
+    cleanup(&pool, &other).await;
 
     // Their own project: allowed, which is the workflow the feature exists for.
     repo::add_team_member(&pool, ours.id, org.user_id, "member")
@@ -736,10 +765,7 @@ async fn creating_a_project_with_a_budget_number_gets_an_enforced_budget_row() {
         return skip("creating_a_project_with_a_budget_number_gets_an_enforced_budget_row");
     };
 
-    let org = create_org(&pool, "budgeted-create").await;
-    repo::update_org_plan(&pool, org.org_id, "team", 29_900)
-        .await
-        .expect("plan upgrade");
+    let org = create_org_on_plan(&pool, "budgeted-create", "team").await;
     let headers = session_headers(&pool, org.user_id).await;
 
     use aegis_gateway::routes::management;

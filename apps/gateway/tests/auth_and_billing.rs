@@ -8,7 +8,9 @@
 
 mod common;
 
-use common::{cleanup, create_key, create_org, repo, setup, skip};
+use common::{
+    cleanup, create_key, create_org, create_org_on_plan, repo, savings_share_bp, setup, skip,
+};
 
 #[tokio::test]
 async fn the_full_key_lifecycle_works() {
@@ -481,10 +483,7 @@ async fn a_freshly_signed_up_org_cannot_register_a_provider_pointed_at_cloud_met
         );
     };
 
-    let fixture = create_org(&pool, "ssrf-attacker").await;
-    repo::update_org_plan(&pool, fixture.org_id, "pro", 2_000)
-        .await
-        .expect("plan upgrade");
+    let fixture = create_org_on_plan(&pool, "ssrf-attacker", "pro").await;
     let headers = owner_session_headers(&pool, &fixture).await;
 
     let request = management::CreateCredentialRequest {
@@ -529,10 +528,7 @@ async fn a_legitimate_custom_endpoint_is_still_accepted() {
         return skip("a_legitimate_custom_endpoint_is_still_accepted");
     };
 
-    let fixture = create_org(&pool, "ssrf-legitimate").await;
-    repo::update_org_plan(&pool, fixture.org_id, "pro", 2_000)
-        .await
-        .expect("plan upgrade");
+    let fixture = create_org_on_plan(&pool, "ssrf-legitimate", "pro").await;
     let headers = owner_session_headers(&pool, &fixture).await;
 
     let request = management::CreateCredentialRequest {
@@ -562,23 +558,46 @@ async fn a_legitimate_custom_endpoint_is_still_accepted() {
 // call reached every one of these handlers regardless of what the caller was paying for.
 // -----------------------------------------------------------------------------
 
-/// A brand-new signup — Free plan, the default `common::create_org` gives every fixture —
-/// is blocked from registering a BYOK credential at all, and blocked *before* the SSRF
-/// guard even runs: the plan check is the very first thing after role authorisation, so an
-/// attacker on a plan with no BYOK never reaches the URL-validation code path in the first
-/// place. That URL is otherwise identical to the malicious one two tests above use, so a
-/// CREATED here (or a BAD_REQUEST from the SSRF guard instead of a plan_restricted 403)
-/// would mean the ordering regressed, not just the plan gate.
+/// A Free-plan org — what `common::create_org` gives every fixture — that has used its BYOK
+/// allowance is refused for the plan, and refused *before* the SSRF guard even runs: the
+/// plan checks are the first thing after role authorisation, so a credential the plan does
+/// not allow never reaches the URL-validation code path in the first place. That URL is
+/// otherwise identical to the malicious one two tests above use, so a CREATED here (or a
+/// BAD_REQUEST from the SSRF guard instead of a plan_restricted 403) would mean the
+/// ordering regressed, not just the plan limit.
+///
+/// Free includes BYOK up to two provider keys (commit `3ff632a`). This test used to assume
+/// Free had no BYOK at all, which went unnoticed while every fixture was Enterprise and
+/// `Dev` skipped plan gates (audit A-021, A-044).
 #[tokio::test]
-async fn a_free_plan_org_is_blocked_before_the_ssrf_check_ever_runs() {
+async fn a_free_plan_org_over_its_byok_limit_is_blocked_before_the_ssrf_check_ever_runs() {
+    use aegis_gateway::crypto;
     use aegis_gateway::routes::management;
     use axum::extract::{Json, State};
 
     let Some((state, pool)) = setup().await else {
-        return skip("a_free_plan_org_is_blocked_before_the_ssrf_check_ever_runs");
+        return skip(
+            "a_free_plan_org_over_its_byok_limit_is_blocked_before_the_ssrf_check_ever_runs",
+        );
     };
 
     let fixture = create_org(&pool, "free-byok-attempt").await;
+    // The two provider keys Free allows, already in use.
+    let encrypted = crypto::encrypt(&state.config.master_key, b"sk-existing").expect("encrypt");
+    for provider in ["openai", "anthropic"] {
+        repo::create_credential(
+            &pool,
+            fixture.org_id,
+            provider,
+            &encrypted,
+            Some("...ting"),
+            None,
+            None,
+            true,
+        )
+        .await
+        .expect("credential");
+    }
     let headers = owner_session_headers(&pool, &fixture).await;
 
     let request = management::CreateCredentialRequest {
@@ -596,7 +615,8 @@ async fn a_free_plan_org_is_blocked_before_the_ssrf_check_ever_runs() {
     assert_eq!(
         response.status(),
         axum::http::StatusCode::FORBIDDEN,
-        "a Free-plan org must be rejected for the plan, not reach the SSRF guard at all"
+        "a Free-plan org over its BYOK limit must be rejected for the plan, not reach the \
+         SSRF guard at all"
     );
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
@@ -608,7 +628,12 @@ async fn a_free_plan_org_is_blocked_before_the_ssrf_check_ever_runs() {
     let stored = repo::list_credentials(&pool, fixture.org_id)
         .await
         .expect("query");
-    assert!(stored.is_empty());
+    assert_eq!(
+        stored.len(),
+        2,
+        "only the two pre-existing keys: {stored:?}"
+    );
+    assert!(stored.iter().all(|c| c.provider != "custom"));
 
     cleanup(&pool, &fixture).await;
 }
@@ -644,7 +669,7 @@ async fn a_free_plan_org_cannot_create_a_team() {
 
     // And once upgraded to Team, the identical request succeeds — proving this is a plan
     // check, not a role or validation problem that happened to also return 403.
-    repo::update_org_plan(&pool, fixture.org_id, "team", 1_500)
+    repo::update_org_plan(&pool, fixture.org_id, "team", savings_share_bp("team"))
         .await
         .expect("plan upgrade");
     let request = management::CreateTeamRequest {
@@ -1346,10 +1371,7 @@ async fn an_enterprise_owner_can_configure_and_disable_sso() {
         return skip("an_enterprise_owner_can_configure_and_disable_sso");
     };
 
-    let fixture = create_org(&pool, "sso-enterprise").await;
-    repo::update_org_plan(&pool, fixture.org_id, "enterprise", 1_000)
-        .await
-        .expect("plan upgrade");
+    let fixture = create_org_on_plan(&pool, "sso-enterprise", "enterprise").await;
     let headers = owner_session_headers(&pool, &fixture).await;
 
     let response = enterprise::upsert_sso_connection(
@@ -1437,10 +1459,7 @@ async fn sso_configuration_is_gated_on_the_enterprise_plan() {
         return skip("sso_configuration_is_gated_on_the_enterprise_plan");
     };
 
-    let fixture = create_org(&pool, "sso-team-plan").await;
-    repo::update_org_plan(&pool, fixture.org_id, "team", 1_500)
-        .await
-        .expect("plan set");
+    let fixture = create_org_on_plan(&pool, "sso-team-plan", "team").await;
     let headers = owner_session_headers(&pool, &fixture).await;
 
     let response = enterprise::upsert_sso_connection(
@@ -1504,9 +1523,14 @@ async fn audit_log_access_is_gated_on_the_enterprise_plan() {
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
     // And access returns once the org is actually on the Enterprise plan.
-    repo::update_org_plan(&pool, fixture.org_id, "enterprise", 1_000)
-        .await
-        .expect("plan upgrade");
+    repo::update_org_plan(
+        &pool,
+        fixture.org_id,
+        "enterprise",
+        savings_share_bp("enterprise"),
+    )
+    .await
+    .expect("plan upgrade");
     let response = management::list_audit_log(
         State(state),
         headers,
@@ -1605,10 +1629,7 @@ async fn the_model_catalogue_has_no_ceiling_for_a_paid_plan_org() {
         return skip("the_model_catalogue_has_no_ceiling_for_a_paid_plan_org");
     };
 
-    let fixture = create_org(&pool, "catalogue-enterprise-plan").await;
-    repo::update_org_plan(&pool, fixture.org_id, "enterprise", 1_000)
-        .await
-        .expect("plan upgrade");
+    let fixture = create_org_on_plan(&pool, "catalogue-enterprise-plan", "enterprise").await;
     let headers = owner_session_headers(&pool, &fixture).await;
 
     let response = management::model_catalogue(State(state.clone()), headers).await;
@@ -1695,7 +1716,9 @@ async fn a_customer_can_export_their_own_audit_log() {
         return skip("a_customer_can_export_their_own_audit_log");
     };
 
-    let fixture = create_org(&pool, "audit-export").await;
+    // Audit-log export is an Enterprise feature, proven separately by
+    // `audit_log_access_is_gated_on_the_enterprise_plan`; this test is about the export.
+    let fixture = create_org_on_plan(&pool, "audit-export", "enterprise").await;
     let headers = owner_session_headers(&pool, &fixture).await;
 
     // Do something that actually writes an audit entry.
@@ -2009,13 +2032,11 @@ async fn invite_and_accept_lifecycle_works() {
     use axum::http::{HeaderMap, StatusCode};
     use axum::Json;
 
-    let fixture = create_org(&pool, "invite_accept").await;
     // Member invitation is a Team-plan feature (MASTER_BUILD.md frames Free/Pro as
     // individual-developer plans) — this test is about the invite/accept lifecycle itself,
-    // not the plan gate, so upgrade the fixture rather than let an unrelated 403 mask it.
-    repo::update_org_plan(&pool, fixture.org_id, "team", 1_500)
-        .await
-        .expect("plan upgrade");
+    // not the plan gate, so the fixture starts on Team rather than let an unrelated 403
+    // mask it.
+    let fixture = create_org_on_plan(&pool, "invite_accept", "team").await;
     let owner_headers = owner_session_headers(&pool, &fixture).await;
 
     // 1. Invite a new colleague

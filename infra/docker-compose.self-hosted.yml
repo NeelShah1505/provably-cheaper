@@ -107,6 +107,13 @@ services:
       # Set explicitly here rather than inferred from AEGIS_ENV — the cloud default is
       # `free`, and paid plans there come only from billing (audit A-002, A-006).
       AEGIS_DEFAULT_PLAN: ${AEGIS_DEFAULT_PLAN:-enterprise}
+      # ...and every org that already exists, whatever plan it is stored on: features and
+      # limits are evaluated at no lower than this plan. The gateway no longer unlocks
+      # anything because AEGIS_ENV says self-hosted — this is the switch (audit A-006).
+      # It never changes what an org is billed for. Set AEGIS_PLAN_FLOOR=free to gate each
+      # org by its own plan instead; a floor above free with AEGIS_ENV=staging or prod is
+      # refused at startup.
+      AEGIS_PLAN_FLOOR: ${AEGIS_PLAN_FLOOR:-enterprise}
       PORT: "8080"
       AEGIS_BIND: 0.0.0.0:8080
       AEGIS_BASE_URL: ${AEGIS_API_PUBLIC_URL:-http://localhost:8080}

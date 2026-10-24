@@ -263,6 +263,9 @@ export default function SettingsPage() {
   }
 
   const organization = org?.organization;
+  // The walkthrough covers Team/Enterprise features, so it follows the plan features are
+  // evaluated at (a self-hosted plan floor included); the Plan card shows the billed plan.
+  const featurePlan = plan?.effective_plan ?? plan?.plan;
 
   return (
     <>
@@ -345,7 +348,7 @@ export default function SettingsPage() {
         </Card>
 
         {(role === "owner" || role === "admin") &&
-          (plan?.plan === "team" || plan?.plan === "enterprise") && (
+          (featurePlan === "team" || featurePlan === "enterprise") && (
             <Card className="p-6">
               <div className="flex items-center justify-between gap-4">
                 <div>
