@@ -286,6 +286,7 @@ fn run_cache(out: &Path) -> Result<()> {
         .enable_all()
         .build()?;
     runtime.block_on(async {
+        ensure_dir(out)?;
         let cases = cache::load()?;
         let (embedder, embedder_name) = embedder::load();
         eprintln!(
@@ -295,6 +296,64 @@ fn run_cache(out: &Path) -> Result<()> {
         let mut results = Vec::new();
         let mut legacy = cache::legacy::LegacyCache::new(embedder.clone());
         results.push(cache::evaluate(&mut legacy, &embedder_name, &cases).await);
+        let mut v2 = cache::v2::CacheV2::new(embedder.clone());
+        results.push(cache::evaluate(&mut v2, &embedder_name, &cases).await);
+        if std::env::var("AEGIS_EVAL_EXPLAIN").is_ok() {
+            let v2_metrics = results.last().expect("just pushed");
+            for case in &cases {
+                let missed = v2_metrics.missed_ids.contains(&case.id);
+                let false_hit = v2_metrics
+                    .false_hit_ids
+                    .iter()
+                    .any(|f| f.starts_with(&format!("{}<-", case.id)));
+                if missed || false_hit {
+                    eprintln!(
+                        "{} {} [{}] {:?}: {}",
+                        if missed { "MISS" } else { "FALSE" },
+                        case.id,
+                        case.category,
+                        case.probe.request.last_user_message().unwrap_or_default(),
+                        v2.explain(&case.probe).await
+                    );
+                }
+            }
+        }
+        // Threshold sweep, reported rather than tuned: the dataset has no held-out split.
+        let mut sweep = Vec::new();
+        for threshold in [0.70f32, 0.75, 0.80, 0.85, 0.90, 0.95] {
+            let mut s = cache::v2::CacheV2::with_threshold(
+                embedder.clone(),
+                threshold,
+                format!("v2 @ {threshold:.2}"),
+            );
+            sweep.push(cache::evaluate(&mut s, &embedder_name, &cases).await);
+        }
+        std::fs::write(
+            out.join("cache-threshold-sweep.md"),
+            cache::markdown(&sweep),
+        )
+        .ok();
+        // The held-out set: written after the v2 rules were frozen, never used to tune them.
+        let holdout = cache::load_from("docs/evals/datasets/cache_holdout.jsonl")?;
+        let mut held = Vec::new();
+        let mut legacy_h = cache::legacy::LegacyCache::new(embedder.clone());
+        held.push(cache::evaluate(&mut legacy_h, &embedder_name, &holdout).await);
+        let mut v2_h = cache::v2::CacheV2::new(embedder.clone());
+        held.push(cache::evaluate(&mut v2_h, &embedder_name, &holdout).await);
+        let held_table = cache::markdown(&held);
+        std::fs::write(out.join("cache-holdout.md"), &held_table)?;
+        std::fs::write(
+            out.join("cache-holdout.json"),
+            serde_json::to_string_pretty(&held)?,
+        )?;
+        println!("\nHeld-out set ({} cases):\n{held_table}", holdout.len());
+        for m in &held {
+            println!(
+                "{} (held-out): false hits = {:?}",
+                m.strategy, m.false_hit_ids
+            );
+            println!("{} (held-out): missed     = {:?}", m.strategy, m.missed_ids);
+        }
         ensure_dir(out)?;
         std::fs::write(
             out.join("cache.json"),

@@ -12,6 +12,7 @@
 //! that matters most), and the cost/latency saved by correct hits.
 
 pub mod legacy;
+pub mod v2;
 
 use crate::routing::dataset::CODING_AGENT_PROMPT;
 use crate::util::{filler_text, fnv1a, repo_root};
@@ -124,7 +125,14 @@ pub struct Case {
 }
 
 pub fn load() -> Result<Vec<Case>> {
-    let path = repo_root().join("docs/evals/datasets/cache.jsonl");
+    load_from("docs/evals/datasets/cache.jsonl")
+}
+
+/// Load cases from a dataset file relative to the repository root. The held-out set
+/// (`cache_holdout.jsonl`) was written after the v2 rules were developed on the main set and
+/// is never used to change them.
+pub fn load_from(relative: &str) -> Result<Vec<Case>> {
+    let path = repo_root().join(relative);
     let text =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let mut cases = Vec::new();
@@ -133,7 +141,7 @@ pub fn load() -> Result<Vec<Case>> {
             continue;
         }
         let raw: RawCase = serde_json::from_str(line)
-            .with_context(|| format!("cache.jsonl:{} is not a valid case", n + 1))?;
+            .with_context(|| format!("{relative}:{} is not a valid case", n + 1))?;
         let probe_spec = raw.probe.inherit(&raw.seed);
         let seed = build(&raw.seed)?;
         let probe = build(&probe_spec)?;

@@ -2,6 +2,47 @@
 
 Every recorded run, newest first. Each entry links its full result set.
 
+## 2026-10-25 — Cache v2 policy (cache::v2, not yet in the request path) — `results/2026-10-25-cache-v2/`
+
+v2 = injective keys over every content part, images, tools, format and sampling (A-005,
+A-032); never-cache rules (time-sensitive, variety, zero retention); user-scoped personal
+requests; semantic matching only inside an identical context key, at a fixed a-priori
+threshold (0.82), behind the salient-token guard; poisoning gate and quality admission
+(A-009, A-011). bge-small-en-v1.5 embeddings via ONNX, as in the baseline.
+
+**Main set (119 cases — the rules were developed on it; in-sample):**
+
+| strategy | hit rate | false-hit rate | false hits | $ saved | $ "saved" by wrong answers |
+|---|---|---|---|---|---|
+| legacy | 97.7% | 50.4% | 60 | $0.0185 | $0.0344 |
+| **v2** | 68.2% | **0.0%** | **0** | $0.0128 | $0.0000 |
+
+**Held-out set (50 new cases, `datasets/cache_holdout.jsonl`, committed before v2 was run on
+it):**
+
+| strategy | hit rate | false-hit rate | false hits |
+|---|---|---|---|
+| legacy | 95.0% | 50.0% | 25 |
+| **v2, frozen (first and only blind run)** | 70.0% | **4.0%** | 2 |
+| v2 after fixing the two gaps it exposed (post-hoc, no longer blind) | 70.0% | 0.0% | 0 |
+
+The two blind false hits were general gaps, fixed generally: "last night" was missing from
+the time-sensitive vocabulary, and "generate 5 startup ideas" asked for variety without
+being classified creative. The frozen 4.0% is the honest out-of-sample number.
+
+- v2 cuts wrong answers from one in two probes to essentially none, on both sets, at the
+  cost of ~30% of true paraphrases missing (a miss costs one model call; a false hit serves a
+  wrong answer to a customer). Every category except paraphrase is now fully correct:
+  context 10/10, personal 6/6, quality tier 6/6, time-sensitive 6/6, near-duplicates 42/42.
+- The misses are mostly synonym swaps the guard cannot tell from meaning swaps (avatar /
+  profile picture, payment methods / pay with, offline / without internet). The threshold
+  sweep (`cache-threshold-sweep.md`) is flat from 0.70 to 0.90: the guard, not the threshold,
+  decides. Next lever for hit rate: an LLM or cross-encoder verifier on guard rejections with
+  high similarity — not built; it would add a model call to the hit path.
+- Measurement caveat: the guard and rules were developed by the author of the main set; the
+  held-out set reduces but does not remove that bias. Production false-hit rate needs
+  sampled verification of real hits (planned with the request-path integration).
+
 ## 2026-10-24 — Compression v2 (engine::compression, not yet in the request path) — `results/2026-10-24-compression-v2/`
 
 **Eval changes in this run (applied to every strategy, so the legacy row is re-measured):**
