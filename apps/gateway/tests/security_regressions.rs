@@ -596,6 +596,53 @@ async fn a006_a_plan_floor_unlocks_a_free_org_without_changing_what_it_is_billed
     }
 }
 
+/// ST5 review of A-006: a floor raises an organisation's limits; it never lowers them.
+/// `api` ranks as `free` on the plan ladder, so a Pro or Team floor made an api org's
+/// effective plan `pro`/`team` — and its organisation window 600 or 3,000 requests a
+/// minute instead of the 10,000 the api plan is sold at. Pins both what the dashboard is
+/// told and what the limiter enforces.
+#[tokio::test]
+async fn a006_a_plan_floor_never_lowers_an_api_orgs_request_limit() {
+    let Some((_, pool)) = setup().await else {
+        return skip("a006_a_plan_floor_never_lowers_an_api_orgs_request_limit");
+    };
+
+    for floor in [PlanTier::Pro, PlanTier::Team] {
+        let state = deployment(&pool, Environment::SelfHosted, Some(floor));
+        let fixture = common::create_org_on_plan(&pool, "a006-api-floor", "api").await;
+        let headers = owner_session(&pool, &fixture).await;
+
+        let plan =
+            body_json(management::billing_plan(State(state.clone()), headers.clone()).await).await;
+        assert_eq!(plan["plan"], "api");
+        // Features follow the floor — raising them is what a floor is for...
+        assert_eq!(plan["effective_plan"], floor.as_str(), "{floor:?}");
+        // ...but the request limit stays the api plan's own.
+        assert_eq!(
+            plan["limits"]["requests_per_minute"], 10_000,
+            "a {floor:?} floor must not lower an api org's window"
+        );
+
+        // And the limiter enforces the number the dashboard shows.
+        let (key, _) = create_key(&pool, &fixture, "a006-api-floor").await;
+        let auth = aegis_gateway::middleware::auth::authenticate_api_key(&state, &key)
+            .await
+            .expect("a fresh key authenticates");
+        let decision = aegis_gateway::middleware::rate_limit::check(
+            state.store.as_ref(),
+            &auth,
+            &state.config,
+        )
+        .await
+        .expect("rate limit check");
+        assert!(decision.allowed);
+        assert_eq!(decision.scope, "organization");
+        assert_eq!(decision.limit, 10_000, "{floor:?}");
+
+        cleanup(&pool, &fixture).await;
+    }
+}
+
 /// A-004: the semantic cache's embedder spends only credentials the requesting
 /// organisation is entitled to — the deployment's own pooled key, or the organisation's
 /// own org-level BYOK key. Its own module so its helpers and imports stay out of the way

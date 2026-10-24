@@ -4401,7 +4401,9 @@ pub async fn billing_plan(State(state): State<AppState>, headers: HeaderMap) -> 
                 "savings_share_percent": org.savings_share_bp as f64 / 100.0,
                 "subscription_mc": crate::billing::invoice::subscription_price(&org.plan).as_i64(),
                 "limits": {
-                    "requests_per_minute": rate_limit::org_limit_for_plan(effective_plan),
+                    // The window the limiter enforces: never below the stored plan's own
+                    // (an `api` org under a Pro or Team floor keeps its 10,000).
+                    "requests_per_minute": rate_limit::effective_org_limit(&state.config, &org.plan),
                     "monthly_request_allowance": if effective_plan == "free" {
                         Some(state.config.free_tier_monthly_requests)
                     } else {
