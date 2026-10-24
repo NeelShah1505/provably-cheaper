@@ -6,6 +6,7 @@ exactly what to do and what it unblocks. Ordered by urgency.
 | ID | Urgency | Action | Unblocks |
 |----|---------|--------|----------|
 | FA-002 | **URGENT, today** | Disable the 10 demo accounts on every deployed instance (see below) | Closes a live account-takeover hole |
+| FA-005 | **URGENT, today** | Rotate every production secret printed into GitLab CI job logs; erase those logs | Closes a credential leak |
 | FA-001 | High | Provide provider API keys for live evals | Live quality evals (offline evals already run) |
 | FA-003 | High | Confirm the self-hosted default plan | Correct plan gating on the office server |
 | FA-004 | Medium | Decide whether `docs/` goes to the company GitLab | Pushing this branch |
@@ -31,6 +32,29 @@ DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE email LIKE '%@
 ```
 
 Then check the audit log for any `user.login` by those users that you did not perform.
+
+## FA-005 — URGENT: production secrets are printed in GitLab CI job logs
+
+`.gitlab-ci.yml` (commits `c5068ae` / `a4772d0`, "added a step to view the generated env
+file") runs `cat infra/self-hosted.env` on every deploy. That file contains
+`PROD_DATABASE_URL` (with the DB password), `AEGIS_MASTER_KEY` (decrypts every stored
+provider key), `REDIS_PASSWORD`, `SMTP_PASSWORD`, `RESEND_API_KEY` and
+`AEGIS_LICENSE_KEY`. GitLab only masks variables flagged "masked" *and* in a maskable
+format; a base64 master key or a URL with `@` in it often is not. Assume every value is
+readable by anyone who can open the pipeline logs.
+
+The `claude-overhaul` branch removes the `cat` step. You still need to:
+
+1. In GitLab → CI/CD → Pipelines, **erase the job logs** of every `PROD_deploy` run since
+   `c5068ae` (each job page has an "Erase job log" button).
+2. **Rotate**: the Postgres password (then update `PROD_DATABASE_URL`), `REDIS_PASSWORD`,
+   `SMTP_PASSWORD`, `RESEND_API_KEY`. Mark each GitLab variable as *Masked* and *Protected*.
+3. **`AEGIS_MASTER_KEY`** cannot simply be replaced: stored provider keys are encrypted
+   with it. Follow `docs/runbooks/master-key-rotation.md` (added on this branch) to
+   re-encrypt, or, if the stored provider keys are few, delete them in the dashboard,
+   rotate the master key, and re-enter them. Also rotate the upstream provider keys
+   themselves (OpenAI/Anthropic/etc. dashboards): whoever holds the old master key and a DB
+   dump can decrypt them.
 
 ## FA-001 — Provider API keys for live evaluation
 

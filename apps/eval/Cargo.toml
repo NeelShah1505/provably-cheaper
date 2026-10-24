@@ -1,0 +1,31 @@
+[package]
+name = "aegis-eval"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Offline evaluation harness for the three Aegis pillars (routing, caching, compression)"
+
+# A separate crate on purpose: nothing in here may ever ship inside the gateway binary.
+# It links the gateway as a library and drives the real engine code, old and new, against
+# committed datasets in docs/evals/.
+
+[dependencies]
+aegis-gateway = { path = "../gateway" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+async-trait = "0.1"
+
+[features]
+# Real 384-dim bge-small embeddings for the semantic-cache eval. Without it the cache eval
+# still runs, using the gateway's deterministic test embedder, and says so in its output.
+local-embeddings = ["aegis-gateway/local-embeddings"]
+
+[[bin]]
+name = "aegis-eval"
+path = "src/main.rs"

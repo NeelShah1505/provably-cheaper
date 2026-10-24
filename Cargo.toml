@@ -1,5 +1,5 @@
 [workspace]
-members = ["apps/gateway"]
+members = ["apps/gateway", "apps/eval"]
 resolver = "2"
 
 [workspace.package]

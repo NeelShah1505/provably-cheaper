@@ -19,11 +19,15 @@ WORKDIR /build
 # This is the difference between a 30-second rebuild and a 5-minute one.
 COPY Cargo.toml Cargo.lock rustfmt.toml ./
 COPY apps/gateway/Cargo.toml apps/gateway/Cargo.toml
+# The eval harness is a workspace member, so cargo needs its manifest to load the
+# workspace at all. Only a stub is ever built here; eval code never enters the image.
+COPY apps/eval/Cargo.toml apps/eval/Cargo.toml
 
 ARG CARGO_FEATURES=""
 
 # A stub source tree lets `cargo build` compile dependencies without the real code.
-RUN mkdir -p apps/gateway/src/bin apps/gateway/benches \
+RUN mkdir -p apps/gateway/src/bin apps/gateway/benches apps/eval/src \
+    && echo "fn main() {}" > apps/eval/src/main.rs \
     && echo "fn main() {}" > apps/gateway/src/main.rs \
     && echo "" > apps/gateway/src/lib.rs \
     && echo "fn main() {}" > apps/gateway/src/bin/dump_features.rs \

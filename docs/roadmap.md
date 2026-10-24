@@ -15,14 +15,17 @@ running log; this file is the checklist. Status: `todo` · `doing` · `done` · 
 
 | ID | Task | Status |
 |----|------|--------|
-| A1 | `docs/audit.md` — full audit incl. deep pillar audit | todo |
+| A1 | `docs/audit.md` — full audit incl. deep pillar audit (48 findings: 5 Critical, 20 High) | done |
 
 ## 3. Safety net
 
 | ID | Task | Status |
 |----|------|--------|
-| S1 | Integration tests running against an isolated real DB (documented, scripted) | todo |
-| S2 | Baseline eval harness for all three pillars; record OLD scores | todo |
+| S1 | `scripts/test-integration.sh`: integration tests against an isolated real DB by default | todo |
+| S2a | Eval crate `apps/eval` + routing dataset (198 items) + world model | doing |
+| S2b | Routing baseline (legacy router) recorded | todo |
+| S2c | Cache eval dataset + baseline (legacy fingerprint + semantic) recorded | todo |
+| S2d | Compression eval dataset + baseline (legacy compressor) recorded | todo |
 
 ## 4. Stabilize (all Critical + High)
 
@@ -30,8 +33,16 @@ running log; this file is the checklist. Status: `todo` · `doing` · `done` · 
 |----|------|--------|
 | ST1 | Neutralise seeded demo accounts (A-001) | todo |
 | ST2 | Signup can no longer self-grant paid plans; default plan `free` (A-002) | todo |
-| ST3 | Fix the remaining failing DB-backed tests (A-003) | todo |
-| ST4 | Remaining Critical/High findings from `audit.md` | todo |
+| ST3 | Remove secret-printing CI step; add a test gate before deploy (A-003, A-022) | todo |
+| ST4 | Embedding credentials never cross orgs (A-004) | todo |
+| ST5 | Plan gating independent of environment; fix DB tests (A-006, A-021, A-043, A-044) | todo |
+| ST6 | Trusted-proxy client IP (A-007) | todo |
+| ST7 | API key reveal off by default, per-tenant key (A-008) | todo |
+| ST8 | Streaming runaway retry + whole-body timeout (A-015, A-016) | todo |
+| ST9 | Budget reservation for `auto`; timeout releases reservation (A-019, A-034) | todo |
+| ST10 | Master-key rotation tool + `docs/runbooks/master-key-rotation.md` (A-039) | todo |
+| ST11 | CSP + HSTS on the dashboard (A-035); design-token lint (A-040) | todo |
+| — | Cache/compression/routing High findings are fixed by the pillar rebuilds (P1–P3) | — |
 
 ## 5. Rebuild the three pillars
 

@@ -1,0 +1,28 @@
+{"id":"chat-01","task":"chat","d":0.05,"out":40,"req":"auto","p":"hey! how's it going?"}
+{"id":"chat-02","task":"chat","d":0.08,"out":60,"req":"openai/gpt-5","p":"thanks, that fixed it. you're a lifesaver"}
+{"id":"chat-03","task":"chat","d":0.12,"out":120,"req":"auto","p":"I'm bored at work. Give me three quick ideas to take a 5 minute break that aren't scrolling my phone."}
+{"id":"chat-04","task":"chat","d":0.30,"out":250,"req":"anthropic/claude-sonnet-4-6","p":"I've got a job offer from a startup paying 15% more but my current job has great people. How should I think about this decision?"}
+{"id":"chat-05","task":"chat","d":0.15,"out":120,"req":"auto","p":"can you debug my relationship with my mom? she keeps calling during my meetings lol. how do i set boundaries nicely"}
+{"id":"chat-06","task":"chat","d":0.20,"out":150,"req":"auto","sys":"You are Aria, a friendly support assistant for Pebble, a habit-tracking app. Be warm and concise.","p":"hi aria, the app keeps forgetting my streak when I travel across time zones. any idea why?"}
+{"id":"chat-07","task":"chat","d":0.10,"out":50,"req":"google/gemini-2.5-pro","p":"good morning :)"}
+{"id":"chat-08","task":"chat","d":0.35,"out":300,"req":"auto","p":"My cofounder and I disagree on whether to raise a seed round now or wait 6 months for more traction. We have $400k ARR growing 12% MoM and 9 months runway. Talk me through the tradeoffs."}
+{"id":"chat-09","task":"chat","d":0.06,"out":30,"req":"auto","p":"ok cool"}
+{"id":"chat-10","task":"chat","d":0.18,"out":100,"req":"openai/gpt-4o","p":"What's a nice way to tell a coworker their music is too loud without being awkward?"}
+{"id":"chat-11","task":"chat","d":0.25,"out":200,"req":"auto","sys":"You are a concierge for a boutique hotel in Lisbon. Recommend only real, well-known places.","p":"We have one evening in Lisbon, love seafood and a view. What would you suggest?"}
+{"id":"chat-12","task":"chat","d":0.12,"out":80,"req":"auto","p":"step by step, how do I boil an egg so the yolk is still a bit runny?"}
+{"id":"qa-01","task":"factual_qa","d":0.04,"out":15,"req":"auto","p":"What is the capital of Australia?"}
+{"id":"qa-02","task":"factual_qa","d":0.06,"out":20,"req":"openai/gpt-5","p":"what does HTTP 429 mean"}
+{"id":"qa-03","task":"factual_qa","d":0.08,"out":30,"req":"auto","p":"How many bytes are in a kibibyte?"}
+{"id":"qa-04","task":"factual_qa","d":0.15,"out":80,"req":"auto","p":"What's the difference between TCP and UDP in one paragraph?"}
+{"id":"qa-05","task":"factual_qa","d":0.10,"out":40,"req":"anthropic/claude-opus-4-7","p":"Who wrote 'The Left Hand of Darkness'?"}
+{"id":"qa-06","task":"factual_qa","d":0.22,"out":120,"req":"auto","p":"Explain like I'm five what a database index is."}
+{"id":"qa-07","task":"factual_qa","d":0.40,"out":200,"req":"auto","p":"What are the main differences between GDPR and CCPA regarding the right to deletion, and which exceptions apply under each?"}
+{"id":"qa-08","task":"factual_qa","d":0.12,"out":40,"req":"auto","p":"default port for postgres?"}
+{"id":"qa-09","task":"factual_qa","d":0.50,"out":250,"req":"openai/gpt-5","p":"Under ASC 606, how should a SaaS company recognize revenue for a 3-year contract with an upfront implementation fee that is not distinct from the subscription?"}
+{"id":"qa-10","task":"factual_qa","d":0.18,"out":60,"req":"auto","p":"Is it safe to store passwords hashed with SHA-256? Short answer please."}
+{"id":"qa-11","task":"factual_qa","d":0.30,"out":150,"req":"auto","p":"What is the mechanism of action of metformin?"}
+{"id":"qa-12","task":"factual_qa","d":0.07,"out":20,"req":"google/gemini-2.5-flash","p":"What year did the Berlin Wall fall?"}
+{"id":"qa-13","task":"factual_qa","d":0.55,"out":300,"req":"auto","p":"How does Raft handle a leader that is partitioned away from the majority but still receives client writes? What happens to those writes when the partition heals?"}
+{"id":"qa-14","task":"factual_qa","d":0.14,"out":50,"req":"auto","p":"What does the -n flag do in grep?"}
+{"id":"qa-15","task":"factual_qa","d":0.35,"out":180,"req":"anthropic/claude-sonnet-4-6","p":"What are the tax implications of exercising ISOs vs NSOs in the US, briefly?"}
+{"id":"qa-16","task":"factual_qa","d":0.09,"out":25,"req":"auto","p":"Convert 10 kilometers to miles"}
