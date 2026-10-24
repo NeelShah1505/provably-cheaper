@@ -220,6 +220,13 @@ pub struct Config {
     /// exact behaviour today, where a remote embedder's `is_local() == false` skips the
     /// semantic tier entirely. See `routes::openai_compat::semantic_lookup_worth_it`.
     pub semantic_cache_allow_remote_embedding: bool,
+    /// The one model a remote (non-ONNX) embedder asks for vectors —
+    /// `AEGIS_EMBEDDING_MODEL`, canonical `provider/model`, default
+    /// [`crate::cache::embed::DEFAULT_EMBEDDING_MODEL`]. Explicit and fixed because the
+    /// semantic cache can only compare vectors from one model with each other; before
+    /// audit A-036 the model was whichever non-chat model a `HashMap` yielded first, which
+    /// differed between replicas and could be a text-to-speech or moderation model.
+    pub embedding_model: String,
     /// How long a semantic-cache entry stays servable, sliding on every hit — the same
     /// TTL-plus-purge discipline the durable tier has (ADR-008) and the semantic tier
     /// lacked entirely until the competitive analysis flagged it (§3.1). A stale
@@ -371,6 +378,9 @@ impl Config {
             )
             .map(|v| !v.eq_ignore_ascii_case("false") && v != "0")
             .unwrap_or(true),
+            embedding_model: opt("AEGIS_EMBEDDING_MODEL")
+                .map(|v| v.trim().to_string())
+                .unwrap_or_else(|| crate::cache::embed::DEFAULT_EMBEDDING_MODEL.to_string()),
             semantic_cache_ttl: Duration::from_secs(num(
                 "AEGIS_SEMANTIC_CACHE_TTL_SECS",
                 7 * 24 * 3600,
@@ -429,6 +439,7 @@ impl Config {
             provider_health_interval_hours: 6,
             semantic_similarity_threshold: 0.95,
             semantic_cache_allow_remote_embedding: false,
+            embedding_model: crate::cache::embed::DEFAULT_EMBEDDING_MODEL.to_string(),
             semantic_cache_ttl: Duration::from_secs(7 * 24 * 3600),
             durable_cache_ttl_days: 30,
             max_tokens_per_request: 16_384,
@@ -475,6 +486,18 @@ impl Config {
             return Err(AegisError::Config(
                 "AEGIS_SEMANTIC_THRESHOLD must be between 0.0 and 1.0".into(),
             ));
+        }
+        // A-036: `provider/model`, so the provider is never guessed, and an embedding
+        // model, so a text-to-speech or moderation model is never asked for vectors.
+        let canonical = self
+            .embedding_model
+            .split_once('/')
+            .is_some_and(|(provider, model)| !provider.is_empty() && !model.is_empty());
+        if !canonical || !crate::cache::embed::is_embedding_model(&self.embedding_model) {
+            return Err(AegisError::Config(format!(
+                "AEGIS_EMBEDDING_MODEL must name an embedding model as provider/model, e.g. {}",
+                crate::cache::embed::DEFAULT_EMBEDDING_MODEL
+            )));
         }
         if self.durable_cache_ttl_days < 1 {
             return Err(AegisError::Config(
@@ -848,6 +871,38 @@ mod tests {
         assert!(config.validate().is_err());
         config.semantic_similarity_threshold = 0.95;
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn a036_the_embedding_model_must_be_an_explicit_embedding_model() {
+        let mut config = Config::for_tests();
+        assert_eq!(
+            config.embedding_model,
+            crate::cache::embed::DEFAULT_EMBEDDING_MODEL
+        );
+        assert!(config.validate().is_ok());
+
+        for accepted in ["mistral/mistral-embed", "google/gemini-embedding-001"] {
+            config.embedding_model = accepted.to_string();
+            assert!(config.validate().is_ok(), "{accepted}");
+        }
+        // Speech, transcription, moderation and chat models are all `supports_chat: false`
+        // or chat-only — none of them produces a vector. A bare name leaves the provider
+        // to a HashMap scan, which is the nondeterminism A-036 removes.
+        for refused in [
+            "openai/tts-1",
+            "openai/whisper-1",
+            "openai/omni-moderation-latest",
+            "openai/gpt-4o-mini",
+            "text-embedding-3-small",
+            "/text-embedding-3-small",
+            "openai/",
+            "",
+        ] {
+            config.embedding_model = refused.to_string();
+            let err = config.validate().expect_err(refused);
+            assert!(err.to_string().contains("AEGIS_EMBEDDING_MODEL"), "{err}");
+        }
     }
 
     #[test]

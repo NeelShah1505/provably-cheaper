@@ -70,10 +70,13 @@ fn embed_latency(c: &mut Criterion) {
 
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime for the async embed() call");
 
+    // A local model takes no credential, so whose request this is does not matter.
+    let org_id = uuid::Uuid::nil();
+
     let mut group = c.benchmark_group("onnx_embed");
     for (label, text) in workload_texts() {
         group.bench_with_input(BenchmarkId::from_parameter(label), &text, |b, text| {
-            b.iter(|| runtime.block_on(embedder.embed(black_box(text))));
+            b.iter(|| runtime.block_on(embedder.embed(org_id, black_box(text))));
         });
     }
     group.finish();

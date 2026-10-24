@@ -730,14 +730,20 @@ pub async fn execute_with_headroom(
         && worth_it
     {
         let text = semantic::embedding_text(&request);
-        if let Some(embedding) = state.embedder.embed(&text).await {
+        // Embedded on this organisation's behalf: a remote embedder may only spend a
+        // credential the organisation is entitled to (A-004).
+        if let Some(embedding) = state.embedder.embed(auth.org_id, &text).await {
             let domain = semantic_classification.domain;
             let semantic_cache = SemanticCache::with_domain(
                 state.semantic_store.as_ref(),
                 state.config.semantic_similarity_threshold,
                 domain,
             );
-            let semantic_context = semantic::SemanticContext::of(&request, affinity_key.clone());
+            let semantic_context = semantic::SemanticContext::of(
+                &request,
+                affinity_key.clone(),
+                state.embedder.model_id(),
+            );
             match semantic_cache
                 .get(
                     &embedding,
@@ -1048,7 +1054,13 @@ pub async fn execute_with_headroom(
             state.semantic_store.as_ref(),
             state.config.semantic_similarity_threshold,
         );
-        let semantic_context = semantic::SemanticContext::of(&request, affinity_key.clone());
+        // The same embedder produced `embedding` above, so this names its model and
+        // files the entry in that model's collection (A-036).
+        let semantic_context = semantic::SemanticContext::of(
+            &request,
+            affinity_key.clone(),
+            state.embedder.model_id(),
+        );
         let _ = semantic_cache
             .put(
                 embedding,
@@ -2163,14 +2175,18 @@ async fn stream_chat(
             ))
     {
         let text = semantic::embedding_text(&request);
-        if let Some(embedding) = state.embedder.embed(&text).await {
+        if let Some(embedding) = state.embedder.embed(auth_context.org_id, &text).await {
             let domain = semantic_classification.domain;
             let semantic_cache = SemanticCache::with_domain(
                 state.semantic_store.as_ref(),
                 state.config.semantic_similarity_threshold,
                 domain,
             );
-            let semantic_context = semantic::SemanticContext::of(&request, affinity_key.clone());
+            let semantic_context = semantic::SemanticContext::of(
+                &request,
+                affinity_key.clone(),
+                state.embedder.model_id(),
+            );
             if let Ok(Some(hit)) = semantic_cache
                 .get(
                     &embedding,
@@ -3524,6 +3540,84 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(second.cache, CacheOutcome::Miss);
+        assert_eq!(mock.call_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a036_a_semantic_hit_never_crosses_embedding_models() {
+        /// The same vector for every text, under a model name of its own: two of these are
+        /// two embedding models of equal dimension whose outputs look identical — the case
+        /// where a cross-model comparison raises no error and scores a perfect match.
+        struct ConstantUnder(&'static str);
+
+        #[async_trait::async_trait]
+        impl crate::cache::embed::Embedder for ConstantUnder {
+            async fn embed(&self, _org_id: Uuid, text: &str) -> Option<Vec<f32>> {
+                (!text.trim().is_empty()).then(|| vec![1.0, 0.0, 0.0])
+            }
+            fn model_id(&self) -> &str {
+                self.0
+            }
+            fn is_local(&self) -> bool {
+                true
+            }
+        }
+
+        let mock = Arc::new(MockProvider::returning("Paris"));
+        let replica_a = AppState {
+            embedder: Arc::new(ConstantUnder("test/model-a")),
+            ..test_state(Arc::clone(&mock))
+        };
+        // Another replica — or the same one after a restart — embedding with a different
+        // model, against the same vector store. Before A-036 the remote model was a
+        // HashMap pick, so this was an ordinary deployment, not a contrived one.
+        let replica_b = AppState {
+            embedder: Arc::new(ConstantUnder("test/model-b")),
+            ..replica_a.clone()
+        };
+        let auth = auth_context("pro");
+
+        execute(
+            &replica_a,
+            &auth,
+            NormalizedRequest::simple("mock/mock-premium", "What is the capital of France?"),
+            RoutingHint::Auto,
+        )
+        .await
+        .unwrap();
+
+        let across_models = execute(
+            &replica_b,
+            &auth,
+            NormalizedRequest::simple(
+                "mock/mock-premium",
+                "Which city is the capital city of the country France?",
+            ),
+            RoutingHint::Auto,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            across_models.cache,
+            CacheOutcome::Miss,
+            "a vector from another embedding model must never be compared, let alone served"
+        );
+        assert_eq!(mock.call_count(), 2);
+
+        // Back on the first model, a reworded repeat still hits: the miss above was the
+        // vector-space boundary, not a broken semantic tier.
+        let same_model = execute(
+            &replica_a,
+            &auth,
+            NormalizedRequest::simple(
+                "mock/mock-premium",
+                "Tell me which city is the capital of France.",
+            ),
+            RoutingHint::Auto,
+        )
+        .await
+        .unwrap();
+        assert_eq!(same_model.cache, CacheOutcome::Semantic);
         assert_eq!(mock.call_count(), 2);
     }
 

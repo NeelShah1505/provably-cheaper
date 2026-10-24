@@ -25,11 +25,16 @@
 //! (§3.9/§3.10): before these guards, "same wording, temperature 0.5" could be served the
 //! answer stored for temperature 0.0.
 //!
-//! # Tenant isolation
+//! # Tenant isolation, and vector-space isolation
 //!
-//! Each organisation gets its own Qdrant collection, named from its id. A query cannot
+//! Each organisation gets its own Qdrant collections, named from its id. A query cannot
 //! reach another tenant's vectors, for the same structural reason the exact cache keys
 //! are org-prefixed.
+//!
+//! Within an organisation there is one collection per embedding model and dimension
+//! ([`collection_name`]), so a query vector is only ever compared against vectors the same
+//! model produced (audit A-036). A cosine similarity between vectors from two different
+//! models is a number with no meaning, and a threshold can still pass it.
 
 use crate::error::{AegisError, Result};
 use crate::types::{NormalizedRequest, NormalizedResponse};
@@ -66,6 +71,12 @@ pub struct SemanticEntry {
     /// question is a follow-up, not a repeat.
     #[serde(default)]
     pub conversation: Option<String>,
+    /// The embedding model that produced this entry's vector (A-036). The entry lives in
+    /// that model's own collection; recording it here as well lets the guard refuse a
+    /// cross-model match outright should a vector ever be found anywhere else. Empty on
+    /// entries written before this field existed, which therefore never match.
+    #[serde(default)]
+    pub embedding_model: String,
 }
 
 /// The identity a stored entry must match, beyond cosine similarity, to be served.
@@ -77,17 +88,26 @@ pub struct SemanticContext {
     pub params_digest: String,
     /// The current conversation's affinity key, when one exists.
     pub conversation: Option<String>,
+    /// The embedding model that produced this request's vector — `Embedder::model_id` —
+    /// which picks the collection searched and written, and which a match must share.
+    pub embedding_model: String,
 }
 
 impl SemanticContext {
     /// Build the guard context for a request. The conversation key is the same
     /// org-scoped stem hash conversation affinity uses, so the two features partition
-    /// conversations identically.
-    pub fn of(request: &NormalizedRequest, conversation: Option<String>) -> Self {
+    /// conversations identically. `embedding_model` is the embedder's
+    /// [`model_id`](crate::cache::embed::Embedder::model_id).
+    pub fn of(
+        request: &NormalizedRequest,
+        conversation: Option<String>,
+        embedding_model: &str,
+    ) -> Self {
         SemanticContext {
             requested_model: request.model.clone(),
             params_digest: params_digest(request),
             conversation,
+            embedding_model: embedding_model.to_string(),
         }
     }
 
@@ -102,6 +122,9 @@ impl SemanticContext {
         let ttl_secs = ttl.as_secs() as i64;
         if entry.stored_at + ttl_secs < now_unix {
             return Err(SemanticReject::Expired);
+        }
+        if entry.embedding_model != self.embedding_model {
+            return Err(SemanticReject::EmbeddingModelMismatch);
         }
         if entry.requested_model != self.requested_model {
             return Err(SemanticReject::ModelMismatch);
@@ -123,6 +146,8 @@ impl SemanticContext {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SemanticReject {
     Expired,
+    /// The stored vector came from a different embedding model than the query's.
+    EmbeddingModelMismatch,
     ModelMismatch,
     ParamsMismatch,
     SameConversation,
@@ -132,6 +157,7 @@ impl SemanticReject {
     pub fn as_str(self) -> &'static str {
         match self {
             SemanticReject::Expired => "expired",
+            SemanticReject::EmbeddingModelMismatch => "embedding_model_mismatch",
             SemanticReject::ModelMismatch => "model_mismatch",
             SemanticReject::ParamsMismatch => "params_mismatch",
             SemanticReject::SameConversation => "same_conversation",
@@ -208,38 +234,109 @@ pub fn embedding_text(request: &NormalizedRequest) -> String {
     }
 }
 
-/// The Qdrant collection backing one organisation.
-pub fn collection_name(org_id: Uuid) -> String {
+/// The Qdrant collection holding one organisation's vectors from one embedding model at
+/// one dimension.
+///
+/// Tenant isolation is the org id at the front. Vector-space isolation (A-036) is the
+/// rest: a query vector is only ever compared against vectors the same model produced at
+/// the same dimension, because nothing else is in the collection it searches. Before
+/// A-036 an organisation had a single collection holding whatever its replicas' embedders
+/// happened to produce, with two failure modes. A switch to a model of another dimension
+/// (bge-small's 384 to text-embedding-3-small's 1536) made Qdrant reject every later
+/// search and write for that organisation with a dimension error — its semantic cache
+/// silently over. A switch between two models of the *same* dimension
+/// (text-embedding-ada-002 and text-embedding-3-small are both 1536) raised no error at
+/// all: vectors from different spaces were compared, and the similarity scores meant
+/// nothing.
+///
+/// The name spells out a slug of the model id and the dimension, for an operator reading
+/// Qdrant's collection list, then a short digest of the exact model id and dimension, so
+/// two ids that differ only in punctuation or case can never share a collection.
+pub fn collection_name(org_id: Uuid, embedding_model: &str, dims: usize) -> String {
+    let slug: String = embedding_model
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .take(MAX_MODEL_SLUG)
+        .collect();
+    let mut hasher = Sha256::new();
+    hasher.update(b"aegis-semantic-space-v1\0");
+    hasher.update(embedding_model.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(dims.to_string().as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!(
+        "{}_{slug}_{dims}_{}",
+        org_collection_prefix(org_id),
+        &digest[..8]
+    )
+}
+
+/// How much of the model id a collection name spells out. Qdrant stores each collection
+/// in a directory named after it, so the whole name has to stay well inside a
+/// filesystem's 255-byte limit; the digest keeps truncated names distinct.
+const MAX_MODEL_SLUG: usize = 64;
+
+/// The start of every collection name belonging to `org_id`. On its own it is also the
+/// exact name of the organisation's single pre-A-036 collection, whose vectors came from
+/// an unrecorded mix of models: never searched again, only purged as its entries expire.
+fn org_collection_prefix(org_id: Uuid) -> String {
     format!("aegis_cache_{}", org_id.simple())
+}
+
+/// Whether a collection belongs to `org_id` — one of its per-model collections, or its
+/// pre-A-036 one. Org ids are fixed-width hex, so one organisation's prefix can never be
+/// the start of another organisation's collection name.
+pub(crate) fn is_org_collection(name: &str, org_id: Uuid) -> bool {
+    match name.strip_prefix(&org_collection_prefix(org_id)) {
+        Some(rest) => rest.is_empty() || rest.starts_with('_'),
+        None => false,
+    }
 }
 
 /// Vector storage for the semantic cache.
 ///
 /// A trait so the pipeline can be tested without Qdrant, and so a different vector store
 /// can be substituted without touching the cache logic.
+///
+/// Searches and writes address one collection — an organisation's vectors from one
+/// embedding model at one dimension ([`collection_name`]). The per-organisation
+/// housekeeping (`drop_collection`, `count`, `purge_expired`) covers every collection the
+/// organisation has.
 #[async_trait::async_trait]
 pub trait VectorStore: Send + Sync {
-    /// Nearest neighbour within `org_id`'s collection, if any meets `threshold`.
+    /// Nearest neighbour among `org_id`'s vectors from `embedding_model` at this
+    /// embedding's dimension, if any meets `threshold`.
     async fn search(
         &self,
         org_id: Uuid,
+        embedding_model: &str,
         embedding: &[f32],
         threshold: f32,
     ) -> Result<Option<SemanticHit>>;
 
-    /// Store an entry.
+    /// Store an entry in the collection of the model that embedded it
+    /// (`entry.embedding_model`) at this embedding's dimension, so a vector can only ever
+    /// land among vectors from its own space.
     async fn upsert(&self, org_id: Uuid, embedding: Embedding, entry: SemanticEntry) -> Result<()>;
 
-    /// Delete an organisation's collection.
+    /// Delete every collection an organisation has.
     async fn drop_collection(&self, org_id: Uuid) -> Result<()>;
 
-    /// Number of stored vectors for an organisation.
+    /// Number of stored vectors for an organisation, across all of its collections.
     async fn count(&self, org_id: Uuid) -> Result<usize>;
 
-    /// Physically delete entries stored before `cutoff_unix`. Correctness never depends
-    /// on this — `SemanticCache::get` already refuses expired entries lazily — this is
-    /// storage hygiene, run from the scheduler's nightly window. Returns entries
-    /// removed where the backend can report it; best-effort by design.
+    /// Physically delete entries stored before `cutoff_unix`, in every collection the
+    /// organisation has — the pre-A-036 one included, whose entries are never read again
+    /// and are cleaned out here as they expire. Correctness never depends on this —
+    /// `SemanticCache::get` already refuses expired entries lazily — this is storage
+    /// hygiene, run from the scheduler's nightly window. Returns entries removed where
+    /// the backend can report it; best-effort by design.
     async fn purge_expired(&self, org_id: Uuid, cutoff_unix: i64) -> Result<u64> {
         let _ = (org_id, cutoff_unix);
         Ok(0)
@@ -250,9 +347,12 @@ pub trait VectorStore: Send + Sync {
 ///
 /// Used in development and tests, and correct for a single instance. Linear scan, so it
 /// is only appropriate at small scale — Qdrant handles production.
+///
+/// Keyed by [`collection_name`] exactly as Qdrant is, so the two backends partition
+/// tenants and embedding spaces the same way.
 #[derive(Default)]
 pub struct MemoryVectorStore {
-    collections: dashmap::DashMap<Uuid, Vec<(Embedding, SemanticEntry)>>,
+    collections: dashmap::DashMap<String, Vec<(Embedding, SemanticEntry)>>,
 }
 
 impl MemoryVectorStore {
@@ -267,10 +367,12 @@ impl VectorStore for MemoryVectorStore {
     async fn search(
         &self,
         org_id: Uuid,
+        embedding_model: &str,
         embedding: &[f32],
         threshold: f32,
     ) -> Result<Option<SemanticHit>> {
-        let Some(collection) = self.collections.get(&org_id) else {
+        let name = collection_name(org_id, embedding_model, embedding.len());
+        let Some(collection) = self.collections.get(&name) else {
             return Ok(None);
         };
 
@@ -287,7 +389,8 @@ impl VectorStore for MemoryVectorStore {
     }
 
     async fn upsert(&self, org_id: Uuid, embedding: Embedding, entry: SemanticEntry) -> Result<()> {
-        let mut collection = self.collections.entry(org_id).or_default();
+        let name = collection_name(org_id, &entry.embedding_model, embedding.len());
+        let mut collection = self.collections.entry(name).or_default();
         // Same semantics as the Qdrant backend, where the entry id is the point id and
         // the upsert key: re-storing an entry (the TTL refresh on a hit) replaces it,
         // never duplicates — otherwise every hit would grow the collection by one.
@@ -299,20 +402,29 @@ impl VectorStore for MemoryVectorStore {
     }
 
     async fn drop_collection(&self, org_id: Uuid) -> Result<()> {
-        self.collections.remove(&org_id);
+        self.collections
+            .retain(|name, _| !is_org_collection(name, org_id));
         Ok(())
     }
 
     async fn count(&self, org_id: Uuid) -> Result<usize> {
-        Ok(self.collections.get(&org_id).map(|c| c.len()).unwrap_or(0))
+        Ok(self
+            .collections
+            .iter()
+            .filter(|collection| is_org_collection(collection.key(), org_id))
+            .map(|collection| collection.value().len())
+            .sum())
     }
 
     async fn purge_expired(&self, org_id: Uuid, cutoff_unix: i64) -> Result<u64> {
         let mut removed = 0u64;
-        if let Some(mut collection) = self.collections.get_mut(&org_id) {
+        for mut collection in self.collections.iter_mut() {
+            if !is_org_collection(collection.key(), org_id) {
+                continue;
+            }
             let before = collection.len();
             collection.retain(|(_, entry)| entry.stored_at >= cutoff_unix);
-            removed = (before - collection.len()) as u64;
+            removed += (before - collection.len()) as u64;
         }
         Ok(removed)
     }
@@ -336,6 +448,42 @@ impl QdrantVectorStore {
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base_url.trim_end_matches('/'), path)
     }
+
+    /// Every collection `org_id` has. Qdrant has no prefix query, so this lists all
+    /// collections and filters — per-organisation housekeeping only, never on the
+    /// request path.
+    async fn org_collections(&self, org_id: Uuid) -> Result<Vec<String>> {
+        let response = self
+            .http
+            .get(self.url("/collections"))
+            .send()
+            .await
+            .map_err(|e| AegisError::Store(format!("qdrant list: {e}")))?;
+        if !response.status().is_success() {
+            return Err(AegisError::Store(format!(
+                "qdrant list returned {}",
+                response.status()
+            )));
+        }
+        let listing: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| AegisError::Store(format!("qdrant decode: {e}")))?;
+        Ok(org_collections_in(&listing, org_id))
+    }
+}
+
+/// The names in a Qdrant `GET /collections` response that belong to `org_id`.
+fn org_collections_in(listing: &serde_json::Value, org_id: Uuid) -> Vec<String> {
+    listing
+        .pointer("/result/collections")
+        .and_then(|collections| collections.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|collection| collection.get("name").and_then(|name| name.as_str()))
+        .filter(|name| is_org_collection(name, org_id))
+        .map(str::to_string)
+        .collect()
 }
 
 #[async_trait::async_trait]
@@ -343,10 +491,11 @@ impl VectorStore for QdrantVectorStore {
     async fn search(
         &self,
         org_id: Uuid,
+        embedding_model: &str,
         embedding: &[f32],
         threshold: f32,
     ) -> Result<Option<SemanticHit>> {
-        let collection = collection_name(org_id);
+        let collection = collection_name(org_id, embedding_model, embedding.len());
         let body = serde_json::json!({
             "vector": embedding,
             "limit": 1,
@@ -396,9 +545,10 @@ impl VectorStore for QdrantVectorStore {
     }
 
     async fn upsert(&self, org_id: Uuid, embedding: Embedding, entry: SemanticEntry) -> Result<()> {
-        let collection = collection_name(org_id);
+        let collection = collection_name(org_id, &entry.embedding_model, embedding.len());
         // Create on first write; Qdrant treats an existing collection as a conflict,
-        // which is fine to ignore.
+        // which is fine to ignore — the name already fixes the dimension, so an existing
+        // collection always has the size this vector needs.
         let _ = self
             .http
             .put(self.url(&format!("/collections/{collection}")))
@@ -434,61 +584,67 @@ impl VectorStore for QdrantVectorStore {
     }
 
     async fn drop_collection(&self, org_id: Uuid) -> Result<()> {
-        let collection = collection_name(org_id);
-        self.http
-            .delete(self.url(&format!("/collections/{collection}")))
-            .send()
-            .await
-            .map_err(|e| AegisError::Store(format!("qdrant drop: {e}")))?;
+        for collection in self.org_collections(org_id).await? {
+            self.http
+                .delete(self.url(&format!("/collections/{collection}")))
+                .send()
+                .await
+                .map_err(|e| AegisError::Store(format!("qdrant drop: {e}")))?;
+        }
         Ok(())
     }
 
     async fn count(&self, org_id: Uuid) -> Result<usize> {
-        let collection = collection_name(org_id);
-        let response = self
-            .http
-            .post(self.url(&format!("/collections/{collection}/points/count")))
-            .json(&serde_json::json!({"exact": true}))
-            .send()
-            .await
-            .map_err(|e| AegisError::Store(format!("qdrant count: {e}")))?;
+        let mut total = 0usize;
+        for collection in self.org_collections(org_id).await? {
+            let response = self
+                .http
+                .post(self.url(&format!("/collections/{collection}/points/count")))
+                .json(&serde_json::json!({"exact": true}))
+                .send()
+                .await
+                .map_err(|e| AegisError::Store(format!("qdrant count: {e}")))?;
 
-        if !response.status().is_success() {
-            return Ok(0);
+            if !response.status().is_success() {
+                continue;
+            }
+            let json: serde_json::Value = response
+                .json()
+                .await
+                .map_err(|e| AegisError::Store(format!("qdrant decode: {e}")))?;
+            total += json
+                .pointer("/result/count")
+                .and_then(|c| c.as_u64())
+                .unwrap_or(0) as usize;
         }
-        let json: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|e| AegisError::Store(format!("qdrant decode: {e}")))?;
-        Ok(json
-            .pointer("/result/count")
-            .and_then(|c| c.as_u64())
-            .unwrap_or(0) as usize)
+        Ok(total)
     }
 
     async fn purge_expired(&self, org_id: Uuid, cutoff_unix: i64) -> Result<u64> {
         // The whole SemanticEntry is the Qdrant payload (REST), so `stored_at` is a
         // top-level numeric field Qdrant can range-filter on directly.
-        let collection = collection_name(org_id);
-        let response = self
-            .http
-            .post(self.url(&format!("/collections/{collection}/points/delete")))
-            .json(&serde_json::json!({
-                "filter": {"must": [{"key": "stored_at", "range": {"lt": cutoff_unix}}]}
-            }))
-            .send()
-            .await
-            .map_err(|e| AegisError::Store(format!("qdrant purge: {e}")))?;
+        for collection in self.org_collections(org_id).await? {
+            let response = self
+                .http
+                .post(self.url(&format!("/collections/{collection}/points/delete")))
+                .json(&serde_json::json!({
+                    "filter": {"must": [{"key": "stored_at", "range": {"lt": cutoff_unix}}]}
+                }))
+                .send()
+                .await
+                .map_err(|e| AegisError::Store(format!("qdrant purge: {e}")))?;
 
-        // A missing collection is an org with no cache; anything else is real.
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(0);
-        }
-        if !response.status().is_success() {
-            return Err(AegisError::Store(format!(
-                "qdrant purge returned {}",
-                response.status()
-            )));
+            // A collection dropped since the listing has nothing left to purge; anything
+            // else is real.
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                continue;
+            }
+            if !response.status().is_success() {
+                return Err(AegisError::Store(format!(
+                    "qdrant purge returned {}",
+                    response.status()
+                )));
+            }
         }
         // Qdrant's delete endpoint does not report the number removed.
         Ok(0)
@@ -532,10 +688,12 @@ impl<'a> SemanticCache<'a> {
 
     /// Look up a request by embedding.
     ///
-    /// Similarity is necessary but not sufficient: the stored entry must also pass
-    /// [`SemanticContext::admits`] — same requested model, same sampling params, inside
-    /// the sliding TTL, and not from this very conversation. A rejected match is a miss,
-    /// never an error. A hit refreshes the entry's TTL lease (best effort).
+    /// Only the collection of `context.embedding_model` at this embedding's dimension is
+    /// searched (A-036). Similarity is necessary but not sufficient: the stored entry must
+    /// also pass [`SemanticContext::admits`] — same embedding model, same requested model,
+    /// same sampling params, inside the sliding TTL, and not from this very conversation.
+    /// A rejected match is a miss, never an error. A hit refreshes the entry's TTL lease
+    /// (best effort).
     pub async fn get(
         &self,
         embedding: &[f32],
@@ -547,7 +705,11 @@ impl<'a> SemanticCache<'a> {
         if zero_retention {
             return Ok(None);
         }
-        let Some(hit) = self.store.search(org_id, embedding, self.threshold).await? else {
+        let Some(hit) = self
+            .store
+            .search(org_id, &context.embedding_model, embedding, self.threshold)
+            .await?
+        else {
             return Ok(None);
         };
 
@@ -575,7 +737,8 @@ impl<'a> SemanticCache<'a> {
     }
 
     /// Store a response against its embedding, stamped with the request's identity so
-    /// future lookups can enforce the same-model/same-params guard.
+    /// future lookups can enforce the same-model/same-params guard — and with the
+    /// embedding model, which also decides the collection it is written to.
     pub async fn put(
         &self,
         embedding: Embedding,
@@ -596,12 +759,13 @@ impl<'a> SemanticCache<'a> {
             requested_model: context.requested_model.clone(),
             params_digest: context.params_digest.clone(),
             conversation: context.conversation.clone(),
+            embedding_model: context.embedding_model.clone(),
         };
         self.store.upsert(org_id, embedding, entry).await?;
         Ok(true)
     }
 
-    /// Drop an organisation's collection.
+    /// Drop every collection an organisation has.
     pub async fn invalidate_org(&self, org_id: Uuid) -> Result<()> {
         self.store.drop_collection(org_id).await
     }
@@ -647,14 +811,29 @@ mod tests {
         }
     }
 
+    /// The embedding model every test context below embeds with, unless it says otherwise.
+    const TEST_EMBEDDING_MODEL: &str = "test/embedder";
+
     fn context_for(model: &str, temperature: Option<f64>) -> SemanticContext {
-        SemanticContext::of(&request_for(model, temperature), None)
+        SemanticContext::of(&request_for(model, temperature), None, TEST_EMBEDDING_MODEL)
+    }
+
+    /// The same request identity as [`context_for`], embedded by `embedding_model`.
+    fn context_embedded_by(embedding_model: &str) -> SemanticContext {
+        SemanticContext::of(
+            &request_for("openai/gpt-4o-mini", Some(0.0)),
+            None,
+            embedding_model,
+        )
     }
 
     /// Shift every stored timestamp back by `secs`, directly in the store — `put` stamps
     /// "now", and the TTL guard is what must be exercised against age.
     async fn age_all_entries(store: &MemoryVectorStore, org_id: Uuid, secs: i64) {
-        if let Some(mut collection) = store.collections.get_mut(&org_id) {
+        for mut collection in store.collections.iter_mut() {
+            if !is_org_collection(collection.key(), org_id) {
+                continue;
+            }
             for (_, entry) in collection.iter_mut() {
                 entry.stored_at -= secs;
             }
@@ -664,8 +843,16 @@ mod tests {
     async fn latest_stored_at(store: &MemoryVectorStore, org_id: Uuid) -> i64 {
         store
             .collections
-            .get(&org_id)
-            .map(|c| c.iter().map(|(_, e)| e.stored_at).max().unwrap_or(0))
+            .iter()
+            .filter(|collection| is_org_collection(collection.key(), org_id))
+            .flat_map(|collection| {
+                collection
+                    .value()
+                    .iter()
+                    .map(|(_, e)| e.stored_at)
+                    .collect::<Vec<_>>()
+            })
+            .max()
             .unwrap_or(0)
     }
 
@@ -725,10 +912,91 @@ mod tests {
 
     #[test]
     fn collections_are_named_per_organisation() {
-        assert_ne!(collection_name(org()), collection_name(other_org()));
-        assert!(collection_name(org()).starts_with("aegis_cache_"));
+        let name = |org_id| collection_name(org_id, "openai/text-embedding-3-small", 1536);
+        assert_ne!(name(org()), name(other_org()));
+        assert!(name(org()).starts_with("aegis_cache_"));
         // No hyphens: Qdrant collection names are friendlier without them.
-        assert!(!collection_name(org()).contains('-'));
+        assert!(!name(org()).contains('-'));
+    }
+
+    #[test]
+    fn a036_collections_are_named_per_organisation_embedding_model_and_dimension() {
+        let small = collection_name(org(), "openai/text-embedding-3-small", 1536);
+        // Same dimension, different model: the case that used to compare silently.
+        let ada = collection_name(org(), "openai/text-embedding-ada-002", 1536);
+        // Same model id, different dimension.
+        let resized = collection_name(org(), "openai/text-embedding-3-small", 512);
+        let bge = collection_name(org(), "local/bge-small-en-v1.5", 384);
+        let all = [&small, &ada, &resized, &bge];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+
+        // Deterministic — the property A-036 is about: every replica and every restart
+        // must address the same collection for the same model.
+        assert_eq!(
+            small,
+            collection_name(org(), "openai/text-embedding-3-small", 1536)
+        );
+        // Ids that differ only in punctuation or case share a slug, never a collection.
+        assert_ne!(
+            collection_name(org(), "custom/a-b", 8),
+            collection_name(org(), "custom/a_b", 8)
+        );
+        assert_ne!(
+            collection_name(org(), "custom/Model", 8),
+            collection_name(org(), "custom/model", 8)
+        );
+
+        for name in all {
+            assert!(name.starts_with(&format!("aegis_cache_{}_", org().simple())));
+            assert!(
+                name.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+                "{name} must be safe as a Qdrant collection name"
+            );
+            assert!(is_org_collection(name, org()));
+            assert!(!is_org_collection(name, other_org()));
+        }
+        // A model id of any length still yields a name well inside the 255-byte limit.
+        let long = collection_name(org(), &"x".repeat(1_000), 1536);
+        assert!(long.len() < 200, "{} bytes", long.len());
+    }
+
+    #[test]
+    fn a036_the_pre_a036_collection_still_counts_as_the_organisations() {
+        // So the nightly purge keeps expiring the vectors written before collections were
+        // per model, instead of leaving them behind forever.
+        let legacy = format!("aegis_cache_{}", org().simple());
+        assert!(is_org_collection(&legacy, org()));
+        assert!(!is_org_collection(&legacy, other_org()));
+        assert!(!is_org_collection("aegis_cache_", org()));
+        assert!(!is_org_collection("unrelated_collection", org()));
+    }
+
+    #[test]
+    fn a036_only_the_organisations_collections_are_picked_out_of_a_qdrant_listing() {
+        let mine = collection_name(org(), "openai/text-embedding-3-small", 1536);
+        let my_bge = collection_name(org(), "local/bge-small-en-v1.5", 384);
+        let legacy = format!("aegis_cache_{}", org().simple());
+        let theirs = collection_name(other_org(), "openai/text-embedding-3-small", 1536);
+        // The shape of Qdrant's `GET /collections` response.
+        let listing = serde_json::json!({
+            "result": {"collections": [
+                {"name": mine}, {"name": theirs}, {"name": legacy},
+                {"name": "something_else"}, {"name": my_bge},
+            ]},
+            "status": "ok",
+            "time": 0.0001
+        });
+        let mut found = org_collections_in(&listing, org());
+        found.sort();
+        let mut expected = vec![mine, my_bge, legacy];
+        expected.sort();
+        assert_eq!(found, expected);
+        assert!(org_collections_in(&serde_json::json!({}), org()).is_empty());
     }
 
     #[tokio::test]
@@ -1103,7 +1371,7 @@ mod tests {
                 vec![1.0, 0.0, 0.0],
                 org(),
                 false,
-                &SemanticContext::of(&request, conversation.clone()),
+                &SemanticContext::of(&request, conversation.clone(), TEST_EMBEDDING_MODEL),
                 &response("turn 1's answer"),
                 "m",
             )
@@ -1119,7 +1387,7 @@ mod tests {
                 &[1.0, 0.0, 0.0],
                 org(),
                 false,
-                &SemanticContext::of(&request, conversation),
+                &SemanticContext::of(&request, conversation, TEST_EMBEDDING_MODEL),
                 TEST_TTL
             )
             .await
@@ -1135,7 +1403,8 @@ mod tests {
                 false,
                 &SemanticContext::of(
                     &request,
-                    Some("aegis:affinity:org:conversation-2".to_string())
+                    Some("aegis:affinity:org:conversation-2".to_string()),
+                    TEST_EMBEDDING_MODEL
                 ),
                 TEST_TTL
             )
@@ -1148,7 +1417,9 @@ mod tests {
     async fn a_legacy_entry_without_identity_never_matches() {
         // Entries written before the guard fields existed deserialize with empty
         // model/params. They can never equal a real context, so they age out unserved
-        // rather than being grandfathered in without the protection.
+        // rather than being grandfathered in without the protection. (Placed in the
+        // collection the lookup searches, so it is the guard that refuses it, not the
+        // collection boundary.)
         let store = MemoryVectorStore::new();
         let legacy = SemanticEntry {
             id: Uuid::new_v4(),
@@ -1158,6 +1429,7 @@ mod tests {
             requested_model: String::new(),
             params_digest: String::new(),
             conversation: None,
+            embedding_model: TEST_EMBEDDING_MODEL.into(),
         };
         store
             .upsert(org(), vec![1.0, 0.0, 0.0], legacy)
@@ -1194,10 +1466,212 @@ mod tests {
         assert_eq!(store.count(org()).await.unwrap(), 1);
         // The survivor is the fresh one.
         assert!(store
-            .search(org(), &[0.0, 1.0, 0.0], 0.99)
+            .search(org(), TEST_EMBEDDING_MODEL, &[0.0, 1.0, 0.0], 0.99)
             .await
             .unwrap()
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn a036_vectors_from_another_embedding_model_are_never_compared() {
+        // The dangerous case: two models of the same dimension (text-embedding-ada-002 and
+        // text-embedding-3-small are both 1536), so nothing errors, and a stored vector
+        // that sits close to the query in a *different* space scores as a near-perfect
+        // match. Here the two are identical — before A-036, a guaranteed false hit.
+        let store = MemoryVectorStore::new();
+        let cache = SemanticCache::new(&store, DEFAULT_SIMILARITY_THRESHOLD);
+        let stored_by = context_embedded_by("openai/text-embedding-ada-002");
+        cache
+            .put(
+                vec![1.0, 0.0, 0.0],
+                org(),
+                false,
+                &stored_by,
+                &response("ada's answer"),
+                "m",
+            )
+            .await
+            .unwrap();
+
+        let other_model = context_embedded_by("openai/text-embedding-3-small");
+        assert!(cache
+            .get(&[1.0, 0.0, 0.0], org(), false, &other_model, TEST_TTL)
+            .await
+            .unwrap()
+            .is_none());
+
+        // The same model still hits — the miss above was the vector-space boundary, not a
+        // broken cache.
+        let hit = cache
+            .get(&[1.0, 0.0, 0.0], org(), false, &stored_by, TEST_TTL)
+            .await
+            .unwrap()
+            .expect("same model, same space");
+        assert_eq!(hit.entry.response.content, "ada's answer");
+        assert_eq!(hit.entry.embedding_model, "openai/text-embedding-ada-002");
+    }
+
+    #[tokio::test]
+    async fn a036_a_dimension_mismatch_is_a_miss_not_an_error() {
+        // bge-small (384) on one replica, text-embedding-3-small (1536) on another. Before
+        // A-036 both wrote to the organisation's one collection, and Qdrant answered every
+        // search and write in the second dimension with a 400 — that organisation's
+        // semantic cache silently over. Each model now has a collection of its own size.
+        let store = MemoryVectorStore::new();
+        let cache = SemanticCache::new(&store, DEFAULT_SIMILARITY_THRESHOLD);
+        let bge = context_embedded_by("local/bge-small-en-v1.5");
+        let small = context_embedded_by("openai/text-embedding-3-small");
+        cache
+            .put(
+                vec![0.5; 384],
+                org(),
+                false,
+                &bge,
+                &response("from bge"),
+                "m",
+            )
+            .await
+            .unwrap();
+        cache
+            .put(
+                vec![0.5; 1536],
+                org(),
+                false,
+                &small,
+                &response("from 3-small"),
+                "m",
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.count(org()).await.unwrap(), 2);
+
+        // Each model finds its own entry, and only its own.
+        let hit = cache
+            .get(&[0.5; 384], org(), false, &bge, TEST_TTL)
+            .await
+            .unwrap()
+            .expect("bge's own entry");
+        assert_eq!(hit.entry.response.content, "from bge");
+        let hit = cache
+            .get(&[0.5; 1536], org(), false, &small, TEST_TTL)
+            .await
+            .unwrap()
+            .expect("3-small's own entry");
+        assert_eq!(hit.entry.response.content, "from 3-small");
+
+        // A vector of a size the claimed model never produced is a plain miss.
+        assert!(cache
+            .get(&[0.5; 1536], org(), false, &bge, TEST_TTL)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn a036_the_guard_refuses_an_entry_from_another_embedding_model() {
+        // Defence in depth behind the collection boundary: an entry stamped by another
+        // model — or by none, written before the field existed — is refused even if it
+        // were ever found in the collection being searched.
+        let context = context_embedded_by("openai/text-embedding-3-small");
+        let now = chrono::Utc::now().timestamp();
+        let entry = |embedding_model: &str| SemanticEntry {
+            id: Uuid::new_v4(),
+            response: response("x"),
+            served_model: "m".into(),
+            stored_at: now,
+            requested_model: context.requested_model.clone(),
+            params_digest: context.params_digest.clone(),
+            conversation: None,
+            embedding_model: embedding_model.into(),
+        };
+        assert_eq!(
+            context.admits(&entry("openai/text-embedding-3-small"), now, TEST_TTL),
+            Ok(())
+        );
+        assert_eq!(
+            context.admits(&entry("openai/text-embedding-ada-002"), now, TEST_TTL),
+            Err(SemanticReject::EmbeddingModelMismatch)
+        );
+        assert_eq!(
+            context.admits(&entry(""), now, TEST_TTL),
+            Err(SemanticReject::EmbeddingModelMismatch)
+        );
+    }
+
+    #[tokio::test]
+    async fn a036_housekeeping_covers_every_collection_the_organisation_has() {
+        let store = MemoryVectorStore::new();
+        let cache = SemanticCache::new(&store, DEFAULT_SIMILARITY_THRESHOLD);
+        for model in ["local/bge-small-en-v1.5", "openai/text-embedding-3-small"] {
+            cache
+                .put(
+                    vec![1.0, 0.0],
+                    org(),
+                    false,
+                    &context_embedded_by(model),
+                    &response("a"),
+                    "m",
+                )
+                .await
+                .unwrap();
+        }
+        // A vector still sitting in the organisation's single pre-A-036 collection.
+        store.collections.insert(
+            format!("aegis_cache_{}", org().simple()),
+            vec![(
+                vec![1.0, 0.0],
+                SemanticEntry {
+                    id: Uuid::new_v4(),
+                    response: response("old world"),
+                    served_model: "m".into(),
+                    stored_at: chrono::Utc::now().timestamp(),
+                    requested_model: String::new(),
+                    params_digest: String::new(),
+                    conversation: None,
+                    embedding_model: String::new(),
+                },
+            )],
+        );
+        cache
+            .put(
+                vec![1.0, 0.0],
+                other_org(),
+                false,
+                &context_embedded_by("openai/text-embedding-3-small"),
+                &response("b"),
+                "m",
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.count(org()).await.unwrap(), 3);
+
+        // Everything this organisation stored ages past the cutoff, and the purge reaches
+        // all three of its collections — the pre-A-036 one included, so those vectors
+        // expire instead of lingering forever.
+        age_all_entries(&store, org(), 8 * 24 * 3600).await;
+        let cutoff = chrono::Utc::now().timestamp() - 7 * 24 * 3600;
+        assert_eq!(store.purge_expired(org(), cutoff).await.unwrap(), 3);
+        assert_eq!(store.count(org()).await.unwrap(), 0);
+        assert_eq!(store.count(other_org()).await.unwrap(), 1);
+
+        // Invalidation drops every collection the organisation has, and nobody else's.
+        cache
+            .put(
+                vec![1.0, 0.0],
+                org(),
+                false,
+                &context_embedded_by("openai/text-embedding-3-small"),
+                &response("c"),
+                "m",
+            )
+            .await
+            .unwrap();
+        cache.invalidate_org(org()).await.unwrap();
+        assert!(store
+            .collections
+            .iter()
+            .all(|collection| !is_org_collection(collection.key(), org())));
+        assert_eq!(store.count(other_org()).await.unwrap(), 1);
     }
 
     #[test]
