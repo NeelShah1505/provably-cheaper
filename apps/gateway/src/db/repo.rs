@@ -1544,7 +1544,13 @@ pub async fn list_credentials(pool: &PgPool, org_id: Uuid) -> Result<Vec<Provide
     .map_err(AegisError::Database)
 }
 
-/// The default credential for a provider within an organisation.
+/// The default credential for a provider within an organisation (else its oldest).
+///
+/// The semantic cache's embedder spends this when the deployment has no pooled key for the
+/// provider (`cache::embed`, audit A-004). The unscoped query it replaced picked the first
+/// credential for the provider across every tenant, so one organisation's prompts were
+/// embedded on another's key. Every row here is an org-level credential — there are no
+/// per-user provider keys — and a credential is revoked by deleting its row.
 pub async fn find_default_credential(
     pool: &PgPool,
     org_id: Uuid,

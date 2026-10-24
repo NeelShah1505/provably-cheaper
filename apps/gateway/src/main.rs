@@ -166,11 +166,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    // `ProviderEmbedder` wants a plain, owned table rather than the swappable cell — it
-    // only uses this to pick the cheapest embedding model, a choice cheap enough to be
-    // wrong for a few minutes that it is not worth threading the refresh mechanism
-    // through a second consumer. Grabbed before `pricing` is wrapped below.
-    let initial_pricing_table = Arc::clone(&pricing.table);
     let pricing = Arc::new(std::sync::RwLock::new(pricing));
     let providers = Arc::new(ProviderRegistry::with_builtins());
     let shared_pool = Arc::new(SharedKeyPool::new());
@@ -234,7 +229,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Err(e) => {
                     tracing::warn!(error = %e, "failed to load ONNX model, falling back to provider embedder");
                     Arc::new(cache::embed::ProviderEmbedder::new(
-                        Arc::clone(&initial_pricing_table),
                         Arc::clone(&providers),
                         Arc::clone(&shared_pool),
                         Arc::clone(&config),
@@ -250,7 +244,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "local ONNX model files not found, falling back to provider embedder"
             );
             Arc::new(cache::embed::ProviderEmbedder::new(
-                Arc::clone(&initial_pricing_table),
                 Arc::clone(&providers),
                 Arc::clone(&shared_pool),
                 Arc::clone(&config),
@@ -262,7 +255,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(not(feature = "local-embeddings"))]
     let embedder: Arc<dyn cache::embed::Embedder> = Arc::new(cache::embed::ProviderEmbedder::new(
-        Arc::clone(&initial_pricing_table),
         Arc::clone(&providers),
         Arc::clone(&shared_pool),
         Arc::clone(&config),

@@ -116,6 +116,9 @@ services:
       QDRANT_URL: http://qdrant:6333
       AEGIS_ONNX_MODEL_PATH: ${AEGIS_ONNX_MODEL_PATH:-/app/models/bge-small-en-v1.5/model.onnx}
       AEGIS_ONNX_TOKENIZER_PATH: ${AEGIS_ONNX_TOKENIZER_PATH:-/app/models/bge-small-en-v1.5/tokenizer.json}
+      # Remote embedding model when the ONNX model is not loaded; empty means the
+      # gateway's default (openai/text-embedding-3-small). See self-hosted.env.example.
+      AEGIS_EMBEDDING_MODEL: ${AEGIS_EMBEDDING_MODEL:-}
       # Encrypts every stored provider credential. Losing this means losing access to
       # every BYOK key in the database — they are not recoverable by any other means.
       AEGIS_MASTER_KEY: ${AEGIS_MASTER_KEY:?AEGIS_MASTER_KEY must be set (32 bytes, base64)}

@@ -62,6 +62,14 @@ use ort::value::Tensor;
 use std::path::Path;
 use std::sync::Mutex;
 use tokenizers::Tokenizer;
+use uuid::Uuid;
+
+/// The vector space this embedder's output lives in — its [`Embedder::model_id`], which
+/// names the semantic-cache collections its vectors go to (A-036). Fixed rather than
+/// taken from the model file, because the tokenizer handling, mean pooling and
+/// normalisation below are this model's; a different model loaded here would need its own
+/// id, or its vectors would share collections with bge-small's.
+pub const BGE_SMALL_MODEL_ID: &str = "local/bge-small-en-v1.5";
 
 /// A local, in-process embedder backed by ONNX Runtime.
 ///
@@ -231,7 +239,12 @@ impl Embedder for OnnxEmbedder {
         true
     }
 
-    async fn embed(&self, text: &str) -> Option<Vec<f32>> {
+    fn model_id(&self) -> &str {
+        BGE_SMALL_MODEL_ID
+    }
+
+    /// In-process, so no credential is involved and the organisation does not matter.
+    async fn embed(&self, _org_id: Uuid, text: &str) -> Option<Vec<f32>> {
         if text.trim().is_empty() {
             return None;
         }

@@ -86,8 +86,10 @@ pub struct AppState {
     /// Vector storage for the semantic cache (Qdrant in production, in-memory in
     /// development) — pipeline stage [5b].
     pub semantic_store: Arc<dyn cache::semantic::VectorStore>,
-    /// Generates embeddings for semantic-cache lookups, on Aegis's own pooled credential
-    /// rather than a customer's BYOK key. See `cache::embed` for why.
+    /// Generates embeddings for semantic-cache lookups: the local ONNX model when one is
+    /// loaded, otherwise one configured remote model on Aegis's own pooled credential or
+    /// the requesting organisation's own BYOK key — never another tenant's (audit A-004).
+    /// See `cache::embed` for why.
     pub embedder: Arc<dyn cache::embed::Embedder>,
     /// Sub-microsecond (<50ns) L1 in-memory LRU response cache.
     pub l1_cache: Arc<cache::l1::L1MemoryCache>,

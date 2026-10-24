@@ -94,11 +94,15 @@ impl CacheStrategy for LegacyCache {
         // Semantic tier: put whenever an embedding was computed (plan != free here).
         if Self::semantic_eligible(request) {
             let text = semantic::embedding_text(request);
-            if let Some(embedding) = self.embedder.embed(&text).await {
+            if let Some(embedding) = self.embedder.embed(self.org, &text).await {
                 let domain = Classifier::new().classify(request).domain;
                 let cache =
                     SemanticCache::with_domain(&self.store, PRODUCTION_BASE_THRESHOLD, domain);
-                let context = SemanticContext::of(request, affinity_key(self.org, request));
+                let context = SemanticContext::of(
+                    request,
+                    affinity_key(self.org, request),
+                    self.embedder.model_id(),
+                );
                 let _ = cache
                     .put(
                         embedding,
@@ -126,10 +130,14 @@ impl CacheStrategy for LegacyCache {
             return None;
         }
         let text = semantic::embedding_text(request);
-        let embedding = self.embedder.embed(&text).await?;
+        let embedding = self.embedder.embed(self.org, &text).await?;
         let domain = Classifier::new().classify(request).domain;
         let cache = SemanticCache::with_domain(&self.store, PRODUCTION_BASE_THRESHOLD, domain);
-        let context = SemanticContext::of(request, affinity_key(self.org, request));
+        let context = SemanticContext::of(
+            request,
+            affinity_key(self.org, request),
+            self.embedder.model_id(),
+        );
         match cache
             .get(&embedding, self.org, false, &context, SEMANTIC_TTL)
             .await

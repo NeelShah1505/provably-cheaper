@@ -4,8 +4,9 @@
 //! # Why this exists
 //!
 //! `cache::semantic::QdrantVectorStore` talks REST/JSON over HTTP/1.1. That's correct and
-//! already tenant-isolated the same way this module is (one collection per organisation),
-//! but every search sends a ~384-float vector as JSON text — several kilobytes of
+//! already isolated the same way this module is (one collection per organisation and
+//! embedding model, `cache::semantic::collection_name`), but every search sends a
+//! ~384-float vector as JSON text — several kilobytes of
 //! human-readable digits — parsed on both ends, instead of protobuf's compact binary
 //! encoding. Once the embedding side of the semantic cache stopped being the dominant cost
 //! (see `cache::onnx_embed`), Qdrant's own round trip became a proportionally bigger slice
@@ -26,7 +27,9 @@
 //! implementations then agree on payload shape trivially, since JSON-in-a-field is exactly
 //! what the REST client already sends as Qdrant's whole payload.
 
-use crate::cache::semantic::{Embedding, SemanticEntry, SemanticHit, VectorStore};
+use crate::cache::semantic::{
+    collection_name, is_org_collection, Embedding, SemanticEntry, SemanticHit, VectorStore,
+};
 use crate::error::{AegisError, Result};
 use async_trait::async_trait;
 use qdrant_client::qdrant::{
@@ -55,15 +58,32 @@ impl QdrantGrpcVectorStore {
 
     /// Ensure the collection exists, matching `cache::semantic::QdrantVectorStore`'s
     /// create-on-first-write behaviour. Qdrant treats re-creating an existing collection
-    /// as a conflict, which this ignores the same way the REST client does.
-    async fn ensure_collection(&self, org_id: Uuid, vector_len: usize) {
-        let collection = crate::cache::semantic::collection_name(org_id);
+    /// as a conflict, which this ignores the same way the REST client does — the name
+    /// fixes the dimension, so an existing collection always has the size needed.
+    async fn ensure_collection(&self, collection: &str, vector_len: usize) {
         let _ = self
             .client
             .create_collection(CreateCollectionBuilder::new(collection).vectors_config(
                 VectorParamsBuilder::new(vector_len as u64, Distance::Cosine),
             ))
             .await;
+    }
+
+    /// Every collection `org_id` has — one per embedding model, plus its pre-A-036 one
+    /// while that exists. Qdrant has no prefix query, so this lists and filters:
+    /// per-organisation housekeeping only, never on the request path.
+    async fn org_collections(&self, org_id: Uuid) -> Result<Vec<String>> {
+        let response = self
+            .client
+            .list_collections()
+            .await
+            .map_err(|e| AegisError::Store(format!("qdrant grpc list: {e}")))?;
+        Ok(response
+            .collections
+            .into_iter()
+            .map(|collection| collection.name)
+            .filter(|name| is_org_collection(name, org_id))
+            .collect())
     }
 }
 
@@ -72,10 +92,11 @@ impl VectorStore for QdrantGrpcVectorStore {
     async fn search(
         &self,
         org_id: Uuid,
+        embedding_model: &str,
         embedding: &[f32],
         threshold: f32,
     ) -> Result<Option<SemanticHit>> {
-        let collection = crate::cache::semantic::collection_name(org_id);
+        let collection = collection_name(org_id, embedding_model, embedding.len());
 
         let response = match self
             .client
@@ -111,8 +132,8 @@ impl VectorStore for QdrantGrpcVectorStore {
     }
 
     async fn upsert(&self, org_id: Uuid, embedding: Embedding, entry: SemanticEntry) -> Result<()> {
-        self.ensure_collection(org_id, embedding.len()).await;
-        let collection = crate::cache::semantic::collection_name(org_id);
+        let collection = collection_name(org_id, &entry.embedding_model, embedding.len());
+        self.ensure_collection(&collection, embedding.len()).await;
 
         let raw = serde_json::to_string(&entry)
             .map_err(|e| AegisError::Internal(format!("semantic cache encode: {e}")))?;
@@ -130,24 +151,28 @@ impl VectorStore for QdrantGrpcVectorStore {
     }
 
     async fn drop_collection(&self, org_id: Uuid) -> Result<()> {
-        let collection = crate::cache::semantic::collection_name(org_id);
-        self.client
-            .delete_collection(collection)
-            .await
-            .map_err(|e| AegisError::Store(format!("qdrant grpc drop: {e}")))?;
+        for collection in self.org_collections(org_id).await? {
+            self.client
+                .delete_collection(collection)
+                .await
+                .map_err(|e| AegisError::Store(format!("qdrant grpc drop: {e}")))?;
+        }
         Ok(())
     }
 
     async fn count(&self, org_id: Uuid) -> Result<usize> {
-        let collection = crate::cache::semantic::collection_name(org_id);
-        match self
-            .client
-            .count(CountPointsBuilder::new(collection).exact(true))
-            .await
-        {
-            Ok(response) => Ok(response.result.map(|r| r.count as usize).unwrap_or(0)),
-            // A missing collection counts as zero, matching the REST client.
-            Err(_) => Ok(0),
+        let mut total = 0usize;
+        for collection in self.org_collections(org_id).await? {
+            // A collection dropped since the listing counts as zero, matching the REST
+            // client.
+            if let Ok(response) = self
+                .client
+                .count(CountPointsBuilder::new(collection).exact(true))
+                .await
+            {
+                total += response.result.map(|r| r.count as usize).unwrap_or(0);
+            }
         }
+        Ok(total)
     }
 }
