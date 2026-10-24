@@ -241,7 +241,9 @@ impl Embedder for ProviderEmbedder {
         let response = match builder.send().await {
             Ok(response) => response,
             Err(e) => {
-                tracing::warn!(error = %e, model = %self.model, "embedding call failed — semantic cache skipped");
+                // Without the URL: it can be an organisation's own stored `base_url`, which
+                // has no place in the operator's logs.
+                tracing::warn!(error = %e.without_url(), model = %self.model, "embedding call failed — semantic cache skipped");
                 return None;
             }
         };
