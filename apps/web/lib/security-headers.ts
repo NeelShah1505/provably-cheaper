@@ -45,6 +45,13 @@ const FALLBACK_GATEWAY_PORT = 8080;
 const SAFE_HOSTNAME = /^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*$/;
 const SAFE_ORIGIN = /^https?:\/\/[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*(:\d{1,5})?$/;
 
+/**
+ * A `Host` or `X-Forwarded-Host` value that is exactly `hostname[:port]`. Anything else is
+ * either malformed (a path, userinfo, a `;`, whitespace) or a bracketed IPv6 literal that
+ * a CSP source cannot express, so it is rejected before it is even parsed.
+ */
+const HOST_HEADER = /^[A-Za-z0-9.-]+(:\d{1,5})?$/;
+
 /** True when `url` parses and uses https. An unset or unparseable URL counts as not https. */
 export function isHttpsUrl(url: string | undefined): boolean {
   if (!url) return false;
@@ -88,6 +95,45 @@ export function originSource(url: string | undefined): string | null {
   return SAFE_ORIGIN.test(origin) ? origin : null;
 }
 
+/**
+ * Why the dashboard cannot be built with `apiUrl` as its gateway, or `null` when it can
+ * (an unset or empty value is fine: the same-host fallback applies).
+ *
+ * `next.config.ts` turns a non-null answer into a build failure (ST11 review). Without
+ * that, a gateway URL the policy cannot express leaves `connect-src 'self'`, the browser
+ * refuses every call to the gateway, and nothing on the server notices: the dashboard
+ * just looks logged out. The message names the problem but never echoes the value, which
+ * could carry credentials.
+ *
+ * IPv6 literals are refused rather than allowed through a scheme source (`https:`). CSP
+ * has no syntax for an IPv6 host, so the only way to allow one is to let the page connect
+ * to every host over that scheme, which throws away what `connect-src` is for (an injected
+ * script could post data anywhere). Giving the gateway a DNS name, even one that exists
+ * only in an internal resolver or `/etc/hosts`, keeps the policy exact.
+ */
+export function gatewayUrlProblem(apiUrl: string | undefined): string | null {
+  if (!apiUrl) return null;
+  let url: URL;
+  try {
+    url = new URL(apiUrl);
+  } catch {
+    return "it is not an absolute URL (expected something like https://api.example.com)";
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    return `it uses ${url.protocol}, and the dashboard reaches the gateway over http or https only`;
+  }
+  if (url.username || url.password) {
+    return "it contains a username or password, which browsers refuse to fetch and which would be inlined into the public client bundle";
+  }
+  if (url.hostname.startsWith("[")) {
+    return "its host is an IPv6 literal, which a Content-Security-Policy source cannot express; give the gateway a DNS name";
+  }
+  if (!originSource(apiUrl)) {
+    return "its host has characters a Content-Security-Policy source cannot express (only letters, digits, dots and hyphens are allowed)";
+  }
+  return null;
+}
+
 export interface ContentSecurityPolicyOptions {
   /** This response's nonce, from {@link generateNonce}. Never reuse one across responses. */
   nonce: string;
@@ -106,18 +152,27 @@ export interface ContentSecurityPolicyOptions {
    */
   compressDemoUrl?: string;
   /**
-   * The request's `Host` header: the host the browser asked for. Used only when `apiUrl`
-   * is unset, to allow the same-host fallback `getApiUrl()` computes from
-   * `window.location.hostname`. Pass the raw header, not `request.nextUrl.hostname`:
-   * Next.js builds that from the address the server listens on (`localhost` by default),
-   * not from the browser's view.
+   * The request's `Host` header: the host the browser asked for, unless a reverse proxy
+   * rewrote it. Used only when `apiUrl` is unset, to allow the same-host fallback
+   * `getApiUrl()` computes from `window.location.hostname`. Pass the raw header, not
+   * `request.nextUrl.hostname`: Next.js builds that from the address the server listens
+   * on (`localhost` by default), not from the browser's view.
    */
   requestHost?: string;
+  /**
+   * The request's `X-Forwarded-Host` header. A reverse proxy that rewrites `Host` (nginx
+   * sends its upstream's address unless told otherwise) passes the browser's host here, so
+   * when it is present and well formed it wins over `requestHost`.
+   */
+  forwardedHost?: string;
 }
 
-/** The hostname in a `Host` header value, or `null` if it is absent or unsafe. */
+/**
+ * The hostname in a `Host` or `X-Forwarded-Host` value, or `null` if it is absent or not
+ * exactly `hostname[:port]` with a hostname a CSP source can express.
+ */
 function hostnameOf(hostHeader: string | undefined): string | null {
-  if (!hostHeader) return null;
+  if (!hostHeader || !HOST_HEADER.test(hostHeader)) return null;
   let hostname: string;
   try {
     hostname = new URL(`http://${hostHeader}`).hostname;
@@ -125,6 +180,24 @@ function hostnameOf(hostHeader: string | undefined): string | null {
     return null;
   }
   return SAFE_HOSTNAME.test(hostname) ? hostname : null;
+}
+
+/**
+ * The hostname the browser used to reach the dashboard, as far as the request tells.
+ *
+ * `X-Forwarded-Host` first, when it is present and valid: behind a proxy that rewrites
+ * `Host`, the `Host` header names the proxy's upstream (`127.0.0.1:3000`), while
+ * `getApiUrl()` calls port 8080 on `window.location.hostname`, the public name, and every
+ * call would be refused (ST11 review). A proxy chain may send a list; the first entry is
+ * the host the browser asked for. When the header is absent or malformed, `Host` is used.
+ *
+ * Both headers are client-supplied, and neither needs a trusted-proxy list here: each is
+ * validated before it goes into the header, and a forged value only changes the policy on
+ * the forger's own response, which is never cached (pages are `private, no-store`).
+ */
+function browserHostname(options: ContentSecurityPolicyOptions): string | null {
+  const forwarded = options.forwardedHost?.split(",")[0]?.trim();
+  return hostnameOf(forwarded) ?? hostnameOf(options.requestHost?.trim());
 }
 
 /**
@@ -143,14 +216,14 @@ function connectSources(options: ContentSecurityPolicyOptions): string[] {
   } else if (!options.apiUrl) {
     // getApiUrl() falls back to `${protocol}//${hostname}:8080` on the dashboard's own
     // host. A host-source without a scheme matches the page's own scheme, which is the
-    // protocol that fallback uses. The Host header is client-supplied, so it is checked
-    // before it goes into the header. A forged one only changes the policy on the
-    // forger's own response, which is never cached.
-    const hostname = hostnameOf(options.requestHost);
+    // protocol that fallback uses.
+    const hostname = browserHostname(options);
     if (hostname) {
       sources.push(`${hostname}:${FALLBACK_GATEWAY_PORT}`);
     }
   }
+  // A configured URL the policy cannot express adds no source at all: `next.config.ts`
+  // refuses to build with one (see gatewayUrlProblem), so this only guards the header.
 
   // The /compress demo reads its own variable and otherwise calls localhost:8080. That
   // fallback can only work on a developer's machine, so it is allowed only in `next dev`.

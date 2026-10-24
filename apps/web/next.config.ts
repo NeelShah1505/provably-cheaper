@@ -1,5 +1,18 @@
 import type { NextConfig } from "next";
-import { strictTransportSecurity } from "./lib/security-headers";
+import { gatewayUrlProblem, strictTransportSecurity } from "./lib/security-headers";
+
+// A gateway URL the Content-Security-Policy cannot express is a build error, not a
+// warning (ST11 review). middleware.ts would otherwise send `connect-src 'self'`, the
+// browser would refuse every call to the gateway, and the build, the server and its logs
+// would all look healthy. This file is read by `next build`, `next dev` and `next start`,
+// so a bad value fails all three. The message never echoes the value.
+const gatewayProblem = gatewayUrlProblem(process.env.NEXT_PUBLIC_AEGIS_API_URL);
+if (gatewayProblem) {
+  throw new Error(
+    `NEXT_PUBLIC_AEGIS_API_URL cannot be the dashboard's gateway: ${gatewayProblem}. ` +
+      "See apps/web/.env.example.",
+  );
+}
 
 // HSTS only when the dashboard's configured URL is https (audit A-035). Read at build
 // time, like every other NEXT_PUBLIC_* value. The Content-Security-Policy is not set
