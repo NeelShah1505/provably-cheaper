@@ -66,9 +66,9 @@ correctness/hardening gap with limited blast radius · **Low** = hygiene.
 
 | ID | Sev | Area | Finding | Status |
 |----|-----|------|---------|--------|
-| A-001 | Critical | Security | Demo accounts with a published password ship in migration 0019 | open |
-| A-002 | Critical | Billing | Signup self-grants any plan; default plan `enterprise`; savings share forced to 0 | open |
-| A-003 | Critical | CI/CD | Production secrets printed into GitLab CI job logs | open |
+| A-001 | Critical | Security | Demo accounts with a published password ship in migration 0019 | fixed (`3901eb4`) |
+| A-002 | Critical | Billing | Signup self-grants any plan; default plan `enterprise`; savings share forced to 0 | fixed (`3901eb4`) |
+| A-003 | Critical | CI/CD | Production secrets printed into GitLab CI job logs | fixed (ST3; rotation is FA-005) |
 | A-004 | Critical | Tenancy | Semantic-cache embedder can use **another org's** BYOK key | open |
 | A-005 | Critical | Tenancy | Cache key omits images and Anthropic tool blocks → cross-user answer leakage | open |
 | A-006 | High | Billing | Plan gates disabled in `Dev`/`SelfHosted`; `Dev` is the default for unset `AEGIS_ENV` | open |
@@ -87,7 +87,7 @@ correctness/hardening gap with limited blast radius · **Low** = hygiene.
 | A-019 | High | Routing/Billing | Hard budgets not reserved for `auto`; unscoped complex `auto` picks the priciest model | open |
 | A-020 | High | Billing | Savings-share fee charged on *estimated* compression savings | open |
 | A-021 | High | Testing | 11 DB-backed integration tests fail against a real database | open |
-| A-022 | High | CI/CD | Production deploy runs with no lint/test/build gate | open |
+| A-022 | High | CI/CD | Production deploy runs with no lint/test/build gate | fixed (ST3; runner validation is FA-006) |
 | A-023 | High | Performance | Synchronous Postgres read/write on the hot path (durable cache) | open |
 | A-024 | High | Reliability | Half-open probe slot leaks when a call fails over to the OpenRouter credential | open |
 | A-025 | High | Routing | No routing quality measurement anywhere; the product's core claim is unproven | open |

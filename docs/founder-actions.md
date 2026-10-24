@@ -7,8 +7,10 @@ exactly what to do and what it unblocks. Ordered by urgency.
 |----|---------|--------|----------|
 | FA-002 | **URGENT, today** | Disable the 10 demo accounts on every deployed instance (see below) | Closes a live account-takeover hole |
 | FA-005 | **URGENT, today** | Rotate every production secret printed into GitLab CI job logs; erase those logs | Closes a credential leak |
+| FA-006 | High | Run the new CI checks once on the office runner before merging this branch | A deploy gate you can trust |
 | FA-001 | High | Provide provider API keys for live evals | Live quality evals (offline evals already run) |
 | FA-003 | High | Confirm the self-hosted default plan | Correct plan gating on the office server |
+| FA-007 | Medium | Set `NEXT_PUBLIC_SALES_EMAIL` for the dashboard's Enterprise contact link | Enterprise upgrade path |
 | FA-004 | Medium | Decide whether `docs/` goes to the company GitLab | Pushing this branch |
 
 ---
@@ -16,22 +18,38 @@ exactly what to do and what it unblocks. Ordered by urgency.
 ## FA-002 — URGENT: demo accounts with a published password exist on every deployment
 
 Migration `0019_seed_demo_rbac_users.sql` creates 10 email-verified users across four orgs
-(including an **Enterprise owner**) with the password `password123456`, which is written in
-the migration file itself. Migrations run on every deployment, so the office server at
+(including an **Enterprise owner**) with one password, which is written in the migration
+file itself. Migrations run on every deployment, so the office server at
 `129.121.135.39` almost certainly has them right now.
 
-The `claude-overhaul` branch adds a migration that disables these logins automatically, but
-it only takes effect when you deploy. **Until then, on each deployed instance:**
+The `claude-overhaul` branch adds migration `0024_disable_seeded_demo_accounts.sql`, which
+disables these logins automatically, but it only takes effect when you deploy. **Until
+then, on each deployed instance**, run the same statements by hand:
 
 ```sql
--- Run as the database owner on each deployed instance. Not destructive: it keeps the rows,
--- only makes the password unusable and kills any live sessions.
-UPDATE users SET password_hash = NULL
- WHERE email LIKE '%@aegis.local';
-DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE email LIKE '%@aegis.local');
+-- Run as the database owner on each deployed instance. Not destructive: it keeps every
+-- row, makes the password unusable, disables the account and ends live sessions. It only
+-- touches accounts still on the published password, so one you already changed is left
+-- alone.
+BEGIN;
+WITH demo AS (
+    SELECT id FROM users
+     WHERE email LIKE '%@aegis.local'
+       AND password_hash = '$argon2id$v=19$m=19456,t=2,p=1$wOr5Z7+FZKkctsBbQl8zpw$6hBSkrjmCvvWu3RSJ8zZz4YhWi8c2RyNj0B+eBZLr8A'
+)
+UPDATE sessions SET expires_at = NOW()
+ WHERE user_id IN (SELECT id FROM demo) AND expires_at > NOW();
+UPDATE users SET password_hash = NULL, disabled_at = COALESCE(disabled_at, NOW())
+ WHERE email LIKE '%@aegis.local'
+   AND password_hash = '$argon2id$v=19$m=19456,t=2,p=1$wOr5Z7+FZKkctsBbQl8zpw$6hBSkrjmCvvWu3RSJ8zZz4YhWi8c2RyNj0B+eBZLr8A';
+COMMIT;
 ```
 
 Then check the audit log for any `user.login` by those users that you did not perform.
+
+**Local development:** the migration also disables the demo accounts on your laptop's
+database. To get them back there (never on a server):
+`psql "$DATABASE_URL" -v i_am_local_dev=yes -f scripts/dev-demo-accounts.sql`.
 
 ## FA-005 — URGENT: production secrets are printed in GitLab CI job logs
 
@@ -55,6 +73,28 @@ The `claude-overhaul` branch removes the `cat` step. You still need to:
    rotate the master key, and re-enter them. Also rotate the upstream provider keys
    themselves (OpenAI/Anthropic/etc. dashboards): whoever holds the old master key and a DB
    dump can decrypt them.
+
+## FA-006 — Run the new CI checks once on the office runner
+
+`.gitlab-ci.yml` now has a `check` stage (`gateway_checks`, `web_checks`) that must pass
+before `PROD_deploy` runs. I could not run GitLab CI from here, so it has never run on your
+runner. It assumes the runner tagged `AIT-aapnel-51` is a **shell executor on the
+deployment host with Docker** (which the existing deploy job already requires).
+
+1. Push the branch to a non-`main` branch and open a merge request into `main`. That runs
+   only the checks; nothing deploys from a merge request.
+2. Expect the first `gateway_checks` run to take 15–25 minutes (cold Rust build inside a
+   container). Later runs reuse the `aegis-ci-*` Docker volumes and are much faster.
+3. If a job fails for an environment reason (no Docker access, no outbound network for
+   crates/npm), tell me the error; do not delete the stage to get a deploy through.
+4. Disk: the cache volumes grow to a few GB. `docker volume rm aegis-ci-target` resets the
+   Rust cache if it ever needs to be reclaimed.
+
+## FA-007 — Sales email for Enterprise upgrades
+
+The billing page's Enterprise card links to `mailto:` the address in
+`NEXT_PUBLIC_SALES_EMAIL` (default `sales@aegis.dev`, a placeholder). Set the real address
+as a build argument/env var for the web image. It is inlined at build time.
 
 ## FA-001 — Provider API keys for live evaluation
 

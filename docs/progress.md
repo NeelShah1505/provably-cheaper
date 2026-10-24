@@ -6,8 +6,10 @@ Resume protocol: read `CLAUDE.md`, this file, and `docs/roadmap.md`, then contin
 ## Current state
 
 - **Branch:** `claude-overhaul` (local only, never pushed)
-- **In progress:** Stabilize (ST1–ST11)
-- **Next:** ST1 demo accounts → ST2 signup plans → ST3 CI secrets/gate → ST4 embedding creds → ST5 plan gating + DB tests → … then the pillar rebuilds (P1 routing first)
+- **In progress:** Stabilize. ST1–ST3 done; ST4–ST11 running as a parallel workflow (one
+  git worktree per fix, adversarial review per fix), to be merged into this branch.
+- **Next:** merge ST4–ST11 → full real-DB test run → U2 (CLAUDE.md) → pillar rebuilds (P1
+  routing first)
 - **Blockers:** none for code work. Live-provider evals need keys (FA-001); offline evals don't.
 
 ## How to run things (verified 2026-10-24)
@@ -23,6 +25,18 @@ cd apps/web && npm run typecheck && npm run lint && npm run build
 ```
 
 ## Log
+
+### 2026-10-24 — session 2
+
+- **ST1 + ST2 committed** (`3901eb4`): migration 0024 disables the seeded demo accounts;
+  signup plan is only an intention (`intended_plan` → billing checkout); savings share
+  always from plan; `AEGIS_DEFAULT_PLAN` defaults to `free`, self-hosted compose sets
+  `enterprise` explicitly. `tests/security_regressions.rs` 3/3 against the real DB.
+- **ST3**: `.gitlab-ci.yml` no longer prints the env file (presence check by name only,
+  file written with `umask 077`); new `check` stage (fmt, clippy, all tests against
+  disposable Postgres/Redis containers; web lint/typecheck/build) gates `PROD_deploy`;
+  `resource_group: production`. Never run on the real runner (FA-006). YAML parsed and the
+  presence check simulated locally.
 
 ### 2026-10-24 — session 1 (cont.)
 

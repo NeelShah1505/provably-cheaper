@@ -31,9 +31,9 @@ running log; this file is the checklist. Status: `todo` · `doing` · `done` · 
 
 | ID | Task | Status |
 |----|------|--------|
-| ST1 | Neutralise seeded demo accounts (A-001) | todo |
-| ST2 | Signup can no longer self-grant paid plans; default plan `free` (A-002) | todo |
-| ST3 | Remove secret-printing CI step; add a test gate before deploy (A-003, A-022) | todo |
+| ST1 | Neutralise seeded demo accounts (A-001) | done (`3901eb4`) |
+| ST2 | Signup can no longer self-grant paid plans; default plan `free` (A-002) | done (`3901eb4`) |
+| ST3 | Remove secret-printing CI step; add a test gate before deploy (A-003, A-022) | done |
 | ST4 | Embedding credentials never cross orgs (A-004) | todo |
 | ST5 | Plan gating independent of environment; fix DB tests (A-006, A-021, A-043, A-044) | todo |
 | ST6 | Trusted-proxy client IP (A-007) | todo |
