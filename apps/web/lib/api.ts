@@ -747,7 +747,12 @@ export const api = {
     plan?: string,
     orgName?: string,
   ) =>
-    apiRequest<{ user: User; organization: Organization }>("/api/auth/signup", {
+    apiRequest<{
+      user: User;
+      organization: Organization;
+      /** A paid plan the user picked but has not checked out for yet. */
+      intended_plan?: string | null;
+    }>("/api/auth/signup", {
       method: "POST",
       body: { email, password, name, plan, org_name: orgName },
     }),
@@ -936,6 +941,13 @@ export const api = {
   providerHealth: () => apiRequest<ProviderHealthResponse>("/api/providers/health"),
 
   billingPlan: () => apiRequest<BillingPlan>("/api/billing/plan"),
+
+  /** Start a Stripe Checkout session for a self-serve plan; redirect to the returned URL. */
+  checkout: (plan: "pro" | "team") =>
+    apiRequest<{ checkout_url: string }>("/api/billing/checkout", {
+      method: "POST",
+      body: { plan },
+    }),
 
   // ---------------------------------------------------------------------------
   // Enterprise: SSO, SCIM, audit log

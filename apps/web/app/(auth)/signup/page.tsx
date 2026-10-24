@@ -91,10 +91,12 @@ const TIERS: TierOption[] = [
 function SignupContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const initialTier = (searchParams.get("plan") as PlanTier) || "enterprise";
+  const initialTier = (searchParams.get("plan") as PlanTier) || "free";
 
+  // Every account starts free; a paid choice is carried to checkout after signup, never
+  // granted by the signup itself.
   const [selectedPlan, setSelectedPlan] = useState<PlanTier>(
-    ["free", "pro", "team", "enterprise"].includes(initialTier) ? initialTier : "enterprise",
+    ["free", "pro", "team", "enterprise"].includes(initialTier) ? initialTier : "free",
   );
   const [hoveredInfo, setHoveredInfo] = useState<PlanTier | null>(null);
   const [orgName, setOrgName] = useState("");
@@ -117,14 +119,18 @@ function SignupContent() {
 
     setSubmitting(true);
     try {
-      await api.signup(
+      const result = await api.signup(
         email,
         password,
         name || undefined,
         selectedPlan,
         orgName || undefined,
       );
-      router.push("/dashboard");
+      router.push(
+        result.intended_plan
+          ? `/billing?upgrade=${encodeURIComponent(result.intended_plan)}`
+          : "/dashboard",
+      );
     } catch (caught) {
       setError(
         caught instanceof ApiError
@@ -296,10 +302,22 @@ function SignupContent() {
 
         {error && <ErrorState message={error} />}
 
+        {selectedPlan !== "free" && (
+          <p className="text-xs font-medium leading-relaxed text-[var(--color-muted)]">
+            Your organisation starts on Free. Next you&apos;ll{" "}
+            {selectedPlan === "enterprise"
+              ? "be able to contact sales for Enterprise"
+              : `check out to activate ${selectedPlan.charAt(0).toUpperCase() + selectedPlan.slice(1)}`}
+            ; nothing is charged until you do.
+          </p>
+        )}
+
         <Button type="submit" disabled={submitting} className="w-full mt-2">
           {submitting
-            ? "Provisioning Organization…"
-            : `Create ${selectedPlan.charAt(0).toUpperCase() + selectedPlan.slice(1)} Organization & Sign in`}
+            ? "Creating your organisation…"
+            : selectedPlan === "free"
+              ? "Create organisation and sign in"
+              : `Create organisation and continue to ${selectedPlan.charAt(0).toUpperCase() + selectedPlan.slice(1)}`}
         </Button>
       </form>
 

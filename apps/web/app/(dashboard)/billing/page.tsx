@@ -78,6 +78,17 @@ export default function BillingPage() {
     void load();
   }, []);
 
+  // `?upgrade=<plan>` arrives from signup when someone picked a paid plan; `?checkout=`
+  // from Stripe's return URLs. Read from window rather than useSearchParams so this
+  // client page needs no Suspense boundary.
+  const [upgradeTarget, setUpgradeTarget] = useState<string | null>(null);
+  const [checkoutResult, setCheckoutResult] = useState<string | null>(null);
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    setUpgradeTarget(params.get("upgrade"));
+    setCheckoutResult(params.get("checkout"));
+  }, []);
+
   async function handleClaim(event: React.FormEvent) {
     event.preventDefault();
     if (!referralCode.trim()) return;
@@ -136,6 +147,22 @@ export default function BillingPage() {
         <div className="mb-6">
           <ErrorState message={error} />
         </div>
+      )}
+
+      {checkoutResult === "success" && (
+        <Card className="mb-6 p-4 text-xs font-bold text-[var(--color-ink)]">
+          Payment received. Your plan updates as soon as Stripe confirms the subscription,
+          usually within a few seconds. Refresh this page if it still shows the old plan.
+        </Card>
+      )}
+      {checkoutResult === "cancelled" && (
+        <Card className="mb-6 p-4 text-xs font-medium text-[var(--color-muted)]">
+          Checkout was cancelled. Nothing was charged; you&apos;re still on your current plan.
+        </Card>
+      )}
+
+      {plan && upgradeTarget && upgradeTarget !== plan.plan && (
+        <UpgradeCard target={upgradeTarget} canWrite={canWrite} />
       )}
 
       {plan && (
@@ -357,5 +384,71 @@ export default function BillingPage() {
         </>
       )}
     </>
+  );
+}
+
+const SALES_EMAIL = process.env.NEXT_PUBLIC_SALES_EMAIL ?? "sales@aegis.dev";
+
+/**
+ * Finish the upgrade a user chose at signup. Pro and Team go to Stripe Checkout; the plan
+ * only changes once Stripe's webhook confirms payment, never from this page. Enterprise is
+ * sales-assisted.
+ */
+function UpgradeCard({ target, canWrite }: { target: string; canWrite: boolean }) {
+  const [starting, setStarting] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const label = target.charAt(0).toUpperCase() + target.slice(1);
+  const selfServe = target === "pro" || target === "team";
+
+  async function startCheckout() {
+    if (target !== "pro" && target !== "team") return;
+    setStarting(true);
+    setProblem(null);
+    try {
+      const { checkout_url } = await api.checkout(target);
+      window.location.assign(checkout_url);
+    } catch (caught) {
+      setProblem(
+        caught instanceof ApiError
+          ? caught.message
+          : "Could not reach the server. Check your connection and try again.",
+      );
+      setStarting(false);
+    }
+  }
+
+  return (
+    <Card className="mb-6 p-5">
+      <h3 className="text-sm font-bold text-[var(--color-ink)]">Activate {label}</h3>
+      <p className="mt-1 text-xs font-medium leading-relaxed text-[var(--color-muted)]">
+        {selfServe
+          ? `Your organisation is ready on the Free plan. Check out to switch it to ${label}; you can cancel any time.`
+          : "Enterprise includes SSO, SCIM, audit export, data residency and an SLA, and is set up with our team."}
+      </p>
+      {problem && (
+        <div className="mt-3">
+          <ErrorState message={`${problem} You can also reach us at ${SALES_EMAIL}.`} />
+        </div>
+      )}
+      <div className="mt-4 flex flex-wrap gap-3">
+        {selfServe ? (
+          <Button onClick={startCheckout} disabled={starting || !canWrite}>
+            {starting ? "Opening checkout…" : `Continue to ${label} checkout`}
+          </Button>
+        ) : (
+          <a
+            href={`mailto:${SALES_EMAIL}?subject=${encodeURIComponent("Aegis Enterprise")}`}
+            className="inline-flex items-center justify-center rounded-xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-ink)] px-5 py-2.5 text-xs font-bold text-[var(--color-surface)]"
+          >
+            Contact sales
+          </a>
+        )}
+      </div>
+      {!canWrite && selfServe && (
+        <p className="mt-3 text-xs font-medium text-[var(--color-muted)]">
+          Only an owner or admin can change the plan.
+        </p>
+      )}
+    </Card>
   );
 }

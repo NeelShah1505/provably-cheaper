@@ -215,6 +215,22 @@ pub struct SignupRequest {
 /// for the same reason.
 pub const MIN_PASSWORD_LENGTH: usize = 12;
 
+/// Resolve the plan a new organisation starts on, and the paid plan (if any) the user
+/// asked for but has not paid for yet.
+///
+/// Only the deployment default and `free` can be granted at signup. Any other requested
+/// plan comes back as the intended plan, for checkout. Unknown values are ignored.
+pub fn signup_plan(requested: Option<&str>, default_plan: &str) -> (String, Option<String>) {
+    let requested = requested
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| matches!(p.as_str(), "free" | "pro" | "team" | "enterprise"));
+    match requested {
+        Some(p) if p == "free" || p == default_plan => (p, None),
+        Some(paid) => (default_plan.to_string(), Some(paid)),
+        None => (default_plan.to_string(), None),
+    }
+}
+
 /// Validate an email address well enough to reject obvious junk.
 ///
 /// Deliberately not a full RFC 5322 implementation: the only authoritative test of an
@@ -328,12 +344,15 @@ async fn do_signup(
                 .unwrap_or("Personal")
                 .to_string()
         });
-    let plan = request
-        .plan
-        .as_deref()
-        .map(|p| p.trim().to_ascii_lowercase())
-        .filter(|p| matches!(p.as_str(), "free" | "pro" | "team" | "enterprise"))
-        .unwrap_or_else(|| state.config.default_org_plan.clone());
+    // The plan a signup *asks for* is only an intention. A paid plan is granted by billing
+    // (a completed checkout) or by a platform admin — never by a field in an
+    // unauthenticated request body. Accepting it verbatim, with an `enterprise` default,
+    // made every self-serve signup a free Enterprise org (audit A-002). New orgs start on
+    // the deployment's configured default (`free` unless an operator sets
+    // `AEGIS_DEFAULT_PLAN`, e.g. a single-company self-hosted install), and the response
+    // tells the dashboard which paid plan to send the user to checkout for.
+    let (plan, intended_plan) =
+        signup_plan(request.plan.as_deref(), &state.config.default_org_plan);
 
     let org = repo::create_org_with_owner(pool, &org_name, &slug, &plan, user.id).await?;
 
@@ -359,7 +378,13 @@ async fn do_signup(
 
     let mut response = respond(
         StatusCode::CREATED,
-        serde_json::json!({"user": user, "organization": org}),
+        serde_json::json!({
+            "user": user,
+            "organization": org,
+            // Present only when the user picked a paid plan the org does not have yet:
+            // the dashboard sends them to checkout for it.
+            "intended_plan": intended_plan,
+        }),
     );
     if let Ok(cookie) = auth::session_cookie(&session.plaintext, &state.config).parse() {
         response
@@ -5042,6 +5067,48 @@ mod tests {
         assert_eq!(MIN_PASSWORD_LENGTH, 12);
         assert!("correct horse battery staple".chars().count() >= MIN_PASSWORD_LENGTH);
         assert!("Sh0rt!".chars().count() < MIN_PASSWORD_LENGTH);
+    }
+
+    #[test]
+    fn signup_never_grants_a_paid_plan_it_was_merely_asked_for() {
+        // Cloud default: everything starts free; a paid choice becomes the checkout target.
+        assert_eq!(
+            signup_plan(Some("enterprise"), "free"),
+            ("free".into(), Some("enterprise".into()))
+        );
+        assert_eq!(
+            signup_plan(Some("team"), "free"),
+            ("free".into(), Some("team".into()))
+        );
+        assert_eq!(
+            signup_plan(Some("pro"), "free"),
+            ("free".into(), Some("pro".into()))
+        );
+        assert_eq!(signup_plan(Some("free"), "free"), ("free".into(), None));
+        assert_eq!(signup_plan(None, "free"), ("free".into(), None));
+        // Unknown or hostile values are ignored, not echoed back as a checkout target.
+        assert_eq!(signup_plan(Some("platinum"), "free"), ("free".into(), None));
+        assert_eq!(
+            signup_plan(Some(" TEAM "), "free"),
+            ("free".into(), Some("team".into()))
+        );
+    }
+
+    #[test]
+    fn a_self_hosted_default_plan_is_granted_but_nothing_above_it() {
+        // An operator who set AEGIS_DEFAULT_PLAN=enterprise grants that to every signup.
+        assert_eq!(
+            signup_plan(Some("enterprise"), "enterprise"),
+            ("enterprise".into(), None)
+        );
+        assert_eq!(signup_plan(None, "enterprise"), ("enterprise".into(), None));
+        // A team-default deployment still cannot be talked into enterprise by a request.
+        assert_eq!(
+            signup_plan(Some("enterprise"), "team"),
+            ("team".into(), Some("enterprise".into()))
+        );
+        // Asking for less than the default is honoured: free is always grantable.
+        assert_eq!(signup_plan(Some("free"), "team"), ("free".into(), None));
     }
 
     #[test]

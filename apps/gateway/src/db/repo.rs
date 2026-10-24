@@ -661,15 +661,19 @@ pub async fn create_org_with_owner(
 ) -> Result<Organization> {
     let mut tx = pool.begin().await.map_err(AegisError::Database)?;
 
+    // The savings-share rate always follows the plan (`money::savings_share_basis_points`).
+    // It was hardcoded to 0 here, so no self-serve org ever paid the share the business
+    // model is built on, whatever its plan (audit A-002).
     let org = sqlx::query_as::<_, Organization>(
         "INSERT INTO organizations (name, slug, plan, savings_share_bp)
-         VALUES ($1, $2, $3, 0)
+         VALUES ($1, $2, $3, $4)
          RETURNING id, name, slug, plan, savings_share_bp, billing_email, zero_retention,
                    content_capture, region, stripe_customer_id, created_at",
     )
     .bind(name)
     .bind(slug)
     .bind(plan)
+    .bind(crate::money::savings_share_basis_points(plan) as i32)
     .fetch_one(&mut *tx)
     .await
     .map_err(map_unique_violation("that organisation slug is taken"))?;

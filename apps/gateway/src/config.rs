@@ -216,7 +216,8 @@ pub struct Config {
     /// Free-tier monthly request allowance.
     pub free_tier_monthly_requests: u64,
 
-    /// Default plan for newly created organisations (e.g. "enterprise" in self-hosted mode).
+    /// Plan new organisations start on: `free` unless `AEGIS_DEFAULT_PLAN` says otherwise
+    /// (a single-company self-hosted install typically sets `enterprise`).
     pub default_org_plan: String,
 
     /// Evaluate semantic caching across all prompt complexities (including Simple queries).
@@ -234,9 +235,22 @@ impl Config {
 
         let master_key = load_master_key(environment)?;
 
+        // `free` unless an operator explicitly says otherwise. A single-company self-hosted
+        // install that should give everyone every feature sets AEGIS_DEFAULT_PLAN=enterprise
+        // in its env file; the old implicit `enterprise` default gave every cloud signup a
+        // free Enterprise org (audit A-002).
         let default_org_plan = opt("AEGIS_DEFAULT_PLAN")
             .or_else(|| opt("AEGIS_DEFAULT_ORG_PLAN"))
-            .unwrap_or_else(|| "enterprise".to_string());
+            .map(|p| p.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "free".to_string());
+        if !matches!(
+            default_org_plan.as_str(),
+            "free" | "pro" | "team" | "enterprise"
+        ) {
+            return Err(AegisError::Config(format!(
+                "AEGIS_DEFAULT_PLAN must be one of free, pro, team, enterprise (got `{default_org_plan}`)"
+            )));
+        }
 
         let config = Config {
             environment,
@@ -365,7 +379,7 @@ impl Config {
             durable_cache_ttl_days: 30,
             max_tokens_per_request: 16_384,
             free_tier_monthly_requests: 10_000,
-            default_org_plan: "enterprise".to_string(),
+            default_org_plan: "free".to_string(),
             semantic_cache_evaluate_all: false,
         }
     }

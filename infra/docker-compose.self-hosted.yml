@@ -103,6 +103,10 @@ services:
     environment:
       AEGIS_ENV: ${AEGIS_ENV:-self-hosted}
       AEGIS_REGION: ${AEGIS_REGION:-self-hosted}
+      # A self-hosted install is one company: every org it creates gets every feature.
+      # Set explicitly here rather than inferred from AEGIS_ENV — the cloud default is
+      # `free`, and paid plans there come only from billing (audit A-002, A-006).
+      AEGIS_DEFAULT_PLAN: ${AEGIS_DEFAULT_PLAN:-enterprise}
       PORT: "8080"
       AEGIS_BIND: 0.0.0.0:8080
       AEGIS_BASE_URL: ${AEGIS_API_PUBLIC_URL:-http://localhost:8080}
