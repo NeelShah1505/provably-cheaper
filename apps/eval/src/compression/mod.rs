@@ -67,6 +67,8 @@ pub struct ConversationResult {
     pub replay_cost_usd: f64,
     /// Replay: same, if the provider had no prompt cache at all (USD).
     pub replay_cost_nocache_usd: f64,
+    /// The same measurements under a window that forces compaction.
+    pub pressure: ViewResult,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -83,6 +85,8 @@ pub struct CompressionMetrics {
     pub prefix_cache_share: f64,
     pub replay_cost_usd: f64,
     pub replay_cost_nocache_usd: f64,
+    /// Every metric again under the pressure window.
+    pub pressure: ViewSummary,
     pub per_conversation: Vec<ConversationResult>,
 }
 
@@ -224,13 +228,21 @@ fn block_ids(m: &Message, block_type: &str, field: &str) -> Vec<String> {
     }
 }
 
+/// Whether indentation in `text` can carry meaning. JSON's cannot — whitespace between JSON
+/// tokens is insignificant, and lossless minification must not count as corruption (the
+/// fact check is whitespace-insensitive for the same reason).
+fn indentation_matters(text: &str) -> bool {
+    text.lines().any(|l| l.starts_with("    "))
+        && serde_json::from_str::<serde_json::Value>(text.trim()).is_err()
+}
+
 /// Tool outputs carrying indented code, keyed by call id, with their text.
 fn code_results(r: &NormalizedRequest) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for m in &r.messages {
         if m.role == Role::Tool {
             let text = m.content.as_ref().map(|c| c.as_text()).unwrap_or_default();
-            if text.lines().any(|l| l.starts_with("    ")) {
+            if indentation_matters(&text) {
                 out.insert(m.tool_call_id.clone().unwrap_or_default(), text);
             }
         }
@@ -238,7 +250,7 @@ fn code_results(r: &NormalizedRequest) -> BTreeMap<String, String> {
             for p in parts {
                 if p["type"].as_str() == Some("tool_result") {
                     let text = p["content"].as_str().unwrap_or_default().to_string();
-                    if text.lines().any(|l| l.starts_with("    ")) {
+                    if indentation_matters(&text) {
                         out.insert(
                             p["tool_use_id"].as_str().unwrap_or_default().to_string(),
                             text,
@@ -282,7 +294,7 @@ fn common_prefix_tokens(prev: &NormalizedRequest, next: &NormalizedRequest) -> u
     if count == 0 {
         return 0;
     }
-    prefix.estimated_input_tokens()
+    tokens(&prefix)
 }
 
 fn turn_cost(total: u64, cached: u64) -> f64 {
@@ -291,113 +303,248 @@ fn turn_cost(total: u64, cached: u64) -> f64 {
     cached as f64 * rate * CACHE_READ_MULT + uncached as f64 * rate * CACHE_WRITE_MULT
 }
 
+/// Input tokens, counting tool blocks and images (the gateway's corrected estimator, audit
+/// A-049). The legacy estimator counted Anthropic `tool_use`/`tool_result` content and
+/// images as zero, which made every Anthropic-shaped conversation look ~3x smaller.
+pub fn tokens(r: &NormalizedRequest) -> u64 {
+    aegis_gateway::engine::routing::profile::estimate_input_tokens(r)
+}
+
+/// The window that forces compaction: roughly half of what the whole conversation needs.
+/// Every conversation fits the headline window, so without this a compressor that never
+/// compacts would score perfectly on retention without ever being tested.
+pub fn pressure_window(conv: &Conversation) -> u32 {
+    let need = tokens(&conv.request) / 2 + u64::from(conv.request.max_tokens.unwrap_or(0));
+    need.max(8_000).min(u64::from(u32::MAX)) as u32
+}
+
+/// One strategy on one conversation at one window.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ViewResult {
+    pub window: u32,
+    pub tokens_after: u64,
+    pub facts_retained: usize,
+    pub lost_facts: Vec<String>,
+    pub valid: bool,
+    pub validity_errors: Vec<String>,
+    pub code_blocks_checked: usize,
+    pub code_blocks_corrupted: usize,
+    pub images_after: usize,
+    pub fits: bool,
+    /// Replay: mean share of input tokens that are a cacheable prefix of the previous turn.
+    pub prefix_cache_share: f64,
+    /// Replay: total input cost over every turn, with provider caching (USD).
+    pub replay_cost_usd: f64,
+    /// Replay: same, if the provider had no prompt cache at all (USD).
+    pub replay_cost_nocache_usd: f64,
+}
+
+fn view(strategy: &dyn CompressionStrategy, conv: &Conversation, window: u32) -> ViewResult {
+    let compressed = strategy.compress(&conv.request, window);
+    let all_text = squash(
+        &compressed
+            .messages
+            .iter()
+            .map(message_text)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let lost: Vec<String> = conv
+        .facts
+        .iter()
+        .filter(|f| !all_text.contains(&squash(&f.evidence)))
+        .map(|f| format!("{}:{}", f.kind, f.evidence))
+        .collect();
+
+    let errors = validity_errors(&compressed, conv.shape);
+    let before_code = code_results(&conv.request);
+    let after_code = code_results(&compressed);
+    let mut checked = 0;
+    let mut corrupted = 0;
+    for (id, after) in &after_code {
+        if let Some(before) = before_code.get(id) {
+            checked += 1;
+            if code_corrupted(before, after) {
+                corrupted += 1;
+            }
+        }
+    }
+    // A code result that survived but no longer looks like code was flattened.
+    for m in &compressed.messages {
+        if m.role == Role::Tool {
+            let id = m.tool_call_id.clone().unwrap_or_default();
+            if before_code.contains_key(&id) && !after_code.contains_key(&id) {
+                checked += 1;
+                corrupted += 1;
+            }
+        }
+    }
+
+    let need = tokens(&compressed) + u64::from(compressed.max_tokens.unwrap_or(0));
+
+    // Replay every user turn as the client would send it.
+    let mut prev: Option<NormalizedRequest> = None;
+    let (mut cost, mut cost_nocache) = (0.0, 0.0);
+    let mut shares = Vec::new();
+    for &turn in &conv.user_turns {
+        let mut req = conv.request.clone();
+        req.messages.truncate(turn + 1);
+        let c = strategy.compress(&req, window);
+        let total = tokens(&c);
+        let cached = match &prev {
+            Some(p) => {
+                let common = common_prefix_tokens(p, &c);
+                if common >= MIN_CACHEABLE_TOKENS {
+                    common
+                } else {
+                    0
+                }
+            }
+            None => 0,
+        };
+        shares.push(if total > 0 {
+            cached as f64 / total as f64
+        } else {
+            0.0
+        });
+        cost += turn_cost(total, cached);
+        cost_nocache += total as f64 * INPUT_USD_PER_MTOK / 1_000_000.0;
+        prev = Some(c);
+    }
+
+    ViewResult {
+        window,
+        tokens_after: tokens(&compressed),
+        facts_retained: conv.facts.len() - lost.len(),
+        lost_facts: lost,
+        valid: errors.is_empty(),
+        validity_errors: errors.into_iter().take(3).collect(),
+        code_blocks_checked: checked,
+        code_blocks_corrupted: corrupted,
+        images_after: count_images(&compressed),
+        fits: need <= u64::from(window),
+        prefix_cache_share: crate::util::mean(&shares),
+        replay_cost_usd: cost,
+        replay_cost_nocache_usd: cost_nocache,
+    }
+}
+
 pub fn evaluate(
     strategy: &dyn CompressionStrategy,
     conversations: &[Conversation],
 ) -> CompressionMetrics {
     let mut results = Vec::new();
     for conv in conversations {
-        let compressed = strategy.compress(&conv.request, HEADLINE_WINDOW);
-        let all_text = squash(
-            &compressed
-                .messages
-                .iter()
-                .map(message_text)
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
-        let lost: Vec<String> = conv
-            .facts
-            .iter()
-            .filter(|f| !all_text.contains(&squash(&f.evidence)))
-            .map(|f| format!("{}:{}", f.kind, f.evidence))
-            .collect();
-
-        let errors = validity_errors(&compressed, conv.shape);
-        let before_code = code_results(&conv.request);
-        let after_code = code_results(&compressed);
-        let mut checked = 0;
-        let mut corrupted = 0;
-        // Compare only the most recent copy of each code result that survives.
-        for (id, after) in &after_code {
-            if let Some(before) = before_code.get(id) {
-                checked += 1;
-                if code_corrupted(before, after) {
-                    corrupted += 1;
-                }
-            }
-        }
-        // A code result that survived but no longer looks like code was flattened.
-        for m in &compressed.messages {
-            if m.role == Role::Tool {
-                let id = m.tool_call_id.clone().unwrap_or_default();
-                if before_code.contains_key(&id) && !after_code.contains_key(&id) {
-                    checked += 1;
-                    corrupted += 1;
-                }
-            }
-        }
-
+        let headline = view(strategy, conv, HEADLINE_WINDOW);
+        let pressure = view(strategy, conv, pressure_window(conv));
         let mut fits = BTreeMap::new();
         for w in WINDOWS {
             let c = strategy.compress(&conv.request, *w);
-            let need = c.estimated_input_tokens() + u64::from(c.max_tokens.unwrap_or(0));
+            let need = tokens(&c) + u64::from(c.max_tokens.unwrap_or(0));
             fits.insert(*w, need <= u64::from(*w));
         }
-
-        // Replay every user turn as the client would send it.
-        let mut prev: Option<NormalizedRequest> = None;
-        let (mut cost, mut cost_nocache) = (0.0, 0.0);
-        let mut shares = Vec::new();
-        for &turn in &conv.user_turns {
-            let mut req = conv.request.clone();
-            req.messages.truncate(turn + 1);
-            let c = strategy.compress(&req, HEADLINE_WINDOW);
-            let total = c.estimated_input_tokens();
-            let cached = match &prev {
-                Some(p) => {
-                    let common = common_prefix_tokens(p, &c);
-                    if common >= MIN_CACHEABLE_TOKENS {
-                        common
-                    } else {
-                        0
-                    }
-                }
-                None => 0,
-            };
-            shares.push(if total > 0 {
-                cached as f64 / total as f64
-            } else {
-                0.0
-            });
-            cost += turn_cost(total, cached);
-            cost_nocache += total as f64 * INPUT_USD_PER_MTOK / 1_000_000.0;
-            prev = Some(c);
-        }
-
         results.push(ConversationResult {
             id: conv.id.clone(),
             scenario: conv.scenario.clone(),
             shape: format!("{:?}", conv.shape).to_lowercase(),
             messages: conv.request.messages.len(),
-            tokens_before: conv.request.estimated_input_tokens(),
-            tokens_after: compressed.estimated_input_tokens(),
+            tokens_before: tokens(&conv.request),
+            tokens_after: headline.tokens_after,
             facts: conv.facts.len(),
-            facts_retained: conv.facts.len() - lost.len(),
-            lost_facts: lost,
-            valid: errors.is_empty(),
-            validity_errors: errors.into_iter().take(3).collect(),
-            code_blocks_checked: checked,
-            code_blocks_corrupted: corrupted,
+            facts_retained: headline.facts_retained,
+            lost_facts: headline.lost_facts.clone(),
+            valid: headline.valid,
+            validity_errors: headline.validity_errors.clone(),
+            code_blocks_checked: headline.code_blocks_checked,
+            code_blocks_corrupted: headline.code_blocks_corrupted,
             images_before: count_images(&conv.request),
-            images_after: count_images(&compressed),
+            images_after: headline.images_after,
             fits,
-            prefix_cache_share: crate::util::mean(&shares),
-            replay_cost_usd: cost,
-            replay_cost_nocache_usd: cost_nocache,
+            prefix_cache_share: headline.prefix_cache_share,
+            replay_cost_usd: headline.replay_cost_usd,
+            replay_cost_nocache_usd: headline.replay_cost_nocache_usd,
+            pressure,
         });
     }
     summarize(strategy.name(), results, conversations)
+}
+
+/// Aggregate of one view over every conversation.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ViewSummary {
+    pub fact_retention: f64,
+    pub critical_retention: f64,
+    /// Retention of `unmarked` facts only.
+    pub unmarked_retention: f64,
+    pub valid_rate: f64,
+    pub code_corruption_rate: f64,
+    pub image_retention: f64,
+    pub token_reduction: f64,
+    pub fits_rate: f64,
+    pub prefix_cache_share: f64,
+    pub replay_cost_usd: f64,
+    pub replay_cost_nocache_usd: f64,
+}
+
+fn summarize_views<'a>(
+    views: impl Iterator<Item = (&'a ViewResult, &'a Conversation, u64, usize)>,
+) -> ViewSummary {
+    let mut facts = 0;
+    let mut kept = 0;
+    let (mut crit_total, mut crit_kept) = (0, 0);
+    let (mut unmarked_total, mut unmarked_kept) = (0, 0);
+    let (mut code_checked, mut code_bad) = (0, 0);
+    let (mut img_before, mut img_after) = (0, 0);
+    let (mut before, mut after) = (0u64, 0u64);
+    let (mut valid, mut fits, mut n) = (0usize, 0usize, 0usize);
+    let mut shares = Vec::new();
+    let (mut cost, mut cost_nocache) = (0.0, 0.0);
+    for (v, conv, tokens_before, images_before) in views {
+        n += 1;
+        facts += conv.facts.len();
+        kept += v.facts_retained;
+        for f in conv
+            .facts
+            .iter()
+            .filter(|f| matches!(f.kind.as_str(), "constraint" | "decision" | "instruction"))
+        {
+            crit_total += 1;
+            if !v.lost_facts.iter().any(|l| l.ends_with(&f.evidence)) {
+                crit_kept += 1;
+            }
+        }
+        for f in conv.facts.iter().filter(|f| f.kind == "unmarked") {
+            unmarked_total += 1;
+            if !v.lost_facts.iter().any(|l| l.ends_with(&f.evidence)) {
+                unmarked_kept += 1;
+            }
+        }
+        code_checked += v.code_blocks_checked;
+        code_bad += v.code_blocks_corrupted;
+        img_before += images_before;
+        img_after += v.images_after;
+        before += tokens_before;
+        after += v.tokens_after;
+        valid += usize::from(v.valid);
+        fits += usize::from(v.fits);
+        shares.push(v.prefix_cache_share);
+        cost += v.replay_cost_usd;
+        cost_nocache += v.replay_cost_nocache_usd;
+    }
+    let n = n.max(1) as f64;
+    ViewSummary {
+        fact_retention: kept as f64 / facts.max(1) as f64,
+        critical_retention: crit_kept as f64 / crit_total.max(1) as f64,
+        unmarked_retention: unmarked_kept as f64 / unmarked_total.max(1) as f64,
+        valid_rate: valid as f64 / n,
+        code_corruption_rate: code_bad as f64 / code_checked.max(1) as f64,
+        image_retention: img_after as f64 / img_before.max(1) as f64,
+        token_reduction: 1.0 - after as f64 / before.max(1) as f64,
+        fits_rate: fits as f64 / n,
+        prefix_cache_share: crate::util::mean(&shares),
+        replay_cost_usd: cost,
+        replay_cost_nocache_usd: cost_nocache,
+    }
 }
 
 fn summarize(
@@ -406,32 +553,37 @@ fn summarize(
     conversations: &[Conversation],
 ) -> CompressionMetrics {
     let n = results.len().max(1) as f64;
-    let facts: usize = results.iter().map(|r| r.facts).sum();
-    let kept: usize = results.iter().map(|r| r.facts_retained).sum();
-    let critical: Vec<(usize, usize)> = results
+    let headline_views: Vec<ViewResult> = results
         .iter()
-        .zip(conversations)
-        .map(|(r, c)| {
-            let crit: Vec<_> = c
-                .facts
-                .iter()
-                .filter(|f| matches!(f.kind.as_str(), "constraint" | "decision" | "instruction"))
-                .collect();
-            let lost = crit
-                .iter()
-                .filter(|f| r.lost_facts.iter().any(|l| l.ends_with(&f.evidence)))
-                .count();
-            (crit.len(), crit.len() - lost)
+        .map(|r| ViewResult {
+            window: HEADLINE_WINDOW,
+            tokens_after: r.tokens_after,
+            facts_retained: r.facts_retained,
+            lost_facts: r.lost_facts.clone(),
+            valid: r.valid,
+            validity_errors: r.validity_errors.clone(),
+            code_blocks_checked: r.code_blocks_checked,
+            code_blocks_corrupted: r.code_blocks_corrupted,
+            images_after: r.images_after,
+            fits: true,
+            prefix_cache_share: r.prefix_cache_share,
+            replay_cost_usd: r.replay_cost_usd,
+            replay_cost_nocache_usd: r.replay_cost_nocache_usd,
         })
         .collect();
-    let crit_total: usize = critical.iter().map(|c| c.0).sum();
-    let crit_kept: usize = critical.iter().map(|c| c.1).sum();
-    let code_checked: usize = results.iter().map(|r| r.code_blocks_checked).sum();
-    let code_bad: usize = results.iter().map(|r| r.code_blocks_corrupted).sum();
-    let img_before: usize = results.iter().map(|r| r.images_before).sum();
-    let img_after: usize = results.iter().map(|r| r.images_after).sum();
-    let before: u64 = results.iter().map(|r| r.tokens_before).sum();
-    let after: u64 = results.iter().map(|r| r.tokens_after).sum();
+    let headline = summarize_views(
+        headline_views
+            .iter()
+            .zip(conversations)
+            .zip(&results)
+            .map(|((v, c), r)| (v, c, r.tokens_before, r.images_before)),
+    );
+    let pressure = summarize_views(
+        results
+            .iter()
+            .zip(conversations)
+            .map(|(r, c)| (&r.pressure, c, r.tokens_before, r.images_before)),
+    );
     let mut fits_rate = BTreeMap::new();
     for w in WINDOWS {
         let ok = results
@@ -443,28 +595,24 @@ fn summarize(
     CompressionMetrics {
         strategy: name,
         conversations: results.len(),
-        fact_retention: kept as f64 / facts.max(1) as f64,
-        critical_retention: crit_kept as f64 / crit_total.max(1) as f64,
-        valid_rate: results.iter().filter(|r| r.valid).count() as f64 / n,
-        code_corruption_rate: code_bad as f64 / code_checked.max(1) as f64,
-        image_retention: img_after as f64 / img_before.max(1) as f64,
-        token_reduction: 1.0 - after as f64 / before.max(1) as f64,
+        fact_retention: headline.fact_retention,
+        critical_retention: headline.critical_retention,
+        valid_rate: headline.valid_rate,
+        code_corruption_rate: headline.code_corruption_rate,
+        image_retention: headline.image_retention,
+        token_reduction: headline.token_reduction,
         fits_rate,
-        prefix_cache_share: crate::util::mean(
-            &results
-                .iter()
-                .map(|r| r.prefix_cache_share)
-                .collect::<Vec<_>>(),
-        ),
-        replay_cost_usd: results.iter().map(|r| r.replay_cost_usd).sum(),
-        replay_cost_nocache_usd: results.iter().map(|r| r.replay_cost_nocache_usd).sum(),
+        prefix_cache_share: headline.prefix_cache_share,
+        replay_cost_usd: headline.replay_cost_usd,
+        replay_cost_nocache_usd: headline.replay_cost_nocache_usd,
+        pressure,
         per_conversation: results,
     }
 }
 
 pub fn markdown(metrics: &[CompressionMetrics]) -> String {
     let mut s = String::from(
-        "| strategy | fact retention | critical retention | valid requests | code corrupted | images kept | token reduction | fits 200k | fits 128k | fits 32k | prefix-cache share | replay cost (cached) | replay cost (no cache) |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|\n",
+        "**Headline** (128k window — every conversation fits):\n\n| strategy | fact retention | critical retention | valid requests | code corrupted | images kept | token reduction | fits 200k | fits 128k | fits 32k | prefix-cache share | replay cost (cached) | replay cost (no cache) |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|\n",
     );
     for m in metrics {
         let fit = |w: u32| {
@@ -488,6 +636,27 @@ pub fn markdown(metrics: &[CompressionMetrics]) -> String {
             m.prefix_cache_share * 100.0,
             m.replay_cost_usd,
             m.replay_cost_nocache_usd,
+        ));
+    }
+    s.push_str(
+        "\n**Under pressure** (window ≈ half of what each conversation needs, so compaction must happen):\n\n| strategy | fact retention | critical retention | unmarked facts | valid requests | code corrupted | images kept | token reduction | fits | prefix-cache share | replay cost (cached) | replay cost (no cache) |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n",
+    );
+    for m in metrics {
+        let p = &m.pressure;
+        s.push_str(&format!(
+            "| {} | {:.1}% | {:.1}% | {:.1}% | {:.1}% | {:.1}% | {:.0}% | {:.1}% | {:.0}% | {:.1}% | ${:.3} | ${:.3} |\n",
+            m.strategy,
+            p.fact_retention * 100.0,
+            p.critical_retention * 100.0,
+            p.unmarked_retention * 100.0,
+            p.valid_rate * 100.0,
+            p.code_corruption_rate * 100.0,
+            p.image_retention * 100.0,
+            p.token_reduction * 100.0,
+            p.fits_rate * 100.0,
+            p.prefix_cache_share * 100.0,
+            p.replay_cost_usd,
+            p.replay_cost_nocache_usd,
         ));
     }
     s

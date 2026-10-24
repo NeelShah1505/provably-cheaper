@@ -7,6 +7,7 @@
 pub mod bandit;
 pub mod cache_bust;
 pub mod classifier;
+pub mod compression;
 pub mod compressor;
 pub mod fallback;
 pub mod governance;

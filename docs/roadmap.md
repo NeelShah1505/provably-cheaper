@@ -50,7 +50,7 @@ running log; this file is the checklist. Status: `todo` · `doing` · `done` · 
 |----|------|--------|
 | P1 | Routing: registry, classifier, policy objectives, cascade/escalation, health, budgets, observability, shadow/A-B, feedback | doing — engine + eval done (`210fc7c`); request-path integration next |
 | P2 | Caching: layered exact→semantic, full namespace keys, per-task thresholds, verification, invalidation, never-cache rules, poisoning protection, metrics | todo |
-| P3 | Compression: structured state, layered summarisation, retrieval, importance scoring, budget-aware to routed model, safe fallback | todo |
+| P3 | Compression: structured state, layered summarisation, retrieval, importance scoring, budget-aware to routed model, safe fallback | doing — engine + eval done; request-path integration pending |
 | P4 | Joint tuning: router accounts for cache + compressed size; iterate to plateau | todo |
 | P5 | `docs/ai-architecture.md` with old/new diagrams + before/after results; investor explainer | todo |
 

@@ -312,11 +312,14 @@ fn run_cache(out: &Path) -> Result<()> {
 }
 
 fn run_compression(out: &Path) -> Result<()> {
-    use compression::strategies::{LegacyCompressor, NoCompression};
+    use compression::strategies::{CompressionV2, LegacyCompressor, NoCompression};
     let conversations = compression::gen::generate();
     eprintln!("compression eval: {} conversations", conversations.len());
-    let strategies: Vec<Box<dyn compression::CompressionStrategy>> =
-        vec![Box::new(NoCompression), Box::new(LegacyCompressor)];
+    let strategies: Vec<Box<dyn compression::CompressionStrategy>> = vec![
+        Box::new(NoCompression),
+        Box::new(LegacyCompressor),
+        Box::new(CompressionV2),
+    ];
     let results: Vec<_> = strategies
         .iter()
         .map(|s| compression::evaluate(s.as_ref(), &conversations))

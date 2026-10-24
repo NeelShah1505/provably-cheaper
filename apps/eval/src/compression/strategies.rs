@@ -33,3 +33,22 @@ impl CompressionStrategy for LegacyCompressor {
         out
     }
 }
+
+/// Compression v2 (`engine::compression`) with its production defaults: lossless rewrites
+/// always, compaction only when the request does not fit the window.
+pub struct CompressionV2;
+
+impl CompressionStrategy for CompressionV2 {
+    fn name(&self) -> String {
+        "v2".into()
+    }
+
+    fn compress(&self, request: &NormalizedRequest, window: u32) -> NormalizedRequest {
+        aegis_gateway::engine::compression::compress(
+            request,
+            u64::from(window),
+            &aegis_gateway::engine::compression::Config::default(),
+        )
+        .0
+    }
+}

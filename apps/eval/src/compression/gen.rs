@@ -24,7 +24,8 @@ pub enum Shape {
 #[derive(Debug, Clone, Serialize)]
 pub struct Fact {
     pub id: String,
-    /// `constraint`, `decision`, `fact`, `instruction`, `identifier`.
+    /// `constraint`, `decision`, `fact`, `instruction`, `identifier`, or `unmarked` (a fact
+    /// stated with no name, number, or obligation word — deliberately hard to keep).
     pub kind: String,
     /// Must appear verbatim in the compressed context.
     pub evidence: String,
@@ -291,6 +292,13 @@ fn planning(b: &mut Builder, n: usize) {
         "Dana Ortiz",
     );
     fill(b, n / 5, "the launch channels");
+    // An unmarked fact: no name, number, or obligation word — the hardest kind to keep.
+    b.fact(
+        Role::User,
+        "unmarked",
+        "oh and the venue will be the old boathouse by the river, if that changes anything".into(),
+        "old boathouse by the river",
+    );
     b.fact(
         Role::User,
         "instruction",
@@ -302,6 +310,13 @@ fn planning(b: &mut Builder, n: usize) {
     b.fact(Role::Assistant, "decision", "To confirm what we agreed: launch day is a Tuesday, and we're going with a waitlist-first rollout rather than a big-bang release.".into(), "waitlist-first rollout");
     b.push(Role::User, "yes exactly");
     fill(b, n / 5, "press outreach");
+    b.fact(
+        Role::Assistant,
+        "unmarked",
+        "One practical note: the caterers will need to come in through the side gate on the morning of the event.".into(),
+        "through the side gate",
+    );
+    b.push(Role::User, "good point");
     b.fact(
         Role::User,
         "constraint",
@@ -341,6 +356,12 @@ fn coding_agent(b: &mut Builder, n: usize) {
         "test_refund_partial",
     );
     fill_agent(b, n / 4, code);
+    b.fact(
+        Role::User,
+        "unmarked",
+        "heads up, the refund tests only fail on the nightly runner, never on my laptop".into(),
+        "fail on the nightly runner",
+    );
     b.fact(
         Role::User,
         "decision",
@@ -426,6 +447,12 @@ fn support(b: &mut Builder, n: usize) {
     fill(b, n / 4, "receipt validation");
     b.fact(
         Role::User,
+        "unmarked",
+        "it started right after I switched over to the family plan".into(),
+        "switched over to the family plan",
+    );
+    b.fact(
+        Role::User,
         "instruction",
         "Please don't ask me to reinstall the app, I've already done that twice.".into(),
         "already done that twice",
@@ -477,6 +504,12 @@ fn analysis(b: &mut Builder, n: usize) {
         "2.9% monthly",
     );
     fill(b, n / 3, "the comparison");
+    b.fact(
+        Role::User,
+        "unmarked",
+        "keep in mind the competitor counts trial users as customers".into(),
+        "counts trial users as customers",
+    );
     // The same document pasted again verbatim — common in real sessions.
     b.push(
         Role::User,

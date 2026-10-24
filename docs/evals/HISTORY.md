@@ -2,6 +2,43 @@
 
 Every recorded run, newest first. Each entry links its full result set.
 
+## 2026-10-24 — Compression v2 (engine::compression, not yet in the request path) — `results/2026-10-24-compression-v2/`
+
+**Eval changes in this run (applied to every strategy, so the legacy row is re-measured):**
+token counting now includes tool blocks and images (audit A-049 — the old estimator made
+Anthropic-shaped conversations look ~3x smaller); a JSON tool output's indentation no
+longer counts as "code" (minifying JSON is lossless; the fact check was already
+whitespace-insensitive for that reason); a **pressure** view at a window of about half of
+what each conversation needs, because every conversation fits the 128k headline window
+and a compressor that never compacts would otherwise score perfectly untested; and five
+**unmarked** facts (no name, number or obligation word, four from the user, one from the
+assistant), added after v2 first scored 100% retention under pressure, to probe the
+limits of extractive selection. The legacy row moves slightly (34.7% vs 35.1%) because of
+the added facts.
+
+| view | strategy | fact retention | critical | unmarked | valid | code corrupted | images | token reduction | fits | replay cost (cached) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| headline 128k | none | 100% | 100% | 100% | 100% | 0% | 100% | 0% | 100% | $4.283 |
+| headline 128k | legacy | 34.7% | 33.3% | — | 41.7% | 50% | 33% | 73.4% | 100% | $7.808 |
+| headline 128k | **v2** | **100%** | **100%** | **100%** | **100%** | **0%** | **100%** | 0.3% | 100% | **$4.275** |
+| pressure | none | 100% | 100% | 100% | 100% | 0% | 100% | 0% | **8%** | ($4.283, does not fit) |
+| pressure | legacy | 34.7% | 33.3% | 33.3% | 41.7% | 50% | 33% | 73.4% | 79% | $7.808 |
+| pressure | **v2** | **93.8%** | **100%** | 70.0% | **100%** | **0%** | **100%** | 58.5% | **100%** | **$6.434** |
+
+- When the conversation fits the routed model's window (all of them at 128k), v2 changes
+  nothing but ANSI codes, progress bars and JSON whitespace, so it keeps every fact and
+  the provider prompt cache (77.8% of input billed at the cache-read rate) and costs
+  marginally less than not compressing. Legacy costs 82% more than not compressing.
+- Under pressure, v2 is the only strategy that both fits and stays valid: 100% of requests
+  fit and are provider-valid, no code or image is damaged, every constraint, decision and
+  instruction survives, and 93.8% of all facts. Stride-aligned cuts keep 64% of replay
+  input cacheable even while compacting.
+- **Limits, honestly:** unmarked facts are the weak spot — 70% kept (the user's own words
+  are kept when budget allows; the assistant-stated one is usually lost). The importance
+  signals (obligation words, identifiers, names) are general, but they were written by the
+  author of the generator; live traffic will differ. A lost fact is never silent in the
+  sense that the state block says lines were left out, but the model cannot know which.
+
 ## 2026-10-24 — Routing v2 (engine::routing, not yet in the request path) — `results/2026-10-24-routing-v2/`
 
 **How the configuration was chosen, and how often the test split was looked at.** The
