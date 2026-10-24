@@ -70,13 +70,15 @@ struct Estimate {
 
 const GLOBAL: &str = "*";
 
-/// Ability-offset estimates by (scope, model, task); `task: None` is the model-wide term.
-/// Scope is usually the organisation id.
+/// (scope, model, task); `task: None` is the model-wide term.
+type EstimateKey = (String, String, Option<TaskType>);
+
+/// Ability-offset estimates by [`EstimateKey`]. Scope is usually the organisation id.
 #[derive(Debug)]
 pub struct FeedbackBook {
     /// The logistic scale the planner predicts with (its effective sharpness).
     tau: f64,
-    estimates: RwLock<HashMap<(String, String, Option<TaskType>), Estimate>>,
+    estimates: RwLock<HashMap<EstimateKey, Estimate>>,
 }
 
 impl FeedbackBook {

@@ -494,10 +494,10 @@ pub(crate) async fn tiered_exact_lookup(
         return Some((hit, ExactTier::Redis));
     }
 
-    // Durable tier: Pro/Enterprise only, and only worth a database round trip once both
-    // hot tiers have missed — a hit here means the hot TTL expired on a query the hot
-    // tier already proved repeats.
-    if auth.plan != "free" && !auth.zero_retention {
+    // Durable tier: Pro/Enterprise only (by effective plan, `Config::effective_plan`), and
+    // only worth a database round trip once both hot tiers have missed — a hit here means
+    // the hot TTL expired on a query the hot tier already proved repeats.
+    if state.config.effective_plan(&auth.plan) != "free" && !auth.zero_retention {
         if let Some(pool) = state.db.as_ref() {
             let durable = DurableCache::new(
                 pool,
@@ -612,13 +612,7 @@ pub async fn execute_with_headroom(
     }
 
     // ---- [3] Free-tier allowance -------------------------------------------------
-    if !budget::check_free_tier_allowance(
-        state.store.as_ref(),
-        auth,
-        state.config.free_tier_monthly_requests,
-    )
-    .await?
-    {
+    if !budget::check_free_tier_allowance(state.store.as_ref(), auth, &state.config).await? {
         return Err(AegisError::BudgetExceeded {
             spend_micro_cents: usage::current_spend(state.store.as_ref(), auth.org_id)
                 .await
@@ -657,8 +651,9 @@ pub async fn execute_with_headroom(
     // Semantic caching (and the durable tier's promotion) is a Pro/Enterprise feature —
     // MASTER_BUILD.md lists it under the Pro plan, and free-tier traffic already runs on
     // Aegis's own pooled provider keys, so there is no revenue case for spending extra
-    // storage and embedding calls to optimise it further.
-    let smart_caching_enabled = auth.plan != "free";
+    // storage and embedding calls to optimise it further. Judged on the effective plan,
+    // like every plan gate (`Config::effective_plan`).
+    let smart_caching_enabled = state.config.effective_plan(&auth.plan) != "free";
     let request_fingerprint = fingerprint::compute(&request, auth.org_id);
 
     if let Some((hit, tier)) =
@@ -874,7 +869,7 @@ pub async fn execute_with_headroom(
     let plan_ceiling = if byok_configured {
         None
     } else {
-        plan_tier_ceiling(&auth.plan)
+        plan_tier_ceiling(state.config.effective_plan(&auth.plan))
     };
     let inputs = RoutingInputs {
         hint,
@@ -1775,7 +1770,8 @@ pub(crate) async fn load_policy(state: &AppState, auth: &AuthContext) -> Option<
 /// The tier ceiling a plan imposes.
 ///
 /// Free-tier traffic runs on our own pooled keys, so it is capped at cheap models. Paid
-/// plans have no ceiling.
+/// plans have no ceiling. Callers pass the org's effective plan
+/// (`Config::effective_plan`), never the deployment environment (audit A-006).
 pub fn plan_tier_ceiling(plan: &str) -> Option<crate::types::ModelTier> {
     match plan {
         "free" => Some(crate::types::ModelTier::Cheap),
@@ -1854,7 +1850,7 @@ async fn handle_chat(
     }
 
     // ---- [2] Rate limiting -------------------------------------------------------
-    let limit = rate_limit::check(state.store.as_ref(), &auth_context).await?;
+    let limit = rate_limit::check(state.store.as_ref(), &auth_context, &state.config).await?;
     if !limit.allowed {
         state.metrics.record_rate_limited(limit.scope);
         record_rejection(
@@ -2054,7 +2050,7 @@ async fn stream_chat(
     // of this path, fully metered: $0 actual cost, the whole baseline as savings, and
     // a usage record, exactly like the non-streaming hit path (Principle 2).
     let request_fingerprint = fingerprint::compute(&request, auth_context.org_id);
-    let smart_caching_enabled = auth_context.plan != "free";
+    let smart_caching_enabled = state.config.effective_plan(&auth_context.plan) != "free";
 
     if let Some((hit, tier)) =
         tiered_exact_lookup(state, auth_context, &request, &request_fingerprint).await
@@ -2270,7 +2266,7 @@ async fn stream_chat(
     let plan_ceiling = if byok_configured {
         None
     } else {
-        plan_tier_ceiling(&auth_context.plan)
+        plan_tier_ceiling(state.config.effective_plan(&auth_context.plan))
     };
     let inputs = RoutingInputs {
         hint,
@@ -2893,7 +2889,7 @@ pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> R
         let c = if byok_configured {
             None
         } else {
-            plan_tier_ceiling(&auth_context.plan)
+            plan_tier_ceiling(state.config.effective_plan(&auth_context.plan))
         };
         (c, auth_context.allowed_models.clone())
     } else {

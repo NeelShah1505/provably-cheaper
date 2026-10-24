@@ -106,7 +106,10 @@ export default function DashboardShell({
         setPlanFeatures(plan?.features ?? {});
         setState("ready");
 
-        const isTeamOrEnterprise = plan?.plan === "team" || plan?.plan === "enterprise";
+        // The tour walks through Team/Enterprise features, so it follows the plan those
+        // features are evaluated at (a self-hosted plan floor included), not the billed one.
+        const featurePlan = plan?.effective_plan ?? plan?.plan;
+        const isTeamOrEnterprise = featurePlan === "team" || featurePlan === "enterprise";
         const isOwnerOrAdmin = response.role === "owner" || response.role === "admin";
         if (isTeamOrEnterprise && isOwnerOrAdmin && !response.user?.onboarding_completed_at) {
           setShowTour(true);

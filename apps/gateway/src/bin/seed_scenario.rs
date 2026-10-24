@@ -20,10 +20,13 @@
 //! Run it:
 //!
 //! ```text
+//! AEGIS_ENV=dev \
 //! DATABASE_URL=postgres://aegis:aegis_dev_password@localhost:5432/aegis \
 //! REDIS_URL=redis://localhost:6379 \
 //! cargo run --bin seed_scenario
 //! ```
+//!
+//! `AEGIS_ENV=dev` is required: anything else, or nothing, is refused (see `main`).
 //!
 //! It is idempotent in the sense that every run creates a *fresh* set of organisations
 //! with unique slugs; it never edits or deletes anything already there.
@@ -354,9 +357,20 @@ fn simulated_pricing() -> PricingTable {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A refusal, not a warning: this binary writes fabricated usage records and creates
-    // accounts with a shared known password. Neither belongs anywhere near real tenants.
-    if std::env::var("AEGIS_ENV").as_deref() == Ok("production") {
-        return Err("refusing to seed scenario data with AEGIS_ENV=production".into());
+    // accounts with a shared known password. Neither belongs anywhere near real tenants,
+    // so it runs only where AEGIS_ENV explicitly says development. It used to refuse the
+    // literal "production" and nothing else — `prod`, the value the Dockerfile and the
+    // deploy runbook set, went straight through — so it now reads AEGIS_ENV with the
+    // gateway's own fail-closed parser (audit A-006).
+    match aegis_gateway::config::Environment::from_env() {
+        Ok(aegis_gateway::config::Environment::Dev) => {}
+        Ok(other) => {
+            return Err(format!(
+                "refusing to seed scenario data outside development (AEGIS_ENV is {other:?})"
+            )
+            .into())
+        }
+        Err(e) => return Err(format!("refusing to seed scenario data: {e}").into()),
     }
 
     // Two modes, deliberately. With a database this seeds real tenants and writes real

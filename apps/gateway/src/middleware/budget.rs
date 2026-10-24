@@ -50,6 +50,7 @@
 //! where failing open costs us real money — so free-tier overage is capped by the pooled
 //! provider keys themselves as a second line of defence.
 
+use crate::config::Config;
 use crate::error::{AegisError, Result};
 use crate::metering::usage;
 use crate::middleware::auth::AuthContext;
@@ -803,19 +804,21 @@ async fn read_counter(store: &dyn KvStore, key: &str) -> i64 {
 /// reservation expires on the same schedule as one first touched by an emit.
 const COUNTER_TTL: std::time::Duration = std::time::Duration::from_secs(45 * 24 * 3_600);
 
-/// Check the free tier's monthly request allowance.
+/// Check the free tier's monthly request allowance (`config.free_tier_monthly_requests`).
 ///
 /// Free-tier traffic runs on our own pooled provider keys, so this is the only limit that
-/// directly protects our margin rather than a customer's.
+/// directly protects our margin rather than a customer's. Whether an org is on the free
+/// tier is its effective plan (`Config::effective_plan`), like every other plan limit: an
+/// org a plan floor raises above free is not held to free's allowance (audit A-006).
 pub async fn check_free_tier_allowance(
     store: &dyn KvStore,
     auth: &AuthContext,
-    monthly_allowance: u64,
+    config: &Config,
 ) -> Result<bool> {
-    if auth.plan != "free" {
+    if config.effective_plan(&auth.plan) != "free" {
         return Ok(true);
     }
-    Ok(usage::current_requests(store, auth.org_id).await < monthly_allowance)
+    Ok(usage::current_requests(store, auth.org_id).await < config.free_tier_monthly_requests)
 }
 
 /// Project what this request will cost, before it runs.
@@ -1049,19 +1052,27 @@ mod tests {
         );
     }
 
+    /// Test configuration with a free-tier allowance small enough to exhaust in a loop.
+    fn allowance_of(requests: u64) -> Config {
+        let mut config = Config::for_tests();
+        config.free_tier_monthly_requests = requests;
+        config
+    }
+
     #[tokio::test]
     async fn free_tier_request_allowance_is_enforced() {
         let store = MemoryStore::new();
         let context = auth("free");
+        let config = allowance_of(3);
 
-        assert!(check_free_tier_allowance(&store, &context, 3)
+        assert!(check_free_tier_allowance(&store, &context, &config)
             .await
             .unwrap());
         for _ in 0..3 {
             spend(&store, &context, 0).await;
         }
         assert!(
-            !check_free_tier_allowance(&store, &context, 3)
+            !check_free_tier_allowance(&store, &context, &config)
                 .await
                 .unwrap(),
             "the free allowance must stop at the cap"
@@ -1075,7 +1086,29 @@ mod tests {
         for _ in 0..100 {
             spend(&store, &context, 0).await;
         }
-        assert!(check_free_tier_allowance(&store, &context, 3)
+        assert!(
+            check_free_tier_allowance(&store, &context, &allowance_of(3))
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_free_org_raised_by_a_plan_floor_has_no_free_tier_allowance() {
+        // The allowance follows the effective plan like every other plan limit (audit
+        // A-006): a floor that unlocks a free org's features also lifts free's cap.
+        let store = MemoryStore::new();
+        let context = auth("free");
+        for _ in 0..5 {
+            spend(&store, &context, 0).await;
+        }
+        let mut config = allowance_of(3);
+        assert!(!check_free_tier_allowance(&store, &context, &config)
+            .await
+            .unwrap());
+
+        config.plan_floor = Some(crate::billing::features::PlanTier::Pro);
+        assert!(check_free_tier_allowance(&store, &context, &config)
             .await
             .unwrap());
     }

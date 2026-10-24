@@ -66,10 +66,10 @@ async fn require_reader(state: &AppState, headers: &HeaderMap) -> Result<AuthCon
     Ok(context)
 }
 
-/// Require that the calling organisation's plan includes `feature`, on top of whatever role
-/// check already ran (`require_writer`, most often — a plan restriction and a role
-/// restriction are independent: a Free-plan owner is still an owner, just not on a plan
-/// that includes this).
+/// Require that the calling organisation's effective plan includes `feature`, on top of
+/// whatever role check already ran (`require_writer`, most often — a plan restriction and a
+/// role restriction are independent: a Free-plan owner is still an owner, just not on a
+/// plan that includes this).
 ///
 /// Returns `AegisError::PlanRestricted` (403, carrying an `upgrade_url`) rather than
 /// silently allowing a write the dashboard would never have shown a control for. Before
@@ -81,15 +81,15 @@ pub(crate) async fn require_plan_feature(
     org_id: Uuid,
     feature: crate::billing::features::Feature,
 ) -> Result<()> {
-    if state.config.environment == crate::config::Environment::SelfHosted
-        || state.config.environment == crate::config::Environment::Dev
-    {
-        return Ok(());
-    }
     let org = repo::find_org(state.db()?, org_id)
         .await?
         .ok_or_else(|| AegisError::NotFound("organisation not found".into()))?;
-    if crate::billing::features::plan_includes(&org.plan, feature) {
+    // The effective plan (the stored plan raised to AEGIS_PLAN_FLOOR), never the
+    // environment. This used to return Ok for every Dev and SelfHosted deployment, and an
+    // unset AEGIS_ENV meant Dev — so a cloud deploy missing that one variable enforced no
+    // plan at all (audit A-006). A self-hosted install unlocks features with an explicit
+    // floor instead.
+    if crate::billing::features::plan_includes(state.config.effective_plan(&org.plan), feature) {
         Ok(())
     } else {
         Err(AegisError::PlanRestricted {
@@ -762,13 +762,14 @@ pub struct CreateKeyRequest {
 
 /// `GET /api/keys`
 ///
-/// An owner or admin sees every key in the organisation. Anyone else sees the keys issued
-/// to them plus the org's shared, unassigned keys.
+/// An owner or admin sees every key in the organisation. Anyone else sees only the keys
+/// issued to them — not a colleague's, and not the org's shared, unassigned keys either.
 ///
 /// The narrower view exists because keys now carry an assignee: once a key names a person
 /// and carries their personal budget, "list every key" hands one colleague another
-/// colleague's spending limit. That was defensible when a key belonged only to an
-/// organisation and is not defensible now.
+/// colleague's spending limit. Shared keys are left out too, deliberately (commit
+/// `7e56b24`, "member key isolation"): least privilege — a member mints keys of their own,
+/// or an admin issues one to them (audit A-043).
 pub async fn list_keys(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match async {
         let context = require_reader(&state, &headers).await?;
@@ -784,8 +785,8 @@ pub async fn list_keys(State(state): State<AppState>, headers: HeaderMap) -> Res
                 Some(user_id) => {
                     repo::list_api_keys_for_member(pool, context.org_id, user_id).await?
                 }
-                // A caller with no user identity and no admin rights — an API key acting
-                // on its own behalf. It may see the shared keys and nothing personal.
+                // A caller with no user identity and no admin rights — a shared API key
+                // acting on its own behalf. No person stands behind it, so it sees no keys.
                 None => repo::list_api_keys_for_member(pool, context.org_id, Uuid::nil()).await?,
             }
         };
@@ -2237,12 +2238,13 @@ pub async fn create_provider(
         .await?;
         let pool = state.db()?;
 
-        // Free plan allows up to 2 BYOK provider keys; Pro and higher have unlimited keys
+        // Free plan allows up to 2 BYOK provider keys; Pro and higher have unlimited keys.
+        // Judged on the effective plan like every other plan limit — it used to be skipped
+        // for every self-hosted deployment, whatever the org's plan (audit A-006).
         let org = repo::find_org(pool, context.org_id)
             .await?
             .ok_or_else(|| AegisError::NotFound("organisation not found".into()))?;
-        let is_self_hosted = state.config.environment == crate::config::Environment::SelfHosted;
-        if org.plan == "free" && !is_self_hosted {
+        if state.config.effective_plan(&org.plan) == "free" {
             let existing = repo::list_credentials(pool, context.org_id).await?;
             let updating_existing = existing.iter().any(|c| c.provider == request.provider);
             if !updating_existing && existing.len() >= 2 {
@@ -4194,14 +4196,13 @@ pub async fn billing_plan(State(state): State<AppState>, headers: HeaderMap) -> 
             .await?
             .ok_or_else(|| AegisError::NotFound("organisation not found".into()))?;
 
-        let is_self_hosted = state.config.environment == crate::config::Environment::SelfHosted
-            || state.config.environment == crate::config::Environment::Dev;
-
-        let effective_plan = if is_self_hosted && org.plan == "free" {
-            "enterprise"
-        } else {
-            &org.plan
-        };
+        // Features and limits follow the effective plan — the stored plan raised to
+        // AEGIS_PLAN_FLOOR — which is exactly what every server-side gate enforces.
+        // Everything billed (`plan`, the savings share, the subscription price) is the
+        // stored plan: a floor unlocks features, it never changes what an organisation is
+        // billed for. This used to report a free org as `enterprise` whenever the
+        // deployment was Dev or SelfHosted (audit A-006).
+        let effective_plan = state.config.effective_plan(&org.plan);
 
         // Every dashboard nav item and gated page reads this, not a hardcoded plan string
         // of its own — see `billing::features` for the mapping and the write-endpoint
@@ -4212,7 +4213,7 @@ pub async fn billing_plan(State(state): State<AppState>, headers: HeaderMap) -> 
                 .map(|f| {
                     (
                         f.as_str(),
-                        is_self_hosted || crate::billing::features::plan_includes(&org.plan, f),
+                        crate::billing::features::plan_includes(effective_plan, f),
                     )
                 })
                 .collect();
@@ -4220,10 +4221,11 @@ pub async fn billing_plan(State(state): State<AppState>, headers: HeaderMap) -> 
         Ok::<_, AegisError>(respond(
             StatusCode::OK,
             serde_json::json!({
-                "plan": effective_plan,
+                "plan": org.plan,
+                "effective_plan": effective_plan,
                 "savings_share_bp": org.savings_share_bp,
                 "savings_share_percent": org.savings_share_bp as f64 / 100.0,
-                "subscription_mc": crate::billing::invoice::subscription_price(effective_plan).as_i64(),
+                "subscription_mc": crate::billing::invoice::subscription_price(&org.plan).as_i64(),
                 "limits": {
                     "requests_per_minute": rate_limit::org_limit_for_plan(effective_plan),
                     "monthly_request_allowance": if effective_plan == "free" {
@@ -4231,7 +4233,7 @@ pub async fn billing_plan(State(state): State<AppState>, headers: HeaderMap) -> 
                     } else {
                         None
                     },
-                    "byok": is_self_hosted || features[crate::billing::features::Feature::Byok.as_str()],
+                    "byok": features[crate::billing::features::Feature::Byok.as_str()],
                 },
                 "features": features,
             }),
@@ -4269,18 +4271,13 @@ pub async fn model_catalogue(State(state): State<AppState>, headers: HeaderMap) 
         // ceiling allows instead (`router.rs`'s own "is above your plan's model tier"
         // explanation). Found live, on a fresh Free-plan signup against a deployment with
         // shared keys configured for every provider.
-        let is_self_hosted = state.config.environment == crate::config::Environment::SelfHosted
-            || state.config.environment == crate::config::Environment::Dev;
-        let effective_plan = if is_self_hosted && context.plan == "free" {
-            "enterprise".to_string()
-        } else {
-            context.plan.clone()
-        };
-        let plan_ceiling = if is_self_hosted {
-            None
-        } else {
-            crate::routes::openai_compat::plan_tier_ceiling(&context.plan)
-        };
+        //
+        // Like dispatch, the ceiling comes from the effective plan (`Config::effective_plan`)
+        // and never from the environment: Dev and SelfHosted used to show a free org no
+        // ceiling at all (audit A-006). `plan` in the response stays the stored plan.
+        let plan_ceiling = crate::routes::openai_compat::plan_tier_ceiling(
+            state.config.effective_plan(&context.plan),
+        );
 
         let pricing = state.pricing();
         let all: Vec<_> = pricing.all().collect();
@@ -4398,7 +4395,7 @@ pub async fn model_catalogue(State(state): State<AppState>, headers: HeaderMap) 
                 "count": models.len(),
                 "active_count": active,
                 "configured_providers": configured_list,
-                "plan": effective_plan,
+                "plan": context.plan,
                 "plan_tier_ceiling": plan_ceiling.map(|t| t.as_str()),
             }),
         ))

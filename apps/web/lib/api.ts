@@ -536,7 +536,13 @@ export const PLAN_FEATURES = [
 export type PlanFeature = (typeof PLAN_FEATURES)[number];
 
 export interface BillingPlan {
+  /** The plan this org is billed on. Use it for anything about billing. */
   plan: string;
+  /** The plan its features and limits are evaluated at: `plan` raised to the deployment's
+   *  `AEGIS_PLAN_FLOOR` (a self-hosted install sets `enterprise`). Use it — or `features` —
+   *  for anything that gates a page or control, never `plan`. Absent from an older
+   *  gateway, where `plan` played both roles. */
+  effective_plan?: string;
   savings_share_bp: number;
   savings_share_percent: number;
   subscription_mc: number;

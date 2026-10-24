@@ -5,17 +5,20 @@
 //! than at the first request — a gateway that starts with a bad master key is worse than
 //! one that refuses to start.
 
+use crate::billing::features::PlanTier;
 use crate::error::{AegisError, Result};
 use crate::middleware::client_ip::TrustedProxies;
 use std::env;
 use std::time::Duration;
 
-/// Deployment environment. Controls cookie flags, log format, and safety rails.
+/// Deployment environment. Controls cookie flags, log format, and safety rails — never
+/// what an organisation's plan includes (see [`Config::effective_plan`]).
 ///
 /// # `SelfHosted` is not `Prod` and is not `Dev`
 ///
 /// It used to be neither — an unrecognised `AEGIS_ENV` string fell through `parse`'s
-/// wildcard arm straight to `Dev`, which is how a real, deployed self-hosted instance
+/// wildcard arm straight to `Dev` (unrecognised and unset values are now startup errors,
+/// see [`Environment::from_env`]), which is how a real, deployed self-hosted instance
 /// ended up silently running with every `Dev`-level safety rail off: a hardcoded,
 /// publicly-known `AEGIS_MASTER_KEY` fallback, no requirement for `DATABASE_URL` /
 /// `REDIS_URL` to even be set, and a CORS allowlist widened to any LAN-shaped origin —
@@ -62,12 +65,38 @@ impl Environment {
         matches!(self, Environment::Staging | Environment::Prod)
     }
 
-    fn parse(raw: &str) -> Environment {
-        match raw.to_ascii_lowercase().as_str() {
-            "prod" | "production" => Environment::Prod,
-            "staging" | "stage" => Environment::Staging,
-            "self-hosted" | "selfhosted" | "self_hosted" => Environment::SelfHosted,
-            _ => Environment::Dev,
+    /// Read `AEGIS_ENV`, failing closed (audit A-006).
+    ///
+    /// An unset or unrecognised value used to mean `Dev`, so a cloud deployment that
+    /// forgot the variable — or misspelled it — came up with the publicly known
+    /// development master key, no requirement for a database or Redis, and (until A-006)
+    /// no plan enforcement at all. Both are now startup errors: guessing is only safe in
+    /// the direction of "refuse to start", and the one value a laptop needs is in
+    /// `.env.example`.
+    pub fn from_env() -> Result<Environment> {
+        Environment::from_setting(opt("AEGIS_ENV").as_deref())
+    }
+
+    /// [`Environment::from_env`] on an already-read value, so the unset case is testable
+    /// without mutating the process environment under a parallel test runner.
+    fn from_setting(raw: Option<&str>) -> Result<Environment> {
+        let Some(raw) = raw else {
+            return Err(AegisError::Config(
+                "AEGIS_ENV is not set. Set AEGIS_ENV=dev for local development (`cp \
+                 .env.example .env` does this); a real deployment sets self-hosted, staging \
+                 or prod"
+                    .into(),
+            ));
+        };
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "dev" | "development" => Ok(Environment::Dev),
+            "self-hosted" | "selfhosted" | "self_hosted" => Ok(Environment::SelfHosted),
+            "staging" | "stage" => Ok(Environment::Staging),
+            "prod" | "production" => Ok(Environment::Prod),
+            _ => Err(AegisError::Config(format!(
+                "AEGIS_ENV must be one of dev, self-hosted, staging, prod (got `{}`)",
+                raw.trim()
+            ))),
         }
     }
 }
@@ -226,6 +255,18 @@ pub struct Config {
     /// (a single-company self-hosted install typically sets `enterprise`).
     pub default_org_plan: String,
 
+    /// The lowest plan every organisation's features and limits are evaluated at
+    /// (`AEGIS_PLAN_FLOOR`); `None`, the default, is no floor. See
+    /// [`Config::effective_plan`].
+    ///
+    /// The explicit switch a self-hosted install (one company, nothing billed) uses to give
+    /// every organisation every feature, and a developer uses to unlock everything locally
+    /// — replacing the old rule that `Dev` and `SelfHosted` skipped plan gates altogether
+    /// (audit A-006). Never a billing input: the savings share, subscription price and
+    /// Stripe always follow the stored plan. Refused above `free` in staging and prod
+    /// (`validate`), where a plan comes only from billing.
+    pub plan_floor: Option<PlanTier>,
+
     /// Evaluate semantic caching across all prompt complexities (including Simple queries).
     pub semantic_cache_evaluate_all: bool,
 }
@@ -233,11 +274,12 @@ pub struct Config {
 impl Config {
     /// Load configuration from the process environment.
     ///
-    /// Fails when a required value is missing or malformed. In dev, a development master
-    /// key is generated deterministically so a fresh clone runs with zero setup; in
-    /// staging and production a real `AEGIS_MASTER_KEY` is mandatory.
+    /// Fails when a required value is missing or malformed — `AEGIS_ENV` included, which
+    /// has no default (see [`Environment::from_env`]). In dev, a development master key is
+    /// used so a fresh clone runs with nothing but `AEGIS_ENV=dev` (which `.env.example`
+    /// sets); everywhere else a real `AEGIS_MASTER_KEY` is mandatory.
     pub fn from_env() -> Result<Config> {
-        let environment = Environment::parse(&opt("AEGIS_ENV").unwrap_or_default());
+        let environment = Environment::from_env()?;
 
         let master_key = load_master_key(environment)?;
 
@@ -257,10 +299,12 @@ impl Config {
                 "AEGIS_DEFAULT_PLAN must be one of free, pro, team, enterprise (got `{default_org_plan}`)"
             )));
         }
+        let plan_floor = parse_plan_floor(opt("AEGIS_PLAN_FLOOR").as_deref())?;
 
         let config = Config {
             environment,
             default_org_plan,
+            plan_floor,
             bind_address: opt("AEGIS_BIND").unwrap_or_else(|| "0.0.0.0:8080".to_string()),
             base_url: opt("AEGIS_BASE_URL").unwrap_or_else(|| "http://localhost:8080".to_string()),
             app_url: opt("AEGIS_APP_URL").unwrap_or_else(|| "http://localhost:3000".to_string()),
@@ -390,7 +434,28 @@ impl Config {
             max_tokens_per_request: 16_384,
             free_tier_monthly_requests: 10_000,
             default_org_plan: "free".to_string(),
+            plan_floor: None,
             semantic_cache_evaluate_all: false,
+        }
+    }
+
+    /// The plan an organisation's features and limits are evaluated against: its stored
+    /// plan, raised to [`Config::plan_floor`] when the floor ranks higher.
+    ///
+    /// The one place this is computed (audit A-006). Every plan gate and ceiling goes
+    /// through it — the feature gates (`require_plan_feature`), the free plan's BYOK key
+    /// limit, the model-tier ceiling, the semantic and durable cache gates, the per-plan
+    /// request limit and monthly allowance — and none of them looks at `AEGIS_ENV`, which
+    /// used to switch every gate off in `Dev` and `SelfHosted`. Billing never calls it: the
+    /// savings share, the subscription price and Stripe checkout follow the plan the
+    /// organisation is billed on, whatever the floor.
+    ///
+    /// `api`, sold outside the dashboard ladder, ranks as `free` here exactly as it does for
+    /// features ([`PlanTier::parse`]), so a floor raises it like any plan below the floor.
+    pub fn effective_plan<'a>(&self, stored_plan: &'a str) -> &'a str {
+        match self.plan_floor {
+            Some(floor) if PlanTier::parse(stored_plan) < floor => floor.as_str(),
+            _ => stored_plan,
         }
     }
 
@@ -419,6 +484,22 @@ impl Config {
         if self.max_tokens_per_request == 0 {
             return Err(AegisError::Config(
                 "AEGIS_MAX_TOKENS_PER_REQUEST must be at least 1".into(),
+            ));
+        }
+        // Plans are raised by configuration only where nothing bills for them. In the cloud
+        // product a plan comes from billing (Stripe) or a platform admin, and a floor there
+        // would hand every tenant paid features for free — A-002's self-granted signup plans
+        // by another route — so the process refuses to start rather than run that way
+        // (audit A-006). `free` is accepted: it raises nothing.
+        if matches!(self.environment, Environment::Staging | Environment::Prod)
+            && self.plan_floor.is_some_and(|floor| floor > PlanTier::Free)
+        {
+            return Err(AegisError::Config(
+                "AEGIS_PLAN_FLOOR above free is not allowed when AEGIS_ENV is staging or prod: \
+                 in the cloud product an organisation's plan comes only from billing. Remove \
+                 it or set AEGIS_PLAN_FLOOR=free (a self-hosted install sets \
+                 AEGIS_ENV=self-hosted)"
+                    .into(),
             ));
         }
         if self.environment.requires_real_secrets() {
@@ -530,6 +611,28 @@ fn load_shared_keys() -> std::collections::HashMap<String, Vec<String>> {
         .collect()
 }
 
+/// Parse `AEGIS_PLAN_FLOOR`; unset is no floor.
+///
+/// Strict, unlike [`PlanTier::parse`]: that one reads a plan already stored on an
+/// organisation and treats an unknown name as `free`, the conservative reading of data. A
+/// misspelled floor is an operator mistake, and it stops the process instead of quietly
+/// configuring something other than what was asked for.
+fn parse_plan_floor(raw: Option<&str>) -> Result<Option<PlanTier>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "free" => Ok(Some(PlanTier::Free)),
+        "pro" => Ok(Some(PlanTier::Pro)),
+        "team" => Ok(Some(PlanTier::Team)),
+        "enterprise" => Ok(Some(PlanTier::Enterprise)),
+        _ => Err(AegisError::Config(format!(
+            "AEGIS_PLAN_FLOOR must be one of free, pro, team, enterprise, or unset (got `{}`)",
+            raw.trim()
+        ))),
+    }
+}
+
 fn opt(key: &str) -> Option<String> {
     env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
@@ -562,13 +665,141 @@ fn fnum(key: &str, default: f32) -> Result<f32> {
 mod tests {
     use super::*;
 
+    fn environment(raw: &str) -> Environment {
+        Environment::from_setting(Some(raw)).expect("a documented AEGIS_ENV value")
+    }
+
     #[test]
-    fn environment_parsing_defaults_to_dev() {
-        assert_eq!(Environment::parse("production"), Environment::Prod);
-        assert_eq!(Environment::parse("PROD"), Environment::Prod);
-        assert_eq!(Environment::parse("staging"), Environment::Staging);
-        assert_eq!(Environment::parse(""), Environment::Dev);
-        assert_eq!(Environment::parse("anything-else"), Environment::Dev);
+    fn environment_parsing_accepts_each_documented_name() {
+        assert_eq!(environment("dev"), Environment::Dev);
+        assert_eq!(environment("development"), Environment::Dev);
+        assert_eq!(environment("self-hosted"), Environment::SelfHosted);
+        assert_eq!(environment("selfhosted"), Environment::SelfHosted);
+        assert_eq!(environment("self_hosted"), Environment::SelfHosted);
+        assert_eq!(environment("staging"), Environment::Staging);
+        assert_eq!(environment("stage"), Environment::Staging);
+        assert_eq!(environment("production"), Environment::Prod);
+        assert_eq!(environment("PROD"), Environment::Prod);
+        assert_eq!(environment(" prod "), Environment::Prod);
+    }
+
+    #[test]
+    fn an_unset_aegis_env_is_a_startup_error_not_dev() {
+        // Unset used to mean Dev: a cloud deploy missing this one variable ran with the
+        // development master key and no plan enforcement (audit A-006).
+        let err = Environment::from_setting(None).unwrap_err().to_string();
+        assert!(
+            err.contains("AEGIS_ENV=dev"),
+            "the error must say how to fix it: {err}"
+        );
+    }
+
+    #[test]
+    fn an_unrecognised_aegis_env_is_a_startup_error_listing_the_accepted_values() {
+        for raw in ["anything-else", "prdo", "", "test"] {
+            let err = Environment::from_setting(Some(raw))
+                .expect_err("an unrecognised AEGIS_ENV must not fall back to Dev")
+                .to_string();
+            assert!(
+                err.contains("dev, self-hosted, staging, prod"),
+                "{raw:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plan_floor_must_name_a_real_plan() {
+        assert_eq!(parse_plan_floor(None).unwrap(), None);
+        assert_eq!(
+            parse_plan_floor(Some("free")).unwrap(),
+            Some(PlanTier::Free)
+        );
+        assert_eq!(parse_plan_floor(Some("pro")).unwrap(), Some(PlanTier::Pro));
+        assert_eq!(
+            parse_plan_floor(Some("team")).unwrap(),
+            Some(PlanTier::Team)
+        );
+        assert_eq!(
+            parse_plan_floor(Some(" Enterprise ")).unwrap(),
+            Some(PlanTier::Enterprise)
+        );
+        // A typo must stop the process, not quietly configure no floor at all.
+        for raw in ["enterprize", "api", "unlimited"] {
+            let err = parse_plan_floor(Some(raw)).unwrap_err().to_string();
+            assert!(err.contains("AEGIS_PLAN_FLOOR"), "{raw:?}: {err}");
+        }
+    }
+
+    /// A configuration that passes every other check in `env`, so a failure can only come
+    /// from the plan floor.
+    fn deployable(env: Environment, floor: Option<PlanTier>) -> Config {
+        let mut config = Config::for_tests();
+        config.environment = env;
+        config.database_url = Some("postgres://localhost/aegis".into());
+        config.redis_url = Some("redis://localhost".into());
+        config.base_url = "https://api.aegis.dev".into();
+        config.plan_floor = floor;
+        config
+    }
+
+    #[test]
+    fn a_plan_floor_above_free_is_refused_in_staging_and_prod() {
+        for env in [Environment::Staging, Environment::Prod] {
+            for floor in [PlanTier::Pro, PlanTier::Team, PlanTier::Enterprise] {
+                let err = deployable(env, Some(floor))
+                    .validate()
+                    .expect_err("the cloud must never unlock plans by configuration");
+                assert!(format!("{err}").contains("AEGIS_PLAN_FLOOR"), "{err}");
+            }
+            // No floor, or one that raises nothing, is fine.
+            assert!(deployable(env, None).validate().is_ok());
+            assert!(deployable(env, Some(PlanTier::Free)).validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn a_plan_floor_is_accepted_in_dev_and_self_hosted() {
+        for env in [Environment::Dev, Environment::SelfHosted] {
+            assert!(deployable(env, Some(PlanTier::Enterprise))
+                .validate()
+                .is_ok());
+        }
+    }
+
+    #[test]
+    fn the_effective_plan_is_the_stored_plan_without_a_floor_in_every_environment() {
+        // Dev and SelfHosted used to evaluate every org as if it were Enterprise. The
+        // environment no longer has any say in what a plan includes (audit A-006).
+        for env in [
+            Environment::Dev,
+            Environment::SelfHosted,
+            Environment::Staging,
+            Environment::Prod,
+        ] {
+            let config = deployable(env, None);
+            for plan in ["free", "pro", "team", "enterprise", "api"] {
+                assert_eq!(config.effective_plan(plan), plan, "{env:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_effective_plan_is_the_stored_plan_raised_to_the_floor() {
+        let mut config = Config::for_tests();
+        config.plan_floor = Some(PlanTier::Team);
+        assert_eq!(config.effective_plan("free"), "team");
+        assert_eq!(config.effective_plan("pro"), "team");
+        assert_eq!(config.effective_plan("team"), "team");
+        // A floor raises; it never lowers a plan that is already above it.
+        assert_eq!(config.effective_plan("enterprise"), "enterprise");
+        // `api` ranks as free on the ladder, as it does for features.
+        assert_eq!(config.effective_plan("api"), "team");
+
+        // A free floor changes nothing — not even `api`.
+        config.plan_floor = Some(PlanTier::Free);
+        for plan in ["free", "pro", "team", "enterprise", "api"] {
+            assert_eq!(config.effective_plan(plan), plan);
+        }
     }
 
     #[test]

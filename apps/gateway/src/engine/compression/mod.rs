@@ -354,11 +354,11 @@ pub fn compress(
         messages.extend_from_slice(&out.messages[unit.start..unit.end]);
     }
     messages.push(state_message(&chosen, removed, images));
-    for i in head_end..units.len() {
+    for (i, unit) in units.iter().enumerate().skip(head_end) {
         if removed_set.contains(&i) {
             continue;
         }
-        messages.extend_from_slice(&out.messages[units[i].start..units[i].end]);
+        messages.extend_from_slice(&out.messages[unit.start..unit.end]);
     }
     out.messages = messages;
     report.turns_compacted = removed;

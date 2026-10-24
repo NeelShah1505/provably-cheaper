@@ -11,6 +11,7 @@
 //! [`crate::store::RATE_LIMIT_LUA`]. The Lua script makes trim-count-admit atomic, so
 //! concurrent requests cannot both be admitted into the last remaining slot.
 
+use crate::config::Config;
 use crate::error::{AegisError, Result};
 use crate::middleware::auth::AuthContext;
 use crate::store::{KvStore, RateLimitOutcome};
@@ -87,7 +88,16 @@ impl RateLimitDecision {
 /// therefore the one they expect to hit. Reporting "your key's limit" rather than an
 /// opaque org-wide number is the difference between an actionable 429 and a support
 /// ticket.
-pub async fn check(store: &dyn KvStore, auth: &AuthContext) -> Result<RateLimitDecision> {
+///
+/// The organisation window follows the org's effective plan (`Config::effective_plan`),
+/// the same plan every other gate uses — and the one `GET /api/billing/plan` reports this
+/// limit for — so a plan floor that unlocks an org's features does not leave it on the
+/// free plan's 10 requests a minute (audit A-006).
+pub async fn check(
+    store: &dyn KvStore,
+    auth: &AuthContext,
+    config: &Config,
+) -> Result<RateLimitDecision> {
     if let Some(api_key_id) = auth.api_key_id {
         let limit = auth.rate_limit_per_minute.max(1);
         let outcome = store
@@ -98,7 +108,7 @@ pub async fn check(store: &dyn KvStore, auth: &AuthContext) -> Result<RateLimitD
         }
     }
 
-    let org_limit = org_limit_for_plan(&auth.plan);
+    let org_limit = org_limit_for_plan(config.effective_plan(&auth.plan));
     let outcome = store
         .rate_limit(&org_window(auth.org_id), org_limit, WINDOW)
         .await?;
@@ -188,7 +198,7 @@ mod tests {
         let store = MemoryStore::new();
         let context = auth("pro", 5);
         for i in 0..5 {
-            let decision = check(&store, &context).await.unwrap();
+            let decision = check(&store, &context, &Config::for_tests()).await.unwrap();
             assert!(decision.allowed, "request {i} rejected");
         }
     }
@@ -198,10 +208,15 @@ mod tests {
         let store = MemoryStore::new();
         let context = auth("pro", 3);
         for _ in 0..3 {
-            assert!(check(&store, &context).await.unwrap().allowed);
+            assert!(
+                check(&store, &context, &Config::for_tests())
+                    .await
+                    .unwrap()
+                    .allowed
+            );
         }
 
-        let decision = check(&store, &context).await.unwrap();
+        let decision = check(&store, &context, &Config::for_tests()).await.unwrap();
         assert!(!decision.allowed);
         // Naming the key, not the org, is what makes the 429 actionable.
         assert_eq!(decision.scope, "key");
@@ -220,7 +235,7 @@ mod tests {
         for _ in 0..20 {
             let mut context = auth("free", 10_000);
             context.org_id = org_id;
-            let decision = check(&store, &context).await.unwrap();
+            let decision = check(&store, &context, &Config::for_tests()).await.unwrap();
             if !decision.allowed {
                 rejected_scope = Some(decision.scope);
                 break;
@@ -236,20 +251,40 @@ mod tests {
         let second = auth("pro", 2);
 
         for _ in 0..2 {
-            assert!(check(&store, &first).await.unwrap().allowed);
+            assert!(
+                check(&store, &first, &Config::for_tests())
+                    .await
+                    .unwrap()
+                    .allowed
+            );
         }
-        assert!(!check(&store, &first).await.unwrap().allowed);
+        assert!(
+            !check(&store, &first, &Config::for_tests())
+                .await
+                .unwrap()
+                .allowed
+        );
         // A different key in a different org is unaffected.
-        assert!(check(&store, &second).await.unwrap().allowed);
+        assert!(
+            check(&store, &second, &Config::for_tests())
+                .await
+                .unwrap()
+                .allowed
+        );
     }
 
     #[tokio::test]
     async fn rejection_converts_to_a_429_with_usable_headers() {
         let store = MemoryStore::new();
         let context = auth("pro", 1);
-        assert!(check(&store, &context).await.unwrap().allowed);
+        assert!(
+            check(&store, &context, &Config::for_tests())
+                .await
+                .unwrap()
+                .allowed
+        );
 
-        let decision = check(&store, &context).await.unwrap();
+        let decision = check(&store, &context, &Config::for_tests()).await.unwrap();
         let error = decision.into_error();
         assert_eq!(error.status().as_u16(), 429);
         assert_eq!(error.error_type(), "rate_limit_exceeded");
@@ -260,7 +295,9 @@ mod tests {
     #[tokio::test]
     async fn successful_decisions_expose_remaining_capacity() {
         let store = MemoryStore::new();
-        let decision = check(&store, &auth("pro", 10)).await.unwrap();
+        let decision = check(&store, &auth("pro", 10), &Config::for_tests())
+            .await
+            .unwrap();
         let headers = decision.headers();
         assert!(headers.iter().any(|(k, _)| *k == "x-ratelimit-limit"));
         assert!(headers.iter().any(|(k, _)| *k == "x-ratelimit-remaining"));
@@ -287,7 +324,12 @@ mod tests {
         let store = MemoryStore::new();
         let mut context = auth("pro", 0);
         context.rate_limit_per_minute = 0;
-        assert!(check(&store, &context).await.unwrap().allowed);
+        assert!(
+            check(&store, &context, &Config::for_tests())
+                .await
+                .unwrap()
+                .allowed
+        );
     }
 
     #[tokio::test]
@@ -299,10 +341,38 @@ mod tests {
 
         let mut admitted = 0;
         for _ in 0..20 {
-            if check(&store, &context).await.unwrap().allowed {
+            if check(&store, &context, &Config::for_tests())
+                .await
+                .unwrap()
+                .allowed
+            {
                 admitted += 1;
             }
         }
         assert_eq!(admitted, org_limit_for_plan("free"));
+    }
+
+    #[tokio::test]
+    async fn a_plan_floor_raises_the_organisation_window_with_the_rest_of_the_plan() {
+        // A floor that unlocks a free org's features must not leave it on the free plan's
+        // 10 requests a minute: the org window follows the effective plan (audit A-006).
+        let store = MemoryStore::new();
+        let mut config = Config::for_tests();
+        config.plan_floor = Some(crate::billing::features::PlanTier::Pro);
+        let mut context = auth("free", 100);
+        context.api_key_id = None;
+
+        let mut admitted = 0;
+        for _ in 0..20 {
+            if check(&store, &context, &config).await.unwrap().allowed {
+                admitted += 1;
+            }
+        }
+        assert_eq!(
+            admitted, 20,
+            "a Pro floor gives the org Pro's limit, not Free's"
+        );
+        let decision = check(&store, &context, &config).await.unwrap();
+        assert_eq!(decision.limit, org_limit_for_plan("pro"));
     }
 }

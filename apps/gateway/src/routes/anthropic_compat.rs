@@ -230,7 +230,7 @@ async fn handle_messages(
     residency::enforce(&state.config.region, &auth_context.region)?;
 
     // [2] Rate limiting.
-    let limit = rate_limit::check(state.store.as_ref(), &auth_context).await?;
+    let limit = rate_limit::check(state.store.as_ref(), &auth_context, &state.config).await?;
     if !limit.allowed {
         state.metrics.record_rate_limited(limit.scope);
         return Err(limit.into_error());
@@ -608,7 +608,7 @@ async fn stream_messages(
 
     // Exact cache: tiered lookup (L1 in-process → L2 Redis → L3 durable) for streaming
     let request_fingerprint = crate::cache::fingerprint::compute(&request, auth_context.org_id);
-    let smart_caching_enabled = auth_context.plan != "free";
+    let smart_caching_enabled = state.config.effective_plan(&auth_context.plan) != "free";
 
     if let Some((hit, tier)) = crate::routes::openai_compat::tiered_exact_lookup(
         state,
@@ -729,7 +729,9 @@ async fn stream_messages(
     let plan_ceiling = if byok_configured {
         None
     } else {
-        crate::routes::openai_compat::plan_tier_ceiling(&auth_context.plan)
+        crate::routes::openai_compat::plan_tier_ceiling(
+            state.config.effective_plan(&auth_context.plan),
+        )
     };
     let inputs = RoutingInputs {
         hint,
