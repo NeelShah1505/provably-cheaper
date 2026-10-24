@@ -135,6 +135,14 @@ AEGIS_API_PUBLIC_URL=http://192.168.1.100:8080
 GATEWAY_BIND=0.0.0.0
 WEB_BIND=0.0.0.0
 
+# Who may tell the gateway a client's address (audit A-007).
+# Case A, devices connect straight to the published ports with no proxy in front:
+AEGIS_TRUSTED_PROXIES=none
+# Case B, behind Nginx/Caddy/aaPanel on this server: replace `none` with the Docker
+# network the proxy connects from (`docker network inspect aapanel` shows its subnet,
+# e.g. 172.18.0.0/16). Do not trust the office LAN's own range while the ports are open on
+# 0.0.0.0, or any device on it could claim another device's address.
+
 # Storage users & DB
 POSTGRES_USER=aegis
 POSTGRES_DB=aegis
