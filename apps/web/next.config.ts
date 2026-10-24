@@ -1,4 +1,10 @@
 import type { NextConfig } from "next";
+import { strictTransportSecurity } from "./lib/security-headers";
+
+// HSTS only when the dashboard's configured URL is https (audit A-035). Read at build
+// time, like every other NEXT_PUBLIC_* value. The Content-Security-Policy is not set
+// here: it carries a per-request nonce, so middleware.ts sets it.
+const hsts = strictTransportSecurity(process.env.NEXT_PUBLIC_SITE_URL);
 
 const config: NextConfig = {
   reactStrictMode: true,
@@ -23,6 +29,7 @@ const config: NextConfig = {
             key: "Permissions-Policy",
             value: "geolocation=(), microphone=(), camera=()",
           },
+          ...(hsts ? [{ key: "Strict-Transport-Security", value: hsts }] : []),
         ],
       },
     ];

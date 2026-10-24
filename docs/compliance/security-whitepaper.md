@@ -136,6 +136,11 @@ For enterprise compliance (e.g. GDPR, DPDP Act 2023, HIPAA, PCI-DSS), organisati
   production-like environment with an `http://` app URL.
 - HSTS, `X-Content-Type-Options`, `X-Frame-Options: DENY`, `Referrer-Policy`, and a
   restrictive `Permissions-Policy` on every response (`middleware/security_headers.rs`).
+- The dashboard sends a Content-Security-Policy with a fresh nonce on every page: only
+  scripts it rendered itself run (no `'unsafe-inline'` or `'unsafe-eval'` scripts), the
+  browser may connect only to the dashboard and the gateway, and it cannot be framed. It
+  also sends HSTS when its configured URL is https (`apps/web/middleware.ts`,
+  `apps/web/lib/security-headers.ts`).
 - CORS is scoped to the configured dashboard origin, with credentials allowed only there.
 - Request bodies are capped before parsing, so an oversized body is rejected without being
   read into memory.

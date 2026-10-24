@@ -147,7 +147,10 @@ services:
       context: ../apps/web
       args:
         # Baked at build time: Next.js inlines NEXT_PUBLIC_* into the client bundle, so
-        # this cannot be supplied at run time however much one would prefer it.
+        # this cannot be supplied at run time however much one would prefer it. The same
+        # two values set the dashboard's security headers: the API URL is the only
+        # gateway origin its Content-Security-Policy allows, and an https:// AEGIS_APP_URL
+        # turns on HSTS (see infra/self-hosted.env.example before switching it on).
         NEXT_PUBLIC_AEGIS_API_URL: ${AEGIS_API_PUBLIC_URL:?AEGIS_API_PUBLIC_URL must be set — the URL a browser uses to reach the gateway}
         NEXT_PUBLIC_SITE_URL: ${AEGIS_APP_URL}
         CACHEBUST: ${CI_COMMIT_SHA:-1}

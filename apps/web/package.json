@@ -9,7 +9,9 @@
     "start": "next start",
     "lint": "eslint . && node scripts/check-design-tokens.mjs",
     "typecheck": "tsc --noEmit",
-    "check:tokens": "node scripts/check-design-tokens.mjs"
+    "test": "node --test \"lib/**/*.test.mjs\"",
+    "check:tokens": "node scripts/check-design-tokens.mjs",
+    "check:headers": "node scripts/check-security-headers.mjs"
   },
   "dependencies": {
     "next": "^15.1.0",

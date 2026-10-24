@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import { Space_Grotesk, Spectral, Caveat, JetBrains_Mono } from "next/font/google";
+import { connection } from "next/server";
 import "./globals.css";
 
 // Four voices: UI chrome (Space Grotesk), documents & headings (Spectral),
@@ -81,9 +82,16 @@ export const viewport: Viewport = {
   colorScheme: "light",
 };
 
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: Readonly<{ children: React.ReactNode }>) {
+  // Render every page per request, never at build time (audit A-035). middleware.ts
+  // sends a Content-Security-Policy with a fresh nonce, and Next.js can only stamp that
+  // nonce on the scripts of a page it renders for that request. A prerendered page would
+  // ship scripts with no nonce, the browser would refuse them, and the page would never
+  // hydrate. See lib/security-headers.ts for why the cost is acceptable.
+  await connection();
+
   return (
     <html lang="en" className={`${sans.variable} ${serif.variable} ${hand.variable} ${mono.variable}`}>
       <body className="min-h-screen bg-[var(--color-bg)] text-[var(--color-paper-on-desk)] font-sans antialiased selection:bg-[var(--color-accent-bg)] selection:text-[var(--color-accent-dark)]">

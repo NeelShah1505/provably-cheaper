@@ -134,8 +134,15 @@ jobs:
       - name: Type check
         run: npm run typecheck
 
+      - name: Unit tests
+        run: npm test
+
       - name: Build
         run: npm run build
+
+      # Boots the build and checks the CSP nonce and HSTS on real responses (audit A-035).
+      - name: Security headers
+        run: npm run check:headers
 
       - name: Audit dependencies
         run: npm audit --audit-level=critical
