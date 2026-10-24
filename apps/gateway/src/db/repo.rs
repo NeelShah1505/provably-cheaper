@@ -1214,7 +1214,7 @@ pub async fn list_api_keys(pool: &PgPool, org_id: Uuid) -> Result<Vec<ApiKey>> {
     .map_err(AegisError::Database)
 }
 
-/// List only the keys issued to one person, plus the org's shared (unassigned) keys.
+/// List only the keys issued to one person.
 ///
 /// The list an ordinary member is entitled to see. Before per-person assignment existed
 /// every reader saw every key in the organisation, which was defensible when a key
@@ -1222,8 +1222,10 @@ pub async fn list_api_keys(pool: &PgPool, org_id: Uuid) -> Result<Vec<ApiKey>> {
 /// named individuals, because "whose key is this and what is its budget" becomes personal
 /// information about a colleague.
 ///
-/// Shared keys are included deliberately: a project key with no assignee is meant to be
-/// used by the whole team, so hiding it would break the common case to protect nothing.
+/// Shared (unassigned) keys are excluded too, deliberately: commit `7e56b24` ("member key
+/// isolation") narrowed this from own + created + team + shared keys to own keys only, on
+/// least privilege. Owners and admins see every key through [`list_api_keys`] (audit
+/// A-043).
 pub async fn list_api_keys_for_member(
     pool: &PgPool,
     org_id: Uuid,

@@ -774,13 +774,14 @@ pub struct CreateKeyRequest {
 
 /// `GET /api/keys`
 ///
-/// An owner or admin sees every key in the organisation. Anyone else sees the keys issued
-/// to them plus the org's shared, unassigned keys.
+/// An owner or admin sees every key in the organisation. Anyone else sees only the keys
+/// issued to them — not a colleague's, and not the org's shared, unassigned keys either.
 ///
 /// The narrower view exists because keys now carry an assignee: once a key names a person
 /// and carries their personal budget, "list every key" hands one colleague another
-/// colleague's spending limit. That was defensible when a key belonged only to an
-/// organisation and is not defensible now.
+/// colleague's spending limit. Shared keys are left out too, deliberately (commit
+/// `7e56b24`, "member key isolation"): least privilege — a member mints keys of their own,
+/// or an admin issues one to them (audit A-043).
 pub async fn list_keys(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match async {
         let context = require_reader(&state, &headers).await?;
@@ -796,8 +797,8 @@ pub async fn list_keys(State(state): State<AppState>, headers: HeaderMap) -> Res
                 Some(user_id) => {
                     repo::list_api_keys_for_member(pool, context.org_id, user_id).await?
                 }
-                // A caller with no user identity and no admin rights — an API key acting
-                // on its own behalf. It may see the shared keys and nothing personal.
+                // A caller with no user identity and no admin rights — a shared API key
+                // acting on its own behalf. No person stands behind it, so it sees no keys.
                 None => repo::list_api_keys_for_member(pool, context.org_id, Uuid::nil()).await?,
             }
         };

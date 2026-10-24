@@ -2177,12 +2177,14 @@ async fn a_shared_key_records_no_person() {
 }
 
 #[tokio::test]
-async fn a_member_sees_only_their_own_keys_and_the_shared_ones() {
+async fn a_member_sees_only_the_keys_issued_to_them() {
     // The permission boundary that per-person assignment creates: once a key names a
     // person and carries their budget, listing every key in the org hands one colleague
-    // another colleague's spending limit.
+    // another colleague's spending limit. Shared keys are left out of a member's view as
+    // well — commit 7e56b24 ("member key isolation") narrowed it to their own keys on least
+    // privilege, and this test used to assert the older own-plus-shared view (audit A-043).
     let Some((_state, pool)) = setup().await else {
-        return skip("a_member_sees_only_their_own_keys_and_the_shared_ones");
+        return skip("a_member_sees_only_the_keys_issued_to_them");
     };
 
     use common::create_key_assigned;
@@ -2211,14 +2213,14 @@ async fn a_member_sees_only_their_own_keys_and_the_shared_ones() {
         .expect("scoped list");
     let ids: Vec<uuid::Uuid> = visible.iter().map(|k| k.id).collect();
 
-    assert!(ids.contains(&mine), "a member must see their own key");
-    assert!(
-        ids.contains(&shared),
-        "a member must see shared project keys"
-    );
+    assert_eq!(ids, vec![mine], "a member sees exactly their own key");
     assert!(
         !ids.contains(&theirs),
         "a member must NOT see a colleague's personal key"
+    );
+    assert!(
+        !ids.contains(&shared),
+        "a member must NOT see the org's shared, unassigned keys either"
     );
 
     // An admin still sees everything — the narrow view is a member restriction, not a
@@ -2227,7 +2229,9 @@ async fn a_member_sees_only_their_own_keys_and_the_shared_ones() {
         .await
         .expect("admin list");
     let all_ids: Vec<uuid::Uuid> = all.iter().map(|k| k.id).collect();
-    assert!(all_ids.contains(&theirs), "an admin must see every key");
+    for key in [mine, theirs, shared] {
+        assert!(all_ids.contains(&key), "an admin must see every key");
+    }
 
     cleanup(&pool, &fixture).await;
 }
