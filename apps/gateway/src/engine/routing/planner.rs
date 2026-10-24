@@ -33,7 +33,7 @@
 //! nothing acceptable is reachable does the plan include a weaker model, and then the plan
 //! says `degraded`, which the gateway surfaces in a response header — never silently.
 
-use super::feedback::FailureAdjuster;
+use super::feedback::AbilityAdjuster;
 use super::profile::{analyze, DifficultyModel, ProfileHints, TaskProfile, TaskType};
 use super::registry::Registry;
 use crate::metering::pricing::{ModelPricing, PricingTable};
@@ -159,7 +159,7 @@ pub struct PlanInput<'a> {
     /// Configured provider, allow-list, plan ceiling and health, as one predicate.
     pub eligible: &'a dyn Fn(&ModelPricing) -> bool,
     /// Learned corrections from observed outcomes, if any.
-    pub feedback: Option<&'a dyn FailureAdjuster>,
+    pub feedback: Option<&'a dyn AbilityAdjuster>,
     pub critical_hint: bool,
     pub affinity: Option<&'a Affinity>,
     /// A difficulty supplied by the caller or an upstream classifier, which replaces the
@@ -205,6 +205,9 @@ fn sigmoid(x: f64) -> f64 {
     1.0 / (1.0 + (-x).exp())
 }
 
+/// Learned demotions smaller than this are ignored for critical requests.
+const CRITICAL_FEEDBACK_THRESHOLD: f64 = 0.05;
+
 /// A critical request is planned as at least this hard, whatever the estimate says: the
 /// estimator's worst misses are hard requests that look easy, and a critical request is
 /// the one place where that miss is not affordable.
@@ -219,11 +222,28 @@ fn acceptance(
     model: &ModelPricing,
     tau: f64,
 ) -> (f64, bool) {
-    let ability = input
+    let mut ability = input
         .registry
         .ability(model, profile.task, profile.input_tokens);
+    if let Some(feedback) = input.feedback {
+        let offset = feedback.ability_offset(&model.model_id, profile.task);
+        // A critical request trusts the registry's ordering of the top models unless the
+        // evidence shows a clear regression: small learned offsets are mostly noise, and
+        // reshuffling near-equal frontier models on noise is how a critical answer gets
+        // quietly worse. Never promote on feedback here.
+        let applied = if profile.critical.is_some() {
+            if offset < -CRITICAL_FEEDBACK_THRESHOLD {
+                offset
+            } else {
+                0.0
+            }
+        } else {
+            offset
+        };
+        ability.quality += applied;
+    }
     let residuals = input.difficulty_model.residuals_for(profile.task);
-    let mut p = if residuals.is_empty() || input.difficulty_hint.is_some() {
+    let p = if residuals.is_empty() || input.difficulty_hint.is_some() {
         sigmoid((ability.quality - profile.difficulty) / tau)
     } else {
         let s = input.registry.sharpness;
@@ -233,10 +253,6 @@ fn acceptance(
             .sum::<f64>()
             / residuals.len() as f64
     };
-    if let Some(feedback) = input.feedback {
-        let k = feedback.failure_multiplier(&model.model_id, profile.task);
-        p = 1.0 - ((1.0 - p) * k).min(1.0);
-    }
     (p, ability.profiled)
 }
 

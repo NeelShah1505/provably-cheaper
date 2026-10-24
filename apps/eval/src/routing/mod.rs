@@ -195,6 +195,19 @@ pub fn run_strategy(
     scenario: &str,
     faults: &Faults,
 ) -> Result<Metrics> {
+    run_strategy_with_warmup(ctx, make, mode, scenario, faults, 1)
+}
+
+/// [`run_strategy`] with the train split replayed `warmup_epochs` times before measuring,
+/// each epoch with fresh simulator draws: production-like volume for anything that learns.
+pub fn run_strategy_with_warmup(
+    ctx: &Context,
+    make: &dyn Fn() -> Box<dyn Strategy>,
+    mode: Mode,
+    scenario: &str,
+    faults: &Faults,
+    warmup_epochs: u64,
+) -> Result<Metrics> {
     let mut runs = Vec::new();
     let mut name = String::new();
     for seed in 1..=SEEDS {
@@ -206,7 +219,12 @@ pub fn run_strategy(
             mode,
         };
         let mut outcomes = Vec::new();
-        for split in [Split::Train, Split::Test] {
+        let passes = (0..warmup_epochs)
+            .map(|epoch| (Split::Train, epoch))
+            .chain(std::iter::once((Split::Test, 0)));
+        for (split, epoch) in passes {
+            // Epoch 0 keeps the seed every other scenario uses; later epochs draw afresh.
+            let draw_seed = seed + 1_000 * epoch;
             for (idx, item) in ctx
                 .items
                 .iter()
@@ -221,7 +239,7 @@ pub fn run_strategy(
                     &ctx.world,
                     &ctx.pricing,
                     faults,
-                    seed,
+                    draw_seed,
                 );
                 strategy.observe(item, &outcome, &env);
                 if split == Split::Test {
@@ -549,6 +567,7 @@ pub fn run_ablations(
     strategies: &[(&str, StrategyFactory)],
     drifted_model: &str,
     drift: f64,
+    volume_drift: (&str, f64, u64),
 ) -> Result<Vec<Metrics>> {
     let ctx = Context::load()?;
     let normal = Faults::default();
@@ -556,15 +575,26 @@ pub fn run_ablations(
         drift: Some((drifted_model.to_string(), drift)),
         ..Faults::default()
     };
+    let (volume_model, volume_offset, epochs) = volume_drift;
+    let volume_drifted = Faults {
+        drift: Some((volume_model.to_string(), volume_offset)),
+        ..Faults::default()
+    };
+    let volume_scenario = format!("drift-{epochs}x");
     let mut all = Vec::new();
-    for (scenario, faults) in [("normal", &normal), ("drift", &drifted)] {
+    for (scenario, faults, warmup) in [
+        ("normal", &normal, 1),
+        ("drift", &drifted, 1),
+        (volume_scenario.as_str(), &volume_drifted, epochs),
+    ] {
         for (_, make) in strategies {
-            all.push(run_strategy(
+            all.push(run_strategy_with_warmup(
                 &ctx,
                 make.as_ref(),
                 Mode::Balanced,
                 scenario,
                 faults,
+                warmup,
             )?);
         }
     }

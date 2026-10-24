@@ -2,6 +2,72 @@
 
 Every recorded run, newest first. Each entry links its full result set.
 
+## 2026-10-24 — Routing v2 (engine::routing, not yet in the request path) — `results/2026-10-24-routing-v2/`
+
+**How the configuration was chosen, and how often the test split was looked at.** The
+difficulty model is fitted on the train split only (`aegis-eval fit`, ridge, LOO-CV). The
+per-mode tolerances were checked on the train split with 5-fold cross-fitted difficulty
+(`aegis-eval routing-tune`), which confirmed the a-priori presets (ε 0.005 / 0.02 / 0.08) on
+the knee of the frontier and that the cascade saves ~10% at equal quality there. The test
+split was run during development: twice before the protocol existed (iterations 1–2,
+which exposed the critical-request and named-model failure modes fixed by the difficulty
+floor and the ability-drop bound), then once with the frozen planner, then again after the
+feedback-loop redesign that the drift ablation forced (the first loop version had no
+measurable effect at all). Treat the test numbers as lightly tuned, not pristine.
+
+**Routing** (test split, 97 items × 5 seeds):
+
+| mode | strategy | pass rate | cost vs passthrough | routing acc. | under | over | critical downgrades |
+|---|---|---|---|---|---|---|---|
+| quality | legacy | 91.3% | 76.8% | 16.3% | 16.7% | 67.0% | 3.0 |
+| quality | **v2** | **99.2%** | **60.6%** | 30.9% | 6.0% | 63.1% | **0** |
+| balanced | legacy | 86.6% | 34.8% | 23.5% | 22.5% | 54.0% | 4.0 |
+| balanced | **v2** | **97.5%** | 47.8% | **42.3%** | 12.6% | 45.2% | **0** |
+| economy | legacy | 88.2% | 42.0% | 25.4% | 22.7% | 52.0% | 4.0 |
+| economy | **v2** | **94.4%** | 44.2% | **52.6%** | 17.1% | 30.3% | **0** |
+
+Passthrough: 99.4% at 100%; always-best: 99.8% at 594%.
+
+- **Quality mode** beats legacy on every metric: +7.9 points at 21% lower cost, and
+  matches passthrough quality (99.2 vs 99.4) at 61% of its cost.
+- **Balanced** cuts failures from 13.4% to 2.5% of requests, but costs 37% more than
+  legacy's balanced mode (47.8% vs 34.8% of passthrough). Most of the difference is a few
+  hard requests legacy fails cheaply: one 220k-token analysis on a requested `gpt-5` is half
+  of v2's spend on the split. Measured in failures per dollar, legacy's "savings" are mostly
+  wrong answers.
+- **Economy** is +6.2 points at about legacy's cost (44.2% vs 42.0%).
+- **Critical requests**: zero downgrades in every mode in the normal and stream scenarios
+  (legacy: 3–4). In the outage scenario, 2 critical requests whose requested Anthropic model
+  is down are served below its quality — always-best and passthrough show the same 2,
+  because no equivalent model is reachable — and v2 flags them `degraded`.
+- **Outage** (Anthropic down + 3% transient errors): v2 holds 96.9% in balanced (legacy
+  88.0%, passthrough 83.1%), fallback success 80–100%.
+- **Stream** (every request streamed, so only pre-first-byte checks run): v2 97.1%
+  balanced — the cascade matters little in this world (see ablations).
+- Latency p50 is lower than legacy's in every mode (balanced 1.5 s vs 1.6 s); p95 is
+  higher (18.6 s vs 13.2 s) because hard requests now go to slower, stronger models.
+
+**Ablations** (balanced, `routing-ablations.md`):
+
+| variant | normal | drift (flash-lite −0.15) | drift-5x (gpt-5-mini −0.20, 5× warm-up) |
+|---|---|---|---|
+| v2 | 97.5% | 96.5% | **97.1%** |
+| v2, no feedback loop | 97.5% | 96.5% | 95.1% |
+| v2, no cascade | 97.9% | 96.9% | 95.5% |
+| v2, registry priors perturbed (σ 0.05) | 96.7%, 3.0 crit. downgrades | 95.3% | 95.5% |
+| v2, perfect difficulty (upper bound) | 99.6% | 99.2% | 99.2% |
+| legacy | 86.6% | 86.4% | 88.5% |
+
+- The feedback loop recovers 2.0 of the 2.4 points a silent model regression costs, once
+  there is traffic to learn from; at the eval's base volume it neither helps nor hurts.
+- Difficulty estimation is the main remaining headroom: a perfect estimate would add 2.1
+  points at ~22% higher cost. Held-out difficulty error: MAE 0.142, r 0.675.
+- With badly wrong priors v2 still beats legacy by 10 points, but makes critical downgrades:
+  registry accuracy matters most for critical traffic — the live-eval founder action
+  (FA-001) and the feedback loop are the mitigations.
+- The cascade is a wash in this world (failures are mostly undetectable); on the train split
+  it saved ~10% at equal quality, so it stays on.
+
 ## 2026-10-24 — Baseline (legacy pillars, commit `613935d`) — `results/2026-10-24-baseline/`
 
 Recorded before any pillar was changed.

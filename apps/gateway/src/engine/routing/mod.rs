@@ -19,7 +19,8 @@
 //! 4. [`checks`] — deterministic output checks that trigger escalation.
 //! 5. [`health`] — per-credential circuit breakers fed by provider-side errors only, with
 //!    expiring probe leases and jittered backoff.
-//! 6. [`feedback`] — per-organisation corrections learned from observable outcome signals.
+//! 6. [`feedback`] — per-organisation ability corrections learned online from observable
+//!    outcome signals (checks, regret, explicit feedback).
 //!
 //! Everything here is synchronous and allocation-light: planning a request is a scan over
 //! the price table with no I/O, so it adds microseconds, not milliseconds, to the hot path.
@@ -32,7 +33,7 @@ pub mod profile;
 pub mod registry;
 
 pub use checks::{assess, CheckFailure, ResponseView};
-pub use feedback::{FailureAdjuster, FeedbackBook};
+pub use feedback::{AbilityAdjuster, FeedbackBook};
 pub use health::{Admission, CallOutcome, HealthBook};
 pub use planner::{plan, Affinity, Mode, Objective, PlanError, PlanInput, PlannedModel, RoutePlan};
 pub use profile::{analyze, DifficultyModel, Features, ProfileHints, TaskProfile, TaskType};

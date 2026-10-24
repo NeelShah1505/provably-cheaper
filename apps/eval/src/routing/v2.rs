@@ -10,7 +10,7 @@
 use super::dataset::Item;
 use super::sim::{Candidate, Decision, Env, Mode, Outcome, SimResponse, Strategy, Verdict};
 use aegis_gateway::engine::routing::{
-    self, checks, CallOutcome, DifficultyModel, FailureAdjuster, FeedbackBook, HealthBook,
+    self, checks, AbilityAdjuster, CallOutcome, DifficultyModel, FeedbackBook, HealthBook,
     Objective, PlanInput, PlannedModel, Registry, ResponseView, RoutePlan,
 };
 use aegis_gateway::metering::pricing::ModelPricing;
@@ -86,10 +86,14 @@ pub struct V2 {
 
 impl V2 {
     pub fn new(config: V2Config) -> V2 {
+        let tau = routing::planner::effective_sharpness(
+            config.registry.sharpness,
+            config.difficulty_model.residual_sd,
+        );
         V2 {
             config,
             health: HealthBook::new(),
-            feedback: FeedbackBook::new(),
+            feedback: FeedbackBook::new(tau),
             epoch: Instant::now(),
             tick: 0,
             last_plan: None,
@@ -154,7 +158,7 @@ impl Strategy for V2 {
             difficulty_model,
             eligible: &eligible,
             feedback: if self.config.feedback {
-                Some(&scoped as &dyn FailureAdjuster)
+                Some(&scoped as &dyn AbilityAdjuster)
             } else {
                 None
             },

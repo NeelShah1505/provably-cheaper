@@ -95,9 +95,13 @@ fn routing_strategies() -> Vec<(&'static str, Factory)> {
 
 /// The model the drift ablation silently degrades: the one routing v2 serves most in
 /// balanced mode on the normal scenario (see the ablation report).
-const DEFAULT_DRIFT_MODEL: &str = "mistral/mistral-large-2512";
+const DEFAULT_DRIFT_MODEL: &str = "google/gemini-2.5-flash-lite";
 /// How much skill the drifted model silently loses on every task.
 const DRIFT: f64 = -0.15;
+/// The volume drift scenario: the model routing v2 serves most medium-difficulty work on
+/// regresses, and the train split is replayed this many times first — enough traffic for a
+/// feedback loop to have evidence, as it would in production within hours.
+const VOLUME_DRIFT: (&str, f64, u64) = ("openai/gpt-5-mini", -0.20, 5);
 /// Standard deviation of the noise added to every registry prior in the noisy-priors
 /// ablation — larger than the simulator's hidden per-(model, task) deviation (0.03).
 const PRIOR_NOISE: f64 = 0.05;
@@ -195,19 +199,26 @@ fn run_routing_tune() -> Result<()> {
                 Box::new(|| Box::new(routing::strategies::Legacy::new()) as Box<dyn Strategy>),
             ),
         ];
-        for epsilon in EPSILON_GRID {
-            let folds = folds.clone();
-            strategies.push((
-                format!("v2 eps={epsilon}"),
-                Box::new(move || {
-                    Box::new(V2::new(V2Config {
-                        label: format!("v2 eps={epsilon}"),
-                        epsilon: Some(epsilon),
-                        fold_models: Some(folds.clone()),
-                        ..V2Config::standard()
-                    })) as Box<dyn Strategy>
-                }),
-            ));
+        for cascade in [true, false] {
+            for epsilon in EPSILON_GRID {
+                let folds = folds.clone();
+                let label = format!(
+                    "v2 eps={epsilon}{}",
+                    if cascade { "" } else { " no-cascade" }
+                );
+                strategies.push((
+                    label.clone(),
+                    Box::new(move || {
+                        Box::new(V2::new(V2Config {
+                            label: label.clone(),
+                            epsilon: Some(epsilon),
+                            cascade,
+                            fold_models: Some(folds.clone()),
+                            ..V2Config::standard()
+                        })) as Box<dyn Strategy>
+                    }),
+                ));
+            }
         }
         let metrics = routing::run_tuning(&strategies, mode)?;
         println!(
@@ -235,14 +246,20 @@ fn run_routing_tune() -> Result<()> {
 }
 
 fn run_routing_ablations(out: &Path, drift_model: &str) -> Result<()> {
-    let metrics = routing::run_ablations(&ablation_strategies(), drift_model, DRIFT)?;
+    let metrics = routing::run_ablations(&ablation_strategies(), drift_model, DRIFT, VOLUME_DRIFT)?;
     ensure_dir(out)?;
     std::fs::write(
         out.join("routing-ablations.json"),
         serde_json::to_string_pretty(&metrics)?,
     )?;
     let table = format!(
-        "Balanced mode. Drift: `{drift_model}` silently loses {DRIFT} skill on every task.\n\n{}",
+        "Balanced mode. Drift: `{drift_model}` silently loses {DRIFT} skill on every task. \
+         drift-{}x: `{}` loses {} skill and the train split is replayed {} times before \
+         measuring.\n\n{}",
+        VOLUME_DRIFT.2,
+        VOLUME_DRIFT.0,
+        VOLUME_DRIFT.1,
+        VOLUME_DRIFT.2,
         routing::markdown(&metrics)
     );
     std::fs::write(out.join("routing-ablations.md"), &table)?;
