@@ -102,6 +102,18 @@ function renderAuditDetails(entry: AuditEntry) {
   if (entry.action === "org.settings_updated") {
     return <span>Updated organization settings</span>;
   }
+  if (entry.action === "org.key_reveal_enabled") {
+    return <span>Allowed API key reveal</span>;
+  }
+  if (entry.action === "org.key_reveal_disabled") {
+    const purged = Number(m.purged_key_copies ?? 0);
+    return (
+      <span>
+        Turned off API key reveal
+        {purged > 0 ? ` (deleted ${purged} stored key cop${purged === 1 ? "y" : "ies"})` : ""}
+      </span>
+    );
+  }
   if (entry.action.startsWith("budget.") && (m.scope || m.limit_mc)) {
     return <span>Scope: {String(m.scope || "org")}</span>;
   }

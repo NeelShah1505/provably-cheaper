@@ -183,6 +183,12 @@ export interface Organization {
   default_rate_limit_per_minute?: number | null;
   /** Org-wide default monthly budget in micro-cents for newly minted keys. */
   default_key_budget_mc?: number | null;
+  /**
+   * Whether new API keys keep an encrypted copy so they can be revealed later. Off by
+   * default; only owners and admins can change it, and turning it off deletes every
+   * stored copy (audit A-008). Absent from responses that did not load it.
+   */
+  allow_key_reveal?: boolean;
 }
 
 /** `GET /api/admin/orgs` — every tenant, staff-only, with a lightweight rollup so a
@@ -295,6 +301,11 @@ export interface ApiKey {
    * falls through to the team's default, then the org's, then `auto`.
    */
   default_routing_mode: RoutingMode | null;
+  /**
+   * Whether *you* can reveal this key now: the organisation allows key reveal, a copy is
+   * stored, and you are its assignee (or, for a shared key, an owner or admin). The
+   * gateway computes it per caller.
+   */
   can_reveal?: boolean;
 }
 
@@ -317,7 +328,10 @@ export interface KeyRequest {
 }
 
 export interface CreatedKey {
-  /** The full key. Shown once, never retrievable again. */
+  /**
+   * The full key. Shown once; retrievable later only if the organisation allows key
+   * reveal (`metadata.can_reveal` says whether you can).
+   */
   key: string;
   metadata: ApiKey;
   warning: string;
@@ -520,6 +534,8 @@ export interface OrgResponse {
     month_to_date_savings_mc: number;
     month_to_date_requests: number;
   };
+  /** Keys that still have a recoverable copy stored: what turning key reveal off deletes. */
+  stored_key_copies?: number;
 }
 
 /** Keys of `BillingPlan.features` — matches `billing::features::Feature` on the gateway
@@ -792,6 +808,8 @@ export const api = {
     default_routing_mode?: RoutingMode;
     default_rate_limit_per_minute?: number | null;
     default_key_budget_mc?: number | null;
+    /** `false` also deletes every stored key copy, irreversibly. Owner/admin only. */
+    allow_key_reveal?: boolean;
   }) => apiRequest<Organization>("/api/org", { method: "PATCH", body: input }),
 
   getEmailSettings: () => apiRequest<EmailSettings>("/api/org/settings/email"),
@@ -808,7 +826,8 @@ export const api = {
       body: { to },
     }),
 
-  listKeys: () => apiRequest<{ keys: ApiKey[] }>("/api/keys"),
+  /** `reveal_enabled`: whether the organisation keeps recoverable key copies at all. */
+  listKeys: () => apiRequest<{ keys: ApiKey[]; reveal_enabled?: boolean }>("/api/keys"),
 
   createKey: (input: {
     name: string;
@@ -872,11 +891,17 @@ export const api = {
       body: input,
     }),
 
+  /**
+   * `api_key` is the new key's plaintext (null for a budget top-up). Unless the
+   * organisation allows key reveal, this response is the only place it ever appears.
+   */
   approveKeyRequest: (id: string) =>
-    apiRequest<{ request: KeyRequest; key: ApiKey; api_key: string }>(
-      `/api/key-requests/${id}/approve`,
-      { method: "POST" },
-    ),
+    apiRequest<{
+      request: KeyRequest;
+      key: ApiKey;
+      api_key: string | null;
+      warning?: string | null;
+    }>(`/api/key-requests/${id}/approve`, { method: "POST" }),
 
   rejectKeyRequest: (id: string, reason?: string) =>
     apiRequest<{ request: KeyRequest }>(`/api/key-requests/${id}/reject`, {

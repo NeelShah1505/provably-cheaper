@@ -3,6 +3,7 @@
 export const dynamic = "force-dynamic";
 
 import { Fragment, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import {
   api,
   ApiError,
@@ -51,7 +52,9 @@ const ROUTING_MODE_LABEL: Record<RoutingMode, string> = {
  *
  * Two things this page has to make unmissable. First, key creation: the plaintext exists
  * exactly once, in the response, and is never recoverable - a user who dismisses the
- * dialog without copying has to create a new key. Second, a key's **project** - every key
+ * dialog without copying has to create a new key - unless the organisation opted in to
+ * key reveal (off by default, audit A-008), and then only for the key's assignee or, for a
+ * shared key, an owner or admin. Second, a key's **project** - every key
  * belongs to at most one project, chosen at creation and fixed for the key's life (the
  * gateway has no endpoint to move one afterward, deliberately: a key's project is its
  * cost-center and routing-default source, and letting that shift silently under an
@@ -86,6 +89,9 @@ export default function KeysPage() {
   const [savingRate, setSavingRate] = useState(false);
 
   // ---- Reveal Key state ---------------------------------------------------
+  // Off by default (audit A-008): with it off no recoverable copy of a key is kept, so a
+  // key is shown once, at creation, and the page says so rather than offering Reveal.
+  const [revealEnabled, setRevealEnabled] = useState(false);
   const [revealedKey, setRevealedKey] = useState<{ id: string; key: string } | null>(null);
   const [revealCopied, setRevealCopied] = useState(false);
   const [revealing, setRevealing] = useState<string | null>(null);
@@ -121,6 +127,7 @@ export default function KeysPage() {
         api.models().catch(() => ({ models: [] as ModelPrice[] })),
       ]);
       setKeys(keysResponse.keys);
+      setRevealEnabled(keysResponse.reveal_enabled ?? false);
       setTeams(teamsResponse.teams);
       setMembers(membersResponse.members);
       setOrg(orgResponse);
@@ -242,6 +249,11 @@ export default function KeysPage() {
       setRevealedKey({ id: key.id, key: res.api_key });
       setRevealCopied(false);
     } catch (caught) {
+      // Reveal was turned off since this page loaded: stop offering it.
+      if (caught instanceof ApiError && caught.type === "key_reveal_disabled") {
+        setRevealEnabled(false);
+        setKeys((current) => current.map((k) => ({ ...k, can_reveal: false })));
+      }
       setError(caught instanceof ApiError ? caught.message : "Could not reveal the key.");
     } finally {
       setRevealing(null);
@@ -359,7 +371,21 @@ export default function KeysPage() {
   async function handleApproveRequest(id: string) {
     setApprovingId(id);
     try {
-      await api.approveKeyRequest(id);
+      const res = await api.approveKeyRequest(id);
+      // A new key's plaintext is in this response and, unless key reveal is on, nowhere
+      // else ever again: show it to the approver once, like a freshly created key, so it
+      // can be handed to the person who asked for it.
+      if (res.api_key) {
+        setCreated({
+          key: res.api_key,
+          metadata: res.key,
+          warning:
+            res.warning ?? "This key is shown once and cannot be retrieved later. Store it now.",
+        });
+        setCopied(false);
+        // The panel sits at the top of the page and the Approve button at the bottom.
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      }
       await load();
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : "Could not approve the request.");
@@ -498,11 +524,14 @@ export default function KeysPage() {
         </div>
       )}
 
-      {/* The key is shown once. Everything about this panel says so. */}
+      {/* The key is shown once. Everything about this panel says so - unless key reveal
+          is on and you are someone who could reveal it again, which `can_reveal` says. */}
       {created && (
         <Card className="mb-6 border-[var(--color-accent-dark)] bg-[var(--color-accent-bg)] p-5">
           <h3 className="text-sm font-medium text-[var(--color-accent)]">
-            Copy this key now - it will not be shown again
+            {created.metadata.can_reveal
+              ? "Copy this key now"
+              : "Copy this key now - it will not be shown again"}
           </h3>
           <p className="mt-1 text-xs text-[var(--color-muted)]">
             {created.warning}
@@ -657,7 +686,10 @@ export default function KeysPage() {
                 API Key Management & Governance
               </p>
               <p className="text-xs text-[var(--color-muted-light)] mt-0.5">
-                Only Organisation Owners and Admins can create and configure API keys. You can reveal your assigned keys or submit a request for a new key or budget top-up below.
+                Only Organisation Owners and Admins can create and configure API keys.{" "}
+                {revealEnabled
+                  ? "You can reveal your assigned keys or submit a request for a new key or budget top-up below."
+                  : "Submit a request for a new key or budget top-up below. The admin who approves a new key sees it once and passes it to you - keys cannot be revealed later in this organisation."}
               </p>
             </div>
             <Button
@@ -851,6 +883,19 @@ export default function KeysPage() {
             </form>
           )}
         </Card>
+      )}
+
+      {canWrite && !loading && !revealEnabled && (
+        <p className="mb-3 text-xs leading-relaxed text-[var(--color-muted-on-desk)]">
+          Key reveal is off: each key is shown once, when it is created, and nobody can retrieve
+          it later - a lost key is revoked and replaced.{" "}
+          <Link
+            href="/settings#key-reveal"
+            className="font-bold text-[var(--color-accent)] hover:underline"
+          >
+            Change in Settings
+          </Link>
+        </p>
       )}
 
       <Card>
@@ -1272,7 +1317,7 @@ export default function KeysPage() {
           <Card className="w-full max-w-md p-6 border-[var(--color-accent-dark)] bg-[var(--color-accent-bg)]">
             <h3 className="text-sm font-semibold text-[var(--color-accent)] mb-1">Your API Key</h3>
             <p className="text-xs text-[var(--color-muted)] mb-4">
-              Copy it now — closing this panel does not delete the key, but the full value will not be shown in this session again without another reveal.
+              Copy it now — closing this panel does not delete the key, but the full value will not be shown in this session again without another reveal. This reveal has been recorded in the audit log.
             </p>
             <div className="flex items-center gap-2">
               <code className="tabular flex-1 overflow-x-auto rounded-[var(--radius)] border border-[#3C3324] bg-[#201B14] px-3 py-2 text-xs text-[#F7F1E4] break-all">
