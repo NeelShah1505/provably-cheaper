@@ -4451,9 +4451,22 @@ pub async fn model_catalogue(State(state): State<AppState>, headers: HeaderMap) 
         // Like dispatch, the ceiling comes from the effective plan (`Config::effective_plan`)
         // and never from the environment: Dev and SelfHosted used to show a free org no
         // ceiling at all (audit A-006). `plan` in the response stays the stored plan.
-        let plan_ceiling = crate::routes::openai_compat::plan_tier_ceiling(
-            state.config.effective_plan(&context.plan),
-        );
+        //
+        // And like dispatch, there is no ceiling at all once the organisation has a
+        // provider key of its own (`openai_compat::has_byok_credentials`): every request
+        // path (chat, streaming, `/v1/messages`, `/v1/models`) lifts it for a BYOK org, so
+        // a catalogue that kept it marked models "above your plan" that a real request is
+        // routed to (ST5 review). This mirrors those call sites line for line; change them
+        // together.
+        let byok_configured =
+            crate::routes::openai_compat::has_byok_credentials(&state, context.org_id).await;
+        let plan_ceiling = if byok_configured {
+            None
+        } else {
+            crate::routes::openai_compat::plan_tier_ceiling(
+                state.config.effective_plan(&context.plan),
+            )
+        };
 
         let pricing = state.pricing();
         let all: Vec<_> = pricing.all().collect();

@@ -477,6 +477,15 @@ async fn a006_a_free_org_stays_gated_in_dev_and_self_hosted_without_a_plan_floor
             "{environment:?}: an Enterprise feature must be refused to a free org"
         );
 
+        // The model ceiling, checked while the org holds no provider key of its own: with
+        // one, dispatch lifts the Free ceiling and the catalogue mirrors it (see
+        // auth_and_billing's `..._lifts_the_free_ceiling_once_the_org_has_its_own_provider_key`).
+        let models =
+            body_json(management::model_catalogue(State(state.clone()), headers.clone()).await)
+                .await;
+        assert_eq!(models["plan"], "free", "{environment:?}");
+        assert_eq!(models["plan_tier_ceiling"], "cheap", "{environment:?}");
+
         use_free_byok_allowance(&state, &pool, fixture.org_id).await;
         let response = add_third_provider_key(&state, &headers).await;
         assert_eq!(
@@ -512,12 +521,6 @@ async fn a006_a_free_org_stays_gated_in_dev_and_self_hosted_without_a_plan_floor
         }
         assert_eq!(plan["limits"]["requests_per_minute"], 10);
 
-        let models =
-            body_json(management::model_catalogue(State(state.clone()), headers.clone()).await)
-                .await;
-        assert_eq!(models["plan"], "free", "{environment:?}");
-        assert_eq!(models["plan_tier_ceiling"], "cheap", "{environment:?}");
-
         cleanup(&pool, &fixture).await;
     }
 }
@@ -545,6 +548,17 @@ async fn a006_a_plan_floor_unlocks_a_free_org_without_changing_what_it_is_billed
             StatusCode::OK,
             "{environment:?}: an Enterprise floor includes Enterprise features"
         );
+        // Before the org holds any provider key, so it is the floor — not the BYOK lift
+        // dispatch and the catalogue also apply — that removes the ceiling here.
+        let models =
+            body_json(management::model_catalogue(State(state.clone()), headers.clone()).await)
+                .await;
+        assert_eq!(models["plan"], "free", "{environment:?}");
+        assert!(
+            models["plan_tier_ceiling"].is_null(),
+            "{environment:?}: an Enterprise floor has no model ceiling"
+        );
+
         use_free_byok_allowance(&state, &pool, fixture.org_id).await;
         assert_eq!(
             add_third_provider_key(&state, &headers).await.status(),
@@ -574,15 +588,6 @@ async fn a006_a_plan_floor_unlocks_a_free_org_without_changing_what_it_is_billed
         assert_eq!(plan["plan"], "free", "{environment:?}");
         assert_eq!(plan["savings_share_bp"], 0);
         assert_eq!(plan["subscription_mc"], 0);
-
-        let models =
-            body_json(management::model_catalogue(State(state.clone()), headers.clone()).await)
-                .await;
-        assert_eq!(models["plan"], "free", "{environment:?}");
-        assert!(
-            models["plan_tier_ceiling"].is_null(),
-            "{environment:?}: an Enterprise floor has no model ceiling"
-        );
 
         // The floor is evaluated per request; nothing about the org itself changed.
         let stored = repo::find_org(&pool, fixture.org_id)

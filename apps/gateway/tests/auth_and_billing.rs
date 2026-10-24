@@ -1652,6 +1652,72 @@ async fn the_model_catalogue_has_no_ceiling_for_a_paid_plan_org() {
 }
 
 #[tokio::test]
+async fn the_model_catalogue_lifts_the_free_ceiling_once_the_org_has_its_own_provider_key() {
+    // Dispatch (chat, streaming, /v1/messages, /v1/models) drops the Free plan's cheap-tier
+    // ceiling for an org with a BYOK credential (`openai_compat::has_byok_credentials`): it
+    // pays the provider itself. The catalogue kept the ceiling, so a Free org with its own
+    // key saw frontier models marked "above your plan" that its requests were routed to.
+    use aegis_gateway::routes::management;
+    use axum::extract::State;
+    use axum::http::StatusCode;
+
+    let Some((state, pool)) = setup().await else {
+        return skip(
+            "the_model_catalogue_lifts_the_free_ceiling_once_the_org_has_its_own_provider_key",
+        );
+    };
+
+    let fixture = create_org(&pool, "catalogue-free-byok").await;
+    let headers = owner_session_headers(&pool, &fixture).await;
+
+    // Before any key of its own: the Free ceiling, as dispatch applies it.
+    let body =
+        body_json(management::model_catalogue(State(state.clone()), headers.clone()).await).await;
+    assert_eq!(body["plan_tier_ceiling"], "cheap");
+
+    let encrypted =
+        aegis_gateway::crypto::encrypt(&state.config.master_key, b"sk-catalogue-byok-test")
+            .expect("encrypt");
+    repo::create_credential(
+        &pool,
+        fixture.org_id,
+        "openai",
+        &encrypted,
+        Some("...test"),
+        None,
+        None,
+        true,
+    )
+    .await
+    .expect("credential");
+
+    let response = management::model_catalogue(State(state.clone()), headers).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    // Still billed and reported as Free; only the ceiling follows the BYOK lift.
+    assert_eq!(body["plan"], "free");
+    assert!(
+        body["plan_tier_ceiling"].is_null(),
+        "a Free org with its own provider key is routed with no ceiling, so the catalogue \
+         must not show one: {}",
+        body["plan_tier_ceiling"]
+    );
+    let models = body["models"].as_array().expect("models array");
+    assert!(
+        models
+            .iter()
+            .any(|m| m["tier"] == "frontier" && m["within_plan_tier"] == true),
+        "a frontier model must be within plan once the ceiling is lifted"
+    );
+    assert!(
+        models.iter().all(|m| m["within_plan_tier"] == true),
+        "no model may be marked above the plan when dispatch applies no ceiling"
+    );
+
+    cleanup(&pool, &fixture).await;
+}
+
+#[tokio::test]
 async fn a_scim_token_is_scoped_to_the_organisation_that_issued_it() {
     use aegis_gateway::routes::management;
     use axum::extract::{Path, State};
