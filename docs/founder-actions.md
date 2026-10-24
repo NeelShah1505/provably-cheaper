@@ -148,6 +148,24 @@ paid features by itself. In your local `.env` (never committed), make sure it ha
 `AEGIS_ENV=dev`, and add `AEGIS_PLAN_FLOOR=enterprise` if you want every local org to have
 every feature. `scripts/seed_scenario` needs `AEGIS_ENV=dev` too.
 
+## FA-013 — URGENT: deploy the security release to aegis.aitglobalindia.com
+
+Production runs `main` (`613935d`). That build has Next.js 15.5.23, which carries an
+unauthenticated remote-code-execution advisory (A-059). It also still has the
+published-password demo accounts (A-001) and paid plans a signup can give itself (A-002).
+The branch fixes all three. Claude does not deploy (hard stop); the complete procedure is
+`docs/runbooks/deploy-claude-overhaul.md`:
+
+1. FA-005 first (secrets already printed in CI).
+2. Back up the database.
+3. Set `PROD_AEGIS_TRUSTED_PROXIES` if your proxy is outside the private ranges.
+4. Push the branch to `origin`.
+5. Open a merge request into `main` and wait for its check pipeline (FA-006).
+6. Merge.
+7. Verify.
+
+The full release (new engines in the request path) follows once it is finished.
+
 ## FA-001 — Provider API keys for live testing
 
 The evals so far run offline, against simulated providers (decision D-006). The live-testing
