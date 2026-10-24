@@ -1447,6 +1447,7 @@ async fn open_stream_with_fallback(
             }
             opens += 1;
             tries += 1;
+            let dispatched = tokio::time::Instant::now();
 
             match actual_provider
                 .chat_stream(
@@ -1470,7 +1471,23 @@ async fn open_stream_with_fallback(
                     let final_stream: crate::providers::ChunkStream = if index + 1
                         < chain.attempts.len()
                     {
-                        match upstream.next().await {
+                        // Waiting here is still opening, so it stays within the provider
+                        // timeout from dispatch, headers included, as it did when that
+                        // timeout covered the whole exchange. The stream's idle limit alone
+                        // would allow headers plus a full idle window, and for a reasoning
+                        // model that outlasts the request deadline. The deadline would then
+                        // answer 504 where a failover to the next candidate still fits.
+                        let first = tokio::time::timeout(
+                            timeouts.response.saturating_sub(dispatched.elapsed()),
+                            upstream.next(),
+                        )
+                        .await
+                        .unwrap_or_else(|_| {
+                            Some(Err(AegisError::ProviderTimeout(
+                                timeouts.response.as_secs(),
+                            )))
+                        });
+                        match first {
                             Some(Ok(first_chunk)) => {
                                 if looks_like_refusal(&first_chunk.delta) {
                                     tracing::info!(
@@ -5054,14 +5071,16 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a016_the_request_deadline_still_bounds_opening_a_stream() {
         // The other half of the same layer: until a candidate has opened, which includes
-        // the first-chunk gate, the deadline does apply. Here the first chunk never comes
-        // and the idle limit is longer than the deadline, so the deadline is what fires.
+        // the first-chunk gate, the deadline does apply. Here the first chunk never comes,
+        // and the provider timeout and idle limit both outlast the deadline, so the
+        // deadline is what fires.
         let mock = Arc::new(MockProvider::new());
         mock.set_behavior(MockBehavior::Stall {
             preamble: String::new(),
         });
         let mut state = test_state(Arc::clone(&mock));
         let mut config = (*state.config).clone();
+        config.provider_timeout = std::time::Duration::from_secs(1_000);
         config.stream_idle_timeout = std::time::Duration::from_secs(1_000);
         state.config = Arc::new(config);
         let token = seed_key(&state, "test");
@@ -5071,5 +5090,36 @@ mod tests {
             through_the_router(state, &token, openai_stream_body("what is two plus two")).await;
         assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(started.elapsed(), std::time::Duration::from_secs(180));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a016_a_gated_candidate_that_never_starts_is_failed_over_at_the_provider_timeout() {
+        // Opening still ends at the provider timeout, first chunk included, as it did when
+        // that timeout covered the whole exchange. So a candidate that never starts
+        // answering is failed over in time for the next one to fit inside the request
+        // deadline, not after a full idle window on top of it.
+        let mock = Arc::new(MockProvider::new());
+        mock.set_behavior(MockBehavior::Sequence(vec![
+            MockBehavior::Stall {
+                preamble: String::new(),
+            },
+            complete_answer(),
+        ]));
+        let state = test_state(Arc::clone(&mock));
+        assert!(state.config.provider_timeout < state.config.stream_idle_timeout);
+        let chain = mock_chain(&["mock/mock-cheap", "mock/mock-premium"]);
+
+        let started = tokio::time::Instant::now();
+        let opened =
+            open_stream_with_fallback(&state, &auth_context("pro"), &streaming_request(), &chain)
+                .await
+                .expect("the second candidate answers");
+
+        assert_eq!(started.elapsed(), state.config.provider_timeout);
+        assert_eq!(opened.model_id, "mock/mock-premium");
+        assert_eq!(
+            opened_models(&mock),
+            ["mock/mock-cheap", "mock/mock-premium"]
+        );
     }
 }

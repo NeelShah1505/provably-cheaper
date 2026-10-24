@@ -17,6 +17,12 @@
 //! never simply ends: a clean end is what tells the routes the answer is complete, so they
 //! cache it and close it as finished. An error tells them it is not.
 //!
+//! One route-level limit sits on top of these. While a later fallback candidate exists,
+//! `open_stream_with_fallback` holds a candidate's first chunk to `response` from dispatch,
+//! as the old whole-exchange timeout did, so a candidate that never starts answering is
+//! failed over while the next one still fits inside the request deadline. The last
+//! candidate has nothing to fail over to, so its first chunk gets the full `idle` window.
+//!
 //! # The outer request deadline does not cover a stream's body
 //!
 //! `tower_http`'s `TimeoutLayer` (`AEGIS_REQUEST_DEADLINE_SECS`, 180 s, in `router.rs`)
