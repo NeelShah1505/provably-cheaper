@@ -71,3 +71,6 @@ __pycache__/
 # commit (0909d6f) ignored both, which silently dropped every new doc. See
 # docs/decisions.md D-002. Scratch notes belong in a gitignored scratch/ dir instead.
 scratch/
+
+# Agent worktrees (Claude Code workflows create one per parallel task; merged, then removed).
+.claude/worktrees/

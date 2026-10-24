@@ -37,6 +37,11 @@ cd apps/web && npm run typecheck && npm run lint && npm run build
   disposable Postgres/Redis containers; web lint/typecheck/build) gates `PROD_deploy`;
   `resource_group: production`. Never run on the real runner (FA-006). YAML parsed and the
   presence check simulated locally.
+- **U2**: `CLAUDE.md` rewritten for this mission. It covers the resume protocol, the hard
+  stops, the repo and docs map, the engineering rules and the commands (134 lines). The
+  `MEMORY.md` ritual is retired here (D-005).
+- ST4–ST11 launched as workflow `wf_9cfa6fd1-171`. There are 7 worktrees, each with its
+  own `aegis_test_st<N>` DB, and an adversarial review per fix (D-010).
 
 ### 2026-10-24 — session 1 (cont.)
 

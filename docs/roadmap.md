@@ -8,7 +8,7 @@ running log; this file is the checklist. Status: `todo` · `doing` · `done` · 
 | ID | Task | Status |
 |----|------|--------|
 | U1 | Explore repo, stack, schema, pillars; get build + tests running locally | done |
-| U2 | Revise CLAUDE.md for the new resume protocol | todo |
+| U2 | Revise CLAUDE.md for the new resume protocol | done |
 | U3 | Project tooling: Playwright (E2E), project skills, `.mcp.json` | todo |
 
 ## 2. Audit
@@ -59,7 +59,7 @@ running log; this file is the checklist. Status: `todo` · `doing` · `done` · 
 | ID | Task | Status |
 |----|------|--------|
 | D1 | Validation, error handling, timeouts, structured logging review | todo |
-| D2 | CI: lint, typecheck, test (with DB), build, evals | todo |
+| D2 | CI: lint, typecheck, test (with DB), build, evals; retire the GitHub `memory` job (MEMORY.md is frozen on this branch) | todo |
 | D3 | `.env.example` complete; deploy + rollback docs | todo |
 
 ## 7. Product polish

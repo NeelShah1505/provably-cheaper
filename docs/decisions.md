@@ -46,7 +46,11 @@ DB-gated tests skip silently without these variables). See `audit.md` A-001..A-0
 
 The existing `CLAUDE.md` is a useful behavioural contract (money as integers, org scoping,
 no secrets in logs). It is revised in place to point at the new `docs/progress.md` /
-`docs/roadmap.md` resume protocol rather than regenerated.
+`docs/roadmap.md` resume protocol rather than regenerated. Done in session 2: the
+`MEMORY.md` / `.aegis/state.json` / `update-memory.sh` ritual is retired on this branch
+(`MEMORY.md` is 300 KB and partly contradicts the code, A-048); `docs/progress.md` is the
+handoff. The founder's hard stops are copied into `CLAUDE.md` so every future session sees
+them.
 
 ## D-006 · 2026-10-24 · decided — Evals run offline against deterministic simulated providers
 
@@ -86,3 +90,13 @@ capable model's *and* its cost is at most 1.5× the cheapest model meeting that 
 Under-routing gives quality away; over-routing wastes money. Reported alongside cost vs.
 **passthrough** (what the customer pays today, and the savings-share billing baseline),
 not only vs. "always the most expensive model", which flatters every router.
+
+## D-010 · 2026-10-24 · decided — Stabilize fixes run in parallel git worktrees
+
+ST4–ST11 are independent fixes in different modules. Each runs in its own git worktree
+(`.claude/worktrees/`, gitignored) with its own test database (`aegis_test_st<N>`) and
+Redis logical DB, so parallel test runs cannot interfere and no migration applied by one
+branch can break another's test database. Each fix is reviewed adversarially by a separate
+agent that tries to refute it before merge; must-fix findings go back for repair (up to two
+rounds). Branches are merged one at a time, with the full real-DB suite after each merge.
+Migration numbers were pre-assigned per task (0025–0031) to avoid collisions.
