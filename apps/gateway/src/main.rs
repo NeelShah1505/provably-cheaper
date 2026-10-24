@@ -37,6 +37,13 @@ async fn main() {
         std::process::exit(health_check().await);
     }
 
+    // Master-key rotation (audit A-039): a one-shot maintenance command, run with the same
+    // environment as the gateway itself — `docs/runbooks/master-key-rotation.md`.
+    if std::env::args().nth(1).as_deref() == Some("rotate-master-key") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        std::process::exit(aegis_gateway::key_rotation::run_cli(&args).await);
+    }
+
     if let Err(error) = run().await {
         // Startup failures print rather than log: tracing may not be initialised yet, and
         // an operator staring at a crashed container needs the reason on stderr.

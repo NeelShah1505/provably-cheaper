@@ -622,7 +622,7 @@ async fn stream_messages(
             if let Some(pool) = state.db.as_ref() {
                 let _ = crate::cache::durable::DurableCache::new(
                     pool,
-                    &state.config.master_key,
+                    state.config.master_keys(),
                     state.config.durable_cache_ttl_days,
                 )
                 .promote(

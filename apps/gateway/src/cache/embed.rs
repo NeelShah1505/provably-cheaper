@@ -123,8 +123,6 @@ pub struct ProviderEmbedder {
     http: reqwest::Client,
     /// Database holding the organisations' BYOK credentials, for the own-key fallback.
     db: Option<sqlx::PgPool>,
-    /// Master key for decrypting stored credentials.
-    master_key: [u8; 32],
 }
 
 impl ProviderEmbedder {
@@ -160,7 +158,6 @@ impl ProviderEmbedder {
                  remote embedding is disabled"
             );
         }
-        let master_key = config.master_key;
         ProviderEmbedder {
             model,
             provider,
@@ -168,7 +165,6 @@ impl ProviderEmbedder {
             config,
             http,
             db,
-            master_key,
         }
     }
 
@@ -185,7 +181,12 @@ impl ProviderEmbedder {
             .await
             .ok()
             .flatten()?;
-        let plaintext = crate::crypto::decrypt(&self.master_key, &stored.encrypted_key).ok()?;
+        // Every configured master key, current first (audit A-039).
+        let plaintext = self
+            .config
+            .master_keys()
+            .decrypt(crate::crypto::KeyScope::Global, &stored.encrypted_key)
+            .ok()?;
         let key = String::from_utf8(plaintext).ok()?;
         tracing::debug!(
             org_id = %org_id,

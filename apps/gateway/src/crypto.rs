@@ -6,8 +6,13 @@
 //! * A customer's provider key is the most dangerous thing we hold. It is encrypted with
 //!   AES-256-GCM under a key that never touches the database, and it is never returned to
 //!   a browser in any form.
-//! * Our own API keys are never stored. We keep a SHA-256 hash and a display prefix, so a
-//!   database disclosure does not hand an attacker working credentials.
+//! * Our own API keys are not stored. We keep a SHA-256 hash and a display prefix, so a
+//!   database disclosure does not hand an attacker working credentials. The one exception
+//!   is opt-in per organisation (`allow_key_reveal`, off by default, audit A-008): a copy
+//!   encrypted under that organisation's HKDF-derived key, so it can be revealed again.
+//!
+//! The master key is rotatable: [`MasterKeys`] encrypts under the current key and
+//! decrypts under the current or any previous one (audit A-039).
 
 use crate::error::{AegisError, Result};
 use aes_gcm::aead::{Aead, KeyInit, OsRng};
@@ -232,6 +237,133 @@ pub fn derive_user_key(master_key: &[u8; 32], user_id: &str) -> [u8; 32] {
 }
 
 // ---------------------------------------------------------------------------
+// Master-key rotation (audit A-039)
+// ---------------------------------------------------------------------------
+
+/// What a stored ciphertext's AES key is: the master key itself, or one of the two HKDF
+/// families derived from it.
+///
+/// Every encrypted column in the database is exactly one of these, which is what lets a
+/// single keyring decrypt all of them and lets `key_rotation` re-encrypt all of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyScope<'s> {
+    /// The master key itself: BYOK provider credentials, SSO client secrets, and API-key
+    /// copies written before migration 0025.
+    Global,
+    /// [`derive_tenant_key`] for this organisation id (its UUID string): durable cache
+    /// entries, captured content, and API-key copies since migration 0025.
+    Tenant(&'s str),
+    /// [`derive_user_key`] for this user id (its UUID string): TOTP secrets.
+    User(&'s str),
+}
+
+impl KeyScope<'_> {
+    /// The AES key this scope uses under one particular master key.
+    fn key_under(self, master_key: &[u8; 32]) -> [u8; 32] {
+        match self {
+            KeyScope::Global => *master_key,
+            KeyScope::Tenant(org_id) => derive_tenant_key(master_key, org_id),
+            KeyScope::User(user_id) => derive_user_key(master_key, user_id),
+        }
+    }
+}
+
+/// Which of the configured master keys opened a ciphertext.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyGeneration {
+    /// `AEGIS_MASTER_KEY`: the row needs nothing.
+    Current,
+    /// One of `AEGIS_MASTER_KEY_PREVIOUS`: the row still has to be re-encrypted.
+    Previous,
+}
+
+/// The master keys this process holds: the current one, which is the only key anything
+/// is ever encrypted under, and any previous ones, which are only ever tried to decrypt.
+///
+/// This is what makes the master key rotatable (audit A-039). Before it, every ciphertext
+/// was bound to the one key in `AEGIS_MASTER_KEY`, so replacing a leaked key (A-003) meant
+/// every stored credential stopped decrypting at once. Now the new key goes in
+/// `AEGIS_MASTER_KEY`, the old one in `AEGIS_MASTER_KEY_PREVIOUS`, every read keeps
+/// working, and `aegis-gateway rotate-master-key --apply` re-encrypts the stored rows
+/// until the old key can be dropped (`docs/runbooks/master-key-rotation.md`).
+///
+/// Trying a wrong key is safe because AES-GCM authenticates: a ciphertext opens under
+/// the key that sealed it or not at all, never as garbage. The current key goes first,
+/// so a deployment that is not mid-rotation pays nothing extra.
+///
+/// Borrowed and `Copy`: it is a view onto keys that live in [`crate::config::Config`]
+/// for the life of the process, so passing it around copies two pointers, never the keys.
+#[derive(Clone, Copy)]
+pub struct MasterKeys<'a> {
+    current: &'a [u8; 32],
+    previous: &'a [[u8; 32]],
+}
+
+impl std::fmt::Debug for MasterKeys<'_> {
+    /// Key material never reaches a log line, even through a stray `{:?}`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MasterKeys")
+            .field("current", &"<redacted>")
+            .field("previous", &self.previous.len())
+            .finish()
+    }
+}
+
+impl<'a> MasterKeys<'a> {
+    /// A current key plus decrypt-only previous keys, tried in the order given.
+    pub fn new(current: &'a [u8; 32], previous: &'a [[u8; 32]]) -> MasterKeys<'a> {
+        MasterKeys { current, previous }
+    }
+
+    /// Just one key, with nothing to fall back to. What a deployment that has never
+    /// rotated looks like, and what a test wants when it asks "does this row decrypt
+    /// under this key alone?".
+    pub fn single(current: &'a [u8; 32]) -> MasterKeys<'a> {
+        MasterKeys {
+            current,
+            previous: &[],
+        }
+    }
+
+    /// How many decrypt-only keys are configured.
+    pub fn previous_count(&self) -> usize {
+        self.previous.len()
+    }
+
+    /// Encrypt under the **current** master key. There is no way to encrypt under a
+    /// previous one: a rotation only ever moves data forward.
+    pub fn encrypt(&self, scope: KeyScope<'_>, plaintext: &[u8]) -> Result<Vec<u8>> {
+        encrypt(&scope.key_under(self.current), plaintext)
+    }
+
+    /// Decrypt with the current key, then each previous key in turn.
+    ///
+    /// The same opaque [`AegisError::Crypto`] as [`decrypt`] when none opens it: which
+    /// keys were tried is not something a caller needs, and saying so would be an oracle.
+    pub fn decrypt(&self, scope: KeyScope<'_>, blob: &[u8]) -> Result<Vec<u8>> {
+        self.decrypt_with_generation(scope, blob)
+            .map(|(plaintext, _)| plaintext)
+    }
+
+    /// [`MasterKeys::decrypt`], also saying which key opened the blob — the question the
+    /// rotation tool asks of every row, since a row the current key opens is already done.
+    pub fn decrypt_with_generation(
+        &self,
+        scope: KeyScope<'_>,
+        blob: &[u8],
+    ) -> Result<(Vec<u8>, KeyGeneration)> {
+        if let Ok(plaintext) = decrypt(&scope.key_under(self.current), blob) {
+            return Ok((plaintext, KeyGeneration::Current));
+        }
+        self.previous
+            .iter()
+            .find_map(|previous| decrypt(&scope.key_under(previous), blob).ok())
+            .map(|plaintext| (plaintext, KeyGeneration::Previous))
+            .ok_or(AegisError::Crypto)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Password hashing
 // ---------------------------------------------------------------------------
 
@@ -436,6 +568,107 @@ mod tests {
         let key_b = derive_tenant_key(&master, "org-b");
         let blob = encrypt(&key_a, b"org a private prompt").unwrap();
         assert!(decrypt(&key_b, &blob).is_err());
+    }
+
+    #[test]
+    fn keyring_encrypts_under_the_current_key_only() {
+        let current = [1u8; 32];
+        let previous = [[2u8; 32]];
+        let keys = MasterKeys::new(&current, &previous);
+
+        let blob = keys.encrypt(KeyScope::Global, b"provider key").unwrap();
+        // Readable by the current key alone, and not by the previous key: a rotation can
+        // only ever move data forward.
+        assert_eq!(decrypt(&current, &blob).unwrap(), b"provider key");
+        assert!(decrypt(&previous[0], &blob).is_err());
+    }
+
+    #[test]
+    fn keyring_decrypts_rows_written_under_a_previous_key() {
+        let old = [2u8; 32];
+        let new = [1u8; 32];
+        let previous = [old];
+        let blob = encrypt(&old, b"provider key").unwrap();
+
+        // The new key alone cannot read it — this is what broke every stored credential
+        // when a master key was replaced before the keyring existed.
+        assert!(MasterKeys::single(&new)
+            .decrypt(KeyScope::Global, &blob)
+            .is_err());
+
+        let keys = MasterKeys::new(&new, &previous);
+        assert_eq!(
+            keys.decrypt(KeyScope::Global, &blob).unwrap(),
+            b"provider key"
+        );
+        assert_eq!(
+            keys.decrypt_with_generation(KeyScope::Global, &blob)
+                .unwrap()
+                .1,
+            KeyGeneration::Previous
+        );
+
+        let fresh = keys.encrypt(KeyScope::Global, b"provider key").unwrap();
+        assert_eq!(
+            keys.decrypt_with_generation(KeyScope::Global, &fresh)
+                .unwrap()
+                .1,
+            KeyGeneration::Current
+        );
+    }
+
+    #[test]
+    fn keyring_derives_tenant_and_user_keys_from_every_candidate() {
+        let old = [2u8; 32];
+        let new = [1u8; 32];
+        let previous = [old];
+        let keys = MasterKeys::new(&new, &previous);
+        let org = "11111111-1111-1111-1111-111111111111";
+        let user = "22222222-2222-2222-2222-222222222222";
+
+        let tenant_blob = encrypt(&derive_tenant_key(&old, org), b"cached answer").unwrap();
+        let user_blob = encrypt(&derive_user_key(&old, user), b"totp secret").unwrap();
+        assert_eq!(
+            keys.decrypt(KeyScope::Tenant(org), &tenant_blob).unwrap(),
+            b"cached answer"
+        );
+        assert_eq!(
+            keys.decrypt(KeyScope::User(user), &user_blob).unwrap(),
+            b"totp secret"
+        );
+
+        // The scope still isolates: another tenant's derivation, the raw master key, or
+        // the user family never opens a tenant ciphertext.
+        assert!(keys
+            .decrypt(
+                KeyScope::Tenant("33333333-3333-3333-3333-333333333333"),
+                &tenant_blob
+            )
+            .is_err());
+        assert!(keys.decrypt(KeyScope::Global, &tenant_blob).is_err());
+        assert!(keys.decrypt(KeyScope::User(org), &tenant_blob).is_err());
+    }
+
+    #[test]
+    fn keyring_rejects_ciphertext_no_configured_key_wrote() {
+        let keys = MasterKeys::new(&[1u8; 32], &[[2u8; 32], [3u8; 32]]);
+        let foreign = encrypt(&[4u8; 32], b"secret").unwrap();
+        assert!(matches!(
+            keys.decrypt(KeyScope::Global, &foreign),
+            Err(AegisError::Crypto)
+        ));
+        assert!(keys.decrypt(KeyScope::Global, b"").is_err());
+    }
+
+    #[test]
+    fn keyring_debug_output_never_contains_key_material() {
+        let current = [0xABu8; 32];
+        let previous = [[0xCDu8; 32]];
+        let printed = format!("{:?}", MasterKeys::new(&current, &previous));
+        assert!(printed.contains("redacted"), "{printed}");
+        assert!(!printed.contains("171"), "{printed}"); // 0xAB
+        assert!(!printed.contains("205"), "{printed}"); // 0xCD
+        assert!(!printed.to_lowercase().contains("ab, ab"), "{printed}");
     }
 
     #[test]

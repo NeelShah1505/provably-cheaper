@@ -50,6 +50,11 @@ export default function SettingsPage() {
   const [keyDefaultsNotice, setKeyDefaultsNotice] = useState<string | null>(null);
   const [keyDefaultsError, setKeyDefaultsError] = useState<string | null>(null);
 
+  // API key reveal (audit A-008)
+  const [savingReveal, setSavingReveal] = useState(false);
+  const [revealNotice, setRevealNotice] = useState<string | null>(null);
+  const [revealError, setRevealError] = useState<string | null>(null);
+
   // Email Delivery Configuration
   const [emailConfig, setEmailConfig] = useState<EmailSettings | null>(null);
   const [emailProvider, setEmailProvider] = useState<"smtp" | "resend" | "none">("smtp");
@@ -169,6 +174,61 @@ export default function SettingsPage() {
       setKeyDefaultsError(getErrorMessage(caught, "Could not save key defaults."));
     } finally {
       setSavingKeyDefaults(false);
+    }
+  }
+
+  /**
+   * Turn key reveal on or off - or, while it is off, delete copies kept from before the
+   * setting existed (the same request: `false` always deletes every stored copy).
+   *
+   * Like the privacy settings below, this is not a switch to flip while scrolling past:
+   * "off" deletes stored copies permanently, and "on" is a security trade-off. So every
+   * path confirms first and says exactly which of those it is (audit A-008).
+   */
+  async function handleKeyReveal(allow: boolean) {
+    const copies = org?.stored_key_copies ?? 0;
+    const keys = `${copies} key${copies === 1 ? "" : "s"}`;
+    const wasAllowed = org?.organization.allow_key_reveal === true;
+    const message = allow
+      ? [
+          "Allow API key reveal?",
+          "",
+          "New keys will keep an encrypted copy so they can be shown again: a key assigned to a person only to that person, a shared key only to owners and admins. Every reveal is recorded in the audit log.",
+          copies > 0
+            ? `The ${keys} that already have a stored copy become revealable too.`
+            : "Keys created before now stay unrevealable.",
+          "",
+          "The trade-off: anyone who obtained both a copy of the database and the server's master key could decrypt these copies and use the keys.",
+        ].join("\n")
+      : [
+          wasAllowed ? "Turn off API key reveal?" : `Delete the stored copies of ${keys}?`,
+          "",
+          copies > 0
+            ? `The stored copies of ${keys} will be deleted permanently. The keys keep working, but they can never be revealed again - not even if reveal is turned back on.`
+            : "New keys will be shown once, when they are created, and never again.",
+          "",
+          "This cannot be undone.",
+        ].join("\n");
+    if (!window.confirm(message)) return;
+
+    setSavingReveal(true);
+    setRevealNotice(null);
+    setRevealError(null);
+    try {
+      await api.updateOrg({ allow_key_reveal: allow });
+      // Re-read rather than patch locally: the stored-copy count only the server knows.
+      setOrg(await api.org());
+      setRevealNotice(
+        allow
+          ? "Key reveal is on."
+          : copies > 0
+            ? `Key reveal is off. Deleted the stored copies of ${keys}.`
+            : "Key reveal is off.",
+      );
+    } catch (caught) {
+      setRevealError(getErrorMessage(caught, "Could not change key reveal."));
+    } finally {
+      setSavingReveal(false);
     }
   }
 
@@ -501,6 +561,88 @@ export default function SettingsPage() {
             )}
           </div>
         </Card>
+
+        {/* API key reveal (audit A-008) - off by default; the copy says what each
+            state costs rather than selling either. */}
+        <div id="key-reveal">
+          <Card className="p-6">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h3 className="text-sm font-medium text-[var(--color-ink)]">API key reveal</h3>
+                <p className="mt-1 text-xs text-[var(--color-muted-light)]">
+                  Whether an API key can be shown again after it is created.
+                </p>
+              </div>
+              <Badge tone={organization?.allow_key_reveal ? "warn" : "neutral"}>
+                {organization?.allow_key_reveal ? "On" : "Off"}
+              </Badge>
+            </div>
+
+            {organization?.allow_key_reveal ? (
+              <>
+                <p className="mt-4 text-xs leading-relaxed text-[var(--color-muted)]">
+                  New keys keep an encrypted copy, sealed with a key derived for this
+                  organisation, so they can be shown again: a key assigned to a person only to
+                  that person, a shared key only to owners and admins. Every reveal is recorded
+                  in the audit log.
+                </p>
+                <p className="mt-2 text-xs leading-relaxed text-[var(--color-muted-light)]">
+                  The trade-off: anyone who obtained both a copy of the database and the
+                  server&rsquo;s master key could decrypt these copies and use the keys. Turning
+                  reveal off deletes every stored copy permanently.
+                </p>
+              </>
+            ) : (
+              <p className="mt-4 text-xs leading-relaxed text-[var(--color-muted)]">
+                Recommended. Aegis keeps only a one-way hash of each key, so a key is shown once,
+                when it is created, and nobody - owners and admins included - can retrieve it
+                later. A lost key is revoked and replaced.
+              </p>
+            )}
+
+            {!organization?.allow_key_reveal && (org?.stored_key_copies ?? 0) > 0 && (
+              <p className="mt-3 rounded-[var(--radius)] border border-[var(--color-line)] bg-[var(--color-surface2)] p-3 text-xs leading-relaxed text-[var(--color-muted-light)]">
+                {org?.stored_key_copies === 1
+                  ? "1 key created before this setting existed still has a recoverable copy stored. It stays hidden while reveal is off."
+                  : `${org?.stored_key_copies} keys created before this setting existed still have a recoverable copy stored. They stay hidden while reveal is off.`}{" "}
+                Deleting the copies is permanent; the keys keep working.
+              </p>
+            )}
+
+            {canWrite && (
+              <div className="mt-4 flex flex-wrap items-center gap-3">
+                <Button
+                  variant={organization?.allow_key_reveal ? "danger" : "secondary"}
+                  onClick={() => handleKeyReveal(!organization?.allow_key_reveal)}
+                  disabled={savingReveal}
+                >
+                  {savingReveal
+                    ? "Saving…"
+                    : organization?.allow_key_reveal
+                      ? "Turn off key reveal"
+                      : "Allow key reveal"}
+                </Button>
+                {!organization?.allow_key_reveal && (org?.stored_key_copies ?? 0) > 0 && (
+                  <Button
+                    variant="danger"
+                    onClick={() => handleKeyReveal(false)}
+                    disabled={savingReveal}
+                  >
+                    Delete stored copies
+                  </Button>
+                )}
+                {revealNotice && (
+                  <span className="text-xs font-bold text-[var(--color-positive)]">
+                    {revealNotice}
+                  </span>
+                )}
+                {revealError && (
+                  <span className="text-xs font-bold text-[var(--color-red)]">{revealError}</span>
+                )}
+              </div>
+            )}
+          </Card>
+        </div>
 
         {/* Transactional Email & SMTP Configuration */}
         <div id="email">

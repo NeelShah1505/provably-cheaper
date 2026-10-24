@@ -142,6 +142,9 @@ services:
       # Encrypts every stored provider credential. Losing this means losing access to
       # every BYOK key in the database — they are not recoverable by any other means.
       AEGIS_MASTER_KEY: ${AEGIS_MASTER_KEY:?AEGIS_MASTER_KEY must be set (32 bytes, base64)}
+      # Decrypt-only previous master key(s), set only during a rotation
+      # (docs/runbooks/master-key-rotation.md). Empty is the normal state.
+      AEGIS_MASTER_KEY_PREVIOUS: ${AEGIS_MASTER_KEY_PREVIOUS:-}
       AEGIS_APP_URL: ${AEGIS_APP_URL:?AEGIS_APP_URL must be set, e.g. https://aegis.internal}
       AEGIS_LICENSE_KEY: ${AEGIS_LICENSE_KEY:-}
       # Email delivery (SMTP or Resend)

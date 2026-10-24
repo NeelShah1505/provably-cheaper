@@ -138,8 +138,15 @@ pub struct Config {
     pub qdrant_grpc_url: Option<String>,
 
     /// 32-byte AES-256-GCM master key, base64-encoded. Encrypts BYOK provider
-    /// credentials. Never logged, never stored in the database.
+    /// credentials. Never logged, never stored in the database. The only key anything is
+    /// ever encrypted under; read it through [`Config::master_keys`] to decrypt.
     pub master_key: [u8; 32],
+
+    /// Decrypt-only master keys from `AEGIS_MASTER_KEY_PREVIOUS` (comma-separated base64),
+    /// tried after `master_key` on every decrypt so rows written under a rotated-out key
+    /// stay readable until `aegis-gateway rotate-master-key --apply` re-encrypts them
+    /// (audit A-039, `docs/runbooks/master-key-rotation.md`). Empty outside a rotation.
+    pub previous_master_keys: Vec<[u8; 32]>,
 
     /// Pooled provider keys backing the free tier's shared models, by provider id.
     ///
@@ -289,6 +296,10 @@ impl Config {
         let environment = Environment::from_env()?;
 
         let master_key = load_master_key(environment)?;
+        let previous_master_keys = parse_previous_master_keys(
+            &opt("AEGIS_MASTER_KEY_PREVIOUS").unwrap_or_default(),
+            &master_key,
+        )?;
 
         // `free` unless an operator explicitly says otherwise. A single-company self-hosted
         // install that should give everyone every feature sets AEGIS_DEFAULT_PLAN=enterprise
@@ -327,6 +338,7 @@ impl Config {
             qdrant_grpc_url: opt("QDRANT_GRPC_URL"),
 
             master_key,
+            previous_master_keys,
 
             shared_provider_keys: load_shared_keys(),
 
@@ -412,6 +424,7 @@ impl Config {
             qdrant_url: None,
             qdrant_grpc_url: None,
             master_key: [7u8; 32],
+            previous_master_keys: Vec::new(),
             shared_provider_keys: std::collections::HashMap::new(),
             resend_api_key: None,
             email_from: "Aegis <noreply@aegis.dev>".to_string(),
@@ -565,6 +578,12 @@ impl Config {
         Ok(())
     }
 
+    /// Every master key this process may decrypt with, current first. Encrypting through
+    /// it always uses the current key (audit A-039).
+    pub fn master_keys(&self) -> crate::crypto::MasterKeys<'_> {
+        crate::crypto::MasterKeys::new(&self.master_key, &self.previous_master_keys)
+    }
+
     /// Pooled keys for a provider, if any.
     pub fn shared_keys(&self, provider: &str) -> &[String] {
         self.shared_provider_keys
@@ -604,6 +623,50 @@ fn load_master_key(environment: Environment) -> Result<[u8; 32]> {
         // Anything encrypted with it is worthless, which is the point.
         _ => Ok(*b"aegis-development-key-do-not-use"),
     }
+}
+
+/// Parse `AEGIS_MASTER_KEY_PREVIOUS`: comma-separated base64 keys, each exactly 32 bytes.
+///
+/// Errors name the entry by position, never by value — this runs before anything else and
+/// its message goes straight to stderr. A previous key equal to the current one is refused
+/// rather than ignored: it means the new key was never actually put in `AEGIS_MASTER_KEY`,
+/// and a rotation run against that configuration would report success while the old key
+/// stayed in charge of everything.
+fn parse_previous_master_keys(raw: &str, current: &[u8; 32]) -> Result<Vec<[u8; 32]>> {
+    use base64::Engine;
+
+    let mut keys: Vec<[u8; 32]> = Vec::new();
+    for (index, entry) in raw.split(',').map(str::trim).enumerate() {
+        if entry.is_empty() {
+            continue;
+        }
+        let position = index + 1;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(entry)
+            .map_err(|_| {
+                AegisError::Config(format!(
+                    "AEGIS_MASTER_KEY_PREVIOUS entry {position} is not valid base64"
+                ))
+            })?;
+        let len = bytes.len();
+        let key = <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
+            AegisError::Config(format!(
+                "AEGIS_MASTER_KEY_PREVIOUS entry {position} must decode to exactly 32 bytes, \
+                 got {len}"
+            ))
+        })?;
+        if &key == current {
+            return Err(AegisError::Config(format!(
+                "AEGIS_MASTER_KEY_PREVIOUS entry {position} is the current AEGIS_MASTER_KEY. \
+                 Put the NEW key in AEGIS_MASTER_KEY and the old one here \
+                 (docs/runbooks/master-key-rotation.md)"
+            )));
+        }
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    Ok(keys)
 }
 
 /// Collect `SHARED_<PROVIDER>_KEYS` for every provider we ship an adapter for.
@@ -909,6 +972,80 @@ mod tests {
     fn dev_master_key_is_exactly_32_bytes() {
         let key = load_master_key(Environment::Dev).expect("dev key");
         assert_eq!(key.len(), 32);
+    }
+
+    fn b64(key: &[u8; 32]) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(key)
+    }
+
+    #[test]
+    fn previous_master_keys_are_optional_and_comma_separated() {
+        let current = [1u8; 32];
+        assert!(parse_previous_master_keys("", &current).unwrap().is_empty());
+        assert!(parse_previous_master_keys(" , ", &current)
+            .unwrap()
+            .is_empty());
+
+        let raw = format!(
+            " {} ,{},, {} ",
+            b64(&[2u8; 32]),
+            b64(&[3u8; 32]),
+            b64(&[2u8; 32])
+        );
+        let keys = parse_previous_master_keys(&raw, &current).unwrap();
+        // Order kept (it is the order they are tried in), duplicates dropped.
+        assert_eq!(keys, vec![[2u8; 32], [3u8; 32]]);
+    }
+
+    #[test]
+    fn malformed_previous_master_keys_fail_without_echoing_the_value() {
+        let current = [1u8; 32];
+        let not_base64 = "this-is-not-base64!";
+        let err =
+            parse_previous_master_keys(&format!("{},{not_base64}", b64(&[2u8; 32])), &current)
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("entry 2"), "{err}");
+        assert!(
+            !err.contains(not_base64),
+            "the value must never be echoed: {err}"
+        );
+
+        use base64::Engine;
+        let short = base64::engine::general_purpose::STANDARD.encode([9u8; 16]);
+        let err = parse_previous_master_keys(&short, &current)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("32 bytes"), "{err}");
+        assert!(!err.contains(&short), "{err}");
+    }
+
+    #[test]
+    fn the_current_master_key_cannot_also_be_a_previous_one() {
+        // The new key was never put in AEGIS_MASTER_KEY: a "rotation" against this would
+        // report success while the old (possibly leaked) key kept encrypting everything.
+        let current = [1u8; 32];
+        let err = parse_previous_master_keys(&b64(&current), &current)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("current AEGIS_MASTER_KEY"), "{err}");
+    }
+
+    #[test]
+    fn master_keys_put_the_current_key_first() {
+        let mut config = Config::for_tests();
+        config.previous_master_keys = vec![[2u8; 32]];
+        let keys = config.master_keys();
+        assert_eq!(keys.previous_count(), 1);
+
+        let fresh = keys
+            .encrypt(crate::crypto::KeyScope::Global, b"secret")
+            .unwrap();
+        assert_eq!(
+            crate::crypto::decrypt(&config.master_key, &fresh).unwrap(),
+            b"secret"
+        );
     }
 
     #[test]

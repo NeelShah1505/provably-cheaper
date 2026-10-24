@@ -501,7 +501,7 @@ pub(crate) async fn tiered_exact_lookup(
         if let Some(pool) = state.db.as_ref() {
             let durable = DurableCache::new(
                 pool,
-                &state.config.master_key,
+                state.config.master_keys(),
                 state.config.durable_cache_ttl_days,
             );
             if let Ok(Some(hit)) = durable
@@ -667,7 +667,7 @@ pub async fn execute_with_headroom(
             if let Some(pool) = state.db.as_ref() {
                 let _ = DurableCache::new(
                     pool,
-                    &state.config.master_key,
+                    state.config.master_keys(),
                     state.config.durable_cache_ttl_days,
                 )
                 .promote(
@@ -1704,15 +1704,20 @@ pub(crate) async fn resolve_credential(
                     configured_list.push(c.provider.clone());
                 }
                 if let Some(stored) = creds.into_iter().find(|c| c.provider == provider_id) {
-                    let plaintext =
-                        crate::crypto::decrypt(&state.config.master_key, &stored.encrypted_key)
-                            .map_err(|_| {
-                                // A credential that will not decrypt means the master key changed.
-                                // Say so plainly rather than surfacing an opaque crypto error.
-                                AegisError::Internal(format!(
-                                    "stored credential for {provider_id} could not be decrypted"
-                                ))
-                            })?;
+                    // Current master key first, then any previous one, so a rotation in
+                    // progress never breaks a BYOK request (audit A-039).
+                    let plaintext = state
+                        .config
+                        .master_keys()
+                        .decrypt(crate::crypto::KeyScope::Global, &stored.encrypted_key)
+                        .map_err(|_| {
+                            // A credential that will not decrypt means the master key changed
+                            // without its predecessor in AEGIS_MASTER_KEY_PREVIOUS. Say so
+                            // plainly rather than surfacing an opaque crypto error.
+                            AegisError::Internal(format!(
+                                "stored credential for {provider_id} could not be decrypted"
+                            ))
+                        })?;
                     let key = String::from_utf8(plaintext).map_err(|_| AegisError::Crypto)?;
                     return Ok(match stored.base_url {
                         Some(base_url) => Credential::with_base_url(key, base_url),
@@ -2073,7 +2078,7 @@ async fn stream_chat(
             if let Some(pool) = state.db.as_ref() {
                 let _ = DurableCache::new(
                     pool,
-                    &state.config.master_key,
+                    state.config.master_keys(),
                     state.config.durable_cache_ttl_days,
                 )
                 .promote(

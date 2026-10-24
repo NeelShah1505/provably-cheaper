@@ -470,8 +470,15 @@ async fn do_login(
             tracing::error!(user_id = %user.id, "totp_enabled but no secret is stored");
             AegisError::Internal("account's two-factor configuration is inconsistent".into())
         })?;
-        let user_key = crypto::derive_user_key(&state.config.master_key, &user.id.to_string());
-        let secret = crypto::decrypt(&user_key, &encrypted_secret)
+        // The user key re-derived from every configured master key (audit A-039), so a
+        // rotation in progress never locks a 2FA account out.
+        let secret = state
+            .config
+            .master_keys()
+            .decrypt(
+                crypto::KeyScope::User(&user.id.to_string()),
+                &encrypted_secret,
+            )
             .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .ok_or_else(|| AegisError::Internal("could not decrypt TOTP secret".into()))?;
@@ -615,8 +622,10 @@ pub async fn totp_confirm(
                 "no TOTP secret is pending; call /api/auth/totp/enroll first".into(),
             )
         })?;
-        let user_key = crypto::derive_user_key(&state.config.master_key, &user_id.to_string());
-        let secret = crypto::decrypt(&user_key, &encrypted)
+        let secret = state
+            .config
+            .master_keys()
+            .decrypt(crypto::KeyScope::User(&user_id.to_string()), &encrypted)
             .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .ok_or_else(|| AegisError::Internal("could not decrypt TOTP secret".into()))?;
@@ -778,7 +787,7 @@ pub async fn list_keys(State(state): State<AppState>, headers: HeaderMap) -> Res
         // `can_write` is the owner/admin test the rest of the management API uses, and it
         // is false for API-key callers by construction — so a leaked key cannot enumerate
         // the organisation's people through this route either.
-        let keys = if context.can_write() {
+        let mut keys = if context.can_write() {
             repo::list_api_keys(pool, context.org_id).await?
         } else {
             match context.user_id {
@@ -791,7 +800,15 @@ pub async fn list_keys(State(state): State<AppState>, headers: HeaderMap) -> Res
             }
         };
 
-        Ok::<_, AegisError>(respond(StatusCode::OK, serde_json::json!({"keys": keys})))
+        let reveal_enabled = repo::key_reveal_allowed(pool, context.org_id).await?;
+        for key in &mut keys {
+            mark_revealable(&context, reveal_enabled, key);
+        }
+
+        Ok::<_, AegisError>(respond(
+            StatusCode::OK,
+            serde_json::json!({"keys": keys, "reveal_enabled": reveal_enabled}),
+        ))
     }
     .await
     {
@@ -872,16 +889,21 @@ async fn do_create_key(
         }
     }
 
-    let generated = crypto::generate_api_key();
-    let encrypted_key = crypto::encrypt(&state.config.master_key, generated.plaintext.as_bytes())?;
     let org = repo::find_org(pool, context.org_id).await?;
     let default_rl = org
         .as_ref()
         .and_then(|o| o.default_rate_limit_per_minute)
         .unwrap_or(state.config.default_rate_limit_per_minute as i32);
     let default_budget = org.as_ref().and_then(|o| o.default_key_budget_mc);
+    let reveal_enabled = org
+        .as_ref()
+        .and_then(|o| o.allow_key_reveal)
+        .unwrap_or(false);
 
-    let key = repo::create_api_key(
+    let generated = crypto::generate_api_key();
+    let stored_copy = recoverable_copy(state, context.org_id, reveal_enabled, &generated)?;
+
+    let mut key = repo::create_api_key(
         pool,
         context.org_id,
         context.user_id,
@@ -894,9 +916,10 @@ async fn do_create_key(
         request.allowed_models.map(|m| serde_json::json!(m)),
         request.expires_at,
         assignee,
-        Some(&encrypted_key),
+        stored_copy.as_deref(),
     )
     .await?;
+    mark_revealable(&context, reveal_enabled, &mut key);
 
     audit(
         state,
@@ -910,20 +933,87 @@ async fn do_create_key(
             // Who the key was issued to, so the audit trail explains whose spend this key
             // will produce — not just that a key appeared.
             "assigned_to_user_id": assignee,
+            // Whether anything recoverable was kept (audit A-008).
+            "recoverable_copy": stored_copy.is_some(),
         })),
     )
     .await;
 
-    // The plaintext key appears here and nowhere else, ever. It is not stored, not
-    // logged, and not recoverable — a lost key is replaced, never retrieved.
+    // The plaintext appears in this response and is never logged. Unless the organisation
+    // opted in to key reveal it is not stored either, and then a lost key is replaced,
+    // never retrieved.
     Ok(respond(
         StatusCode::CREATED,
         serde_json::json!({
             "key": generated.plaintext,
             "metadata": key,
-            "warning": "This key is shown once and cannot be retrieved later. Store it now.",
+            "warning": new_key_warning(stored_copy.is_some()),
         }),
     ))
+}
+
+/// The reversible copy of a new key, when — and only when — the organisation allows key
+/// reveal (audit A-008), encrypted under its HKDF-derived tenant key and the current
+/// master key. Never under the global key: a copy is one tenant's secret, and deriving per
+/// tenant means one org's derived key opens nothing of another's.
+fn recoverable_copy(
+    state: &AppState,
+    org_id: Uuid,
+    reveal_enabled: bool,
+    generated: &crypto::GeneratedKey,
+) -> Result<Option<Vec<u8>>> {
+    if !reveal_enabled {
+        return Ok(None);
+    }
+    state
+        .config
+        .master_keys()
+        .encrypt(
+            crypto::KeyScope::Tenant(&org_id.to_string()),
+            generated.plaintext.as_bytes(),
+        )
+        .map(Some)
+}
+
+/// What the dashboard tells the person holding a freshly minted plaintext key.
+fn new_key_warning(recoverable: bool) -> &'static str {
+    if recoverable {
+        "Store this key now. Your organisation allows key reveal, so it can be revealed again \
+         later — by its assignee, or for a shared key by an owner or admin — and every reveal \
+         is recorded in the audit log."
+    } else {
+        "This key is shown once and cannot be retrieved later. Store it now."
+    }
+}
+
+/// Whether this caller may reveal this key's stored copy, the organisation setting aside
+/// (audit A-008).
+///
+/// * Only a person signed in to the dashboard. An API key resolves to its assignee for
+///   attribution (`AuthContext::from_key`), but it is a credential, not that person: a
+///   leaked key must not be able to read out its owner's other keys.
+/// * A key issued to someone is theirs alone. Not even an owner or admin may reveal it —
+///   the old rule let any admin take a member's key and act as that member.
+/// * A shared (unassigned) key belongs to the organisation, so its owners and admins may.
+pub(crate) fn reveal_permitted(context: &AuthContext, key: &repo::ApiKey) -> bool {
+    if context.api_key_id.is_some() {
+        return false;
+    }
+    let Some(caller) = context.user_id else {
+        return false;
+    };
+    match key.assigned_to_user_id {
+        Some(assignee) => assignee == caller,
+        None => context.can_write(),
+    }
+}
+
+/// Set `can_reveal` on a key about to be returned, so the dashboard offers Reveal exactly
+/// where [`reveal_key`] would answer: a copy exists, the organisation allows reveal, and
+/// [`reveal_permitted`] says this caller may.
+fn mark_revealable(context: &AuthContext, reveal_enabled: bool, key: &mut repo::ApiKey) {
+    key.can_reveal =
+        reveal_enabled && key.encrypted_key.is_some() && reveal_permitted(context, key);
 }
 
 /// `GET /api/keys/:id`
@@ -934,9 +1024,12 @@ pub async fn get_key(
 ) -> Response {
     match async {
         let context = require_reader(&state, &headers).await?;
-        let key = repo::find_api_key(state.db()?, context.org_id, key_id)
+        let pool = state.db()?;
+        let mut key = repo::find_api_key(pool, context.org_id, key_id)
             .await?
             .ok_or_else(|| AegisError::NotFound("key not found".into()))?;
+        let reveal_enabled = repo::key_reveal_allowed(pool, context.org_id).await?;
+        mark_revealable(&context, reveal_enabled, &mut key);
         Ok::<_, AegisError>(respond(StatusCode::OK, key))
     }
     .await
@@ -948,9 +1041,18 @@ pub async fn get_key(
 
 /// `GET /api/keys/:id/reveal`
 ///
-/// Decrypt and return the plaintext API key for authorized callers:
-/// - Org owner or admin
-/// - The member to whom the key is assigned
+/// Decrypt and return a key's stored copy (audit A-008). Every condition below must hold,
+/// checked before anything is decrypted:
+///
+/// 1. The organisation allows key reveal — off by default; when off, no copy is kept and
+///    the answer is `key_reveal_disabled` whatever older rows may still hold.
+/// 2. The caller passes [`reveal_permitted`]: signed in, and the key's assignee — or, for
+///    a shared key, an owner or admin.
+/// 3. A copy exists.
+///
+/// The reveal is written to the audit log *before* the key is returned, and a failed
+/// audit write fails the reveal: a secret read must never go unrecorded, which is the
+/// opposite of the best-effort [`audit`] that mutations use.
 pub async fn reveal_key(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -958,50 +1060,82 @@ pub async fn reveal_key(
 ) -> Response {
     match async {
         let context = require_reader(&state, &headers).await?;
-        let key = repo::find_api_key(state.db()?, context.org_id, key_id)
+        let pool = state.db()?;
+        let key = repo::find_api_key(pool, context.org_id, key_id)
             .await?
             .ok_or_else(|| AegisError::NotFound("key not found".into()))?;
 
-        let can_reveal = context.can_write()
-            || (context.user_id.is_some() && key.assigned_to_user_id == context.user_id);
-
-        if !can_reveal {
-            return Err(AegisError::Forbidden(
-                "you are not authorized to view this API key".into(),
-            ));
+        if !repo::key_reveal_allowed(pool, context.org_id).await? {
+            return Err(AegisError::KeyRevealDisabled);
+        }
+        if !reveal_permitted(&context, &key) {
+            return Err(AegisError::Forbidden(if context.api_key_id.is_some() {
+                "revealing a key requires a dashboard session; an API key cannot reveal keys".into()
+            } else if key.assigned_to_user_id.is_some() {
+                "only the person this key is assigned to can reveal it".into()
+            } else {
+                "only an owner or admin can reveal a shared key".into()
+            }));
         }
 
-        let encrypted = key.encrypted_key.ok_or_else(|| {
-            AegisError::BadRequest(
-                "this key was created before plaintext recovery was supported and cannot be revealed. Please generate a new key.".into(),
-            )
-        })?;
-
-        let decrypted = crypto::decrypt(&state.config.master_key, &encrypted)?;
+        let copy = repo::get_api_key_copy(pool, context.org_id, key.id)
+            .await?
+            .ok_or_else(|| {
+                AegisError::BadRequest(
+                    "no recoverable copy of this key is stored: it was created while key \
+                     reveal was off, or its copy was deleted when reveal was turned off. \
+                     Revoke it and create a new key if it is lost."
+                        .into(),
+                )
+            })?;
+        let org = context.org_id.to_string();
+        let scope = match copy.scheme.and_then(repo::KeyCopyScheme::from_i16) {
+            Some(repo::KeyCopyScheme::LegacyGlobal) => crypto::KeyScope::Global,
+            Some(repo::KeyCopyScheme::Tenant) => crypto::KeyScope::Tenant(&org),
+            None => {
+                return Err(AegisError::Internal(
+                    "stored key copy has an unknown encryption scheme".into(),
+                ))
+            }
+        };
+        let decrypted = state
+            .config
+            .master_keys()
+            .decrypt(scope, &copy.ciphertext)?;
         let plaintext = String::from_utf8(decrypted)
             .map_err(|_| AegisError::Internal("corrupt key data".into()))?;
 
-        audit(
-            &state,
-            &context,
+        // Who revealed which key — never the key itself.
+        repo::write_audit_log(
+            pool,
+            context.org_id,
+            context.user_id,
             "key.revealed",
             "api_key",
             Some(key.id),
             Some(serde_json::json!({
                 "name": key.name,
-                "key_prefix": key.key_prefix,
+                "prefix": key.key_prefix,
+                "assigned_to_user_id": key.assigned_to_user_id,
             })),
         )
-        .await;
+        .await?;
 
-        Ok::<_, AegisError>(respond(
+        let mut response = respond(
             StatusCode::OK,
             serde_json::json!({
                 "id": key.id,
                 "name": key.name,
                 "api_key": plaintext,
             }),
-        ))
+        );
+        // A plaintext key must not be kept by any cache between here and the person who
+        // asked for it — this is a GET, which browsers and proxies may otherwise store.
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+        Ok::<_, AegisError>(response)
     }
     .await
     {
@@ -1078,7 +1212,7 @@ pub async fn update_key(
             .map(validate_routing_mode)
             .transpose()?;
 
-        let key = repo::update_api_key(
+        let mut key = repo::update_api_key(
             pool,
             context.org_id,
             key_id,
@@ -1091,6 +1225,9 @@ pub async fn update_key(
         )
         .await?
         .ok_or_else(|| AegisError::NotFound("key not found".into()))?;
+        // The dashboard swaps this response into its table row, Reveal button included.
+        let reveal_enabled = repo::key_reveal_allowed(pool, context.org_id).await?;
+        mark_revealable(&context, reveal_enabled, &mut key);
 
         // The cached context still carries the old limits, so it must go now rather than
         // in up to 60 seconds.
@@ -1193,9 +1330,13 @@ pub async fn revoke_key(
 pub async fn get_org(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match async {
         let context = require_reader(&state, &headers).await?;
-        let org = repo::find_org(state.db()?, context.org_id)
+        let pool = state.db()?;
+        let org = repo::find_org(pool, context.org_id)
             .await?
             .ok_or_else(|| AegisError::NotFound("organisation not found".into()))?;
+        // What turning key reveal off would delete — the number the settings page warns
+        // with (audit A-008). Includes legacy copies kept from before the setting existed.
+        let stored_key_copies = repo::count_api_key_copies(pool, context.org_id).await?;
 
         let spend =
             crate::metering::usage::current_spend(state.store.as_ref(), context.org_id).await;
@@ -1212,7 +1353,8 @@ pub async fn get_org(State(state): State<AppState>, headers: HeaderMap) -> Respo
                     "month_to_date_spend_mc": spend.as_i64(),
                     "month_to_date_savings_mc": savings.as_i64(),
                     "month_to_date_requests": requests,
-                }
+                },
+                "stored_key_copies": stored_key_copies,
             }),
         ))
     }
@@ -1242,6 +1384,11 @@ pub struct UpdateOrgRequest {
     pub default_rate_limit_per_minute: Option<i32>,
     #[serde(default)]
     pub default_key_budget_mc: Option<i64>,
+    /// Keep a recoverable copy of new API keys so they can be revealed later (audit A-008).
+    /// `false` also deletes every copy already stored, irreversibly — sent even while the
+    /// setting is already off, it clears copies kept from before the setting existed.
+    #[serde(default)]
+    pub allow_key_reveal: Option<bool>,
 }
 
 /// `PATCH /api/org`
@@ -1260,7 +1407,7 @@ pub async fn update_org(
             .map(validate_routing_mode)
             .transpose()?;
 
-        let org = repo::update_org_settings(
+        let mut org = repo::update_org_settings(
             pool,
             context.org_id,
             request.name.as_deref(),
@@ -1272,6 +1419,30 @@ pub async fn update_org(
             request.default_key_budget_mc,
         )
         .await?;
+
+        // Owner/admin only, like everything on this route (`require_writer`), and recorded
+        // on its own audit line: it decides whether any API key in the organisation can
+        // ever be read back (audit A-008).
+        if let Some(allow) = request.allow_key_reveal {
+            let purged = repo::set_allow_key_reveal(pool, context.org_id, allow).await?;
+            org.allow_key_reveal = Some(allow);
+            audit(
+                &state,
+                &context,
+                if allow {
+                    "org.key_reveal_enabled"
+                } else {
+                    "org.key_reveal_disabled"
+                },
+                "organization",
+                Some(org.id),
+                Some(serde_json::json!({
+                    "allow_key_reveal": allow,
+                    "purged_key_copies": purged,
+                })),
+            )
+            .await;
+        }
 
         // Enabling zero retention must not leave previously cached responses readable.
         if request.zero_retention == Some(true) {
@@ -2557,7 +2728,10 @@ pub async fn test_provider(
             .get(&credential.provider)
             .ok_or_else(|| AegisError::BadRequest("unknown provider".into()))?;
 
-        let plaintext = crypto::decrypt(&state.config.master_key, &credential.encrypted_key)?;
+        let plaintext = state
+            .config
+            .master_keys()
+            .decrypt(crypto::KeyScope::Global, &credential.encrypted_key)?;
         let key = String::from_utf8(plaintext).map_err(|_| AegisError::Crypto)?;
         let live = match &credential.base_url {
             Some(base_url) => crate::providers::Credential::with_base_url(key, base_url.clone()),
@@ -5211,6 +5385,157 @@ mod tests {
             .unwrap();
         assert!(cookie.contains("Max-Age=0"));
     }
+
+    // ---- Key reveal rules (audit A-008) ---------------------------------------------
+
+    fn session_as(role: &str, user_id: Uuid) -> AuthContext {
+        AuthContext {
+            org_id: Uuid::nil(),
+            api_key_id: None,
+            team_id: None,
+            user_id: Some(user_id),
+            plan: "team".into(),
+            savings_share_bp: 1_500,
+            zero_retention: false,
+            rate_limit_per_minute: 600,
+            monthly_budget_mc: None,
+            allowed_models: None,
+            region: "eu-central".into(),
+            role: Some(role.into()),
+            is_admin: false,
+            team_name: None,
+            user_email: None,
+            default_routing_mode: None,
+        }
+    }
+
+    fn stored_key(assigned_to: Option<Uuid>) -> repo::ApiKey {
+        repo::ApiKey {
+            id: Uuid::new_v4(),
+            org_id: Uuid::nil(),
+            team_id: None,
+            assigned_to_user_id: assigned_to,
+            name: "k".into(),
+            key_prefix: "aegis_sk_abcdefg".into(),
+            key_hash: "h".into(),
+            rate_limit_per_minute: 60,
+            monthly_budget_mc: None,
+            allowed_models: None,
+            last_used_at: None,
+            expires_at: None,
+            revoked_at: None,
+            created_at: Utc::now(),
+            default_routing_mode: None,
+            encrypted_key: Some(b"ciphertext".to_vec()),
+            // What the queries report: "a copy exists". The handlers narrow it.
+            can_reveal: true,
+        }
+    }
+
+    #[test]
+    fn an_assigned_key_is_revealable_by_its_assignee_alone() {
+        let member = Uuid::new_v4();
+        let key = stored_key(Some(member));
+
+        assert!(reveal_permitted(&session_as("member", member), &key));
+        // The old rule let any owner or admin take a member's key and act as them.
+        for role in ["owner", "admin"] {
+            assert!(
+                !reveal_permitted(&session_as(role, Uuid::new_v4()), &key),
+                "an {role} must not reveal a key assigned to someone else"
+            );
+        }
+        assert!(!reveal_permitted(
+            &session_as("member", Uuid::new_v4()),
+            &key
+        ));
+        // An owner who is the assignee is the assignee.
+        assert!(reveal_permitted(&session_as("owner", member), &key));
+    }
+
+    #[test]
+    fn a_shared_key_is_revealable_by_owners_and_admins_only() {
+        let key = stored_key(None);
+        assert!(reveal_permitted(&session_as("owner", Uuid::new_v4()), &key));
+        assert!(reveal_permitted(&session_as("admin", Uuid::new_v4()), &key));
+        assert!(!reveal_permitted(
+            &session_as("member", Uuid::new_v4()),
+            &key
+        ));
+        assert!(!reveal_permitted(
+            &session_as("viewer", Uuid::new_v4()),
+            &key
+        ));
+    }
+
+    #[test]
+    fn an_api_key_can_never_reveal_a_key_even_its_own_assignees() {
+        // `AuthContext::from_key` sets user_id to the key's assignee, so the old
+        // `user_id == assigned_to_user_id` test let a leaked key read out every other key
+        // issued to the same person.
+        let member = Uuid::new_v4();
+        let mut via_key = session_as("member", member);
+        via_key.api_key_id = Some(Uuid::new_v4());
+        via_key.role = None;
+        assert!(!reveal_permitted(&via_key, &stored_key(Some(member))));
+        assert!(!reveal_permitted(&via_key, &stored_key(None)));
+    }
+
+    #[test]
+    fn the_reveal_button_needs_the_setting_a_copy_and_the_right_caller() {
+        let member = Uuid::new_v4();
+        let assignee = session_as("member", member);
+
+        let mut key = stored_key(Some(member));
+        mark_revealable(&assignee, true, &mut key);
+        assert!(key.can_reveal);
+
+        // The organisation keeps no copies (the default).
+        let mut key = stored_key(Some(member));
+        mark_revealable(&assignee, false, &mut key);
+        assert!(!key.can_reveal);
+
+        // No copy stored, whatever the query's flag said.
+        let mut key = stored_key(Some(member));
+        key.encrypted_key = None;
+        mark_revealable(&assignee, true, &mut key);
+        assert!(!key.can_reveal);
+
+        // An admin looking at a member's key.
+        let mut key = stored_key(Some(member));
+        mark_revealable(&session_as("admin", Uuid::new_v4()), true, &mut key);
+        assert!(!key.can_reveal);
+    }
+
+    #[test]
+    fn the_new_key_warning_only_promises_recovery_when_a_copy_exists() {
+        assert!(new_key_warning(false).contains("cannot be retrieved later"));
+        let recoverable = new_key_warning(true);
+        assert!(!recoverable.contains("cannot be retrieved"));
+        assert!(recoverable.contains("audit log"));
+    }
+
+    #[test]
+    fn no_copy_is_made_while_reveal_is_off_and_a_tenant_copy_when_on() {
+        let state = AppState::for_tests();
+        let org = Uuid::new_v4();
+        let generated = crypto::generate_api_key();
+
+        assert!(recoverable_copy(&state, org, false, &generated)
+            .unwrap()
+            .is_none());
+
+        let copy = recoverable_copy(&state, org, true, &generated)
+            .unwrap()
+            .expect("a copy when reveal is on");
+        let tenant_key = crypto::derive_tenant_key(&state.config.master_key, &org.to_string());
+        assert_eq!(
+            crypto::decrypt(&tenant_key, &copy).unwrap(),
+            generated.plaintext.as_bytes()
+        );
+        // Never the global key: that was the A-008 flaw.
+        assert!(crypto::decrypt(&state.config.master_key, &copy).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -5649,8 +5974,12 @@ pub async fn approve_key_request(
             .and_then(|o| o.default_rate_limit_per_minute)
             .unwrap_or(state.config.default_rate_limit_per_minute as i32);
         let default_budget = org.as_ref().and_then(|o| o.default_key_budget_mc);
+        let reveal_enabled = org
+            .as_ref()
+            .and_then(|o| o.allow_key_reveal)
+            .unwrap_or(false);
 
-        let (key, plaintext) = if let Some(target_key_id) = req.api_key_id {
+        let (mut key, plaintext) = if let Some(target_key_id) = req.api_key_id {
             let existing_key = repo::find_api_key(pool, context.org_id, target_key_id)
                 .await?
                 .ok_or_else(|| AegisError::NotFound("targeted API key not found".into()))?;
@@ -5681,8 +6010,10 @@ pub async fn approve_key_request(
             (updated, None)
         } else {
             let generated = crypto::generate_api_key();
-            let encrypted_key =
-                crypto::encrypt(&state.config.master_key, generated.plaintext.as_bytes())?;
+            // A copy only if the organisation allows reveal, exactly as `create_key`
+            // (audit A-008). Without one the approving admin's response below is the only
+            // place this key ever appears, so the dashboard shows it to them to hand over.
+            let stored_copy = recoverable_copy(&state, context.org_id, reveal_enabled, &generated)?;
 
             let created_key = repo::create_api_key(
                 pool,
@@ -5697,11 +6028,12 @@ pub async fn approve_key_request(
                 None,
                 None,
                 Some(req.user_id),
-                Some(&encrypted_key),
+                stored_copy.as_deref(),
             )
             .await?;
             (created_key, Some(generated.plaintext))
         };
+        mark_revealable(&context, reveal_enabled, &mut key);
 
         let updated = repo::update_key_request_status(
             pool,
@@ -5731,12 +6063,23 @@ pub async fn approve_key_request(
         )
         .await;
 
+        let warning = plaintext.as_ref().map(|_| {
+            if key.encrypted_key.is_some() {
+                "Give this key to the person who requested it, or let them reveal it from \
+                 their Keys page; every reveal is recorded in the audit log."
+            } else {
+                "This key is shown once and cannot be retrieved later. Give it to the person \
+                 who requested it now, over a secure channel."
+            }
+        });
+
         Ok::<_, AegisError>(respond(
             StatusCode::OK,
             serde_json::json!({
                 "request": updated,
                 "key": key,
                 "api_key": plaintext,
+                "warning": warning,
             }),
         ))
     }
