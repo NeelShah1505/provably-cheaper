@@ -11,6 +11,9 @@ exactly what to do and what it unblocks. Ordered by urgency.
 | FA-001 | High | Provide provider API keys for live evals | Live quality evals (offline evals already run) |
 | FA-003 | High | Confirm the self-hosted default plan | Correct plan gating on the office server |
 | FA-008 | High | Set `AEGIS_TRUSTED_PROXIES` to your real proxy ranges (office + cloud) when deploying this branch | Login/signup throttles work per client |
+| FA-009 | High | Tell customers who use API-key "Reveal" before deploying; decide on legacy key copies | Key reveal is off by default after this deploy |
+| FA-010 | High | Confirm the dashboard host and all its subdomains are HTTPS before deploying (HSTS) | Safe HSTS rollout |
+| FA-011 | Medium | Local dev: add `AEGIS_ENV=dev` and `AEGIS_PLAN_FLOOR=enterprise` to your `.env` | Gateway starts locally with all features |
 | FA-007 | Medium | Set `NEXT_PUBLIC_SALES_EMAIL` for the dashboard's Enterprise contact link | Enterprise upgrade path |
 | FA-004 | Medium | Decide whether `docs/` goes to the company GitLab | Pushing this branch |
 
@@ -116,6 +119,34 @@ another address.
 - **After deploying:** if the gateway log shows the one-time warning "ignored
   X-Forwarded-For/CF-Connecting-IP from a peer that is not in AEGIS_TRUSTED_PROXIES", the
   proxy is not trusted yet.
+
+## FA-009 — API-key reveal becomes opt-in (audit A-008)
+
+After this branch deploys, every organisation has `allow_key_reveal = false`. Keys keep
+working, but none can be revealed again until an owner or admin turns reveal on in
+Settings (with the risk wording shown there) — and turning it off deletes the stored
+copies. Before deploying: tell customers who rely on "Reveal" that they should copy keys at
+creation or enable the setting. Also decide what to do with the legacy copies created since
+migration 0018: they are encrypted under the **global master key that leaked in CI
+(FA-005)**. Rotating the master key (runbook) re-encrypts them; deleting them (setting
+reveal off for every org, then on again where wanted) removes the risk entirely.
+
+## FA-010 — HTTPS everywhere before HSTS ships (audit A-035)
+
+The dashboard now sends `Strict-Transport-Security: max-age=63072000; includeSubDomains`
+when its site URL is https. Browsers remember it for two years from the first visit.
+Confirm that `PROD_AEGIS_APP_URL` is https and that every subdomain of that host serves
+HTTPS; if any must stay plain HTTP, say so and `includeSubDomains` will be dropped. After
+the deploy, `curl -sI https://<dashboard>/login | grep -iE 'content-security|strict-transport'`
+and open a few pages with the browser console: "Refused to connect" means
+`AEGIS_API_PUBLIC_URL` does not match the gateway the browser calls.
+
+## FA-011 — Local development settings
+
+`AEGIS_ENV` is now required (unset refuses to start) and development no longer unlocks
+paid features by itself. In your local `.env` (never committed), make sure it has
+`AEGIS_ENV=dev`, and add `AEGIS_PLAN_FLOOR=enterprise` if you want every local org to have
+every feature. `scripts/seed_scenario` needs `AEGIS_ENV=dev` too.
 
 ## FA-001 — Provider API keys for live evaluation
 

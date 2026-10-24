@@ -69,11 +69,11 @@ correctness/hardening gap with limited blast radius · **Low** = hygiene.
 | A-001 | Critical | Security | Demo accounts with a published password ship in migration 0019 | fixed (`3901eb4`) |
 | A-002 | Critical | Billing | Signup self-grants any plan; default plan `enterprise`; savings share forced to 0 | fixed (`3901eb4`) |
 | A-003 | Critical | CI/CD | Production secrets printed into GitLab CI job logs | fixed (ST3; rotation is FA-005) |
-| A-004 | Critical | Tenancy | Semantic-cache embedder can use **another org's** BYOK key | open |
+| A-004 | Critical | Tenancy | Semantic-cache embedder can use **another org's** BYOK key | fixed (ST4, `f0041d5`) |
 | A-005 | Critical | Tenancy | Cache key omits images and Anthropic tool blocks → cross-user answer leakage | open |
-| A-006 | High | Billing | Plan gates disabled in `Dev`/`SelfHosted`; `Dev` is the default for unset `AEGIS_ENV` | open |
+| A-006 | High | Billing | Plan gates disabled in `Dev`/`SelfHosted`; `Dev` is the default for unset `AEGIS_ENV` | fixed (ST5, `f916268`) |
 | A-007 | High | Security | Client IP taken from spoofable headers → login/signup throttles bypassable | fixed (ST6; deploy config FA-008) |
-| A-008 | High | Security | API keys stored reversibly under the global master key and revealable | open |
+| A-008 | High | Security | API keys stored reversibly under the global master key and revealable | fixed (ST7, `7741acd`; FA-009) |
 | A-009 | High | Caching | Cache hits ignore routing mode, policy and key allow-lists | open |
 | A-010 | High | Caching | Effective semantic threshold 0.82; no number/entity guard; ignores tools/schema | open |
 | A-011 | High | Caching | No poisoning protection: truncated/refused/fallback answers cached, sliding forever | open |
@@ -86,7 +86,7 @@ correctness/hardening gap with limited blast radius · **Low** = hygiene.
 | A-018 | High | Routing | Circuit breaker is per-provider, cross-tenant, and fed by client errors | open |
 | A-019 | High | Routing/Billing | Hard budgets not reserved for `auto`; unscoped complex `auto` picks the priciest model | open |
 | A-020 | High | Billing | Savings-share fee charged on *estimated* compression savings | open |
-| A-021 | High | Testing | 11 DB-backed integration tests fail against a real database | open |
+| A-021 | High | Testing | 11 DB-backed integration tests fail against a real database | fixed (ST5, `f916268`) |
 | A-022 | High | CI/CD | Production deploy runs with no lint/test/build gate | fixed (ST3; runner validation is FA-006) |
 | A-023 | High | Performance | Synchronous Postgres read/write on the hot path (durable cache) | open |
 | A-024 | High | Reliability | Half-open probe slot leaks when a call fails over to the OpenRouter credential | open |
@@ -100,20 +100,29 @@ correctness/hardening gap with limited blast radius · **Low** = hygiene.
 | A-032 | Medium | Caching | Fingerprint separators are forgeable from user content | open |
 | A-033 | Medium | Privacy | Enabling zero-retention purges Redis only; L1, Qdrant, Postgres entries survive | open |
 | A-034 | Medium | Billing | Budget reservation leaks and no usage event when the outer timeout fires | open |
-| A-035 | Medium | Security | Dashboard has no Content-Security-Policy and no HSTS | open |
-| A-036 | Medium | Caching | Remote embedding model chosen by HashMap order (differs per process) | open |
+| A-035 | Medium | Security | Dashboard has no Content-Security-Policy and no HSTS | fixed (ST11, `e20ecf4`; FA-010) |
+| A-036 | Medium | Caching | Remote embedding model chosen by HashMap order (differs per process) | fixed (ST4, `f0041d5`) |
 | A-037 | Medium | Billing | Streaming metering drops cached/cache-write tokens; Anthropic stream reports estimated input | open |
 | A-038 | Medium | Billing | Cache hits on `auto` requests report $0 saved | open |
-| A-039 | Medium | Security | No master-key rotation tooling | open |
-| A-040 | Medium | Frontend | `npm run lint` fails: 12 undeclared design tokens render with no colour | open |
+| A-039 | Medium | Security | No master-key rotation tooling | fixed (ST7, `7741acd`; runbook) |
+| A-040 | Medium | Frontend | `npm run lint` fails: 12 undeclared design tokens render with no colour | fixed (ST11, `e20ecf4`) |
 | A-041 | Medium | Testing | No frontend tests at all (unit or E2E) | open |
 | A-042 | Medium | Testing | Python "test" scripts always pass / re-implement the engine with different weights | open |
-| A-043 | Medium | Product | Member key visibility: code and test disagree (own-only vs own+shared) | open |
-| A-044 | Medium | Testing | Test fixture creates every org on `enterprise`, so plan gating is never exercised | open |
+| A-043 | Medium | Product | Member key visibility: code and test disagree (own-only vs own+shared) | fixed (ST5: own keys only, D-013) |
+| A-044 | Medium | Testing | Test fixture creates every org on `enterprise`, so plan gating is never exercised | fixed (ST5, `f916268`) |
 | A-045 | Low | Security | Revocation reaches other replicas' in-process key cache only after 60 s | accepted (bounded, documented) |
 | A-046 | Low | Infra | Qdrant runs without an API key (internal network only) | open |
 | A-047 | Low | Code quality | Virtual model names duplicated in 5 places; `model_aliases` table unused | open |
 | A-048 | Low | Docs | `MEMORY.md` is 300 KB; several ADRs contradict the code | open |
+| A-050 | High | Billing | SCIM token endpoints are not plan-gated (SCIM is Enterprise) | open |
+| A-051 | High | Billing | Free-tier monthly allowance is checked on non-streaming chat only; streaming and `/v1/messages` bypass it | open |
+| A-052 | Medium | Caching | `/v1/embeddings` ignores the requested model and takes the cheapest non-chat model from a HashMap (can pick a moderation model) | open |
+| A-053 | Medium | Privacy | `AEGIS_SEMANTIC_CACHE_ALLOW_REMOTE_EMBEDDING` defaults to true in code but false in every doc | open |
+| A-054 | Medium | Infra | Self-hosted compose does not forward several documented settings (semantic threshold, gRPC URL, durable TTL, max tokens) | open |
+| A-055 | Medium | Privacy | The Qdrant gRPC store never purges expired entries | open |
+| A-056 | High | Security | Org email settings store `smtp_password` and `resend_api_key` in plaintext JSONB | open |
+| A-057 | Medium | Billing | `AEGIS_DEFAULT_PLAN` above `free` is accepted in staging/prod (every signup would get a paid plan) | open |
+| A-058 | Low | Frontend | `/compress` demo calls `http://localhost:8080` in production (now also refused by CSP) | open |
 | A-049 | High | Metering/Routing | Token estimator counts Anthropic `tool_use`/`tool_result` blocks and images as zero | open |
 
 ---
@@ -470,3 +479,36 @@ messages with multi-part content.
   verification commands skip every database test silently; this audit's first run against a
   real database found 11 failures. The `scripts/test-integration.sh` added on this branch
   makes the real run the default.
+
+---
+
+## 9. Findings added during stabilisation (2026-10-24)
+
+Found by the fix agents and their reviewers while working on ST4–ST11; each was out of
+the fixing task's scope and is tracked here so it is not lost.
+
+- **A-050** (High) `create_scim_token`, `list_scim_tokens`, `revoke_scim_token` in
+  `routes/management.rs` have no plan gate although `billing/features.rs` puts SCIM under
+  Enterprise.
+- **A-051** (High) `budget::check_free_tier_allowance` is called only from
+  `openai_compat::execute_with_headroom`; streaming chat and Anthropic `/v1/messages` never
+  call it, so a Free org can exceed its monthly allowance by streaming.
+- **A-052** (Medium) The customer-facing `/v1/embeddings` handler uses
+  `PricingTable::cheapest_embedding_model()` (non-chat, minimum input price, HashMap order);
+  migration 0023 prices moderation models at 0, so requests can go to a moderation model.
+- **A-053** (Medium) `Config::from_env` reads `AEGIS_SEMANTIC_CACHE_ALLOW_REMOTE_EMBEDDING`
+  with `unwrap_or(true)`; the field doc, `.env.example` and `semantic_lookup_worth_it` say the
+  default is false. This is why A-004 was live by default.
+- **A-054** (Medium) `infra/docker-compose.self-hosted.yml` forwards only the variables its
+  `environment:` block names; `AEGIS_SEMANTIC_THRESHOLD`, `QDRANT_GRPC_URL`,
+  `AEGIS_DURABLE_CACHE_TTL_DAYS` and `AEGIS_MAX_TOKENS_PER_REQUEST` are documented in
+  `self-hosted.env.example` but never reach the container.
+- **A-055** (Medium) `QdrantGrpcVectorStore` has no `purge_expired`, so with `QDRANT_GRPC_URL`
+  set semantic entries are never physically removed (related to A-033).
+- **A-056** (High) `repo::OrgEmailSettings` stores `smtp_password` and `resend_api_key` in
+  `organizations.settings->'email'` as plaintext; they are not encrypted under the master
+  or tenant key and therefore also escape the rotation tool.
+- **A-057** (Medium) `AEGIS_DEFAULT_PLAN` above `free` is accepted when `AEGIS_ENV` is
+  staging or prod; a misconfigured cloud deploy would give every signup a paid plan.
+- **A-058** (Low) `app/(marketing)/compress/page.tsx` calls `NEXT_PUBLIC_AEGIS_GATEWAY_URL ??
+  "http://localhost:8080"`; that variable is set nowhere.

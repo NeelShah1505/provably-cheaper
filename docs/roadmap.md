@@ -34,14 +34,15 @@ running log; this file is the checklist. Status: `todo` · `doing` · `done` · 
 | ST1 | Neutralise seeded demo accounts (A-001) | done (`3901eb4`) |
 | ST2 | Signup can no longer self-grant paid plans; default plan `free` (A-002) | done (`3901eb4`) |
 | ST3 | Remove secret-printing CI step; add a test gate before deploy (A-003, A-022) | done |
-| ST4 | Embedding credentials never cross orgs (A-004) | todo |
-| ST5 | Plan gating independent of environment; fix DB tests (A-006, A-021, A-043, A-044) | todo |
+| ST4 | Embedding credentials never cross orgs (A-004) | done (`f0041d5`) |
+| ST5 | Plan gating independent of environment; fix DB tests (A-006, A-021, A-043, A-044) | done (`f916268`) |
 | ST6 | Trusted-proxy client IP (A-007) | done (`02e7eb7`, `c05ffc5`) |
-| ST7 | API key reveal off by default, per-tenant key (A-008) | todo |
+| ST7 | API key reveal off by default, per-tenant key (A-008) | done (`7741acd`) |
 | ST8 | Streaming runaway retry + whole-body timeout (A-015, A-016) | todo |
 | ST9 | Budget reservation for `auto`; timeout releases reservation (A-019, A-034) | todo |
-| ST10 | Master-key rotation tool + `docs/runbooks/master-key-rotation.md` (A-039) | todo |
-| ST11 | CSP + HSTS on the dashboard (A-035); design-token lint (A-040) | todo |
+| ST10 | Master-key rotation tool + `docs/runbooks/master-key-rotation.md` (A-039) | done (with ST7, `7741acd`) |
+| ST11 | CSP + HSTS on the dashboard (A-035); design-token lint (A-040) | done (`e20ecf4`) |
+| ST12 | Review should-fixes for ST4–ST11 + new findings A-050..A-058 (plan/billing, key/crypto, web) | todo |
 | — | Cache/compression/routing High findings are fixed by the pillar rebuilds (P1–P3) | — |
 
 ## 5. Rebuild the three pillars
@@ -67,7 +68,7 @@ running log; this file is the checklist. Status: `todo` · `doing` · `done` · 
 | ID | Task | Status |
 |----|------|--------|
 | PP1 | Loading/empty/error/success/permission states on core flows | todo |
-| PP2 | Design-token lint failures (12 undeclared tokens) | todo |
+| PP2 | Design-token lint failures (12 undeclared tokens) | done (ST11) |
 | PP3 | Browser E2E of every journey incl. edge cases | todo |
 
 ## 8. Enterprise readiness

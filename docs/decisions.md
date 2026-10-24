@@ -113,3 +113,51 @@ a private Docker network. Throttles key global-unicast IPv6 clients by /64 (one 
 usually holds a whole /64) and ULA/link-local addresses per address, so LAN devices keep
 their own buckets. `ipnet` became a direct dependency (it was already in `Cargo.lock`
 through hyper-util/reqwest). Deployment values are FA-008.
+
+## D-012 · 2026-10-24 · decided — Plan gating uses one effective plan; self-hosted unlocks by explicit floor
+
+`Config::effective_plan` is the only place a plan is computed for gating: the stored plan
+raised to the optional `AEGIS_PLAN_FLOOR`. It drives every gate and plan-derived limit
+(features, BYOK limit, model-tier ceilings, cache gates, org rate limit, free allowance);
+billing always uses the stored plan. A floor above `free` is a startup error in staging and
+prod. The self-hosted compose sets `AEGIS_PLAN_FLOOR=enterprise`. `AEGIS_ENV` fails closed:
+unset or unknown values refuse to start (`.env.example` sets `dev`). Supersedes the
+environment-based bypasses removed under A-006.
+
+## D-013 · 2026-10-24 · ASSUMPTION — Members see only the API keys issued to them
+
+Code and an old test disagreed (A-043). The founder's latest explicit change (`7e56b24`,
+"member key isolation") is kept: a member lists only keys assigned to them, not shared
+project keys. Owners and admins see all. Confirm or reverse.
+
+## D-014 · 2026-10-24 · decided — Semantic-cache vector spaces are per org, model and dimension
+
+Collections are `aegis_cache_{org}_{model-slug}_{dims}_{sha8}` and every entry records the
+model that embedded it (A-036). Refines ADR-0010's "one collection per organisation".
+Remote embeddings use exactly `AEGIS_EMBEDDING_MODEL` (default
+`openai/text-embedding-3-small`) with the deployment's pooled key or the requesting org's
+own BYOK key — never another org's (A-004). **ASSUMPTION:** pooled key first, then the org's
+own key (the existing documented order; the chat path does the opposite). Revisit in P2.
+
+## D-015 · 2026-10-24 · decided — API-key reveal is opt-in, tenant-keyed and assignee-only; master key is rotatable
+
+`organizations.allow_key_reveal` defaults to false (migration 0025). When off, no
+reversible copy is stored and reveal answers 403; turning it off purges stored copies. When
+on, copies are encrypted with the HKDF tenant key, only the assignee may reveal an assigned
+key (owners/admins only unassigned keys), and every reveal is audited before the plaintext
+is returned. `AEGIS_MASTER_KEY_PREVIOUS` (decrypt-only) plus `aegis-gateway
+rotate-master-key [--apply]` re-encrypt every master-key-derived column; durable-cache rows
+are deleted instead (regenerable). Runbook: `docs/runbooks/master-key-rotation.md`.
+
+## D-016 · 2026-10-24 · decided — Dashboard CSP is nonce-based; every page renders per request
+
+Next 15 middleware issues a per-request nonce with `'strict-dynamic'`; no `'unsafe-inline'`
+for scripts. Pages are dynamically rendered so scripts carry the nonce (3.5–6 ms median
+TTFB measured). HSTS (2 years, includeSubDomains, no preload) only when
+`NEXT_PUBLIC_SITE_URL` is https. **ASSUMPTION:** undeclared `--color-negative*` tokens mean
+danger and map to the accent family; `--color-positive*` map to the positive tokens.
+
+## D-017 · 2026-10-24 · decided — Migration numbers stay sequential
+
+A repository test requires sequential migration versions, so tasks do not pre-reserve gaps.
+ST7's migration landed as 0025; the next merge takes 0026.
