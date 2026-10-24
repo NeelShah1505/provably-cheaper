@@ -2300,6 +2300,15 @@ pub async fn provider_health(State(state): State<AppState>, headers: HeaderMap) 
 // called it, so an organisation wanting SCIM provisioning had no way to get a token
 // without us running a direct database write on their behalf. Found in the enterprise
 // readiness audit.
+//
+// Enterprise only, on the effective plan (audit A-050). `billing::features` puts SCIM
+// under Enterprise and the dashboard hides this section below it, but these three
+// handlers checked role and never plan — so a Free org's owner could mint a token with a
+// direct API call and provision users through `/scim/v2`. Same two guards as SSO and the
+// audit log (`require_writer`/`require_reader`, then `require_plan_feature`); the
+// protocol endpoints refuse a token whose organisation has since dropped below Enterprise
+// (`routes::enterprise::authenticate_scim`), so a token issued here never outlives the
+// plan that pays for it.
 // ---------------------------------------------------------------------------
 
 /// `POST /api/scim-tokens`
@@ -2310,6 +2319,12 @@ pub async fn provider_health(State(state): State<AppState>, headers: HeaderMap) 
 pub async fn create_scim_token(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match async {
         let context = require_writer(&state, &headers).await?;
+        require_plan_feature(
+            &state,
+            context.org_id,
+            crate::billing::features::Feature::Enterprise,
+        )
+        .await?;
         let pool = state.db()?;
 
         let generated = crypto::generate_scim_token();
@@ -2345,6 +2360,12 @@ pub async fn create_scim_token(State(state): State<AppState>, headers: HeaderMap
 pub async fn list_scim_tokens(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match async {
         let context = require_reader(&state, &headers).await?;
+        require_plan_feature(
+            &state,
+            context.org_id,
+            crate::billing::features::Feature::Enterprise,
+        )
+        .await?;
         let pool = state.db()?;
         let tokens = repo::list_scim_tokens(pool, context.org_id).await?;
         Ok::<_, AegisError>(respond(StatusCode::OK, tokens))
@@ -2357,6 +2378,10 @@ pub async fn list_scim_tokens(State(state): State<AppState>, headers: HeaderMap)
 }
 
 /// `DELETE /api/scim-tokens/:id`
+///
+/// Plan-gated like issuing and listing, and like disabling SSO. Below Enterprise a token
+/// cannot be revoked here, but it cannot be used either: `/scim/v2` refuses it until the
+/// organisation is back on a plan that includes SCIM, and it can be revoked then.
 pub async fn revoke_scim_token(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2364,6 +2389,12 @@ pub async fn revoke_scim_token(
 ) -> Response {
     match async {
         let context = require_writer(&state, &headers).await?;
+        require_plan_feature(
+            &state,
+            context.org_id,
+            crate::billing::features::Feature::Enterprise,
+        )
+        .await?;
         let pool = state.db()?;
 
         let revoked = repo::revoke_scim_token(pool, context.org_id, token_id).await?;

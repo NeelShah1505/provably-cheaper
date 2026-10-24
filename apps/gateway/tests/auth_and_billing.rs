@@ -1277,7 +1277,9 @@ async fn scim_tokens_can_be_issued_listed_and_revoked() {
         return skip("scim_tokens_can_be_issued_listed_and_revoked");
     };
 
-    let fixture = create_org(&pool, "scim-self-service").await;
+    // SCIM is an Enterprise feature; that it is refused below Enterprise is proven by
+    // `security_regressions::a050_*`. This test is about the token lifecycle.
+    let fixture = create_org_on_plan(&pool, "scim-self-service", "enterprise").await;
     let headers = owner_session_headers(&pool, &fixture).await;
 
     // Issue one. The plaintext is only ever in this one response.
@@ -1726,14 +1728,17 @@ async fn a_scim_token_is_scoped_to_the_organisation_that_issued_it() {
         return skip("a_scim_token_is_scoped_to_the_organisation_that_issued_it");
     };
 
-    let owner = create_org(&pool, "scim-scope-owner").await;
-    let other = create_org(&pool, "scim-scope-other").await;
+    // Both on Enterprise: a lower plan is refused before the token is ever looked up
+    // (A-050), which would make the cross-tenant assertion below pass for the wrong reason.
+    let owner = create_org_on_plan(&pool, "scim-scope-owner", "enterprise").await;
+    let other = create_org_on_plan(&pool, "scim-scope-other", "enterprise").await;
 
     let response = management::create_scim_token(
         State(state.clone()),
         owner_session_headers(&pool, &owner).await,
     )
     .await;
+    assert_eq!(response.status(), axum::http::StatusCode::CREATED);
     let body = body_json(response).await;
     let token_id: uuid::Uuid = body["id"].as_str().unwrap().parse().unwrap();
 
@@ -1872,10 +1877,18 @@ async fn a_platform_admin_can_inspect_a_different_organisations_audit_log() {
     make_platform_admin(&pool, &staff).await;
     let staff_headers = owner_session_headers(&pool, &staff).await;
 
-    let customer = create_org(&pool, "customer-being-investigated").await;
+    // Enterprise, because the audit entry below comes from issuing a SCIM token, which is
+    // an Enterprise feature (A-050). On Free it is refused and writes no entry at all.
+    let customer = create_org_on_plan(&pool, "customer-being-investigated", "enterprise").await;
     let customer_headers = owner_session_headers(&pool, &customer).await;
     // Give the customer's org a real audit entry to find.
-    let _ = management::create_scim_token(State(state.clone()), customer_headers.clone()).await;
+    let issued =
+        management::create_scim_token(State(state.clone()), customer_headers.clone()).await;
+    assert_eq!(
+        issued.status(),
+        axum::http::StatusCode::CREATED,
+        "the audit entry this test looks for comes from this call"
+    );
 
     // Without org_id: every organisation's entries at once (the console's "All tenants"
     // view) -- not the admin's own org. Defaulting back to "your own org" would still not

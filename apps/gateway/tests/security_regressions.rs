@@ -501,7 +501,7 @@ async fn a006_a_free_org_stays_gated_in_dev_and_self_hosted_without_a_plan_floor
             2
         );
 
-        // What the dashboard is told: free, gated, capped at the cheap tier.
+        // What the dashboard is told: free, gated, on the Free plan's limits.
         let plan =
             body_json(management::billing_plan(State(state.clone()), headers.clone()).await).await;
         assert_eq!(plan["plan"], "free", "{environment:?}");
@@ -643,6 +643,243 @@ async fn a006_a_plan_floor_never_lowers_an_api_orgs_request_limit() {
         assert!(decision.allowed);
         assert_eq!(decision.scope, "organization");
         assert_eq!(decision.limit, 10_000, "{floor:?}");
+
+        cleanup(&pool, &fixture).await;
+    }
+}
+
+/// A-050: SCIM is an Enterprise feature (`billing::features`). The token endpoints checked
+/// role and never plan, so a Free org's owner could mint a token with one API call and
+/// provision users through `/scim/v2` — which never looked at the plan either. Its own
+/// module so its helpers stay out of the way of the other findings' tests.
+mod a050 {
+    use super::*;
+    use aegis_gateway::enterprise::scim::ScimUser;
+    use aegis_gateway::routes::enterprise;
+    use axum::extract::Path;
+    use uuid::Uuid;
+
+    /// The bearer header an identity provider's SCIM connector sends.
+    fn bearer(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        headers
+    }
+
+    /// `GET /scim/v2/Users` — the first call an identity provider makes.
+    async fn scim_list_users(state: &AppState, token: &str) -> StatusCode {
+        enterprise::scim_list_users(
+            State(state.clone()),
+            bearer(token),
+            Query(enterprise::ScimQuery {
+                filter: None,
+                start_index: None,
+                count: None,
+            }),
+        )
+        .await
+        .status()
+    }
+
+    /// `POST /scim/v2/Users` — provisioning a new hire.
+    async fn scim_provision(state: &AppState, token: &str, email: &str) -> StatusCode {
+        let user: ScimUser = serde_json::from_value(serde_json::json!({
+            "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+            "userName": email,
+        }))
+        .expect("a minimal SCIM user");
+        enterprise::scim_create_user(State(state.clone()), bearer(token), Json(user))
+            .await
+            .status()
+    }
+
+    /// A token already in the database: what an org holds if it minted one while these
+    /// endpoints were ungated, or was on Enterprise and has since moved down a plan.
+    async fn token_already_held(pool: &PgPool, org_id: Uuid) -> (String, Uuid) {
+        let generated = aegis_gateway::crypto::generate_scim_token();
+        let id = repo::create_scim_token(pool, org_id, &generated.hash)
+            .await
+            .expect("token");
+        (generated.plaintext, id)
+    }
+
+    async fn issue(state: &AppState, headers: &HeaderMap) -> axum::response::Response {
+        management::create_scim_token(State(state.clone()), headers.clone()).await
+    }
+
+    async fn list(state: &AppState, headers: &HeaderMap) -> axum::response::Response {
+        management::list_scim_tokens(State(state.clone()), headers.clone()).await
+    }
+
+    async fn revoke(state: &AppState, headers: &HeaderMap, id: Uuid) -> axum::response::Response {
+        management::revoke_scim_token(State(state.clone()), headers.clone(), Path(id)).await
+    }
+
+    #[tokio::test]
+    async fn a050_scim_endpoints_answer_403_to_every_plan_below_enterprise() {
+        let Some((_, pool)) = setup().await else {
+            return skip("a050_scim_endpoints_answer_403_to_every_plan_below_enterprise");
+        };
+        // Dev without a floor: the environment that used to open every gate (A-006).
+        let state = deployment(&pool, Environment::Dev, None);
+
+        for plan in ["free", "pro", "team"] {
+            let fixture = common::create_org_on_plan(&pool, &format!("a050-{plan}"), plan).await;
+            let headers = owner_session(&pool, &fixture).await;
+
+            let response = issue(&state, &headers).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "{plan}: issuing a SCIM token"
+            );
+            assert_eq!(
+                body_json(response).await["error"]["type"],
+                "plan_restricted"
+            );
+            assert!(
+                repo::list_scim_tokens(&pool, fixture.org_id)
+                    .await
+                    .expect("query")
+                    .is_empty(),
+                "{plan}: a refused request must not have issued a token"
+            );
+
+            let response = list(&state, &headers).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{plan}: listing");
+            assert_eq!(
+                body_json(response).await["error"]["type"],
+                "plan_restricted"
+            );
+
+            // A token the org already holds can be neither managed nor used.
+            let (token, token_id) = token_already_held(&pool, fixture.org_id).await;
+            let response = revoke(&state, &headers, token_id).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{plan}: revoking");
+            assert_eq!(
+                body_json(response).await["error"]["type"],
+                "plan_restricted"
+            );
+            assert_eq!(
+                scim_list_users(&state, &token).await,
+                StatusCode::FORBIDDEN,
+                "{plan}: a SCIM read below Enterprise"
+            );
+            let new_hire = format!("a050-{plan}-{}@test.invalid", Uuid::new_v4().simple());
+            assert_eq!(
+                scim_provision(&state, &token, &new_hire).await,
+                StatusCode::FORBIDDEN,
+                "{plan}: SCIM provisioning below Enterprise"
+            );
+            assert!(
+                repo::find_user_by_email(&pool, &new_hire)
+                    .await
+                    .expect("query")
+                    .is_none(),
+                "{plan}: a refused provisioning call must not create the user"
+            );
+
+            cleanup(&pool, &fixture).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a050_an_enterprise_orgs_scim_token_works_only_while_it_stays_on_enterprise() {
+        let Some((_, pool)) = setup().await else {
+            return skip(
+                "a050_an_enterprise_orgs_scim_token_works_only_while_it_stays_on_enterprise",
+            );
+        };
+        let state = deployment(&pool, Environment::Dev, None);
+        let fixture = common::create_org_on_plan(&pool, "a050-enterprise", "enterprise").await;
+        let headers = owner_session(&pool, &fixture).await;
+
+        let response = issue(&state, &headers).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = body_json(response).await;
+        let token = body["token"].as_str().expect("plaintext token").to_string();
+        let token_id: Uuid = body["id"].as_str().expect("id").parse().expect("uuid");
+
+        let response = list(&state, &headers).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(response).await.as_array().expect("array").len(),
+            1
+        );
+        assert_eq!(scim_list_users(&state, &token).await, StatusCode::OK);
+
+        // Moved down to Team: the token is kept but inert. It cannot provision, and below
+        // Enterprise the org cannot list or revoke it either.
+        repo::update_org_plan(
+            &pool,
+            fixture.org_id,
+            "team",
+            common::savings_share_bp("team"),
+        )
+        .await
+        .expect("downgrade");
+        assert_eq!(scim_list_users(&state, &token).await, StatusCode::FORBIDDEN);
+        assert_eq!(
+            revoke(&state, &headers, token_id).await.status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Back on Enterprise the same token is honoured again, and revoking it ends it.
+        repo::update_org_plan(
+            &pool,
+            fixture.org_id,
+            "enterprise",
+            common::savings_share_bp("enterprise"),
+        )
+        .await
+        .expect("upgrade");
+        assert_eq!(scim_list_users(&state, &token).await, StatusCode::OK);
+        assert_eq!(
+            revoke(&state, &headers, token_id).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            scim_list_users(&state, &token).await,
+            StatusCode::UNAUTHORIZED,
+            "a revoked token stops authenticating at all"
+        );
+
+        cleanup(&pool, &fixture).await;
+    }
+
+    #[tokio::test]
+    async fn a050_a_plan_floor_unlocks_scim_like_every_other_enterprise_feature() {
+        let Some((_, pool)) = setup().await else {
+            return skip("a050_a_plan_floor_unlocks_scim_like_every_other_enterprise_feature");
+        };
+        // The gate is the effective plan: a self-hosted install's Enterprise floor gives a
+        // free org SCIM, exactly as it gives it SSO and the audit log.
+        let floored = deployment(&pool, Environment::SelfHosted, Some(PlanTier::Enterprise));
+        let fixture = create_org(&pool, "a050-floor").await;
+        let headers = owner_session(&pool, &fixture).await;
+
+        let response = issue(&floored, &headers).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let token = body_json(response).await["token"]
+            .as_str()
+            .expect("plaintext token")
+            .to_string();
+        assert_eq!(list(&floored, &headers).await.status(), StatusCode::OK);
+        assert_eq!(scim_list_users(&floored, &token).await, StatusCode::OK);
+
+        // The same org and token on a deployment without the floor: its own plan, Free.
+        let unfloored = deployment(&pool, Environment::SelfHosted, None);
+        assert_eq!(
+            scim_list_users(&unfloored, &token).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            list(&unfloored, &headers).await.status(),
+            StatusCode::FORBIDDEN
+        );
 
         cleanup(&pool, &fixture).await;
     }
