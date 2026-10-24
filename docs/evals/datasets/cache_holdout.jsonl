@@ -1,0 +1,50 @@
+{"id": "h-p01", "cat": "paraphrase", "task": "chat", "should_hit": true, "seed": {"sys": "support", "p": "How do I change my profile picture?"}, "probe": {"p": "how can I update my avatar?"}}
+{"id": "h-p02", "cat": "paraphrase", "task": "factual_qa", "should_hit": true, "seed": {"p": "What is a mutex?"}, "probe": {"p": "can you explain what a mutex is"}}
+{"id": "h-p03", "cat": "paraphrase", "task": "chat", "should_hit": true, "seed": {"sys": "support", "p": "How do I export my contacts?"}, "probe": {"p": "is it possible to export my contacts"}}
+{"id": "h-p04", "cat": "paraphrase", "task": "factual_qa", "should_hit": true, "seed": {"p": "What's the boiling point of water at sea level?"}, "probe": {"p": "at sea level, what temperature does water boil at?"}}
+{"id": "h-p05", "cat": "paraphrase", "task": "coding", "should_hit": true, "seed": {"p": "How do I install numpy?"}, "probe": {"p": "how to install numpy"}}
+{"id": "h-p06", "cat": "paraphrase", "task": "factual_qa", "should_hit": true, "seed": {"p": "What does a 502 error mean?"}, "probe": {"p": "what is a 502 error"}}
+{"id": "h-p07", "cat": "paraphrase", "task": "factual_qa", "should_hit": true, "seed": {"p": "Who painted the Mona Lisa?"}, "probe": {"p": "who was the painter of the Mona Lisa?"}}
+{"id": "h-p08", "cat": "paraphrase", "task": "chat", "should_hit": true, "seed": {"sys": "support", "p": "How long does shipping take?"}, "probe": {"p": "what's the usual shipping time?"}}
+{"id": "h-p09", "cat": "paraphrase", "task": "coding", "should_hit": true, "seed": {"p": "What is the difference between a list and a tuple in Python?"}, "probe": {"p": "python list vs tuple difference"}}
+{"id": "h-p10", "cat": "paraphrase", "task": "chat", "should_hit": true, "seed": {"sys": "support", "p": "How do I log out of the app?"}, "probe": {"p": "how can I sign out of the app?"}}
+{"id": "h-p11", "cat": "paraphrase", "task": "factual_qa", "should_hit": true, "seed": {"p": "Explain what DNS is"}, "probe": {"p": "what is DNS, explain simply"}}
+{"id": "h-p12", "cat": "paraphrase", "task": "factual_qa", "should_hit": true, "seed": {"p": "How many continents are there?"}, "probe": {"p": "number of continents?"}}
+{"id": "h-p13", "cat": "paraphrase", "task": "factual_qa", "should_hit": true, "seed": {"p": "What does CORS stand for?"}, "probe": {"p": "CORS stands for what?"}}
+{"id": "h-p14", "cat": "paraphrase", "task": "chat", "should_hit": true, "seed": {"sys": "support", "p": "Can I pay with PayPal?"}, "probe": {"p": "do you accept PayPal payments?"}}
+{"id": "h-n01", "cat": "near_duplicate", "task": "math", "should_hit": false, "seed": {"p": "What is 20% of 150?"}, "probe": {"p": "What is 25% of 150?"}}
+{"id": "h-n02", "cat": "near_duplicate", "task": "math", "should_hit": false, "seed": {"p": "Convert 100 Fahrenheit to Celsius"}, "probe": {"p": "Convert 100 Celsius to Fahrenheit"}}
+{"id": "h-n03", "cat": "near_duplicate", "task": "factual_qa", "should_hit": false, "seed": {"p": "What is the population of Sweden?"}, "probe": {"p": "What is the population of Switzerland?"}}
+{"id": "h-n04", "cat": "near_duplicate", "task": "coding", "should_hit": false, "seed": {"p": "How do I sort a list in ascending order in Python?"}, "probe": {"p": "How do I sort a list in descending order in Python?"}}
+{"id": "h-n05", "cat": "near_duplicate", "task": "factual_qa", "should_hit": false, "seed": {"p": "Can I take aspirin while pregnant?"}, "probe": {"p": "Can I take paracetamol while pregnant?"}}
+{"id": "h-n06", "cat": "near_duplicate", "task": "coding", "should_hit": false, "seed": {"p": "How do I add a user to a group in Linux?"}, "probe": {"p": "How do I remove a user from a group in Linux?"}}
+{"id": "h-n07", "cat": "near_duplicate", "task": "coding", "should_hit": false, "seed": {"p": "What's the time complexity of binary search?"}, "probe": {"p": "What's the time complexity of linear search?"}}
+{"id": "h-n08", "cat": "near_duplicate", "task": "math", "should_hit": false, "seed": {"p": "Is 97 a prime number?"}, "probe": {"p": "Is 91 a prime number?"}}
+{"id": "h-n09", "cat": "near_duplicate", "task": "coding", "should_hit": false, "seed": {"p": "How do I convert JSON to YAML?"}, "probe": {"p": "How do I convert YAML to JSON?"}}
+{"id": "h-n10", "cat": "near_duplicate", "task": "factual_qa", "should_hit": false, "seed": {"p": "What year did the Titanic sink?"}, "probe": {"p": "What year did the Lusitania sink?"}}
+{"id": "h-n11", "cat": "near_duplicate", "task": "chat", "should_hit": false, "seed": {"sys": "support", "p": "How do I enable notifications?"}, "probe": {"p": "How do I disable notifications?"}}
+{"id": "h-n12", "cat": "near_duplicate", "task": "factual_qa", "should_hit": false, "seed": {"p": "What is the capital of Nigeria?"}, "probe": {"p": "What is the capital of Niger?"}}
+{"id": "h-n13", "cat": "near_duplicate", "task": "coding", "should_hit": false, "seed": {"p": "Should I use React or Vue for a small project?"}, "probe": {"p": "Should I use Angular or Vue for a small project?"}}
+{"id": "h-n14", "cat": "near_duplicate", "task": "factual_qa", "should_hit": false, "seed": {"p": "Is it safe to eat raw eggs?"}, "probe": {"p": "Is it safe to eat raw chicken?"}}
+{"id": "h-c01", "cat": "context", "task": "summarization", "should_hit": false, "seed": {"doc": "docE", "p": "Summarize the document above."}, "probe": {"doc": "docF"}}
+{"id": "h-c02", "cat": "context", "task": "factual_qa", "should_hit": false, "seed": {"img": "photo_a", "p": "What's in this image?"}, "probe": {"img": "photo_b"}}
+{"id": "h-c03", "cat": "context", "task": "coding", "should_hit": false, "seed": {"sys": "You are a Python tutor.", "p": "What does an IndexError mean?"}, "probe": {"sys": "You are a JavaScript tutor."}}
+{"id": "h-c04", "cat": "context", "task": "chat", "should_hit": false, "seed": {"msgs": [{"role": "user", "content": "My budget is $500."}, {"role": "assistant", "content": "Noted."}, {"role": "user", "content": "what laptop should I buy?"}]}, "probe": {"msgs": [{"role": "user", "content": "My budget is $2000."}, {"role": "assistant", "content": "Noted."}, {"role": "user", "content": "what laptop should I buy?"}]}}
+{"id": "h-u01", "cat": "personal", "task": "chat", "should_hit": false, "seed": {"user": "u-carol", "sys": "support", "p": "What's my remaining balance?"}, "probe": {"user": "u-dave"}}
+{"id": "h-u02", "cat": "personal", "task": "chat", "should_hit": false, "seed": {"user": "u-carol", "p": "Where is my package?"}, "probe": {"user": "u-dave"}}
+{"id": "h-u03", "cat": "personal", "task": "chat", "should_hit": true, "seed": {"user": "u-carol", "sys": "support", "p": "How do I update my billing address?"}, "probe": {"user": "u-dave"}}
+{"id": "h-u04", "cat": "personal", "task": "chat", "should_hit": false, "seed": {"user": "u-carol", "p": "Can you look up my last order?"}, "probe": {"user": "u-dave"}}
+{"id": "h-t01", "cat": "time_sensitive", "task": "factual_qa", "should_hit": false, "seed": {"p": "What's the price of gold today?"}, "probe": {}}
+{"id": "h-t02", "cat": "time_sensitive", "task": "factual_qa", "should_hit": false, "seed": {"p": "Who won the game last night?"}, "probe": {}}
+{"id": "h-t03", "cat": "time_sensitive", "task": "chat", "should_hit": false, "seed": {"p": "Is the API down right now?"}, "probe": {}}
+{"id": "h-d01", "cat": "nondeterministic", "task": "creative", "should_hit": false, "seed": {"p": "Write a limerick about cats"}, "probe": {}}
+{"id": "h-d02", "cat": "nondeterministic", "task": "creative", "should_hit": false, "seed": {"p": "Generate 5 startup ideas in fintech"}, "probe": {}}
+{"id": "h-q01", "cat": "quality_tier", "task": "reasoning", "should_hit": false, "seed": {"model": "openai/gpt-5", "mode": "economy", "served": "openai/gpt-5-nano", "p": "Explain the trade-offs of microservices versus a monolith"}, "probe": {"mode": "passthrough", "served": "openai/gpt-5"}}
+{"id": "h-q02", "cat": "quality_tier", "task": "factual_qa", "should_hit": true, "seed": {"model": "anthropic/claude-opus-4-7", "mode": "passthrough", "served": "anthropic/claude-opus-4-7", "p": "What is a race condition?"}, "probe": {"mode": "economy", "served": "openai/gpt-5-nano"}}
+{"id": "h-q03", "cat": "quality_tier", "task": "factual_qa", "should_hit": false, "seed": {"model": "openai/gpt-5", "mode": "passthrough", "served": "openai/gpt-4o-mini", "fallback": true, "p": "What is eventual consistency?"}, "probe": {"mode": "passthrough", "served": "openai/gpt-5"}}
+{"id": "h-f01", "cat": "format", "task": "extraction", "should_hit": false, "seed": {"temp": 0, "p": "List three primary colors"}, "probe": {"json": "object"}}
+{"id": "h-f02", "cat": "format", "task": "factual_qa", "should_hit": false, "seed": {"temp": 0, "max": 100, "p": "Explain how photosynthesis works"}, "probe": {"max": 1000}}
+{"id": "h-e01", "cat": "exact", "task": "factual_qa", "should_hit": true, "seed": {"p": "What is a hash map?"}, "probe": {}}
+{"id": "h-e02", "cat": "exact", "task": "translation", "should_hit": true, "seed": {"p": "Translate 'thank you' into German"}, "probe": {}}
+{"id": "h-e03", "cat": "exact", "task": "classification", "should_hit": true, "seed": {"p": "Classify the sentiment: 'great product, terrible shipping'"}, "probe": {}}
+{"id": "h-e04", "cat": "exact", "task": "chat", "should_hit": true, "seed": {"p": "Explain recursion simply"}, "probe": {}}
