@@ -35,7 +35,7 @@ use crate::middleware::auth::{self, AuthContext};
 use crate::middleware::{budget, rate_limit};
 use crate::money::MicroCents;
 
-use crate::providers::{Credential, Provider};
+use crate::providers::{Credential, Provider, StreamTimeouts};
 use crate::types::{
     CacheOutcome, Complexity, NormalizedRequest, NormalizedResponse, RoutingHint, RoutingReason,
     TokenUsage,
@@ -1426,11 +1426,7 @@ async fn open_stream_with_fallback(
             }
         };
 
-        let timeout = if is_reasoning_model(&attempt.model_id) {
-            state.config.provider_timeout_reasoning
-        } else {
-            state.config.provider_timeout
-        };
+        let timeouts = stream_timeouts_for(&state.config, &attempt.model_id);
 
         // One key per fallback-chain attempt, stable across its internal retries — the
         // same reasoning as `call_with_retries`'s idempotency key, applied to opening a
@@ -1458,7 +1454,7 @@ async fn open_stream_with_fallback(
                     request,
                     &attempt.model_id,
                     &credential,
-                    timeout,
+                    timeouts,
                     Some(&idempotency_key),
                 )
                 .await
@@ -1727,6 +1723,31 @@ async fn call_with_retries(
 fn looks_like_refusal(first_delta: &str) -> bool {
     let text = first_delta.trim_start();
     text.starts_with("I cannot") || text.starts_with("I am unable") || text.starts_with("As an AI")
+}
+
+/// The time limits for one streaming call to `model` (audit A-016).
+///
+/// The headers get the same provider timeout a non-streaming call gets as its whole
+/// budget. After that, a stream is bounded by silence and by its total length, never by
+/// a fixed deadline on its body. A reasoning model may go quiet for as long as it is
+/// allowed to take to start answering, because that silence is the thinking the longer
+/// timeout exists for; a shorter idle limit would cut exactly those requests.
+fn stream_timeouts_for(config: &crate::config::Config, model: &str) -> StreamTimeouts {
+    if is_reasoning_model(model) {
+        StreamTimeouts {
+            response: config.provider_timeout_reasoning,
+            idle: config
+                .stream_idle_timeout
+                .max(config.provider_timeout_reasoning),
+            max: config.stream_max_duration,
+        }
+    } else {
+        StreamTimeouts {
+            response: config.provider_timeout,
+            idle: config.stream_idle_timeout,
+            max: config.stream_max_duration,
+        }
+    }
 }
 
 /// Reasoning models think for far longer, and cutting them off at 30 seconds turns a
@@ -2515,7 +2536,14 @@ async fn stream_chat(
             CacheOutcome::Skipped
         };
 
-        yield Ok(axum::body::Bytes::from_static(b"data: [DONE]\n\n"));
+        // `[DONE]` tells the client the answer is complete, so a stream that failed partway
+        // ends on its error event without one. That covers an upstream error and a stream
+        // cut off by the idle or maximum-duration limit (A-016). Sending it anyway made a
+        // truncated answer look finished to any client that does not inspect the error
+        // payload.
+        if stream_error.is_none() {
+            yield Ok(axum::body::Bytes::from_static(b"data: [DONE]\n\n"));
+        }
 
         // Meter after the stream closes. This runs even when the client has already
         // disconnected, because the provider tokens were produced and are billable.
@@ -4811,5 +4839,237 @@ mod tests {
             opened_models(&mock),
             ["mock/mock-cheap", "mock/mock-premium"]
         );
+    }
+
+    // -----------------------------------------------------------------------------
+    // A-016: a stream is bounded by silence and by length, never by the provider timeout
+    //
+    // These run on paused time: the runtime jumps to the next timer whenever every task
+    // is waiting, so minutes of streaming take microseconds. The mock enforces the same
+    // limits a real adapter does (`providers::stream_timeouts::enforce`), so what the
+    // routes do with a cut-off stream here is what they do in production.
+    // -----------------------------------------------------------------------------
+
+    fn stalled() -> MockBehavior {
+        MockBehavior::Stall {
+            preamble: "the first half of an answer ".to_string(),
+        }
+    }
+
+    fn complete_answer() -> MockBehavior {
+        MockBehavior::Succeed {
+            content: "the complete answer".to_string(),
+            input_tokens: 10,
+            output_tokens: 4,
+        }
+    }
+
+    /// A deterministic (so cacheable) streaming request on the OpenAI-compatible surface.
+    fn openai_stream_body(question: &str) -> axum::body::Bytes {
+        axum::body::Bytes::from(
+            serde_json::json!({
+                "model": "mock/mock-premium",
+                "messages": [{"role": "user", "content": question}],
+                "stream": true,
+                "temperature": 0.0
+            })
+            .to_string(),
+        )
+    }
+
+    async fn body_text(response: Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[test]
+    fn a016_streaming_calls_get_the_provider_timeout_for_headers_and_the_stream_limits_after() {
+        let config = crate::config::Config::for_tests();
+        assert_eq!(
+            stream_timeouts_for(&config, "openai/gpt-4o"),
+            StreamTimeouts {
+                response: config.provider_timeout,
+                idle: config.stream_idle_timeout,
+                max: config.stream_max_duration,
+            }
+        );
+        // A reasoning model may stay silent as long as it may take to start answering.
+        let reasoning = stream_timeouts_for(&config, "openai/o3-mini");
+        assert_eq!(reasoning.response, config.provider_timeout_reasoning);
+        assert_eq!(reasoning.idle, config.provider_timeout_reasoning);
+        assert_eq!(reasoning.max, config.stream_max_duration);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a016_a_stalled_stream_reaches_the_client_as_an_error_and_is_never_cached() {
+        let mock = Arc::new(MockProvider::new());
+        mock.set_behavior(stalled());
+        let state = test_state(Arc::clone(&mock));
+        let token = seed_key(&state, "test");
+        let body = openai_stream_body("explain the borrow checker");
+
+        let response =
+            chat_completions(State(state.clone()), bearer_headers(&token), body.clone()).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "headers went out before the stall"
+        );
+        let sse = body_text(response).await;
+        // One word per chunk, so the words arrive separately.
+        assert!(
+            sse.contains("\"half \""),
+            "everything before the stall is delivered: {sse}"
+        );
+        assert!(
+            sse.contains("\"provider_timeout\"") && sse.contains("idle timeout"),
+            "the cut must arrive as an error event naming the limit: {sse}"
+        );
+        assert!(
+            !sse.contains("[DONE]"),
+            "a cut-off stream must not end with the completion sentinel: {sse}"
+        );
+
+        let events = state
+            .store
+            .stream_read(crate::metering::usage::USAGE_STREAM, "0", 10)
+            .await
+            .unwrap();
+        let event: serde_json::Value = serde_json::from_str(&events[0].payload).unwrap();
+        assert_eq!(event["error_type"], "provider_timeout");
+
+        // The same request again reaches the provider: the half answer was not cached.
+        mock.set_behavior(complete_answer());
+        let response = chat_completions(State(state.clone()), bearer_headers(&token), body).await;
+        let sse = body_text(response).await;
+        assert!(
+            sse.contains("\"complete \"") && sse.contains("[DONE]"),
+            "{sse}"
+        );
+        assert_eq!(
+            mock.call_count(),
+            2,
+            "a truncated stream must never be served from cache"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a016_a_stalled_anthropic_stream_ends_on_its_error_event_and_is_never_cached() {
+        let mock = Arc::new(MockProvider::new());
+        mock.set_behavior(stalled());
+        let state = test_state(Arc::clone(&mock));
+        let token = seed_key(&state, "test");
+        let body = axum::body::Bytes::from(
+            serde_json::json!({
+                "model": "mock/mock-premium",
+                "max_tokens": 100,
+                "messages": [{"role": "user", "content": "explain lifetimes"}],
+                "stream": true,
+                "temperature": 0.0
+            })
+            .to_string(),
+        );
+
+        let response = crate::routes::anthropic_compat::messages(
+            State(state.clone()),
+            bearer_headers(&token),
+            body.clone(),
+        )
+        .await;
+        let sse = body_text(response).await;
+        assert!(
+            sse.contains("\"half \""),
+            "everything before the stall is delivered: {sse}"
+        );
+        assert!(sse.contains("event: error"), "{sse}");
+        assert!(
+            !sse.contains("message_stop") && !sse.contains("end_turn"),
+            "a cut-off stream must not claim a clean end: {sse}"
+        );
+
+        mock.set_behavior(complete_answer());
+        let response = crate::routes::anthropic_compat::messages(
+            State(state.clone()),
+            bearer_headers(&token),
+            body,
+        )
+        .await;
+        let sse = body_text(response).await;
+        assert!(
+            sse.contains("\"complete \"") && sse.contains("message_stop"),
+            "{sse}"
+        );
+        assert_eq!(
+            mock.call_count(),
+            2,
+            "a truncated stream must never be served from cache"
+        );
+    }
+
+    /// The full router, so the outer `TimeoutLayer` is in the path, with one streaming
+    /// request sent through it.
+    async fn through_the_router(state: AppState, token: &str, body: axum::body::Bytes) -> Response {
+        use tower::ServiceExt;
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .expect("request builds");
+        crate::router::build_router(state)
+            .oneshot(request)
+            .await
+            .expect("the router always answers")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a016_a_stream_longer_than_the_provider_timeout_and_the_request_deadline_completes() {
+        // Forty words ten seconds apart: 400 s of steady output, past the 30 s provider
+        // timeout and the 180 s request deadline. The deadline is a `TimeoutLayer`, which
+        // only races the handler's response future: once the headers are out, the body
+        // is beyond it, so it never cuts a stream that is still flowing.
+        let mock = Arc::new(MockProvider::new());
+        let words: Vec<String> = (0..40).map(|i| format!("w{i}")).collect();
+        mock.set_behavior(MockBehavior::Trickle {
+            content: words.join(" "),
+            interval: std::time::Duration::from_secs(10),
+        });
+        let state = test_state(Arc::clone(&mock));
+        assert!(state.config.request_deadline < std::time::Duration::from_secs(400));
+        let token = seed_key(&state, "test");
+
+        let started = tokio::time::Instant::now();
+        let response =
+            through_the_router(state, &token, openai_stream_body("write an essay")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let sse = body_text(response).await;
+        assert!(sse.contains("w39") && sse.contains("[DONE]"), "{sse}");
+        assert!(!sse.contains("\"error\""), "{sse}");
+        assert!(started.elapsed() >= std::time::Duration::from_secs(400));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a016_the_request_deadline_still_bounds_opening_a_stream() {
+        // The other half of the same layer: until a candidate has opened, which includes
+        // the first-chunk gate, the deadline does apply. Here the first chunk never comes
+        // and the idle limit is longer than the deadline, so the deadline is what fires.
+        let mock = Arc::new(MockProvider::new());
+        mock.set_behavior(MockBehavior::Stall {
+            preamble: String::new(),
+        });
+        let mut state = test_state(Arc::clone(&mock));
+        let mut config = (*state.config).clone();
+        config.stream_idle_timeout = std::time::Duration::from_secs(1_000);
+        state.config = Arc::new(config);
+        let token = seed_key(&state, "test");
+
+        let started = tokio::time::Instant::now();
+        let response =
+            through_the_router(state, &token, openai_stream_body("what is two plus two")).await;
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(180));
     }
 }

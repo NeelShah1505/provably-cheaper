@@ -13,14 +13,13 @@
 //!    opening and closing events.
 
 use super::sse::is_done;
-use super::{ChunkStream, Credential, Provider};
+use super::{ChunkStream, Credential, Provider, StreamTimeouts};
 use crate::error::{AegisError, Result};
 use crate::types::{
     Message, NormalizedRequest, NormalizedResponse, Role, StreamChunk, TokenUsage, ToolCallDelta,
     WireShape,
 };
 use async_trait::async_trait;
-use std::time::Duration;
 
 /// API version header value. Anthropic requires it on every request.
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -410,7 +409,7 @@ impl Provider for AnthropicProvider {
         request: &NormalizedRequest,
         model: &str,
         credential: &Credential,
-        timeout: Duration,
+        timeouts: StreamTimeouts,
         idempotency_key: Option<&str>,
     ) -> Result<ChunkStream> {
         let base = credential
@@ -428,7 +427,7 @@ impl Provider for AnthropicProvider {
             body,
             super::with_idempotency_key(self.auth_headers(credential), idempotency_key),
             "anthropic",
-            timeout,
+            timeouts,
             parse_stream_chunk,
         )
         .await

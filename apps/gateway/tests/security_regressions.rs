@@ -5,10 +5,17 @@
 
 mod common;
 
+use aegis_gateway::config::Config;
 use aegis_gateway::routes::management;
+use aegis_gateway::{build_router, AppState};
 use axum::extract::{Json, State};
 use axum::http::StatusCode;
-use common::{repo, setup, skip};
+use common::{create_key, create_org, repo, setup, skip, Fixture};
+use sqlx::PgPool;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tower::ServiceExt;
 
 /// The ten accounts migration 0019 seeds.
 const DEMO_EMAILS: &[&str] = &[
@@ -160,4 +167,252 @@ async fn a002_new_orgs_get_the_savings_share_of_their_plan() {
             "a {plan} org must bill the {plan} savings share"
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// A-016: streams are bounded by silence and length, never by the provider timeout
+//
+// End to end, with nothing mocked between the HTTP request and the socket: an API key
+// from the database, an encrypted BYOK credential whose base URL is a loopback fake
+// upstream, the real OpenAI adapter, the production HTTP client (whose own default
+// timeout a stream must not inherit), and the full router with its request deadline.
+// ---------------------------------------------------------------------------------------
+
+/// What the fake upstream streams back for one request.
+#[derive(Clone)]
+struct Reply {
+    words: Vec<&'static str>,
+    gap: Duration,
+    /// After the words, hold the connection open and send nothing, instead of finishing.
+    stall: bool,
+}
+
+/// A loopback OpenAI-compatible endpoint that plays `replies` in order, one per request
+/// (the last one repeats), counting the requests it served. Returns its base URL.
+async fn fake_upstream(replies: Vec<Reply>) -> (String, Arc<AtomicUsize>) {
+    let served = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&served);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback port");
+    let address = listener.local_addr().expect("bound address");
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move || {
+            let index = counter.fetch_add(1, Ordering::SeqCst);
+            let reply = replies[index.min(replies.len() - 1)].clone();
+            async move {
+                let body = async_stream::stream! {
+                    for word in reply.words {
+                        tokio::time::sleep(reply.gap).await;
+                        let chunk = serde_json::json!({
+                            "object": "chat.completion.chunk",
+                            "choices": [{"index": 0, "delta": {"content": word}, "finish_reason": null}]
+                        });
+                        yield Ok::<_, std::convert::Infallible>(
+                            axum::body::Bytes::from(format!("data: {chunk}\n\n")),
+                        );
+                    }
+                    if reply.stall {
+                        std::future::pending::<()>().await;
+                    }
+                    let last = serde_json::json!({
+                        "object": "chat.completion.chunk",
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 12, "completion_tokens": 8}
+                    });
+                    yield Ok(axum::body::Bytes::from(format!("data: {last}\n\ndata: [DONE]\n\n")));
+                };
+                axum::response::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from_stream(body))
+                    .expect("valid response")
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{address}/v1"), served)
+}
+
+/// Application state on the test database with the production HTTP client, after `tune`
+/// has adjusted the config.
+fn streaming_state(pool: PgPool, tune: impl FnOnce(&mut Config)) -> AppState {
+    let mut config = Config::for_tests();
+    // The fixture organisations are created in the schema's default region; an instance
+    // elsewhere would refuse them before any stream opened.
+    config.region = "eu-central".to_string();
+    tune(&mut config);
+    AppState {
+        http: aegis_gateway::providers::build_http_client(&config).expect("client builds"),
+        config: Arc::new(config),
+        db: Some(pool),
+        ..AppState::for_tests()
+    }
+}
+
+/// An organisation whose only provider is a BYOK OpenAI credential pointing at
+/// `base_url`, and an API key for it. Inserted through the repository directly: the
+/// SSRF guard on the API path would, rightly, refuse a loopback address.
+async fn org_with_byok_endpoint(
+    pool: &PgPool,
+    state: &AppState,
+    label: &str,
+    base_url: &str,
+) -> (Fixture, String) {
+    let fixture = create_org(pool, label).await;
+    let (key, _) = create_key(pool, &fixture, label).await;
+    let encrypted = aegis_gateway::crypto::encrypt(
+        &state.config.master_key,
+        b"sk-a016-placeholder-not-a-real-key",
+    )
+    .expect("encrypt");
+    repo::create_credential(
+        pool,
+        fixture.org_id,
+        "openai",
+        &encrypted,
+        Some("...-key"),
+        Some(base_url),
+        Some("A-016 fake upstream"),
+        true,
+    )
+    .await
+    .expect("credential");
+    (fixture, key)
+}
+
+/// One deterministic, so cacheable, streaming request through the full router.
+async fn stream_through_router(state: &AppState, key: &str) -> (StatusCode, String) {
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("authorization", format!("Bearer {key}"))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::json!({
+                "model": "openai/gpt-4o-mini",
+                "messages": [{"role": "user", "content": "Summarise the plot of Hamlet."}],
+                "stream": true,
+                "temperature": 0.0
+            })
+            .to_string(),
+        ))
+        .expect("request builds");
+    let response = build_router(state.clone())
+        .oneshot(request)
+        .await
+        .expect("the router always answers");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[tokio::test]
+async fn a016_a_byok_stream_longer_than_the_provider_timeout_is_delivered_whole() {
+    let Some(pool) = common::test_pool().await else {
+        return skip("a016_a_byok_stream_longer_than_the_provider_timeout_is_delivered_whole");
+    };
+    let words = vec![
+        "To ", "be ", "or ", "not ", "to ", "be, ", "that ", "is ", "the ", "question",
+    ];
+    let (base_url, served) = fake_upstream(vec![Reply {
+        words: words.clone(),
+        gap: Duration::from_millis(250),
+        stall: false,
+    }])
+    .await;
+    // Every provider timeout at one second, so the shared client's default timeout is one
+    // second too. The stream runs for two and a half.
+    let state = streaming_state(pool.clone(), |config| {
+        config.provider_timeout = Duration::from_secs(1);
+        config.provider_timeout_reasoning = Duration::from_secs(1);
+    });
+    let (fixture, key) = org_with_byok_endpoint(&pool, &state, "a016-long", &base_url).await;
+
+    let started = Instant::now();
+    let (status, sse) = stream_through_router(&state, &key).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !sse.contains("\"error\""),
+        "a steady stream must not be cut at the provider timeout: {sse}"
+    );
+    for word in &words {
+        assert!(
+            sse.contains(&format!("\"{word}\"")),
+            "missing {word:?}: {sse}"
+        );
+    }
+    assert!(sse.contains("[DONE]"), "{sse}");
+    assert!(started.elapsed() >= Duration::from_millis(2_500));
+    assert_eq!(served.load(Ordering::SeqCst), 1);
+
+    common::cleanup(&pool, &fixture).await;
+}
+
+#[tokio::test]
+async fn a016_a_stalled_byok_stream_is_cut_with_an_error_and_never_cached() {
+    let Some(pool) = common::test_pool().await else {
+        return skip("a016_a_stalled_byok_stream_is_cut_with_an_error_and_never_cached");
+    };
+    let (base_url, served) = fake_upstream(vec![
+        Reply {
+            words: vec!["Half ", "an ", "answer "],
+            gap: Duration::from_millis(50),
+            stall: true,
+        },
+        Reply {
+            words: vec!["The ", "whole ", "answer"],
+            gap: Duration::from_millis(50),
+            stall: false,
+        },
+    ])
+    .await;
+    let state = streaming_state(pool.clone(), |config| {
+        config.provider_timeout = Duration::from_secs(1);
+        config.provider_timeout_reasoning = Duration::from_secs(1);
+        config.stream_idle_timeout = Duration::from_secs(1);
+    });
+    let (fixture, key) = org_with_byok_endpoint(&pool, &state, "a016-stall", &base_url).await;
+
+    let started = Instant::now();
+    let (status, sse) = stream_through_router(&state, &key).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the headers went out before the stall"
+    );
+    assert!(
+        sse.contains("\"Half \""),
+        "what arrived is delivered: {sse}"
+    );
+    assert!(
+        sse.contains("\"provider_timeout\"") && sse.contains("idle timeout"),
+        "the stall must end in an error event naming the idle limit: {sse}"
+    );
+    assert!(
+        !sse.contains("[DONE]"),
+        "a cut-off stream must not end with the completion sentinel: {sse}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(15));
+
+    // Asked again, the request reaches the upstream: the half answer was not cached in
+    // any tier.
+    let (status, sse) = stream_through_router(&state, &key).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        sse.contains("\"whole \"") && sse.contains("[DONE]"),
+        "{sse}"
+    );
+    assert_eq!(
+        served.load(Ordering::SeqCst),
+        2,
+        "a truncated stream must never be served from cache"
+    );
+
+    common::cleanup(&pool, &fixture).await;
 }

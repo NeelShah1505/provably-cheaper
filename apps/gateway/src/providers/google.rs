@@ -12,13 +12,12 @@
 //!   `candidatesTokenCount`.
 
 use super::sse::is_done;
-use super::{ChunkStream, Credential, Provider};
+use super::{ChunkStream, Credential, Provider, StreamTimeouts};
 use crate::error::{AegisError, Result};
 use crate::types::{
     NormalizedRequest, NormalizedResponse, Role, StreamChunk, TokenUsage, ToolCallDelta, WireShape,
 };
 use async_trait::async_trait;
-use std::time::Duration;
 
 /// Models served by Google.
 const GOOGLE_MODELS: &[&str] = &[
@@ -347,7 +346,7 @@ impl Provider for GoogleProvider {
         request: &NormalizedRequest,
         model: &str,
         credential: &Credential,
-        timeout: Duration,
+        timeouts: StreamTimeouts,
         idempotency_key: Option<&str>,
     ) -> Result<ChunkStream> {
         let base = credential
@@ -365,7 +364,7 @@ impl Provider for GoogleProvider {
             self.build_body(request, model),
             super::with_idempotency_key(self.auth_headers(credential), idempotency_key),
             "google",
-            timeout,
+            timeouts,
             parse_stream_chunk,
         )
         .await

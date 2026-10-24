@@ -92,7 +92,7 @@ impl Provider for OpenRouterProvider {
         request: &NormalizedRequest,
         model: &str,
         credential: &Credential,
-        timeout: std::time::Duration,
+        timeouts: crate::providers::StreamTimeouts,
         idempotency_key: Option<&str>,
     ) -> Result<crate::providers::ChunkStream> {
         let base = credential
@@ -110,7 +110,7 @@ impl Provider for OpenRouterProvider {
             body,
             crate::providers::with_idempotency_key(self.auth_headers(credential), idempotency_key),
             "openrouter",
-            timeout,
+            timeouts,
             crate::providers::openai::parse_stream_chunk,
         )
         .await

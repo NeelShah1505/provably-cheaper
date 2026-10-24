@@ -21,7 +21,7 @@ use aegis_gateway::metering::pricing::{ModelPricing, PricingSnapshot, PricingTab
 use aegis_gateway::metrics::Metrics;
 use aegis_gateway::middleware::auth::KeyCache;
 use aegis_gateway::providers::pool::SharedKeyPool;
-use aegis_gateway::providers::ProviderRegistry;
+use aegis_gateway::providers::{build_http_client, ProviderRegistry};
 use aegis_gateway::store::{KvStore, MemoryStore, RedisStore};
 use aegis_gateway::{db, telemetry, workers, AppState};
 use std::sync::Arc;
@@ -347,21 +347,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing::info!("shutdown complete");
     Ok(())
-}
-
-/// Build the shared HTTP client.
-///
-/// One client for the whole process, so connections to each provider are pooled across
-/// requests. A fresh client per request would add a TLS handshake to every upstream call
-/// and blow the latency budget entirely.
-fn build_http_client(config: &Config) -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
-        .pool_max_idle_per_host(32)
-        .pool_idle_timeout(Duration::from_secs(90))
-        .timeout(config.provider_timeout_reasoning)
-        .connect_timeout(Duration::from_secs(10))
-        .user_agent(concat!("aegis-gateway/", env!("CARGO_PKG_VERSION")))
-        .build()
 }
 
 /// Wait for SIGINT or SIGTERM.

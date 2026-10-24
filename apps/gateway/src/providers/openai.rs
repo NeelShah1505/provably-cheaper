@@ -6,14 +6,13 @@
 //! one place to fix a translation bug, one set of golden files to keep honest.
 
 use super::sse::{is_done, SseDecoder};
-use super::{ChunkStream, Credential, Provider};
+use super::{ChunkStream, Credential, Provider, StreamTimeouts};
 use crate::error::{AegisError, Result};
 use crate::types::{
     NormalizedRequest, NormalizedResponse, StreamChunk, TokenUsage, ToolCallDelta, WireShape,
 };
 use async_trait::async_trait;
 use futures::StreamExt;
-use std::time::Duration;
 
 /// Build an OpenAI-format chat completion body.
 ///
@@ -254,36 +253,58 @@ fn malformed(message: &str) -> AegisError {
 
 /// Open a streaming connection and decode it into [`StreamChunk`]s.
 ///
-/// Shared by every OpenAI-compatible adapter.
+/// Shared by every OpenAI-compatible adapter, and by Anthropic, Gemini and Vertex, which
+/// differ only in `parse`. That makes this the one place a streaming call is bounded in
+/// time; see [`super::stream_timeouts`] for the three limits, and for why a
+/// whole-request timeout was the wrong one (audit A-016).
 pub async fn open_stream(
     http: &reqwest::Client,
     url: &str,
     body: serde_json::Value,
     headers: Vec<(String, String)>,
     provider_id: &'static str,
-    timeout: Duration,
+    timeouts: StreamTimeouts,
     parse: fn(&str) -> Result<Option<StreamChunk>>,
 ) -> Result<ChunkStream> {
-    let mut builder = http.post(url).timeout(timeout).json(&body);
+    let started = tokio::time::Instant::now();
+
+    // A reqwest `.timeout()` bounds the whole exchange, body included. Set to the provider
+    // timeout, as it was, it cut every stream longer than that off mid-answer. It cannot
+    // just be dropped either: the shared client's own default would then apply instead
+    // (see `build_http_client`). So it is the stream's overall ceiling, the one
+    // whole-exchange limit a stream does have; the phases inside it are bounded below.
+    let mut builder = http.post(url).timeout(timeouts.max).json(&body);
     for (name, value) in headers {
         builder = builder.header(name, value);
     }
 
-    let response = builder.send().await.map_err(|e| {
-        if e.is_timeout() {
-            AegisError::ProviderTimeout(timeout.as_secs())
-        } else {
-            AegisError::Provider {
-                provider: provider_id.to_string(),
-                status: 502,
-                message: e.to_string(),
+    // Time to response headers: the existing provider timeout, now applied to exactly
+    // the phase it was always meant for.
+    let response = match tokio::time::timeout(timeouts.response, builder.send()).await {
+        Ok(sent) => sent.map_err(|e| {
+            if e.is_timeout() {
+                AegisError::ProviderTimeout(timeouts.response.as_secs())
+            } else {
+                AegisError::Provider {
+                    provider: provider_id.to_string(),
+                    status: 502,
+                    message: e.to_string(),
+                }
             }
-        }
-    })?;
+        })?,
+        Err(_) => return Err(AegisError::ProviderTimeout(timeouts.response.as_secs())),
+    };
 
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        // No short whole-request timeout bounds this read any more, so it gets the same
+        // allowance as any other silence on a stream. A provider that sends an error
+        // status and then stalls must not hold the attempt open for the full ceiling.
+        let body = tokio::time::timeout(timeouts.idle, response.text())
+            .await
+            .ok()
+            .and_then(|read| read.ok())
+            .unwrap_or_default();
         return Err(AegisError::Provider {
             provider: provider_id.to_string(),
             status: status.as_u16(),
@@ -291,27 +312,46 @@ pub async fn open_stream(
         });
     }
 
-    let mut decoder = SseDecoder::new();
-    let byte_stream = response.bytes_stream();
-
-    let chunk_stream = byte_stream.flat_map(move |result| {
-        let chunks = match result {
-            Ok(bytes) => {
-                let text = String::from_utf8_lossy(&bytes).into_owned();
-                decoder
-                    .push(&text)
-                    .into_iter()
-                    .filter_map(|payload| parse(&payload).transpose())
-                    .collect::<Vec<_>>()
+    let byte_stream = response.bytes_stream().map(move |result| {
+        result.map_err(|e| {
+            if e.is_timeout() {
+                // The only timeout on this request is the ceiling set on the builder
+                // above, which `enforce` normally reaches first. Either way it is the same
+                // limit, so it surfaces as the same error.
+                AegisError::StreamTimeout {
+                    limit: crate::error::StreamLimit::MaxDuration,
+                    secs: timeouts.max.as_secs(),
+                }
+            } else {
+                AegisError::Provider {
+                    provider: provider_id.to_string(),
+                    status: 502,
+                    message: format!("stream interrupted: {e}"),
+                }
             }
-            Err(e) => vec![Err(AegisError::Provider {
-                provider: provider_id.to_string(),
-                status: 502,
-                message: format!("stream interrupted: {e}"),
-            })],
-        };
-        futures::stream::iter(chunks)
+        })
     });
+
+    // Enforced on the raw bytes, before SSE decoding, so the idle clock measures the
+    // connection itself. Keep-alive pings and events the parser drops, such as an
+    // Anthropic model's thinking deltas, are proof the upstream is alive even though they
+    // produce no chunk; measured after parsing, a long think would read as a stall.
+    let mut decoder = SseDecoder::new();
+    let chunk_stream =
+        super::stream_timeouts::enforce(byte_stream, timeouts, started).flat_map(move |result| {
+            let chunks = match result {
+                Ok(bytes) => {
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    decoder
+                        .push(&text)
+                        .into_iter()
+                        .filter_map(|payload| parse(&payload).transpose())
+                        .collect::<Vec<_>>()
+                }
+                Err(e) => vec![Err(e)],
+            };
+            futures::stream::iter(chunks)
+        });
 
     Ok(Box::pin(chunk_stream))
 }
@@ -382,7 +422,7 @@ impl Provider for OpenAiProvider {
         request: &NormalizedRequest,
         model: &str,
         credential: &Credential,
-        timeout: Duration,
+        timeouts: StreamTimeouts,
         idempotency_key: Option<&str>,
     ) -> Result<ChunkStream> {
         let base = credential
@@ -400,7 +440,7 @@ impl Provider for OpenAiProvider {
             body,
             super::with_idempotency_key(self.auth_headers(credential), idempotency_key),
             "openai",
-            timeout,
+            timeouts,
             parse_stream_chunk,
         )
         .await
@@ -755,5 +795,287 @@ mod tests {
         assert_eq!(provider.chat_path("gpt-4o"), "/chat/completions");
         assert!(provider.supports("gpt-4o"));
         assert!(!provider.supports("claude-opus-4-5"));
+    }
+
+    /// `open_stream` against a real HTTP exchange on a loopback port: the time limits under
+    /// test (A-016) live in reqwest and in the body stream, so nothing short of a socket
+    /// exercises them.
+    mod streaming_limits {
+        use super::*;
+        use crate::error::StreamLimit;
+        use std::time::{Duration, Instant};
+
+        /// What the fake upstream does with every request it receives.
+        #[derive(Clone)]
+        struct Script {
+            /// Delay before the response headers are sent.
+            headers_after: Duration,
+            status: u16,
+            /// SSE payloads, each sent `gap` after the one before it.
+            events: Vec<String>,
+            gap: Duration,
+            /// After the last event, hold the connection open and send nothing more.
+            stall: bool,
+        }
+
+        impl Script {
+            /// A clean stream of `words` delta chunks, `gap` apart, then `[DONE]`.
+            fn words(words: usize, gap: Duration) -> Script {
+                let mut events: Vec<String> = (0..words)
+                    .map(|i| {
+                        serde_json::json!({"choices": [{"index": 0, "delta": {"content": format!("w{i} ")}}]})
+                            .to_string()
+                    })
+                    .collect();
+                events.push("[DONE]".to_string());
+                Script {
+                    headers_after: Duration::ZERO,
+                    status: 200,
+                    events,
+                    gap,
+                    stall: false,
+                }
+            }
+        }
+
+        /// Serve `script` on a loopback port; returns the chat completions URL.
+        async fn fake_upstream(script: Script) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind a loopback port");
+            let address = listener.local_addr().expect("bound address");
+            let app = axum::Router::new().route(
+                "/v1/chat/completions",
+                axum::routing::post(move || {
+                    let script = script.clone();
+                    async move {
+                        tokio::time::sleep(script.headers_after).await;
+                        let body = async_stream::stream! {
+                            for event in script.events {
+                                tokio::time::sleep(script.gap).await;
+                                yield Ok::<_, std::convert::Infallible>(
+                                    axum::body::Bytes::from(format!("data: {event}\n\n")),
+                                );
+                            }
+                            if script.stall {
+                                std::future::pending::<()>().await;
+                            }
+                        };
+                        axum::response::Response::builder()
+                            .status(script.status)
+                            .header("content-type", "text/event-stream")
+                            .body(axum::body::Body::from_stream(body))
+                            .expect("valid response")
+                    }
+                }),
+            );
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            format!("http://{address}/v1/chat/completions")
+        }
+
+        /// Drain a stream into its text and every error it yielded, giving up after a
+        /// handful of errors: before the fix a timed-out reqwest body failed again on every
+        /// poll and never ended.
+        async fn drain(mut stream: ChunkStream) -> (String, Vec<AegisError>) {
+            let mut text = String::new();
+            let mut errors = Vec::new();
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(chunk) => text.push_str(&chunk.delta),
+                    Err(e) => errors.push(e),
+                }
+                if errors.len() >= 3 {
+                    break;
+                }
+            }
+            (text, errors)
+        }
+
+        /// The client production builds, with every provider timeout at one second: the
+        /// client-wide default timeout is then one second too, so a stream that inherited
+        /// it would be cut exactly like one given the provider timeout directly.
+        fn production_client_with_one_second_timeouts() -> reqwest::Client {
+            let mut config = crate::config::Config::for_tests();
+            config.provider_timeout = Duration::from_secs(1);
+            config.provider_timeout_reasoning = Duration::from_secs(1);
+            crate::providers::build_http_client(&config).expect("client builds")
+        }
+
+        fn limits(response: Duration, idle: Duration, max: Duration) -> StreamTimeouts {
+            StreamTimeouts {
+                response,
+                idle,
+                max,
+            }
+        }
+
+        async fn open(
+            client: &reqwest::Client,
+            url: &str,
+            timeouts: StreamTimeouts,
+        ) -> Result<ChunkStream> {
+            open_stream(
+                client,
+                url,
+                serde_json::json!({}),
+                vec![],
+                "openai",
+                timeouts,
+                parse_stream_chunk,
+            )
+            .await
+        }
+
+        fn limit_of(error: &AegisError) -> StreamLimit {
+            match error {
+                AegisError::StreamTimeout { limit, .. } => *limit,
+                other => panic!("expected a stream timeout, got {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn a016_a_stream_longer_than_the_provider_timeout_is_delivered_whole() {
+            // Eight words a quarter of a second apart: two seconds of steady output against
+            // a one-second provider timeout. Before the fix the whole-request reqwest timeout
+            // cut this off mid-answer at one second.
+            let url = fake_upstream(Script::words(8, Duration::from_millis(250))).await;
+            let started = Instant::now();
+            let stream = open(
+                &production_client_with_one_second_timeouts(),
+                &url,
+                limits(
+                    Duration::from_secs(1),
+                    Duration::from_secs(1),
+                    Duration::from_secs(30),
+                ),
+            )
+            .await
+            .expect("the stream opens");
+
+            let (text, errors) = drain(stream).await;
+            assert!(
+                errors.is_empty(),
+                "a steady stream must not be cut: {errors:?}"
+            );
+            assert_eq!(text, "w0 w1 w2 w3 w4 w5 w6 w7 ");
+            assert!(started.elapsed() >= Duration::from_secs(2));
+        }
+
+        #[tokio::test]
+        async fn a016_a_stalled_stream_ends_with_an_idle_timeout_error() {
+            // Two words, then a connection that stays open and silent. The provider
+            // timeout here is ten seconds, so only the idle limit can end this quickly.
+            let mut script = Script::words(2, Duration::from_millis(50));
+            script.events.pop(); // no [DONE]: the upstream stalls instead of finishing
+            script.stall = true;
+            let url = fake_upstream(script).await;
+            let started = Instant::now();
+            let stream = open(
+                &reqwest::Client::new(),
+                &url,
+                limits(
+                    Duration::from_secs(10),
+                    Duration::from_millis(400),
+                    Duration::from_secs(30),
+                ),
+            )
+            .await
+            .expect("the stream opens");
+
+            let (text, errors) = drain(stream).await;
+            assert_eq!(text, "w0 w1 ", "everything before the stall is delivered");
+            assert_eq!(
+                errors.len(),
+                1,
+                "one error, then the stream ends: {errors:?}"
+            );
+            assert_eq!(limit_of(&errors[0]), StreamLimit::Idle);
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "cut after the idle window, not at some later deadline: {:?}",
+                started.elapsed()
+            );
+        }
+
+        #[tokio::test]
+        async fn a016_a_stream_is_cut_at_its_ceiling_even_while_data_flows() {
+            let url = fake_upstream(Script::words(200, Duration::from_millis(50))).await;
+            let started = Instant::now();
+            let stream = open(
+                &reqwest::Client::new(),
+                &url,
+                limits(
+                    Duration::from_secs(5),
+                    Duration::from_secs(5),
+                    Duration::from_secs(1),
+                ),
+            )
+            .await
+            .expect("the stream opens");
+
+            let (text, errors) = drain(stream).await;
+            assert!(
+                !text.is_empty(),
+                "what arrived inside the ceiling is delivered"
+            );
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(limit_of(&errors[0]), StreamLimit::MaxDuration);
+            assert!(started.elapsed() < Duration::from_secs(5));
+        }
+
+        #[tokio::test]
+        async fn a016_the_wait_for_response_headers_is_still_the_provider_timeout() {
+            let mut script = Script::words(1, Duration::ZERO);
+            script.headers_after = Duration::from_secs(10);
+            let url = fake_upstream(script).await;
+            let started = Instant::now();
+            let result = open(
+                &reqwest::Client::new(),
+                &url,
+                limits(
+                    Duration::from_secs(1),
+                    Duration::from_secs(60),
+                    Duration::from_secs(900),
+                ),
+            )
+            .await;
+
+            assert!(
+                matches!(result, Err(AegisError::ProviderTimeout(1))),
+                "headers that never come are a provider timeout, retryable like any other"
+            );
+            assert!(started.elapsed() < Duration::from_secs(5));
+        }
+
+        #[tokio::test]
+        async fn a016_an_error_status_with_a_stalled_body_still_fails_promptly() {
+            // With no short whole-request timeout left, reading an error body needs its
+            // own bound, or a provider that sends 500 and then hangs would hold the attempt
+            // open until the stream's fifteen-minute ceiling.
+            let mut script = Script::words(0, Duration::ZERO);
+            script.events.clear();
+            script.status = 500;
+            script.stall = true;
+            let url = fake_upstream(script).await;
+            let started = Instant::now();
+            let result = open(
+                &reqwest::Client::new(),
+                &url,
+                limits(
+                    Duration::from_secs(5),
+                    Duration::from_millis(400),
+                    Duration::from_secs(900),
+                ),
+            )
+            .await;
+
+            assert!(
+                matches!(result, Err(AegisError::Provider { status: 500, .. })),
+                "the provider's status still reaches the fallback chain"
+            );
+            assert!(started.elapsed() < Duration::from_secs(5));
+        }
     }
 }

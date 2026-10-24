@@ -8,10 +8,11 @@
 //! Compiled into the library rather than a test module because the integration tests in
 //! `tests/` need it too.
 
-use super::{ChunkStream, Credential, Provider};
+use super::{ChunkStream, Credential, Provider, StreamTimeouts};
 use crate::error::{AegisError, Result};
 use crate::types::{NormalizedRequest, NormalizedResponse, StreamChunk, TokenUsage};
 use async_trait::async_trait;
+use futures::StreamExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -54,6 +55,14 @@ pub enum MockBehavior {
     /// Open a stream that ends without producing a single chunk: a 200 with nothing in
     /// it. Non-streaming calls answer with empty content.
     EmptyStream,
+    /// Stream `content` one word at a time, each `interval` after the one before: a
+    /// steady stream that takes as long as a real long answer does. Non-streaming calls
+    /// answer at once.
+    Trickle { content: String, interval: Duration },
+    /// Stream `preamble` one word at a time, then go silent without ever ending: a
+    /// stalled upstream connection. The streaming limits end it with an idle-timeout
+    /// error, exactly as they end a real one. A non-streaming call times out.
+    Stall { preamble: String },
     /// Play these behaviours in order, one per call; the last one repeats once the rest
     /// are used up. For tests where consecutive attempts must see different outcomes — a
     /// retryable failure, then a refusal, then a success, say. Steps are played exactly as
@@ -272,7 +281,7 @@ impl Provider for MockProvider {
         request: &NormalizedRequest,
         model: &str,
         _credential: &Credential,
-        _timeout: Duration,
+        timeout: Duration,
         idempotency_key: Option<&str>,
     ) -> Result<NormalizedResponse> {
         self.record(model, false, idempotency_key, request.max_tokens);
@@ -324,6 +333,21 @@ impl Provider for MockProvider {
                 },
                 raw: None,
             }),
+            MockBehavior::Trickle { content, .. } => Ok(NormalizedResponse {
+                id: format!("mock-{}", self.call_count()),
+                model: model.to_string(),
+                content,
+                finish_reason: Some("stop".to_string()),
+                tool_calls: None,
+                usage: TokenUsage {
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    estimated: false,
+                    ..Default::default()
+                },
+                raw: None,
+            }),
+            MockBehavior::Stall { .. } => Err(AegisError::ProviderTimeout(timeout.as_secs())),
             MockBehavior::Refuse { message } => Ok(NormalizedResponse {
                 id: format!("mock-{}", self.call_count()),
                 model: model.to_string(),
@@ -370,13 +394,15 @@ impl Provider for MockProvider {
         request: &NormalizedRequest,
         model: &str,
         _credential: &Credential,
-        _timeout: Duration,
+        timeouts: StreamTimeouts,
         idempotency_key: Option<&str>,
     ) -> Result<ChunkStream> {
+        // Measured from dispatch, as `openai::open_stream` measures it.
+        let started = tokio::time::Instant::now();
         self.record(model, true, idempotency_key, request.max_tokens);
         // See the same yield in `chat`.
         tokio::task::yield_now().await;
-        match self.next_outcome() {
+        let stream: ChunkStream = match self.next_outcome() {
             MockBehavior::Succeed {
                 content,
                 input_tokens,
@@ -408,7 +434,7 @@ impl Provider for MockProvider {
                     raw: None,
                     ..Default::default()
                 }));
-                Ok(Box::pin(futures::stream::iter(chunks)))
+                Box::pin(futures::stream::iter(chunks))
             }
             MockBehavior::SucceedWithToolCall {
                 preamble,
@@ -468,7 +494,7 @@ impl Provider for MockProvider {
                     raw: None,
                     ..Default::default()
                 }));
-                Ok(Box::pin(futures::stream::iter(chunks)))
+                Box::pin(futures::stream::iter(chunks))
             }
             MockBehavior::Refuse { message } => {
                 let chunks: Vec<Result<StreamChunk>> = vec![
@@ -479,29 +505,76 @@ impl Provider for MockProvider {
                     }),
                     Ok(closing_chunk("stop", 100, 10)),
                 ];
-                Ok(Box::pin(futures::stream::iter(chunks)))
+                Box::pin(futures::stream::iter(chunks))
             }
-            MockBehavior::EmptyStream => Ok(Box::pin(futures::stream::empty())),
-            MockBehavior::Fail { status, message } => Err(AegisError::Provider {
-                provider: "mock".to_string(),
-                status,
-                message,
-            }),
-            MockBehavior::Timeout => Err(AegisError::ProviderTimeout(30)),
+            MockBehavior::EmptyStream => Box::pin(futures::stream::empty()),
+            MockBehavior::Trickle { content, interval } => {
+                let words: Vec<String> = content.split_inclusive(' ').map(str::to_string).collect();
+                let output_tokens = words.len() as u64;
+                let paced = futures::stream::iter(words).then(move |word| async move {
+                    tokio::time::sleep(interval).await;
+                    Ok(StreamChunk {
+                        delta: word,
+                        raw: None,
+                        ..Default::default()
+                    })
+                });
+                let close =
+                    futures::stream::once(
+                        async move { Ok(closing_chunk("stop", 100, output_tokens)) },
+                    );
+                Box::pin(paced.chain(close))
+            }
+            MockBehavior::Stall { preamble } => {
+                let chunks: Vec<Result<StreamChunk>> = preamble
+                    .split_inclusive(' ')
+                    .map(|word| {
+                        Ok(StreamChunk {
+                            delta: word.to_string(),
+                            raw: None,
+                            ..Default::default()
+                        })
+                    })
+                    .collect();
+                Box::pin(futures::stream::iter(chunks).chain(futures::stream::pending()))
+            }
+            MockBehavior::Fail { status, message } => {
+                return Err(AegisError::Provider {
+                    provider: "mock".to_string(),
+                    status,
+                    message,
+                })
+            }
+            MockBehavior::Timeout => return Err(AegisError::ProviderTimeout(30)),
             MockBehavior::FailThenSucceed { .. } | MockBehavior::Sequence(_) => {
                 unreachable!("resolved by next_outcome")
             }
-        }
+        };
+        // The same limits every real adapter enforces in `openai::open_stream`, so a route
+        // test against this mock sees what production would: a stalled stream ends in an
+        // idle-timeout error, never in a clean end (audit A-016).
+        Ok(Box::pin(super::stream_timeouts::enforce(
+            stream, timeouts, started,
+        )))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::StreamExt;
 
     fn http() -> reqwest::Client {
         reqwest::Client::new()
+    }
+
+    /// The production defaults: generous enough that only a deliberately stalled or
+    /// endless script ever reaches them.
+    fn stream_limits() -> StreamTimeouts {
+        StreamTimeouts {
+            response: Duration::from_secs(30),
+            idle: Duration::from_secs(60),
+            max: Duration::from_secs(900),
+        }
     }
 
     #[tokio::test]
@@ -668,7 +741,7 @@ mod tests {
                 &NormalizedRequest::simple("m", "q"),
                 "mock-model",
                 &Credential::new(""),
-                Duration::from_secs(1),
+                stream_limits(),
                 None,
             )
             .await
@@ -741,7 +814,7 @@ mod tests {
                 &request,
                 "mock-model",
                 &Credential::new(""),
-                Duration::from_secs(1),
+                stream_limits(),
                 None,
             )
             .await
@@ -756,12 +829,83 @@ mod tests {
                 &request,
                 "mock-model",
                 &Credential::new(""),
-                Duration::from_secs(1),
+                stream_limits(),
                 None,
             )
             .await
             .unwrap();
         assert!(empty.next().await.is_none());
+    }
+
+    /// Drain a stream into its text and the error it ended with, if any.
+    async fn drain(mut stream: ChunkStream) -> (String, Option<AegisError>) {
+        let mut text = String::new();
+        let mut error = None;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(chunk) => text.push_str(&chunk.delta),
+                Err(e) => error = Some(e),
+            }
+        }
+        (text, error)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_trickled_stream_arrives_whole_however_slowly() {
+        // Twenty seconds between words: slower than any provider timeout, well inside the
+        // idle limit, so it must arrive complete.
+        let mock = MockProvider::new();
+        mock.set_behavior(MockBehavior::Trickle {
+            content: "one two three".into(),
+            interval: Duration::from_secs(20),
+        });
+        let started = tokio::time::Instant::now();
+        let stream = mock
+            .chat_stream(
+                &http(),
+                &NormalizedRequest::simple("m", "q"),
+                "mock-model",
+                &Credential::new(""),
+                stream_limits(),
+                None,
+            )
+            .await
+            .unwrap();
+        let (text, error) = drain(stream).await;
+        assert_eq!(text, "one two three");
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(started.elapsed(), Duration::from_secs(60));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a016_a_stalled_mock_stream_ends_with_the_idle_timeout_like_a_real_one() {
+        let mock = MockProvider::new();
+        mock.set_behavior(MockBehavior::Stall {
+            preamble: "partial answer ".into(),
+        });
+        let stream = mock
+            .chat_stream(
+                &http(),
+                &NormalizedRequest::simple("m", "q"),
+                "mock-model",
+                &Credential::new(""),
+                stream_limits(),
+                None,
+            )
+            .await
+            .unwrap();
+        let (text, error) = drain(stream).await;
+        assert_eq!(text, "partial answer ");
+        assert!(
+            matches!(
+                error,
+                Some(AegisError::StreamTimeout {
+                    limit: crate::error::StreamLimit::Idle,
+                    secs: 60
+                })
+            ),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]

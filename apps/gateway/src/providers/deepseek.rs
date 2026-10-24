@@ -18,11 +18,10 @@
 //! gets a hand-written adapter."
 
 use super::openai;
-use super::{ChunkStream, Credential, Provider};
+use super::{ChunkStream, Credential, Provider, StreamTimeouts};
 use crate::error::Result;
 use crate::types::{NormalizedRequest, NormalizedResponse, StreamChunk, TokenUsage};
 use async_trait::async_trait;
-use std::time::Duration;
 
 /// DeepSeek — very low cost chat and reasoning models.
 pub struct DeepSeekProvider;
@@ -92,7 +91,7 @@ impl Provider for DeepSeekProvider {
         request: &NormalizedRequest,
         model: &str,
         credential: &Credential,
-        timeout: Duration,
+        timeouts: StreamTimeouts,
         idempotency_key: Option<&str>,
     ) -> Result<ChunkStream> {
         let base = credential
@@ -110,7 +109,7 @@ impl Provider for DeepSeekProvider {
             body,
             super::with_idempotency_key(self.auth_headers(credential), idempotency_key),
             "deepseek",
-            timeout,
+            timeouts,
             |data| openai::parse_stream_chunk_with_usage(data, parse_usage),
         )
         .await
