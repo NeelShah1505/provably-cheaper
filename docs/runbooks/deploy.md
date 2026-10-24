@@ -74,6 +74,20 @@ REDIS_URL=redis://redis:6379
 AEGIS_MASTER_KEY=<the generated key>
 ```
 
+Also required behind Cloudflare and Coolify's proxy: which peers may name the client
+(audit A-007).
+
+```
+AEGIS_TRUSTED_PROXIES=<Coolify proxy network CIDR>,<each range from https://www.cloudflare.com/ips/>
+```
+
+Without it the gateway ignores `X-Forwarded-For` and `CF-Connecting-IP`, so every visitor
+looks like the proxy and they all share one login and signup throttle. If only the proxy
+network is listed, visitors are told apart per Cloudflare edge rather than per person, and
+listing Cloudflare's ranges too reaches the real visitor. Find the proxy network's subnet
+with `docker network inspect coolify`. The gateway's first log line shows the setting it
+loaded (`trusted_proxies=...`).
+
 ### 5. Services
 
 Add through Coolify, in this order:

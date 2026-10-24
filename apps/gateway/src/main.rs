@@ -84,6 +84,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         version = env!("CARGO_PKG_VERSION"),
         environment = ?config.environment,
         region = %config.region,
+        // Which peers may name the client (audit A-007). `none` behind a reverse proxy
+        // means every client shares the proxy's throttle bucket.
+        trusted_proxies = %config.trusted_proxies,
         "starting aegis gateway"
     );
 
@@ -338,6 +341,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(&config.bind_address).await?;
     tracing::info!(address = %config.bind_address, "listening");
 
+    // Connect info carries each connection's TCP peer address to `ClientIp`, the one
+    // address a caller cannot forge (audit A-007). Without it every client would share
+    // one throttle bucket.
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),

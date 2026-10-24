@@ -1002,7 +1002,7 @@ async fn totp_protects_login_end_to_end() {
     // Before enrollment: an ordinary password login succeeds with no code.
     let response = management::login(
         State(state.clone()),
-        axum::http::HeaderMap::new(),
+        aegis_gateway::middleware::client_ip::ClientIp::unknown(),
         Json(management::LoginRequest {
             email: fixture.email.clone(),
             password: password.to_string(),
@@ -1072,7 +1072,7 @@ async fn totp_protects_login_end_to_end() {
     // A stolen password must no longer be sufficient on its own.
     let response = management::login(
         State(state.clone()),
-        axum::http::HeaderMap::new(),
+        aegis_gateway::middleware::client_ip::ClientIp::unknown(),
         Json(management::LoginRequest {
             email: fixture.email.clone(),
             password: password.to_string(),
@@ -1094,7 +1094,7 @@ async fn totp_protects_login_end_to_end() {
     // Login with the correct password and a stale/wrong code: still refused.
     let response = management::login(
         State(state.clone()),
-        axum::http::HeaderMap::new(),
+        aegis_gateway::middleware::client_ip::ClientIp::unknown(),
         Json(management::LoginRequest {
             email: fixture.email.clone(),
             password: password.to_string(),
@@ -1107,7 +1107,7 @@ async fn totp_protects_login_end_to_end() {
     // Login with the correct password and a valid code: succeeds.
     let response = management::login(
         State(state.clone()),
-        axum::http::HeaderMap::new(),
+        aegis_gateway::middleware::client_ip::ClientIp::unknown(),
         Json(management::LoginRequest {
             email: fixture.email.clone(),
             password: password.to_string(),
@@ -1157,7 +1157,7 @@ async fn totp_protects_login_end_to_end() {
     // old secret cannot be reused: enrolling fresh would start over, not resurrect it.
     let response = management::login(
         State(state.clone()),
-        axum::http::HeaderMap::new(),
+        aegis_gateway::middleware::client_ip::ClientIp::unknown(),
         Json(management::LoginRequest {
             email: fixture.email.clone(),
             password: password.to_string(),
@@ -2006,7 +2006,7 @@ async fn invite_and_accept_lifecycle_works() {
 
     use aegis_gateway::routes::management;
     use axum::extract::State;
-    use axum::http::{HeaderMap, StatusCode};
+    use axum::http::StatusCode;
     use axum::Json;
 
     let fixture = create_org(&pool, "invite_accept").await;
@@ -2065,7 +2065,7 @@ async fn invite_and_accept_lifecycle_works() {
     // 3. Colleague can now log in with their newly set password
     let login_res = management::login(
         State(state.clone()),
-        HeaderMap::new(),
+        aegis_gateway::middleware::client_ip::ClientIp::unknown(),
         Json(management::LoginRequest {
             email: invite_email.clone(),
             password: new_password.to_string(),

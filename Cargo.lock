@@ -53,6 +53,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "hyper",
+ "ipnet",
  "jsonwebtoken",
  "lettre",
  "lru",
