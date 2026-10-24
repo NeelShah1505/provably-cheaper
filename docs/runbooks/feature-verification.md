@@ -657,6 +657,20 @@ Expect a `504` (not a hang) if every candidate in a fallback chain times out —
 elapsed time bounded by `AEGIS_REQUEST_DEADLINE_SECS`, not the sum of every provider's
 individual timeout.
 
+**Streaming limits** — for a stream, the request deadline ends once the response has
+started, so it never cuts a stream's body (audit A-016). After that, a stream is cut, with
+an error event and no `[DONE]`, only when the provider sends nothing for
+`AEGIS_STREAM_IDLE_TIMEOUT_SECS` (default 60) or the stream runs past
+`AEGIS_STREAM_MAX_SECS` (default 900). A long answer must arrive whole:
+```bash
+time curl -sN http://localhost:8080/v1/chat/completions \
+  -H "x-api-key: $AEGIS_KEY" -H "Content-Type: application/json" \
+  -d '{"model":"auto","stream":true,"messages":[{"role":"user","content":"Write a 2,000-word essay on the history of the printing press."}]}' \
+  | tail -n 2
+```
+Expect the last line to be `data: [DONE]`, even when `real` is well past
+`AEGIS_PROVIDER_TIMEOUT_SECS` (30 s).
+
 **Graceful shutdown** — send SIGTERM mid-request and confirm in-flight requests finish and
 usage events flush before the process exits:
 ```bash
