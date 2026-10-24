@@ -72,7 +72,7 @@ correctness/hardening gap with limited blast radius · **Low** = hygiene.
 | A-004 | Critical | Tenancy | Semantic-cache embedder can use **another org's** BYOK key | open |
 | A-005 | Critical | Tenancy | Cache key omits images and Anthropic tool blocks → cross-user answer leakage | open |
 | A-006 | High | Billing | Plan gates disabled in `Dev`/`SelfHosted`; `Dev` is the default for unset `AEGIS_ENV` | open |
-| A-007 | High | Security | Client IP taken from spoofable headers → login/signup throttles bypassable | open |
+| A-007 | High | Security | Client IP taken from spoofable headers → login/signup throttles bypassable | fixed (ST6; deploy config FA-008) |
 | A-008 | High | Security | API keys stored reversibly under the global master key and revealable | open |
 | A-009 | High | Caching | Cache hits ignore routing mode, policy and key allow-lists | open |
 | A-010 | High | Caching | Effective semantic threshold 0.82; no number/entity guard; ignores tools/schema | open |

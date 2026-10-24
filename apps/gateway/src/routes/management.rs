@@ -306,7 +306,7 @@ async fn do_signup(
     // stops the slow grind that stays under a WAF threshold. Keyed on the address
     // `ClientIp` verified, never on a header the caller can rewrite per attempt (audit
     // A-007).
-    let limit = rate_limit::check_ip(state.store.as_ref(), &client_ip.to_string(), 10).await?;
+    let limit = rate_limit::check_ip(state.store.as_ref(), &client_ip.rate_limit_key(), 10).await?;
     if !limit.allowed {
         return Err(limit.into_error());
     }
@@ -427,7 +427,7 @@ async fn do_login(
 ) -> Result<Response> {
     // Same reasoning as signup's limit. A caller that could name its own address here
     // could guess passwords without ever meeting this limit (audit A-007).
-    let limit = rate_limit::check_ip(state.store.as_ref(), &client_ip.to_string(), 20).await?;
+    let limit = rate_limit::check_ip(state.store.as_ref(), &client_ip.rate_limit_key(), 20).await?;
     if !limit.allowed {
         return Err(limit.into_error());
     }

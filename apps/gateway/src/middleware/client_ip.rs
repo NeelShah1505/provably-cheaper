@@ -201,14 +201,16 @@ pub fn resolve(peer: IpAddr, headers: &HeaderMap, trusted: &TrustedProxies) -> I
 fn forwarded_for(headers: &HeaderMap) -> Vec<Option<IpAddr>> {
     let mut hops = Vec::new();
     for value in headers.get_all(X_FORWARDED_FOR) {
-        match value.to_str() {
-            Ok(line) => hops.extend(
-                line.split(',')
-                    .map(str::trim)
-                    .filter(|hop| !hop.is_empty())
-                    .map(parse_hop),
-            ),
-            Err(_) => hops.push(None),
+        // Split on raw bytes before decoding: nginx's `$proxy_add_x_forwarded_for` writes
+        // the caller's own value and the address nginx appends as one line, so one
+        // non-ASCII byte from the caller must spoil only the caller's segment, not the hop
+        // our proxy vouched for.
+        for segment in value.as_bytes().split(|b| *b == b',') {
+            match std::str::from_utf8(segment) {
+                Ok(hop) if hop.trim().is_empty() => {}
+                Ok(hop) => hops.push(parse_hop(hop.trim())),
+                Err(_) => hops.push(None),
+            }
         }
     }
     hops
@@ -271,6 +273,26 @@ impl ClientIp {
     pub fn ip(self) -> Option<IpAddr> {
         self.0
     }
+
+    /// The key throttles count against. A global-unicast IPv6 client is keyed by its /64:
+    /// one subscriber is routinely handed a whole /64, so per-address keys would let them
+    /// rotate past the login throttle exactly as spoofed headers did (A-007). Unique-local,
+    /// link-local and loopback IPv6 stay per address, so devices on an office LAN keep
+    /// their own buckets; IPv4 is always per address.
+    pub fn rate_limit_key(self) -> String {
+        match self.0 {
+            Some(IpAddr::V6(v6)) if is_global_unicast_v6(v6) => {
+                let s = v6.segments();
+                format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+            }
+            _ => self.to_string(),
+        }
+    }
+}
+
+/// 2000::/3 — the only IPv6 space handed to subscribers by ISPs.
+fn is_global_unicast_v6(ip: std::net::Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xe000) == 0x2000
 }
 
 /// The address, or `unknown`. This is also the rate-limit key, so the spelling of the
@@ -364,6 +386,35 @@ fn is_internal(ip: IpAddr) -> bool {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    #[test]
+    fn a_non_ascii_caller_segment_does_not_spoil_the_hop_our_proxy_appended() {
+        let proxy: IpAddr = "10.0.0.2".parse().unwrap();
+        let trusted = TrustedProxies::parse("10.0.0.0/8").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            X_FORWARDED_FOR,
+            HeaderValue::from_bytes(b"\xff\xfe, 203.0.113.9").unwrap(),
+        );
+        assert_eq!(
+            resolve(proxy, &headers, &trusted),
+            "203.0.113.9".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn global_ipv6_clients_share_a_throttle_per_64_but_lan_devices_do_not() {
+        let a = ClientIp::new("2001:db8:1:2::1".parse().unwrap());
+        let b = ClientIp::new("2001:db8:1:2:ffff::9".parse().unwrap());
+        assert_eq!(a.rate_limit_key(), b.rate_limit_key());
+        assert_eq!(a.rate_limit_key(), "2001:db8:1:2::/64");
+        let lan_a = ClientIp::new("fd00::1".parse().unwrap());
+        let lan_b = ClientIp::new("fd00::2".parse().unwrap());
+        assert_ne!(lan_a.rate_limit_key(), lan_b.rate_limit_key());
+        let v4 = ClientIp::new("203.0.113.9".parse().unwrap());
+        assert_eq!(v4.rate_limit_key(), "203.0.113.9");
+        assert_eq!(ClientIp::unknown().rate_limit_key(), "unknown");
+    }
 
     fn ip(raw: &str) -> IpAddr {
         raw.parse().expect("test address")

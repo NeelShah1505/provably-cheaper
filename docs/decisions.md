@@ -100,3 +100,16 @@ branch can break another's test database. Each fix is reviewed adversarially by 
 agent that tries to refute it before merge; must-fix findings go back for repair (up to two
 rounds). Branches are merged one at a time, with the full real-DB suite after each merge.
 Migration numbers were pre-assigned per task (0025–0031) to avoid collisions.
+
+## D-011 · 2026-10-24 · decided — Client IP: socket peer, forwarded headers only from configured proxies
+
+`middleware::client_ip::ClientIp` is the only reader of forwarding headers. It takes the
+TCP peer, and believes `X-Forwarded-For` (walked from the right, the first hop that is not
+our own proxy) and `CF-Connecting-IP` only when the peer is inside `AEGIS_TRUSTED_PROXIES`.
+That setting is strict (invalid CIDR or `/0` fails startup; empty or `none` trusts nobody).
+The gateway default trusts nobody. The self-hosted compose default trusts loopback and the
+private ranges, because the published port binds to 127.0.0.1 and the proxy reaches it over
+a private Docker network. Throttles key global-unicast IPv6 clients by /64 (one subscriber
+usually holds a whole /64) and ULA/link-local addresses per address, so LAN devices keep
+their own buckets. `ipnet` became a direct dependency (it was already in `Cargo.lock`
+through hyper-util/reqwest). Deployment values are FA-008.

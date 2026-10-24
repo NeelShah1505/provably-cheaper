@@ -140,6 +140,9 @@ PROD_deploy:
       GATEWAY_PORT="${PROD_GATEWAY_PORT:-7006}"
       WEB_PORT="${PROD_WEB_PORT:-3000}"
       RUST_LOG="${PROD_RUST_LOG:-info,aegis_gateway=info}"
+      # Proxies whose X-Forwarded-For is believed (audit A-007). Empty keeps the compose
+      # default (private ranges); `none` when the gateway port is reached directly.
+      AEGIS_TRUSTED_PROXIES="${PROD_AEGIS_TRUSTED_PROXIES:-}"
       EOF
     # Say which required settings are empty, by name only. Never print the file: see the
     # header (audit A-003).

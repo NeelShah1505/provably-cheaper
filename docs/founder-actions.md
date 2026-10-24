@@ -10,6 +10,7 @@ exactly what to do and what it unblocks. Ordered by urgency.
 | FA-006 | High | Run the new CI checks once on the office runner before merging this branch | A deploy gate you can trust |
 | FA-001 | High | Provide provider API keys for live evals | Live quality evals (offline evals already run) |
 | FA-003 | High | Confirm the self-hosted default plan | Correct plan gating on the office server |
+| FA-008 | High | Set `AEGIS_TRUSTED_PROXIES` to your real proxy ranges (office + cloud) when deploying this branch | Login/signup throttles work per client |
 | FA-007 | Medium | Set `NEXT_PUBLIC_SALES_EMAIL` for the dashboard's Enterprise contact link | Enterprise upgrade path |
 | FA-004 | Medium | Decide whether `docs/` goes to the company GitLab | Pushing this branch |
 
@@ -95,6 +96,26 @@ deployment host with Docker** (which the existing deploy job already requires).
 The billing page's Enterprise card links to `mailto:` the address in
 `NEXT_PUBLIC_SALES_EMAIL` (default `sales@aegis.dev`, a placeholder). Set the real address
 as a build argument/env var for the web image. It is inlined at build time.
+
+## FA-008 — Trusted proxies for client IPs (audit A-007)
+
+The gateway now believes `X-Forwarded-For` / `CF-Connecting-IP` only from addresses in
+`AEGIS_TRUSTED_PROXIES`. Without the right value, either every visitor shares one
+20-per-minute login bucket (proxy not trusted), or a user inside a trusted range can claim
+another address.
+
+- **Office (aaPanel):** run `docker network inspect aapanel` on the server and put that
+  subnet in the GitLab variable `PROD_AEGIS_TRUSTED_PROXIES` (the CI env file now passes it
+  through; empty keeps the shipped default, which trusts every private range). Confirm
+  aaPanel's site config appends the client address (`proxy_set_header X-Forwarded-For
+  $proxy_add_x_forwarded_for;`). If the gateway port is reached directly with no proxy, set
+  it to `none`.
+- **Cloud (Coolify + Cloudflare):** set `AEGIS_TRUSTED_PROXIES` to the Coolify proxy
+  network's subnet (`docker network inspect coolify`) plus every range listed at
+  https://www.cloudflare.com/ips/.
+- **After deploying:** if the gateway log shows the one-time warning "ignored
+  X-Forwarded-For/CF-Connecting-IP from a peer that is not in AEGIS_TRUSTED_PROXIES", the
+  proxy is not trusted yet.
 
 ## FA-001 — Provider API keys for live evaluation
 
