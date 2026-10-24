@@ -527,9 +527,12 @@ export function EmptyState({
   action?: ReactNode;
 }) {
   return (
-    <div className="border-pending rounded-2xl border-[1.5px] bg-[var(--color-surface)] px-6 py-14 text-center">
+    <div
+      role="status"
+      className="border-pending rounded-2xl border-[1.5px] bg-[var(--color-surface)] px-6 py-14 text-center"
+    >
       <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-full border border-[var(--color-ink)] bg-[var(--color-surface2)] text-[var(--color-muted-light)]">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
+        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
           <path d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
         </svg>
       </div>
@@ -557,9 +560,12 @@ export function UpgradeRequired({
 }) {
   const router = useRouter();
   return (
-    <div className="border-pending rounded-2xl border-[1.5px] bg-[var(--color-surface)] px-6 py-14 text-center">
+    <div
+      role="status"
+      className="border-pending rounded-2xl border-[1.5px] bg-[var(--color-surface)] px-6 py-14 text-center"
+    >
       <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-full border border-[var(--color-ink)] bg-[var(--color-surface2)] text-[var(--color-muted-light)]">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
+        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
           <path strokeLinecap="round" strokeLinejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v2h8z" />
         </svg>
       </div>
@@ -579,10 +585,17 @@ export function UpgradeRequired({
   );
 }
 
+/**
+ * An error the user needs to act on. `role="alert"` makes screen readers announce it the
+ * moment it appears — a silent error is only visible to the people who can see it.
+ */
 export function ErrorState({ message }: { message: string }) {
   return (
-    <div className="rail-agent flex items-start gap-3 rounded-xl border border-[var(--color-line)] bg-[var(--color-accent-bg)] p-4">
-      <svg className="w-4 h-4 text-[var(--color-accent)] shrink-0 mt-0.5" viewBox="0 0 20 20" fill="currentColor">
+    <div
+      role="alert"
+      className="rail-agent flex items-start gap-3 rounded-xl border border-[var(--color-line)] bg-[var(--color-accent-bg)] p-4"
+    >
+      <svg aria-hidden="true" className="w-4 h-4 text-[var(--color-accent)] shrink-0 mt-0.5" viewBox="0 0 20 20" fill="currentColor">
         <path fillRule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7 4a1 1 0 11-2 0 1 1 0 012 0zm-1-9a1 1 0 00-1 1v4a1 1 0 102 0V6a1 1 0 00-1-1z" clipRule="evenodd" />
       </svg>
       <p className="text-xs font-bold text-[var(--color-accent)]">{message}</p>
