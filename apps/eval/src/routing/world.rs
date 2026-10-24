@@ -64,9 +64,18 @@ impl World {
         m.skill + delta + idio - long
     }
 
-    /// Probability that `model` answers an item of `difficulty` acceptably.
-    pub fn p_accept(&self, model: &str, task: &str, difficulty: f64, input_tokens: u64) -> f64 {
-        sigmoid((self.skill(model, task, input_tokens) - difficulty) / self.sharpness)
+    /// Probability that `model` answers an item of `difficulty` acceptably, with the
+    /// model's skill shifted by `offset` — zero except in the drift scenario, where it is a
+    /// silent regression the router is not told about.
+    pub fn p_accept_shifted(
+        &self,
+        model: &str,
+        task: &str,
+        difficulty: f64,
+        input_tokens: u64,
+        offset: f64,
+    ) -> f64 {
+        sigmoid((self.skill(model, task, input_tokens) + offset - difficulty) / self.sharpness)
     }
 
     /// Simulated wall-clock latency of one call, in milliseconds.

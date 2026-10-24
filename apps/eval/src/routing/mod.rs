@@ -6,15 +6,20 @@
 //!   2. Measure: the TEST split is routed and executed; feedback continues online.
 //!   3. Repeat for `SEEDS` seeds; report mean and standard deviation.
 //!
-//! Scenarios: `normal` (no faults) and `outage` (one provider fully down for the whole run,
-//! plus a background transient error rate on every call).
+//! Scenarios: `normal` (no faults), `outage` (one provider fully down for the whole run,
+//! plus a background transient error rate on every call), and `stream` (every request
+//! streamed, so output checks can only see what arrives before the first byte is
+//! forwarded). The ablation run adds `drift`: the model the new router relies on most
+//! silently regresses, and only a router that learns from outcomes notices.
 //!
 //! Scoring against a per-item oracle: the cheapest capable model whose acceptance
 //! probability is within `EPSILON` of the best capable model's.
 
 pub mod dataset;
+pub mod fit;
 pub mod sim;
 pub mod strategies;
+pub mod v2;
 pub mod world;
 
 use crate::util::{mean, percentile, repo_root, stdev};
@@ -60,6 +65,24 @@ pub struct Context {
 }
 
 impl Context {
+    /// The same context with every request streamed.
+    pub fn streamed(&self) -> Context {
+        Context {
+            items: self
+                .items
+                .iter()
+                .map(|item| {
+                    let mut item = item.clone();
+                    item.request.stream = true;
+                    item
+                })
+                .collect(),
+            world: self.world.clone(),
+            pricing: self.pricing.clone(),
+            configured: self.configured.clone(),
+        }
+    }
+
     pub fn load() -> Result<Context> {
         let root = repo_root();
         let items = dataset::load(&root.join("docs/evals/datasets/routing"))?;
@@ -80,16 +103,25 @@ struct Oracle {
     cheapest_acceptable_cost: i64,
 }
 
-fn oracle(ctx: &Context, item: &Item) -> Oracle {
+/// True acceptance probability of `model` on `item` under `faults`.
+fn p_true(ctx: &Context, faults: &Faults, model: &str, item: &Item) -> f64 {
+    ctx.world.p_accept_shifted(
+        model,
+        &item.task,
+        item.difficulty,
+        item.request.estimated_input_tokens(),
+        faults.skill_offset(model),
+    )
+}
+
+fn oracle(ctx: &Context, faults: &Faults, item: &Item) -> Oracle {
     let input = item.request.estimated_input_tokens();
     let out = u64::from(item.expected_output_tokens);
     let capable = strategies::capable_models(&ctx.pricing, &ctx.configured, &item.request);
     let scored: Vec<(f64, i64)> = capable
         .iter()
         .map(|m| {
-            let p = ctx
-                .world
-                .p_accept(&m.model_id, &item.task, item.difficulty, input);
+            let p = p_true(ctx, faults, &m.model_id, item);
             let c = m.cost(input, out).as_i64();
             (p, c)
         })
@@ -198,16 +230,17 @@ pub fn run_strategy(
             }
         }
         if seed == 1 {
-            dump_decisions(ctx, &name, mode, scenario, &outcomes);
+            dump_decisions(ctx, faults, &name, mode, scenario, &outcomes);
         }
         runs.push(SeedRun { outcomes });
     }
-    Ok(aggregate(ctx, &name, mode, scenario, &runs))
+    Ok(aggregate(ctx, faults, &name, mode, scenario, &runs))
 }
 
 /// With `AEGIS_EVAL_DUMP=dir`, write seed 1's per-item outcomes as JSONL for inspection.
 fn dump_decisions(
     ctx: &Context,
+    faults: &Faults,
     name: &str,
     mode: Mode,
     scenario: &str,
@@ -222,12 +255,11 @@ fn dump_decisions(
     let mut lines = String::new();
     for (idx, o) in outcomes {
         let item = &ctx.items[*idx];
-        let input = item.request.estimated_input_tokens();
-        let orc = oracle(ctx, item);
+        let orc = oracle(ctx, faults, item);
         let p_final = o
             .final_model
             .as_deref()
-            .map(|m| ctx.world.p_accept(m, &item.task, item.difficulty, input));
+            .map(|m| p_true(ctx, faults, m, item));
         lines.push_str(
             &serde_json::json!({
                 "id": item.id, "task": item.task, "d": item.difficulty, "req": item.request.model,
@@ -243,8 +275,15 @@ fn dump_decisions(
     let _ = std::fs::write(path, lines);
 }
 
-fn aggregate(ctx: &Context, name: &str, mode: Mode, scenario: &str, runs: &[SeedRun]) -> Metrics {
-    let oracles: Vec<Oracle> = ctx.items.iter().map(|i| oracle(ctx, i)).collect();
+fn aggregate(
+    ctx: &Context,
+    faults: &Faults,
+    name: &str,
+    mode: Mode,
+    scenario: &str,
+    runs: &[SeedRun],
+) -> Metrics {
+    let oracles: Vec<Oracle> = ctx.items.iter().map(|i| oracle(ctx, faults, i)).collect();
     let mut pass_rates = Vec::new();
     let mut costs = Vec::new();
     let mut latencies = Vec::new();
@@ -288,9 +327,7 @@ fn aggregate(ctx: &Context, name: &str, mode: Mode, scenario: &str, runs: &[Seed
                     under += 1.0;
                 }
                 Some(model) => {
-                    let p = ctx
-                        .world
-                        .p_accept(model, &item.task, item.difficulty, input);
+                    let p = p_true(ctx, faults, model, item);
                     let model_cost = ctx
                         .pricing
                         .cost(model, input, u64::from(item.expected_output_tokens))
@@ -311,9 +348,7 @@ fn aggregate(ctx: &Context, name: &str, mode: Mode, scenario: &str, runs: &[Seed
                         } else {
                             BEST_FIRST[0].to_string()
                         };
-                        let p_req =
-                            ctx.world
-                                .p_accept(&requested, &item.task, item.difficulty, input);
+                        let p_req = p_true(ctx, faults, &requested, item);
                         if p < p_req - 0.02 {
                             crit_down += 1.0;
                         }
@@ -453,13 +488,84 @@ pub fn run(strategies: &[(&str, StrategyFactory)]) -> Result<Vec<Metrics>> {
     let outage = Faults {
         down_provider: Some(ctx.world.outages.down_provider.clone()),
         transient_error_rate: ctx.world.outages.transient_error_rate,
+        drift: None,
     };
+    let streamed = ctx.streamed();
     let mut all = Vec::new();
-    for (scenario, faults) in [("normal", &normal), ("outage", &outage)] {
+    for (scenario, faults, context) in [
+        ("normal", &normal, &ctx),
+        ("outage", &outage, &ctx),
+        ("stream", &normal, &streamed),
+    ] {
         for mode in [Mode::Quality, Mode::Balanced, Mode::Economy] {
             for (_, make) in strategies {
-                all.push(run_strategy(&ctx, make.as_ref(), mode, scenario, faults)?);
+                all.push(run_strategy(
+                    context,
+                    make.as_ref(),
+                    mode,
+                    scenario,
+                    faults,
+                )?);
             }
+        }
+    }
+    relate_to_best(&mut all);
+    Ok(all)
+}
+
+/// Hyperparameter tuning on the TRAIN split only: train items are the measured set (no
+/// warm-up), and every strategy is run in `mode`. Strategies that estimate difficulty must
+/// use cross-fitted models (`fit::cross_fitted_models`) so their estimates are
+/// out-of-sample. The test split is not loaded into the run at all.
+pub fn run_tuning(strategies: &[(String, StrategyFactory)], mode: Mode) -> Result<Vec<Metrics>> {
+    let mut ctx = Context::load()?;
+    ctx.items = ctx
+        .items
+        .into_iter()
+        .filter(|i| i.split == Split::Train)
+        .map(|mut i| {
+            i.split = Split::Test;
+            i
+        })
+        .collect();
+    let normal = Faults::default();
+    let mut all = Vec::new();
+    for (_, make) in strategies {
+        all.push(run_strategy(
+            &ctx,
+            make.as_ref(),
+            mode,
+            "tune-train",
+            &normal,
+        )?);
+    }
+    relate_to_best(&mut all);
+    Ok(all)
+}
+
+/// Ablations, balanced mode: each scenario runs `strategies` side by side, plus `drift`,
+/// where `drifted_model` silently loses `drift` skill on every task for the whole run.
+pub fn run_ablations(
+    strategies: &[(&str, StrategyFactory)],
+    drifted_model: &str,
+    drift: f64,
+) -> Result<Vec<Metrics>> {
+    let ctx = Context::load()?;
+    let normal = Faults::default();
+    let drifted = Faults {
+        drift: Some((drifted_model.to_string(), drift)),
+        ..Faults::default()
+    };
+    let mut all = Vec::new();
+    for (scenario, faults) in [("normal", &normal), ("drift", &drifted)] {
+        for (_, make) in strategies {
+            all.push(run_strategy(
+                &ctx,
+                make.as_ref(),
+                Mode::Balanced,
+                scenario,
+                faults,
+            )?);
         }
     }
     relate_to_best(&mut all);

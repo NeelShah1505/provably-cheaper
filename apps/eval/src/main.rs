@@ -2,7 +2,9 @@
 //!
 //! ```text
 //! aegis-eval catalog                     # dump the seed model catalogue the router sees
+//! aegis-eval fit [--write]               # fit routing v2's difficulty model (train split)
 //! aegis-eval routing     [--out DIR]     # routing eval, every strategy
+//! aegis-eval routing-ablations [--out DIR] [--drift-model ID]  # v2 ablations + drift
 //! aegis-eval cache       [--out DIR]     # caching eval, every strategy
 //! aegis-eval compression [--out DIR]     # compression eval, every strategy
 //! aegis-eval all         [--out DIR]     # all three
@@ -28,7 +30,9 @@ use routing::sim::Strategy;
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(command) = args.first().map(String::as_str) else {
-        bail!("usage: aegis-eval <catalog|routing|cache|compression|all> [--out DIR]");
+        bail!(
+            "usage: aegis-eval <catalog|fit|routing|routing-ablations|cache|compression|all> [--out DIR]"
+        );
     };
     let out = flag_value(&args, "--out")
         .map(PathBuf::from)
@@ -36,7 +40,15 @@ fn main() -> Result<()> {
 
     match command {
         "catalog" => catalog::run(),
+        "fit" => routing::fit::run(args.iter().any(|a| a == "--write")),
         "routing" => run_routing(&out),
+        "routing-tune" => run_routing_tune(),
+        "routing-ablations" => run_routing_ablations(
+            &out,
+            flag_value(&args, "--drift-model")
+                .as_deref()
+                .unwrap_or(DEFAULT_DRIFT_MODEL),
+        ),
         "cache" => run_cache(&out),
         "compression" => run_compression(&out),
         "all" => run_routing(&out)
@@ -71,7 +83,171 @@ fn routing_strategies() -> Vec<(&'static str, Factory)> {
             "legacy",
             Box::new(|| Box::new(routing::strategies::Legacy::new()) as Box<dyn Strategy>),
         ),
+        (
+            "v2",
+            Box::new(|| {
+                Box::new(routing::v2::V2::new(routing::v2::V2Config::standard()))
+                    as Box<dyn Strategy>
+            }),
+        ),
     ]
+}
+
+/// The model the drift ablation silently degrades: the one routing v2 serves most in
+/// balanced mode on the normal scenario (see the ablation report).
+const DEFAULT_DRIFT_MODEL: &str = "mistral/mistral-large-2512";
+/// How much skill the drifted model silently loses on every task.
+const DRIFT: f64 = -0.15;
+/// Standard deviation of the noise added to every registry prior in the noisy-priors
+/// ablation — larger than the simulator's hidden per-(model, task) deviation (0.03).
+const PRIOR_NOISE: f64 = 0.05;
+
+fn ablation_strategies() -> Vec<(&'static str, Factory)> {
+    use routing::v2::{V2Config, V2};
+    vec![
+        (
+            "legacy",
+            Box::new(|| Box::new(routing::strategies::Legacy::new()) as Box<dyn Strategy>),
+        ),
+        (
+            "v2",
+            Box::new(|| Box::new(V2::new(V2Config::standard())) as Box<dyn Strategy>),
+        ),
+        (
+            "v2-no-cascade",
+            Box::new(|| {
+                Box::new(V2::new(V2Config {
+                    label: "v2-no-cascade".into(),
+                    cascade: false,
+                    ..V2Config::standard()
+                })) as Box<dyn Strategy>
+            }),
+        ),
+        (
+            "v2-no-feedback",
+            Box::new(|| {
+                Box::new(V2::new(V2Config {
+                    label: "v2-no-feedback".into(),
+                    feedback: false,
+                    ..V2Config::standard()
+                })) as Box<dyn Strategy>
+            }),
+        ),
+        (
+            "v2-explicit-critical",
+            Box::new(|| {
+                Box::new(V2::new(V2Config {
+                    label: "v2-explicit-critical".into(),
+                    explicit_critical: true,
+                    ..V2Config::standard()
+                })) as Box<dyn Strategy>
+            }),
+        ),
+        (
+            "v2-oracle-difficulty",
+            Box::new(|| {
+                Box::new(V2::new(V2Config {
+                    label: "v2-oracle-difficulty (upper bound)".into(),
+                    oracle_difficulty: true,
+                    ..V2Config::standard()
+                })) as Box<dyn Strategy>
+            }),
+        ),
+        (
+            "v2-noisy-priors",
+            Box::new(|| {
+                Box::new(V2::new(V2Config {
+                    label: "v2-noisy-priors".into(),
+                    registry: routing::v2::noisy_registry(PRIOR_NOISE, 20261024),
+                    ..V2Config::standard()
+                })) as Box<dyn Strategy>
+            }),
+        ),
+    ]
+}
+
+/// Tolerances tried per mode by `routing-tune`.
+const EPSILON_GRID: [f64; 9] = [0.002, 0.005, 0.01, 0.015, 0.02, 0.03, 0.05, 0.08, 0.12];
+
+/// Choose routing v2's per-mode tolerance on the train split (5-fold cross-fitted
+/// difficulty, test split untouched). Prints, per mode, the quality/cost frontier against
+/// passthrough and legacy on the same items.
+fn run_routing_tune() -> Result<()> {
+    use routing::v2::{V2Config, V2};
+    let items = routing::dataset::load(&util::repo_root().join("docs/evals/datasets/routing"))?;
+    let folds = std::sync::Arc::new(routing::fit::cross_fitted_models(&items, 5));
+    for mode in [
+        routing::sim::Mode::Quality,
+        routing::sim::Mode::Balanced,
+        routing::sim::Mode::Economy,
+    ] {
+        let mut strategies: Vec<(String, Factory)> = vec![
+            (
+                "passthrough".into(),
+                Box::new(|| {
+                    Box::new(routing::strategies::Passthrough {
+                        anchor: "openai/gpt-5".into(),
+                    }) as Box<dyn Strategy>
+                }),
+            ),
+            (
+                "legacy".into(),
+                Box::new(|| Box::new(routing::strategies::Legacy::new()) as Box<dyn Strategy>),
+            ),
+        ];
+        for epsilon in EPSILON_GRID {
+            let folds = folds.clone();
+            strategies.push((
+                format!("v2 eps={epsilon}"),
+                Box::new(move || {
+                    Box::new(V2::new(V2Config {
+                        label: format!("v2 eps={epsilon}"),
+                        epsilon: Some(epsilon),
+                        fold_models: Some(folds.clone()),
+                        ..V2Config::standard()
+                    })) as Box<dyn Strategy>
+                }),
+            ));
+        }
+        let metrics = routing::run_tuning(&strategies, mode)?;
+        println!(
+            "\n## {} (train split, cross-fitted difficulty)\n",
+            mode.as_str()
+        );
+        println!("| strategy | pass | cost vs passthrough | routing acc. | under | over | crit. downgrades |");
+        println!("|---|---|---|---|---|---|---|");
+        for m in &metrics {
+            println!(
+                "| {} | {:.1}% | {} | {:.1}% | {:.1}% | {:.1}% | {:.1} |",
+                m.strategy,
+                m.pass_rate * 100.0,
+                m.cost_vs_passthrough
+                    .map(|c| format!("{:.1}%", c * 100.0))
+                    .unwrap_or_else(|| "-".into()),
+                m.routing_accuracy * 100.0,
+                m.under_routed * 100.0,
+                m.over_routed * 100.0,
+                m.critical_downgrades
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_routing_ablations(out: &Path, drift_model: &str) -> Result<()> {
+    let metrics = routing::run_ablations(&ablation_strategies(), drift_model, DRIFT)?;
+    ensure_dir(out)?;
+    std::fs::write(
+        out.join("routing-ablations.json"),
+        serde_json::to_string_pretty(&metrics)?,
+    )?;
+    let table = format!(
+        "Balanced mode. Drift: `{drift_model}` silently loses {DRIFT} skill on every task.\n\n{}",
+        routing::markdown(&metrics)
+    );
+    std::fs::write(out.join("routing-ablations.md"), &table)?;
+    println!("{table}");
+    Ok(())
 }
 
 fn run_routing(out: &Path) -> Result<()> {

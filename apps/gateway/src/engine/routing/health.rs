@@ -1,0 +1,259 @@
+//! Provider health for routing v2: per credential, provider-side errors only.
+//!
+//! Two defects in the legacy breaker (`engine::fallback::ProviderHealth`) shape this one:
+//!
+//! * **Cross-tenant blast radius (audit A-018).** Health was keyed by provider alone and fed
+//!   by every error, including the caller's own 400s and one organisation's revoked BYOK
+//!   key (401) or exhausted quota (429): five of those opened the circuit for every tenant
+//!   on the replica. Here health is keyed by `(provider, credential scope)` — the
+//!   deployment's pooled key and each organisation's own key are separate — and only
+//!   provider-side failures (5xx, timeouts, connection errors) count. A 429 is a cooldown on
+//!   that credential, honouring `Retry-After`, not a verdict on the provider.
+//! * **Leaked probe slot (A-024).** A half-open provider admitted one probe and waited for
+//!   its result; when the call switched credentials the result never came back and the
+//!   provider stayed half-open and skipped forever. Here a probe is a lease that expires, so
+//!   a lost result costs one probe interval, not the provider.
+//!
+//! Time is passed in, so the breaker is deterministic under test and in the offline eval.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// Consecutive provider-side errors that open the circuit.
+const OPEN_AFTER: u32 = 3;
+const BASE_OPEN: Duration = Duration::from_secs(15);
+const MAX_OPEN: Duration = Duration::from_secs(120);
+/// How long a half-open probe may stay unreported before another is allowed.
+const PROBE_LEASE: Duration = Duration::from_secs(20);
+const DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(2);
+
+/// What happened on one call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallOutcome {
+    Success,
+    /// 5xx, timeout, connection refused or reset: the provider is unwell.
+    ProviderError,
+    /// 429 on this credential.
+    RateLimited {
+        retry_after: Option<Duration>,
+    },
+    /// 4xx other than 408/429: the request or the credential is wrong, not the provider.
+    ClientError,
+}
+
+/// Whether a call may be attempted now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+    Allowed,
+    /// Half-open: this call is the probe.
+    Probe,
+    Rejected,
+}
+
+#[derive(Debug, Clone, Default)]
+struct State {
+    consecutive_errors: u32,
+    opens: u32,
+    open_until: Option<Instant>,
+    probe_lease_until: Option<Instant>,
+    cooldown_until: Option<Instant>,
+}
+
+/// Health by `(provider, credential scope)`.
+#[derive(Debug, Default)]
+pub struct HealthBook {
+    states: Mutex<HashMap<(String, String), State>>,
+}
+
+impl HealthBook {
+    pub fn new() -> HealthBook {
+        HealthBook::default()
+    }
+
+    /// May a call go to `provider` on `scope` at `now`? A `Probe` answer claims the probe
+    /// lease; report its outcome with [`HealthBook::record`].
+    pub fn admit(&self, provider: &str, scope: &str, now: Instant) -> Admission {
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = states.get_mut(&(provider.to_string(), scope.to_string())) else {
+            return Admission::Allowed;
+        };
+        if state.cooldown_until.is_some_and(|until| now < until) {
+            return Admission::Rejected;
+        }
+        match state.open_until {
+            None => Admission::Allowed,
+            Some(until) if now < until => Admission::Rejected,
+            Some(_) => {
+                if state.probe_lease_until.is_some_and(|lease| now < lease) {
+                    Admission::Rejected
+                } else {
+                    state.probe_lease_until = Some(now + PROBE_LEASE);
+                    Admission::Probe
+                }
+            }
+        }
+    }
+
+    /// Would [`HealthBook::admit`] allow a call, without claiming a probe? For filtering
+    /// candidates at planning time.
+    pub fn is_available(&self, provider: &str, scope: &str, now: Instant) -> bool {
+        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = states.get(&(provider.to_string(), scope.to_string())) else {
+            return true;
+        };
+        if state.cooldown_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        match state.open_until {
+            None => true,
+            Some(until) if now < until => false,
+            Some(_) => state.probe_lease_until.is_none_or(|lease| now >= lease),
+        }
+    }
+
+    pub fn record(&self, provider: &str, scope: &str, outcome: CallOutcome, now: Instant) {
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let state = states
+            .entry((provider.to_string(), scope.to_string()))
+            .or_default();
+        match outcome {
+            CallOutcome::Success => {
+                *state = State::default();
+            }
+            CallOutcome::ClientError => {
+                // Not the provider's fault: neither a failure nor proof of health.
+            }
+            CallOutcome::RateLimited { retry_after } => {
+                state.cooldown_until =
+                    Some(now + retry_after.unwrap_or(DEFAULT_RATE_LIMIT_COOLDOWN));
+            }
+            CallOutcome::ProviderError => {
+                state.consecutive_errors += 1;
+                let half_open_probe_failed = state.open_until.is_some_and(|until| now >= until);
+                if state.consecutive_errors >= OPEN_AFTER || half_open_probe_failed {
+                    state.opens += 1;
+                    let backoff = BASE_OPEN
+                        .saturating_mul(1u32 << (state.opens - 1).min(4))
+                        .min(MAX_OPEN);
+                    state.open_until = Some(now + backoff);
+                    state.probe_lease_until = None;
+                }
+            }
+        }
+    }
+}
+
+/// Delay before retry `attempt` (0-based): exponential with full jitter, capped, and never
+/// shorter than a provider's `Retry-After`. `jitter` is a uniform draw in [0, 1) supplied by
+/// the caller, so the schedule is testable and the offline eval stays deterministic.
+pub fn retry_delay(attempt: u32, retry_after: Option<Duration>, jitter: f64) -> Duration {
+    let base_ms = 100u64.saturating_mul(1u64 << attempt.min(6));
+    let capped = base_ms.min(2_000);
+    let delay = Duration::from_millis((capped as f64 * jitter.clamp(0.0, 1.0)) as u64);
+    match retry_after {
+        Some(after) if after > delay => after,
+        _ => delay,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_errors_open_the_circuit_for_that_credential_only() {
+        let book = HealthBook::new();
+        let t = Instant::now();
+        for _ in 0..OPEN_AFTER {
+            book.record("openai", "org-a", CallOutcome::ProviderError, t);
+        }
+        assert_eq!(book.admit("openai", "org-a", t), Admission::Rejected);
+        assert_eq!(book.admit("openai", "pool", t), Admission::Allowed);
+        assert_eq!(book.admit("openai", "org-b", t), Admission::Allowed);
+    }
+
+    #[test]
+    fn client_errors_never_open_the_circuit() {
+        // Audit A-018: one tenant's bad requests or revoked key took the provider down for all.
+        let book = HealthBook::new();
+        let t = Instant::now();
+        for _ in 0..50 {
+            book.record("openai", "pool", CallOutcome::ClientError, t);
+        }
+        assert_eq!(book.admit("openai", "pool", t), Admission::Allowed);
+    }
+
+    #[test]
+    fn rate_limits_cool_down_without_opening() {
+        let book = HealthBook::new();
+        let t = Instant::now();
+        book.record(
+            "anthropic",
+            "org-a",
+            CallOutcome::RateLimited {
+                retry_after: Some(Duration::from_secs(5)),
+            },
+            t,
+        );
+        assert_eq!(
+            book.admit("anthropic", "org-a", t + Duration::from_secs(1)),
+            Admission::Rejected
+        );
+        assert_eq!(
+            book.admit("anthropic", "org-a", t + Duration::from_secs(6)),
+            Admission::Allowed
+        );
+    }
+
+    #[test]
+    fn half_open_admits_one_probe_and_a_lost_probe_lease_expires() {
+        // Audit A-024: a probe whose result never came back stranded the provider forever.
+        let book = HealthBook::new();
+        let t = Instant::now();
+        for _ in 0..OPEN_AFTER {
+            book.record("google", "pool", CallOutcome::ProviderError, t);
+        }
+        let after_open = t + BASE_OPEN + Duration::from_millis(1);
+        assert_eq!(book.admit("google", "pool", after_open), Admission::Probe);
+        assert_eq!(
+            book.admit("google", "pool", after_open),
+            Admission::Rejected
+        );
+        // The probe's result is lost. After the lease, another probe is allowed.
+        let later = after_open + PROBE_LEASE + Duration::from_millis(1);
+        assert_eq!(book.admit("google", "pool", later), Admission::Probe);
+        book.record("google", "pool", CallOutcome::Success, later);
+        assert_eq!(book.admit("google", "pool", later), Admission::Allowed);
+    }
+
+    #[test]
+    fn a_failed_probe_reopens_for_longer() {
+        let book = HealthBook::new();
+        let t = Instant::now();
+        for _ in 0..OPEN_AFTER {
+            book.record("google", "pool", CallOutcome::ProviderError, t);
+        }
+        let probe_at = t + BASE_OPEN + Duration::from_millis(1);
+        assert_eq!(book.admit("google", "pool", probe_at), Admission::Probe);
+        book.record("google", "pool", CallOutcome::ProviderError, probe_at);
+        assert!(!book.is_available("google", "pool", probe_at + BASE_OPEN));
+        assert!(book.is_available(
+            "google",
+            "pool",
+            probe_at + BASE_OPEN * 2 + Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn retry_delays_grow_jitter_and_honour_retry_after() {
+        assert_eq!(retry_delay(0, None, 0.0), Duration::ZERO);
+        assert_eq!(retry_delay(0, None, 0.999), Duration::from_millis(99));
+        assert_eq!(retry_delay(3, None, 0.5), Duration::from_millis(400));
+        assert_eq!(retry_delay(10, None, 0.999), Duration::from_millis(1_998));
+        assert_eq!(
+            retry_delay(0, Some(Duration::from_secs(3)), 0.5),
+            Duration::from_secs(3)
+        );
+    }
+}

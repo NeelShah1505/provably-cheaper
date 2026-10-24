@@ -121,6 +121,18 @@ pub trait Strategy {
 pub struct Faults {
     pub down_provider: Option<String>,
     pub transient_error_rate: f64,
+    /// A model silently regresses by this much skill on every task (drift scenario).
+    pub drift: Option<(String, f64)>,
+}
+
+impl Faults {
+    /// Skill offset the world applies to `model` under these faults.
+    pub fn skill_offset(&self, model: &str) -> f64 {
+        match &self.drift {
+            Some((drifted, offset)) if drifted == model => *offset,
+            _ => 0.0,
+        }
+    }
 }
 
 const MAX_CALLS: usize = 6;
@@ -195,7 +207,13 @@ pub fn execute(
             continue;
         }
 
-        let response = synthesize(item, &cand.model, world, seed);
+        let response = synthesize(
+            item,
+            &cand.model,
+            world,
+            seed,
+            faults.skill_offset(&cand.model),
+        );
         cost_mc += pricing
             .cost(&cand.model, input_tokens, response.output_tokens)
             .map(|c| c.as_i64())
@@ -251,10 +269,23 @@ pub fn execute(
     }
 }
 
-/// What `model` would answer for `item`, under seed `seed`.
-pub fn synthesize(item: &Item, model: &str, world: &World, seed: u64) -> SimResponse {
+/// What `model` would answer for `item`, under seed `seed`, with its skill shifted by
+/// `skill_offset` (zero outside the drift scenario).
+pub fn synthesize(
+    item: &Item,
+    model: &str,
+    world: &World,
+    seed: u64,
+    skill_offset: f64,
+) -> SimResponse {
     let input_tokens = item.request.estimated_input_tokens();
-    let p = world.p_accept(model, &item.task, item.difficulty, input_tokens);
+    let p = world.p_accept_shifted(
+        model,
+        &item.task,
+        item.difficulty,
+        input_tokens,
+        skill_offset,
+    );
     let seed_s = seed.to_string();
     let mut rng = Rng::keyed(&[&seed_s, &item.id, model, "accept"]);
     let acceptable = rng.uniform() < p;
