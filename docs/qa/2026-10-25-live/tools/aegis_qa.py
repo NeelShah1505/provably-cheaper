@@ -166,9 +166,42 @@ def call(
     verdict, reason = judge(record, parsed) if judge else ("RECORDED", "")
     record["verdict"] = verdict
     record["reason"] = reason
+    # Numbered at write time: a judge call made inside `judge` writes its own line first.
+    record["n"] = _next_n()
     with LOG.open("a") as f:
         f.write(json.dumps(record) + "\n")
     return record
+
+
+def run_untrusted_python(code: str, harness: str, timeout_s: int = 10) -> dict:
+    """Run model-written code in a separate, isolated interpreter and return its JSON report.
+
+    The code comes from a model's answer, so it never runs in this process: a child
+    `python3 -I` in an empty temporary directory, with a timeout, no inherited environment
+    beyond PATH, and stdin closed.
+    """
+    import subprocess
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        script = Path(tmp) / "answer_check.py"
+        script.write_text(code + "\n\n" + harness)
+        try:
+            out = subprocess.run(
+                ["python3", "-I", str(script)],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                stdin=subprocess.DEVNULL,
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+            )
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "error": f"timed out after {timeout_s}s"}
+        lines = [l for l in out.stdout.splitlines() if l.startswith("{")]
+        if not lines:
+            return {"ok": False, "error": (out.stderr or out.stdout)[-300:]}
+        return json.loads(lines[-1])
 
 
 def _summarise(body: dict) -> str:

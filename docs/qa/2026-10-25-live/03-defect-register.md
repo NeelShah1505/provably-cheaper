@@ -25,6 +25,7 @@ deployment's own request log and audit trail).
 | LQ-014 | P2 | As a member, `/security` calls `GET /api/audit-log` and `/team` calls `GET /api/org/settings/email`; both answer 403 and the browser console shows errors. Member views should not call admin-only APIs (or should render the permission state quietly) | P track (page states) |
 | LQ-015 | P3 | No dashboard page has an `<h1>`; screen readers get no page title heading | P track |
 | LQ-016 | PASS | Cost header equals usage × catalogue price to the micro-dollar for gemini-flash-latest, gemini-pro-latest, gemini-3.8-flash (requests 26–28); exact-repeat cache hit served at $0 (requests 30–31) | — |
+| LQ-017 | **P1** | As the owner, `GET /api/org/settings/email` answers **500** on `/settings` and `/team`: `repo::get_org_email_settings` decodes `settings->'email'` as a non-optional JSON value, and an org that never saved email settings has SQL NULL there | fixed in the secrets track (wave 3a C, `ef7ecbc`); merge pending review |
 | LQ-012 | info | `x-api-key: <aegis key>` is accepted as authentication on the OpenAI-shaped endpoint (Anthropic SDK compatibility); worth stating in the API docs | open |
 
 Phase 1 authentication and validation checks (no spend, requests 17–25): missing key → 401
