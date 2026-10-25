@@ -2480,8 +2480,9 @@ async fn a016_a_stalled_byok_stream_is_cut_with_an_error_and_never_cached() {
 /// SQL scripts that track Q (pricing) owned when this check was written, so their guard
 /// could not land with it. Each entry must be removed once its guard lands — the check
 /// fails while a guarded script is still listed, so the exemption cannot outlive the fix.
-/// `scripts/seed.sql`: the guard is in commit ecaf6f3 (track G), with the name pattern
-/// tightened as in `scripts/dev-demo-accounts.sql`.
+/// `scripts/seed.sql` needs the same guard as `scripts/dev-demo-accounts.sql`: the header
+/// warning, the `-v i_am_local_dev` flag and the `current_database()` name check, all
+/// before its first write (or its dev account and key move out of it).
 const A001_GUARD_PENDING_IN_ANOTHER_TRACK: &[&str] = &["seed.sql"];
 
 /// `scripts/seed.sql` creates a platform admin (`is_admin`, cross-tenant access to
