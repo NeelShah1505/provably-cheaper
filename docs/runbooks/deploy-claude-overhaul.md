@@ -113,8 +113,18 @@ rollback.
   - `api_keys.encrypted_key_version`, which marks existing recoverable copies as version 1.
     **Nothing is deleted.**
 
-Both migrations only add. The previous release runs unchanged against the new schema, which
-is what makes the rollback below safe.
+- **0026** (hotfix) sets `is_active = false` on the nine Gemini 2.5 rows (google/, bare and
+  vertex/ ids). The rows stay and stay priced; the router stops choosing them. Undo: the same
+  UPDATE with `true`.
+- **0027** (hotfix) corrects Gemini prices that migration 0023 had overwritten by pattern
+  (3.x Flash $0.75/$3.75, 3.1 Pro Preview and `gemini-pro-latest` $2/$12 with a $4/$18 tier
+  past 200k tokens, 2.5 Flash $0.30/$2.50). It closes each wrong row and inserts a new one —
+  requests already billed keep the price they were billed at. Undo: close the new rows and
+  re-open the old ones (each old row's `effective_to` equals its replacement's
+  `effective_from`).
+
+All four only add or version rows. The previous release runs unchanged against the new
+schema, which is what makes the rollback below safe.
 
 ## 5. Verify (about 5 minutes)
 
