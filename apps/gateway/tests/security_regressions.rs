@@ -4595,7 +4595,8 @@ async fn lq004_an_org_whose_google_listing_lacks_gemini_2_5_pro_sees_it_not_list
 
     // The router does not choose what the key cannot call: an `auto` request is routed
     // among the models the listing has, never to 3.6 Flash.
-    let send = |model: &str| {
+    // Each request its own conversation, so the first one's affinity does not pin the next.
+    let send = |model: &str, prompt: &str| {
         let state = state.clone();
         let request = axum::http::Request::builder()
             .method("POST")
@@ -4605,7 +4606,7 @@ async fn lq004_an_org_whose_google_listing_lacks_gemini_2_5_pro_sees_it_not_list
             .body(axum::body::Body::from(
                 serde_json::json!({
                     "model": model,
-                    "messages": [{"role": "user", "content": "Reply with the word ok."}]
+                    "messages": [{"role": "user", "content": prompt}]
                 })
                 .to_string(),
             ))
@@ -4623,7 +4624,7 @@ async fn lq004_an_org_whose_google_listing_lacks_gemini_2_5_pro_sees_it_not_list
             (status, served, explanation)
         }
     };
-    let (status, served, explanation) = send("auto").await;
+    let (status, served, explanation) = send("auto", "Reply with the word ok.").await;
     assert_eq!(status, StatusCode::OK, "{explanation}");
     assert!(
         ["google/gemini-3.8-flash", "google/gemini-3.1-pro-preview"].contains(&served.as_str()),
@@ -4644,7 +4645,8 @@ async fn lq004_an_org_whose_google_listing_lacks_gemini_2_5_pro_sees_it_not_list
     // named model (`lq004_a_named_model_the_listing_lacks_is_tried_and_its_404_substitutes_it`);
     // the listing alone did, with an explanation that was false for a model priced or
     // granted since the listing was taken (track Q review round 3).
-    let (status, served, explanation) = send("google/gemini-3.6-flash").await;
+    let (status, served, explanation) =
+        send("google/gemini-3.6-flash", "Reply with the word yes.").await;
     assert_eq!(status, StatusCode::OK, "{explanation}");
     assert_eq!(served, "google/gemini-3.6-flash", "{explanation}");
     assert!(
