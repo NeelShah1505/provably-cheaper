@@ -564,9 +564,9 @@ impl Router {
     }
 
     /// Passthrough, unless the requested model cannot be served as asked. When only the
-    /// organisation's credentials cannot reach it (`credential_gap`), the cheapest
-    /// reachable model at its tier or above serves it; when the plan forbids it outright,
-    /// the key's allow-list excludes it or its provider's circuit is open, the best model
+    /// organisation's credentials cannot reach it (`credential_gap`) or its provider's
+    /// circuit is open, the cheapest reachable model at its tier or above serves it; when
+    /// the plan forbids it outright or the key's allow-list excludes it, the best model
     /// that is allowed — rather than returning an error.
     #[allow(clippy::too_many_arguments)]
     fn passthrough_capped(
@@ -633,17 +633,21 @@ impl Router {
                 .filter(move |m| is_reachable(m, pricing, inputs))
                 .filter(move |m| health.is_available(&m.provider))
         };
-        // The plan, the key's allow-list and the provider's health all permit the model;
-        // only the organisation's credentials cannot reach it (no key for its provider, or
-        // the provider answered "no such model" for it). Serve
-        // the cheapest reachable model at its tier or above — the rule the fallback chain's
-        // alternates follow (`openai_compat::alternates_for`): never weaker than what was
-        // asked for, and never dearer than it needs to be. The "best available" rule below
-        // served such a request on the most expensive model the org could reach — a
-        // $0.30 / $2.50 Flash request billed at $10 / $50 for a day after one 404, for every
-        // pooled org at once under the `pool` scope, past a budget reservation projected
-        // on the requested model (fix round 2 review; "never route up", above).
-        let like_for_like = if allowed_by_plan && allowed_by_list && provider_up {
+        // The plan and the key's allow-list both permit the model; only something the
+        // caller did not choose stops it being served — the organisation's credentials
+        // cannot reach it (no key for its provider, or the provider answered "no such
+        // model" for it), or its provider's circuit is open. Serve the cheapest reachable
+        // model at its tier or above — the rule the fallback chain's alternates follow
+        // (`openai_compat::alternates_for`): never weaker than what was asked for, and
+        // never dearer than it needs to be. The "best available" rule below served such a
+        // request on the most expensive model the org could reach — a $0.30 / $2.50 Flash
+        // request billed at $10 / $50 for a day after one 404, for every pooled org at once
+        // under the `pool` scope, past a budget reservation projected on the requested
+        // model (fix round 2 review; "never route up", above). An open circuit is the same
+        // hazard and wider: the circuit is global, so every organisation's complex request
+        // for the downed provider's models was served on GPT-6 Astra or Fable at $10 / $50
+        // — a Haiku 5.5 request at 100x its price (integration review, release 2).
+        let like_for_like = if allowed_by_plan && allowed_by_list {
             permitted()
                 .filter(|m| m.tier >= requested.tier)
                 .min_by(|a, b| {
@@ -654,10 +658,12 @@ impl Router {
         } else {
             None
         };
-        // Otherwise — above the plan's tier, outside the allow-list, a provider whose
-        // circuit is open, or nothing reachable at the requested tier — the best available
-        // model, not the cheapest: the caller asked for something they cannot have, so give
-        // them the closest thing rather than the weakest.
+        // Otherwise — above the plan's tier, outside the allow-list, or nothing reachable
+        // at the requested tier — the best available model, not the cheapest: the caller
+        // asked for something they cannot have, so give them the closest thing rather than
+        // the weakest. With nothing reachable at the requested tier or above, the best
+        // available is below the requested tier, so it never costs more per token than a
+        // like-for-like substitute would have.
         let fallback = like_for_like.or_else(|| {
             permitted().max_by(|a, b| {
                 a.tier
@@ -984,19 +990,36 @@ fn substitution_explanation(
     pooled_keys: bool,
 ) -> String {
     use crate::engine::reachability::Unreachable;
+    // Within the plan and the allow-list, a credential gap or an open circuit is served by
+    // the cheapest reachable model at the requested tier or above (`passthrough_capped`);
+    // the wording says which rule chose it.
+    let like_for_like = allowed_by_plan && allowed_by_list && served.tier >= requested.tier;
     if !provider_up {
+        let chosen = if like_for_like {
+            format!(
+                "the cheapest available model at its tier or above, {}",
+                served.model_id
+            )
+        } else if !allowed_by_plan || !allowed_by_list {
+            format!(
+                "the best available model your plan and allowed-model list permit, {}",
+                served.model_id
+            )
+        } else {
+            format!(
+                "the best available model, {} (nothing at {}'s tier was available)",
+                served.model_id, requested.model_id
+            )
+        };
         return format!(
-            "{} was unavailable ({} circuit is open), so this request was served by the \
-             closest available model, {}. This substitution was not a cost optimisation \
-             and may cost more than the model you asked for — compare x-aegis-cost against \
+            "{} was unavailable ({} circuit is open), so this request was served by \
+             {chosen}. This substitution was not a cost optimisation, and its price can \
+             differ from the model you asked for — compare x-aegis-cost against \
              x-aegis-baseline-cost.",
-            requested.model_id, requested.provider, served.model_id
+            requested.model_id, requested.provider
         );
     }
-    // Within the plan and the allow-list, a credential gap is served by the cheapest
-    // reachable model at the requested tier or above (`passthrough_capped`); the wording
-    // says which rule chose it.
-    let chosen = if allowed_by_plan && allowed_by_list && served.tier >= requested.tier {
+    let chosen = if like_for_like {
         format!(
             "the cheapest model your keys can reach at its tier or above, {}",
             served.model_id
@@ -1543,9 +1566,10 @@ mod tests {
             "the explanation must say the provider was down: {joined}"
         );
         assert!(
-            joined.contains("may cost more"),
-            "an outage substitution picks the best available model, which can cost more \
-             than the one requested — the customer must be told: {joined}"
+            joined.contains("not a cost optimisation")
+                && joined.contains("x-aegis-baseline-cost"),
+            "an outage substitution's price can differ from the model requested — the \
+             customer must be told where to compare: {joined}"
         );
     }
 
@@ -3060,6 +3084,166 @@ mod tests {
         let best_mid = table
             .all()
             .filter(|m| m.tier == ModelTier::Mid && m.supports_chat)
+            .map(|m| m.blended_per_mtok())
+            .max()
+            .unwrap();
+        assert_eq!(served.blended_per_mtok(), best_mid);
+    }
+
+    // ---- A named model whose provider's circuit is open: like for like, never routed up ----
+
+    fn circuit_open(provider: &str) -> ProviderHealth {
+        let health = ProviderHealth::new();
+        for _ in 0..crate::engine::fallback::FAILURE_THRESHOLD {
+            health.record_failure(provider);
+        }
+        assert!(!health.is_available(provider));
+        health
+    }
+
+    /// The model `passthrough_capped` must choose when the requested model's provider is
+    /// down: the cheapest model these inputs can reach, on a provider that is up, at
+    /// `requested`'s tier or above.
+    fn cheapest_available_at_or_above(
+        table: &PricingTable,
+        requested: &str,
+        inputs: &RoutingInputs<'_>,
+        health: &ProviderHealth,
+    ) -> String {
+        let requested = table.get(requested).unwrap();
+        table
+            .all()
+            .filter(|m| m.tier >= requested.tier)
+            .filter(|m| m.supports_chat)
+            .filter(|m| is_reachable(m, table, inputs))
+            .filter(|m| health.is_available(&m.provider))
+            .min_by(|a, b| {
+                a.blended_per_mtok()
+                    .cmp(&b.blended_per_mtok())
+                    .then_with(|| a.model_id.cmp(&b.model_id))
+            })
+            .unwrap()
+            .model_id
+            .clone()
+    }
+
+    #[test]
+    fn an_open_circuit_is_served_like_for_like_never_by_the_dearest_model() {
+        // Integration review (release 2): an open circuit fell through to "best available"
+        // — the highest tier, then the highest price — so with the corrected catalogue
+        // every complex request for the downed provider's models was served on GPT-6 Astra
+        // or Fable at $10 / $50: Sonnet 4.6 at 3.3x its price, Haiku 4.5 at 10x, Haiku 5.5
+        // at 100x, for every organisation at once (the circuit is global), past a budget
+        // reservation projected on the requested model.
+        let table = runtime_pricing();
+        let frontier_hazards = |id: &str| id.contains("gpt-6-astra") || id.contains("fable");
+        let cases = [
+            ("anthropic", "anthropic/claude-sonnet-4-6"),
+            ("anthropic", "anthropic/claude-haiku-4-5"),
+            ("anthropic", "anthropic/claude-haiku-5-5"),
+            ("google", "google/gemini-3.5-flash-lite"),
+            ("google", "google/gemini-3.8-flash"),
+            ("google", "google/gemini-3.6-flash"),
+            ("openai", "openai/gpt-5.4-mini"),
+        ];
+        for (down, model) in cases {
+            let health = circuit_open(down);
+            let requested = table.get(model).unwrap();
+            for hint in [RoutingHint::Auto, RoutingHint::Balanced, RoutingHint::Quality] {
+                let inputs = RoutingInputs {
+                    hint,
+                    ..RoutingInputs::default()
+                };
+                let decision = Router::new()
+                    .route(&complex_naming(model), &table, &health, &inputs)
+                    .unwrap();
+                let served = table.get(&decision.served_model).unwrap();
+                assert_eq!(decision.reason, RoutingReason::ProviderUnavailable, "{model}");
+                assert_ne!(served.provider, down, "{model} served on the downed provider");
+                assert!(served.tier >= requested.tier, "{model}: never weaker: {served:?}");
+                assert!(
+                    !frontier_hazards(&served.model_id),
+                    "{model} ({hint:?}) routed up to {}",
+                    served.model_id
+                );
+                let expected = cheapest_available_at_or_above(&table, model, &inputs, &health);
+                assert_eq!(
+                    served.model_id, expected,
+                    "{model} ({hint:?}) must get the cheapest available model at its tier"
+                );
+                let explanation = decision.explanation.join(" ");
+                assert!(
+                    explanation.contains("circuit is open")
+                        && explanation.contains("cheapest available model at its tier"),
+                    "{explanation}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_open_circuit_serves_a_quality_mode_medium_request_like_for_like() {
+        // Quality mode keeps a medium request on the requested model, so it reaches the
+        // same substitution as a complex one when that model's provider is down.
+        let table = runtime_pricing();
+        let health = circuit_open("anthropic");
+        let inputs = RoutingInputs {
+            hint: RoutingHint::Quality,
+            ..RoutingInputs::default()
+        };
+        for model in ["anthropic/claude-sonnet-4-6", "anthropic/claude-haiku-5-5"] {
+            let request = NormalizedRequest {
+                model: model.to_string(),
+                ..medium_request()
+            };
+            let decision = Router::new()
+                .route(&request, &table, &health, &inputs)
+                .unwrap();
+            let served = table.get(&decision.served_model).unwrap();
+            assert_ne!(served.provider, "anthropic");
+            assert!(
+                !served.model_id.contains("gpt-6-astra") && !served.model_id.contains("fable"),
+                "{model} routed up to {}",
+                served.model_id
+            );
+            let cheapest = table
+                .get(&cheapest_available_at_or_above(&table, model, &inputs, &health))
+                .unwrap();
+            assert!(
+                served.blended_per_mtok() <= cheapest.blended_per_mtok(),
+                "{model} served on {} above the cheapest same-tier model {}",
+                served.model_id,
+                cheapest.model_id
+            );
+        }
+    }
+
+    #[test]
+    fn an_open_circuit_above_the_plan_still_gets_the_best_the_plan_allows() {
+        // The plan-ceiling exclusion keeps "best available", whether or not the provider
+        // is up: the caller asked for more than the plan routes to.
+        let table = runtime_pricing();
+        let health = circuit_open("anthropic");
+        let inputs = RoutingInputs {
+            plan_tier_ceiling: Some(ModelTier::Mid),
+            ..RoutingInputs::default()
+        };
+        let decision = Router::new()
+            .route(
+                &complex_naming("anthropic/claude-sonnet-4-6"),
+                &table,
+                &health,
+                &inputs,
+            )
+            .unwrap();
+        let served = table.get(&decision.served_model).unwrap();
+        assert_eq!(served.tier, ModelTier::Mid);
+        assert_ne!(served.provider, "anthropic");
+        let best_mid = table
+            .all()
+            .filter(|m| m.tier == ModelTier::Mid && m.supports_chat)
+            .filter(|m| health.is_available(&m.provider))
+            .filter(|m| is_reachable(m, &table, &inputs))
             .map(|m| m.blended_per_mtok())
             .max()
             .unwrap();
