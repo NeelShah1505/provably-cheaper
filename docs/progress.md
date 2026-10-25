@@ -6,21 +6,22 @@ Resume protocol: read `CLAUDE.md`, this file, and `docs/roadmap.md`, then contin
 ## Current state
 
 - **Branch:** `claude-overhaul` (local only, never pushed)
-- **Deployed:** the founder deployed the branch to `https://aegis.aitglobalindia.com` on
-  2026-10-25 02:09 IST (`origin/main` = `da4176b`, Release A: security fixes, legacy engines).
-- **Live QA started** (`docs/qa/2026-10-25-live/`): 25 requests, spend $0.000011. Found a P0
-  (LQ-001: direct OpenAI/Anthropic calls send the `provider/model` id upstream, so neither
-  provider answers), LQ-002 passthrough served by another provider, LQ-003 breaker fed by
-  client errors across tenants, LQ-004 retired Google models in the catalogue. Auth and input
-  validation checks all pass.
-- **In progress (workflows):** `wf_847e4ca6-9f2` ST9 finish; `wf_a499ad0c-f80` wave-3a
-  resume (B review, C/D/G/P continue — the first attempt died at the session limit with work
-  uncommitted); `wf_ea3a1eb1-b39` hotfix H (model ids, breaker, passthrough fallback, empty
-  answers) + pricing/catalogue audit Q against official prices; `wf_e5e4253c-775` live QA
-  harness L (`aegis-eval live-qa`, remote gateway, founder-held key, evidence log).
-- **Next:** merge H → founder deploys (FA-015) → run the paid live phases (routing matrix,
-  cache, compression, PII, cost accuracy; ≤ $5) → merge Q, ST9, 3a tracks → wave 3b (pillars in
-  the request path) → wave 4 → final QA package (`docs/qa/2026-10-25-live/10-final-report.md`).
+- **Deployed:** 2026-10-25 02:09 IST `da4176b` (Release A). **Hotfix release `cc6ac39`
+  pushed to `origin/main` at ~13:15 IST** (pipeline running): provider-native model ids
+  (LQ-001), circuit/probe/passthrough/pin fixes (LQ-002/003, A-024), Gemini thinking billed
+  and given room (LQ-005, LQ-026), Gemini prices corrected (LQ-031, migration 0027), Gemini 2.5
+  priced-but-not-routed (0026), PII redaction before the cache and only for matching rules
+  (LQ-023/024), owner Settings/Team 500 (LQ-017), request id = stored id (LQ-018), plan/billing
+  track B (A-050, A-057). Four review rounds; whole suite green.
+- **Live QA so far** (`docs/qa/2026-10-25-live/`): 84 requests, < $0.01. Auth/validation,
+  cost-header = stored cost, budgets before the provider, deny/pin policies and structured PII
+  redaction pass; LQ-001..LQ-031 recorded in `03-defect-register.md`.
+- **Next:** (1) when the deploy is live, run `tools/batch_02_post_hotfix.py all` and re-run the
+  phase-5 PII/budget checks; (2) follow-up deploy: final-review fixes, `dc9ea42` (Claude 4.7+
+  sampling params PQ-017, OpenAI cache writes PQ-011), the pricing audit (track Q, OpenAI and
+  Anthropic prices, its migration renumbered 0028) once approved; (3) founder purges the nginx
+  proxy cache (FA-017); (4) wave-3a C/D/G/P and ST9 reviews and merges; (5) wave 3b (pillars in
+  the request path), wave 4, final QA report.
 - **Blockers:** none for code work. Live-provider evals need keys (FA-001); offline evals don't.
 
 ## How to run things (verified 2026-10-24)
