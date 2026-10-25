@@ -1705,11 +1705,15 @@ pub async fn create_credential(
 }
 
 /// List an organisation's credentials. Ciphertext is present but never serialized.
+///
+/// Oldest first within a provider, `id` breaking a tie: dispatch spends the first
+/// (`openai_compat::dispatch_credential`), and the provider-health sweep and
+/// [`record_dispatch_key_listing`] must agree with it on which key that is.
 pub async fn list_credentials(pool: &PgPool, org_id: Uuid) -> Result<Vec<ProviderCredential>> {
     sqlx::query_as::<_, ProviderCredential>(
         "SELECT id, org_id, provider, encrypted_key, key_hint, base_url, label,
                 is_default, last_tested_at, last_test_ok, created_at
-         FROM provider_credentials WHERE org_id = $1 ORDER BY provider, created_at",
+         FROM provider_credentials WHERE org_id = $1 ORDER BY provider, created_at, id",
     )
     .bind(org_id)
     .fetch_all(pool)
@@ -1795,12 +1799,15 @@ pub async fn delete_credential(pool: &PgPool, org_id: Uuid, credential_id: Uuid)
 /// derived from this ever reaches a customer response — the sweep writes each result back
 /// against that credential's own row, and the read path
 /// ([`provider_health_summary`]) *is* org-scoped.
+///
+/// In [`list_credentials`]'s order within each organisation, so the first row for an
+/// (organisation, provider) is the key dispatch spends, whose listing the sweep records.
 pub async fn list_credentials_for_health_sweep(pool: &PgPool) -> Result<Vec<ProviderCredential>> {
     sqlx::query_as::<_, ProviderCredential>(
         "SELECT id, org_id, provider, encrypted_key, key_hint, base_url, label,
                 is_default, last_tested_at, last_test_ok, created_at
          FROM provider_credentials
-         ORDER BY org_id, provider",
+         ORDER BY org_id, provider, created_at, id",
     )
     .fetch_all(pool)
     .await
@@ -3300,15 +3307,51 @@ pub async fn record_provider_model_discovery(
     Ok(())
 }
 
-/// Every provider listing recorded for this organisation: (provider, native ids).
+/// Record what `provider`'s `/models` listed for the key `credential_id`, but only while
+/// that key is still the one requests for the provider go out on (the oldest,
+/// [`list_credentials`]' order). For the provider-health sweep, which reads every
+/// credential first and lists them over minutes: a key deleted or superseded meanwhile
+/// must not leave its listing speaking for another key. Returns whether it was recorded.
+pub async fn record_dispatch_key_listing(
+    pool: &PgPool,
+    org_id: Uuid,
+    credential_id: Uuid,
+    provider: &str,
+    model_ids: &[String],
+) -> Result<bool> {
+    let recorded = sqlx::query(
+        "INSERT INTO provider_model_discovery (org_id, provider, model_ids, discovered_at)
+         SELECT $1, $2, $3, NOW()
+         WHERE $4 = (SELECT id FROM provider_credentials
+                     WHERE org_id = $1 AND provider = $2
+                     ORDER BY created_at, id LIMIT 1)
+         ON CONFLICT (org_id, provider) DO UPDATE
+             SET model_ids = EXCLUDED.model_ids, discovered_at = EXCLUDED.discovered_at",
+    )
+    .bind(org_id)
+    .bind(provider)
+    .bind(model_ids)
+    .bind(credential_id)
+    .execute(pool)
+    .await
+    .map_err(AegisError::Database)?
+    .rows_affected();
+    Ok(recorded > 0)
+}
+
+/// Every provider listing recorded for this organisation in the last
+/// [`crate::engine::reachability::LISTING_MAX_AGE_DAYS`]: (provider, native ids). An older
+/// one is no evidence of what the key can call now, so it restricts nothing.
 pub async fn list_provider_model_discovery(
     pool: &PgPool,
     org_id: Uuid,
 ) -> Result<Vec<(String, Vec<String>)>> {
     sqlx::query_as::<_, (String, Vec<String>)>(
-        "SELECT provider, model_ids FROM provider_model_discovery WHERE org_id = $1",
+        "SELECT provider, model_ids FROM provider_model_discovery
+         WHERE org_id = $1 AND discovered_at > NOW() - make_interval(days => $2)",
     )
     .bind(org_id)
+    .bind(crate::engine::reachability::LISTING_MAX_AGE_DAYS)
     .fetch_all(pool)
     .await
     .map_err(AegisError::Database)

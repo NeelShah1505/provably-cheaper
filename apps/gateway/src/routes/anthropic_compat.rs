@@ -741,6 +741,7 @@ async fn stream_messages(
         affinity_model,
         configured_providers,
         evidence: Some(&reach.evidence),
+        pooled_keys: reach.on_pooled_keys(),
     };
     let router = Router::with_classifier(Classifier::new());
     let decision = router.route(&request, &state.pricing(), &state.health, &inputs)?;

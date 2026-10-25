@@ -885,6 +885,7 @@ pub async fn execute_with_headroom(
         affinity_model: affinity_model.clone(),
         configured_providers: configured_providers.clone(),
         evidence: Some(&reach.evidence),
+        pooled_keys: reach.on_pooled_keys(),
     };
 
     let router = Router::with_classifier(Classifier::new());
@@ -901,7 +902,7 @@ pub async fn execute_with_headroom(
     let chain = FallbackChain::build_scoped(
         &decision.served_model,
         &decision.provider,
-        &chain_tail(state, &decision, &requested_model),
+        &chain_tail(state, &decision, &requested_model, &reach),
         &requested_provider,
         &alternates_for(
             state,
@@ -1232,6 +1233,7 @@ async fn execute_with_fallback(
                     reach,
                     &attempt.model_id,
                     actual_provider.id(),
+                    &credential,
                     Ok(()),
                 )
                 .await;
@@ -1264,6 +1266,7 @@ async fn execute_with_fallback(
                     reach,
                     &attempt.model_id,
                     actual_provider.id(),
+                    &credential,
                     Err(&e),
                 )
                 .await;
@@ -1319,6 +1322,10 @@ pub(crate) struct OrgReach {
     /// Provider listings for the org's own keys and models learned unavailable under
     /// `scope`.
     pub evidence: crate::engine::reachability::Evidence,
+    /// The marks under `scope` as stored (`reachability::mark_entry`), so a success can
+    /// clear the one it disproves: under `pool` a mark names one pooled key, and a model
+    /// is in `evidence.unavailable` only once every pooled key has been told.
+    pub marks: std::collections::HashSet<String>,
 }
 
 impl Default for OrgReach {
@@ -1329,8 +1336,41 @@ impl Default for OrgReach {
             plan_ceiling: None,
             scope: "pool".to_string(),
             evidence: Default::default(),
+            marks: Default::default(),
         }
     }
+}
+
+impl OrgReach {
+    /// Whether dispatch spends the platform's pooled keys rather than the organisation's
+    /// own (`resolve_credential`).
+    pub fn is_pool_scope(&self) -> bool {
+        !self.scope.starts_with("byok:")
+    }
+
+    /// Whether this organisation's requests go out on keys the platform pays for: it has
+    /// none of its own and the deployment pools some. The router then refuses a model the
+    /// table cannot price ([`RoutingInputs::pooled_keys`]).
+    pub fn on_pooled_keys(&self) -> bool {
+        self.is_pool_scope() && self.configured_providers.is_some()
+    }
+}
+
+/// The fingerprints of the pooled keys dispatch may spend on `provider`'s models: its own
+/// pooled keys, or OpenRouter's when it has none (`execute_with_fallback` falls back to an
+/// OpenRouter credential). What a model must be marked on, under the `pool` scope, to be
+/// unavailable (`reachability::models_marked_on_every_key`).
+fn pooled_key_fingerprints(
+    config: &crate::config::Config,
+    provider: &str,
+) -> std::collections::HashSet<String> {
+    let keys = match config.shared_keys(provider) {
+        [] => config.shared_keys("openrouter"),
+        keys => keys,
+    };
+    keys.iter()
+        .map(|key| crate::engine::reachability::key_fingerprint(key))
+        .collect()
 }
 
 /// Load [`OrgReach`] for `org_id`. One credentials query decides both which providers are
@@ -1378,57 +1418,85 @@ pub(crate) async fn load_org_reach(state: &AppState, org_id: Uuid, plan: &str) -
         plan_tier_ceiling(state.config.effective_plan(plan))
     };
     let scope = crate::engine::reachability::credential_scope(org_id, byok);
-    evidence.unavailable =
-        crate::engine::reachability::load_unavailable(state.store.as_ref(), &scope).await;
+    let marks = crate::engine::reachability::load_unavailable(state.store.as_ref(), &scope).await;
+    evidence.unavailable = if byok {
+        crate::engine::reachability::models_marked(&marks)
+    } else {
+        crate::engine::reachability::models_marked_on_every_key(&marks, |provider| {
+            pooled_key_fingerprints(&state.config, provider)
+        })
+    };
     OrgReach {
         configured_providers,
         plan_ceiling,
         scope,
         evidence,
+        marks,
     }
 }
 
-/// After a provider call for `model_id`, sent to `provider_id`, under `reach`'s scope: a
-/// "no such model" answer keeps the model out of routing for 24 h; a success clears an
-/// earlier one. Never a circuit event — a 4xx is the credential's business, not the
-/// provider's health (LQ-003).
+/// After a provider call for `model_id`, sent to `provider_id` on `credential`, under
+/// `reach`'s scope: a "no such model" answer keeps the model out of routing for 24 h; a
+/// success clears an earlier one. Never a circuit event — a 4xx is the credential's
+/// business, not the provider's health (LQ-003).
 ///
 /// Only a model the catalogue has a row for is marked. An unknown id is passed straight
 /// through (the router's unknown-model path) and is never a routing candidate or listed,
 /// so a mark for it achieves nothing — and since the `pool` scope is shared by every
 /// organisation without keys of its own, marking whatever id a request names let any
 /// tenant grow the map every pooled request reads (fix round 2 review).
+///
+/// The mark is the model's provider and native id (`reachability::availability_id`), so a
+/// bare-name twin row of the same model is covered by it, and under `pool` it names the
+/// pooled key that was told (track Q review round 3).
 async fn learn_availability(
     state: &AppState,
     reach: &OrgReach,
     model_id: &str,
     provider_id: &str,
+    credential: &Credential,
     outcome: std::result::Result<(), &AegisError>,
 ) {
+    let pricing = state.pricing();
+    let Some(model) = pricing.get_exact(model_id) else {
+        return;
+    };
+    let fingerprint = reach
+        .is_pool_scope()
+        .then(|| crate::engine::reachability::key_fingerprint(&credential.api_key));
+    let entry = crate::engine::reachability::mark_entry(
+        &crate::engine::reachability::availability_id(model, &pricing),
+        fingerprint.as_deref(),
+    );
     match outcome {
-        Ok(()) if reach.evidence.unavailable.contains(model_id) => {
-            crate::engine::reachability::clear_unavailable(
-                state.store.as_ref(),
-                &reach.scope,
-                model_id,
-            )
-            .await;
+        Ok(()) => {
+            // A mark stored under the canonical id (before marks were named by native
+            // id) is cleared by a success too.
+            for marked in [entry.as_str(), model_id] {
+                if reach.marks.contains(marked) {
+                    crate::engine::reachability::clear_unavailable(
+                        state.store.as_ref(),
+                        &reach.scope,
+                        marked,
+                    )
+                    .await;
+                }
+            }
         }
         Err(e)
-            if state.pricing().get_exact(model_id).is_some()
-                && crate::engine::reachability::is_model_unavailable(
-                    e,
-                    crate::providers::native_model_id(provider_id, model_id),
-                ) =>
+            if crate::engine::reachability::is_model_unavailable(
+                e,
+                crate::providers::native_model_id(provider_id, model_id),
+            ) =>
         {
             crate::engine::reachability::mark_unavailable(
                 state.store.as_ref(),
                 &reach.scope,
-                model_id,
+                &entry,
             )
             .await;
         }
-        _ => {}
+        Err(_) => {}
     }
 }
 
@@ -1454,7 +1522,7 @@ pub(crate) async fn open_stream_for(
     let chain = FallbackChain::build_scoped(
         &decision.served_model,
         &decision.provider,
-        &chain_tail(state, decision, requested_model),
+        &chain_tail(state, decision, requested_model, reach),
         &requested_provider,
         &alternates_for(
             state,
@@ -1652,6 +1720,7 @@ async fn open_stream_with_fallback(
                         reach,
                         &attempt.model_id,
                         actual_provider.id(),
+                        &credential,
                         Ok(()),
                     )
                     .await;
@@ -1693,6 +1762,7 @@ async fn open_stream_with_fallback(
                         reach,
                         &attempt.model_id,
                         actual_provider.id(),
+                        &credential,
                         Err(&e),
                     )
                     .await;
@@ -1761,16 +1831,39 @@ fn canonical_model_id(state: &AppState, model: &str) -> String {
 /// passthrough or pin) it is the decided model itself: ending a pinned request on the
 /// model the policy pinned it away from was the last way a pin could still be answered
 /// by a different model (hotfix re-review of LQ-002).
+///
+/// Also the decided model when the organisation's credentials cannot serve the requested
+/// one at all (`reachability::credential_gap`: no key for its provider, or the provider
+/// answered "no such model" for it under this scope). The router substituted it for that
+/// reason, and `build_scoped` appended it anyway as the last attempt: during an outage of
+/// the substitute and its alternates the chain made one more call, to a model that 404s,
+/// refreshed the 24 h mark, and gave the client that 404 instead of the real 503 (track Q
+/// review round 3). The decided model is already the chain's first attempt, so
+/// `build_scoped` adds nothing for it.
 fn chain_tail(
     state: &AppState,
     decision: &crate::engine::router::RoutingDecision,
     requested_model: &str,
+    reach: &OrgReach,
 ) -> String {
     if decision.exact {
-        decision.served_model.clone()
-    } else {
-        canonical_model_id(state, requested_model)
+        return decision.served_model.clone();
     }
+    let pricing = state.pricing();
+    if let Some(requested) = pricing.get(requested_model) {
+        let reasons = crate::engine::reachability::reasons(
+            requested,
+            &pricing,
+            reach.configured_providers.as_ref(),
+            Some(&reach.evidence),
+            None,
+            crate::engine::reachability::Surface::Chat,
+        );
+        if crate::engine::reachability::credential_gap(reasons).is_some() {
+            return decision.served_model.clone();
+        }
+    }
+    canonical_model_id(state, requested_model)
 }
 
 /// Cross-provider substitutes for the selected model, cheapest first.
@@ -2650,6 +2743,7 @@ async fn stream_chat(
         affinity_model,
         configured_providers: configured_providers.clone(),
         evidence: Some(&reach.evidence),
+        pooled_keys: reach.on_pooled_keys(),
     };
     let router = Router::with_classifier(Classifier::new());
     let decision = router.route(&request, &state.pricing(), &state.health, &inputs)?;
@@ -2662,7 +2756,7 @@ async fn stream_chat(
     let chain = FallbackChain::build_scoped(
         &decision.served_model,
         &decision.provider,
-        &chain_tail(state, &decision, &requested_model),
+        &chain_tail(state, &decision, &requested_model, &reach),
         &requested_provider,
         &alternates_for(
             state,

@@ -557,6 +557,29 @@ impl PricingTable {
         self.get(requested).filter(|m| m.is_active)
     }
 
+    /// Like [`PricingTable::get_active`], but a price alias counts: for a model that
+    /// somebody named for the router to keep, a policy pin or a conversation's affinity.
+    ///
+    /// A price alias (`google/gemini-flash-latest`, [`PRICE_ALIASES`]) is inactive only so
+    /// that Aegis never offers or chooses it on its own; the provider serves the name and
+    /// the gateway bills it at its target's price. `get_active` read it as retired, so a
+    /// policy pinning `gemini-flash-latest` was treated as an unknown pin and the request
+    /// passed through on the model the caller named instead, under an explanation saying
+    /// the policy required that (track Q review round 3; production's `-latest` rows were
+    /// active and enforced). A retired or deactivated row is still `None`.
+    pub fn get_pinnable(&self, requested: &str) -> Option<&ModelPricing> {
+        self.get(requested)
+            .filter(|m| m.is_active || is_price_alias(&m.model_id))
+    }
+
+    /// The row a request served on `model` is billed by: [`PricingTable::get`], or the
+    /// model a dated snapshot with no row of its own is a snapshot of
+    /// ([`PricingTable::cost_of`]). `None` exactly when [`PricingTable::metered_cost`]
+    /// would meter the request at $0.
+    pub fn billing_row(&self, model: &str) -> Option<&ModelPricing> {
+        self.get(model).or_else(|| self.snapshot_price_row(model))
+    }
+
     /// Cost of serving a request on `model`. Returns `None` for unknown models rather
     /// than guessing — an invented price is worse than an absent one.
     pub fn cost(&self, model: &str, input_tokens: u64, output_tokens: u64) -> Option<MicroCents> {
@@ -576,9 +599,7 @@ impl PricingTable {
     /// the provider billed them. This is for the bill only: the router still sees the id
     /// as unknown and sends it upstream exactly as requested, as it does a price alias.
     pub fn cost_of(&self, model: &str, usage: &crate::types::TokenUsage) -> Option<MicroCents> {
-        self.get(model)
-            .or_else(|| self.snapshot_price_row(model))
-            .map(|m| m.cost_of(usage))
+        self.billing_row(model).map(|m| m.cost_of(usage))
     }
 
     /// The row a dated snapshot with no row of its own is billed as (see

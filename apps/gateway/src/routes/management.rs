@@ -2786,46 +2786,6 @@ fn discovered_model_row(
     known.is_none().then_some(row)
 }
 
-/// The model ids a provider's `/models` response lists, as its API names them:
-/// `data[].id` (OpenAI and the OpenAI-compatible providers, Anthropic) or `models[].name`
-/// with Google's `models/` prefix removed.
-fn listed_model_ids(json: &serde_json::Value) -> Vec<String> {
-    let mut ids = Vec::new();
-    if let Some(items) = json.get("data").and_then(|d| d.as_array()) {
-        ids.extend(
-            items
-                .iter()
-                .filter_map(|item| item.get("id").and_then(|i| i.as_str()))
-                .map(str::to_string),
-        );
-    }
-    if let Some(items) = json.get("models").and_then(|d| d.as_array()) {
-        ids.extend(
-            items
-                .iter()
-                .filter_map(|item| item.get("name").and_then(|i| i.as_str()))
-                .map(|name| name.strip_prefix("models/").unwrap_or(name).to_string()),
-        );
-    }
-    ids
-}
-
-/// Whether a `/models` response is the whole list: Anthropic says `has_more`, Google
-/// returns a `nextPageToken`. A partial list recorded as the key's reach would hide every
-/// model on the pages not read, so it is not recorded at all — no listing restricts
-/// nothing, which is how a key behaved before listings existed.
-fn listing_is_complete(json: &serde_json::Value) -> bool {
-    let more = json
-        .get("has_more")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let next_page = json
-        .get("nextPageToken")
-        .and_then(|v| v.as_str())
-        .is_some_and(|token| !token.is_empty());
-    !more && !next_page
-}
-
 /// `POST /api/providers/:id/test`
 ///
 /// Sends a one-token completion to confirm the stored key actually works. Customers
@@ -2869,11 +2829,8 @@ pub async fn test_provider(
         // Anthropic pages its list at 20 and Google at 50 by default; ask for the most a
         // page may hold (1000 for both), so a listing is complete in one call. A listing
         // that still says it has more is not recorded (see `listing_is_complete`).
-        let page_size = match credential.provider.as_str() {
-            "anthropic" => "?limit=1000",
-            "google" => "?pageSize=1000",
-            _ => "",
-        };
+        let page_size =
+            crate::engine::reachability::listing_page_query(credential.provider.as_str());
         let models_url = format!("{}/models{page_size}", base_url.trim_end_matches('/'));
         let send_models_query = |target_url: &str| {
             let mut req = state
@@ -2925,8 +2882,8 @@ pub async fn test_provider(
         if let Some(res) = models_res {
             if res.status().is_success() {
                 if let Ok(json) = res.json::<serde_json::Value>().await {
-                    listed = listed_model_ids(&json);
-                    listing_complete = listing_is_complete(&json);
+                    listed = crate::engine::reachability::listed_model_ids(&json);
+                    listing_complete = crate::engine::reachability::listing_is_complete(&json);
                 }
             }
         }

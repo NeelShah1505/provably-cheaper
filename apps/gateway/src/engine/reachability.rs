@@ -148,9 +148,20 @@ pub struct Evidence {
     /// `claude-…-20251001`; the gateway sends the alias). A provider with no entry has no
     /// recorded listing and is not restricted by this.
     listed: HashMap<String, HashSet<String>>,
-    /// Canonical ids learned unavailable under the organisation's credential scope.
+    /// Models learned unavailable under the organisation's credential scope, by
+    /// [`availability_id`] (a canonical id is matched too).
     pub unavailable: HashSet<String>,
 }
+
+/// How long a recorded provider listing counts as evidence of what a key can call.
+///
+/// The provider-health sweep re-records the dispatch key's listing every few hours
+/// (`workers::provider_health`), so a listing this old means the key has not been
+/// listable for a week; it then restricts nothing, which is how a key behaved before
+/// listings existed. A listing that never expired hid every model priced after an
+/// organisation's last credential test from its catalogues and its routing for as long as
+/// nobody pressed Test again (track Q review round 3).
+pub const LISTING_MAX_AGE_DAYS: i32 = 7;
 
 impl Evidence {
     /// Record `provider`'s listing for the organisation's key. Ids are compared without
@@ -188,12 +199,99 @@ impl Evidence {
     }
 }
 
+/// The query a provider's `/models` URL takes so that one page holds the whole list:
+/// Anthropic pages at 20 and Google at 50 by default, and both allow 1000. A listing that
+/// still says it has more is not recorded ([`listing_is_complete`]).
+pub fn listing_page_query(provider: &str) -> &'static str {
+    match provider {
+        "anthropic" => "?limit=1000",
+        "google" => "?pageSize=1000",
+        _ => "",
+    }
+}
+
+/// The model ids a provider's `/models` response lists, as its API names them:
+/// `data[].id` (OpenAI and the OpenAI-compatible providers, Anthropic) or `models[].name`
+/// with Google's `models/` prefix removed. Shared by the credential test
+/// (`management::test_provider`) and the provider-health sweep, which both record it.
+pub fn listed_model_ids(json: &serde_json::Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Some(items) = json.get("data").and_then(|d| d.as_array()) {
+        ids.extend(
+            items
+                .iter()
+                .filter_map(|item| item.get("id").and_then(|i| i.as_str()))
+                .map(str::to_string),
+        );
+    }
+    if let Some(items) = json.get("models").and_then(|d| d.as_array()) {
+        ids.extend(
+            items
+                .iter()
+                .filter_map(|item| item.get("name").and_then(|i| i.as_str()))
+                .map(|name| name.strip_prefix("models/").unwrap_or(name).to_string()),
+        );
+    }
+    ids
+}
+
+/// Whether a `/models` response is the whole list: Anthropic says `has_more`, Google
+/// returns a `nextPageToken`. A partial list recorded as the key's reach would hide every
+/// model on the pages not read, so it is not recorded at all — no listing restricts
+/// nothing, which is how a key behaved before listings existed.
+pub fn listing_is_complete(json: &serde_json::Value) -> bool {
+    let more = json
+        .get("has_more")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let next_page = json
+        .get("nextPageToken")
+        .and_then(|v| v.as_str())
+        .is_some_and(|token| !token.is_empty());
+    !more && !next_page
+}
+
 /// The id the provider's API receives for `model`: aliases resolved by the table, then
 /// the adapter's own prefix removed (LQ-001). A price alias (`gemini-flash-latest`)
 /// resolves to itself — it is sent as requested — so it is matched as itself.
 pub fn native_id<'a>(model: &'a ModelPricing, pricing: &'a PricingTable) -> &'a str {
     let dispatched = pricing.resolve(&model.model_id).unwrap_or(&model.model_id);
     crate::providers::native_model_id(&model.provider, dispatched)
+}
+
+/// The name a learned unavailability of `model` is recorded and checked under: its
+/// provider and the id that provider's API receives (`openai/gpt-4.1`).
+///
+/// Not the row's canonical id: the production table holds bare-name twins of many rows
+/// (`gpt-4.1` beside `openai/gpt-4.1`, both priced and active, separate routing
+/// candidates), and OpenAI is sent `gpt-4.1` for either. A mark keyed by canonical id
+/// left the twin reachable, so the router could choose it for one more guaranteed 404
+/// per scope, and `/api/models` showed one spelling unavailable and the other reachable
+/// (track Q review round 3). Lower case, as the provider's not-found match is.
+pub fn availability_id(model: &ModelPricing, pricing: &PricingTable) -> String {
+    format!(
+        "{}/{}",
+        model.provider,
+        native_id(model, pricing).to_ascii_lowercase()
+    )
+}
+
+/// What stops a request that *names* a model from being served on it at all, among
+/// `reasons`: no credential the organisation may use reaches its provider, or the
+/// provider answered "no such model" for it under this credential scope in the last
+/// [`UNAVAILABLE_TTL`]. `None` when neither holds.
+///
+/// One rule, for the router's substitution of a named model (`router::passthrough_capped`)
+/// and for the fallback chain, which then never ends on the named model
+/// (`openai_compat::chain_tail`). The other reasons do not substitute a model the caller
+/// named: a retired or unpriced one is still served and billed (A-029), and a provider
+/// listing that lacks it is weaker evidence than the provider's own answer — it can be
+/// hours old — so the model is tried, and a 404 teaches the mark (CLAUDE.md rule 4: when
+/// unsure, keep the requested model; track Q review round 3).
+pub fn credential_gap(reasons: Reasons) -> Option<Unreachable> {
+    [Unreachable::NotConfigured, Unreachable::Unavailable]
+        .into_iter()
+        .find(|reason| reasons.contains(*reason))
 }
 
 /// Every reason `model` cannot serve this organisation's requests on `surface`.
@@ -222,7 +320,11 @@ pub fn reasons(
         if provider_configured && !evidence.lists(&model.provider, native_id(model, pricing)) {
             reasons.insert(Unreachable::NotListedByProvider);
         }
-        if evidence.unavailable.contains(&model.model_id) {
+        if evidence.unavailable.contains(&model.model_id)
+            || evidence
+                .unavailable
+                .contains(&availability_id(model, pricing))
+        {
             reasons.insert(Unreachable::Unavailable);
         }
     }
@@ -272,13 +374,84 @@ pub fn is_placeholder_source(source: &str) -> bool {
 /// The credential scope a learned unavailability belongs to: the organisation's own keys
 /// (`byok:<org_id>`) when it has any — exactly when dispatch uses them
 /// (`openai_compat::resolve_credential`) — otherwise the platform's pooled keys (`pool`),
-/// which every organisation without its own keys shares.
+/// which every organisation without its own keys shares. Under `pool` each mark also
+/// names the pooled key that was told ([`mark_entry`], [`models_marked_on_every_key`]).
 pub fn credential_scope(org_id: Uuid, byok: bool) -> String {
     if byok {
         format!("byok:{org_id}")
     } else {
         "pool".to_string()
     }
+}
+
+/// A short name for the pooled key an attempt went out on, for its marks under the `pool`
+/// scope: the first 12 hex digits of the key's SHA-256. It is not the key, cannot be
+/// turned back into it, and is never logged.
+pub fn key_fingerprint(api_key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(&Sha256::digest(api_key.as_bytes())[..6])
+}
+
+/// The entry a mark for `model` (its [`availability_id`]) is stored under: the model alone
+/// for an organisation's own keys, `<model>@<key fingerprint>` under the `pool` scope.
+pub fn mark_entry(model: &str, key_fingerprint: Option<&str>) -> String {
+    match key_fingerprint {
+        Some(fingerprint) => format!("{model}@{fingerprint}"),
+        None => model.to_string(),
+    }
+}
+
+/// The model a mark entry is for.
+fn entry_model(entry: &str) -> &str {
+    entry.split_once('@').map_or(entry, |(model, _)| model)
+}
+
+/// The models an organisation's own keys were told do not exist, from its scope's marks
+/// ([`load_unavailable`]). Dispatch spends one key per provider for it
+/// (`openai_compat::dispatch_credential`), and adding or deleting one clears the
+/// provider's marks, so every mark speaks for the key requests use.
+pub fn models_marked(marks: &HashSet<String>) -> HashSet<String> {
+    marks
+        .iter()
+        .map(|entry| entry_model(entry).to_string())
+        .collect()
+}
+
+/// The models unavailable on the platform's pooled keys: those that *every* pooled key
+/// dispatch may spend on them has answered "no such model" for. `pooled_keys(provider)`
+/// gives those keys' fingerprints for a provider's models.
+///
+/// The deployment can hold several pooled keys for one provider, handed out round-robin
+/// (`providers::pool`), from projects with different model access. One shared mark per
+/// model let one key's 404 remove the model from routing and `/v1/models` for every
+/// pooled organisation for a day, and substitute every request naming it, while the other
+/// keys served it (track Q review round 3). With one key per provider this is exactly the
+/// one shared mark it was. An entry naming no key (written before keys were named) counts
+/// for all of them.
+pub fn models_marked_on_every_key(
+    marks: &HashSet<String>,
+    pooled_keys: impl Fn(&str) -> HashSet<String>,
+) -> HashSet<String> {
+    let mut told: HashMap<&str, HashSet<&str>> = HashMap::new();
+    let mut every_key: HashSet<String> = HashSet::new();
+    for entry in marks {
+        match entry.split_once('@') {
+            Some((model, fingerprint)) => {
+                told.entry(model).or_default().insert(fingerprint);
+            }
+            None => {
+                every_key.insert(entry.clone());
+            }
+        }
+    }
+    for (model, fingerprints) in told {
+        let provider = model.split_once('/').map_or(model, |(provider, _)| provider);
+        let keys = pooled_keys(provider);
+        if keys.iter().all(|key| fingerprints.contains(key.as_str())) {
+            every_key.insert(model.to_string());
+        }
+    }
+    every_key
 }
 
 fn unavailable_key(scope: &str) -> String {
@@ -318,8 +491,9 @@ pub fn is_model_unavailable(error: &AegisError, native_id: &str) -> bool {
     not_found && message.contains(&native)
 }
 
-/// The models learned unavailable under `scope` that have not expired. A store error
-/// reads as "none": an outage of the store must not take every model away.
+/// The marks under `scope` that have not expired, as stored ([`mark_entry`]):
+/// [`models_marked`] or [`models_marked_on_every_key`] turns them into models. A store
+/// error reads as "none": an outage of the store must not take every model away.
 pub async fn load_unavailable(store: &dyn KvStore, scope: &str) -> HashSet<String> {
     let now = chrono::Utc::now().timestamp();
     read_marks(store, scope)
@@ -337,42 +511,45 @@ pub async fn load_unavailable(store: &dyn KvStore, scope: &str) -> HashSet<Strin
 /// past it the mark that expires soonest is dropped.
 pub const MAX_MARKS_PER_SCOPE: usize = 256;
 
-/// Record that the provider answered "no such model" for `model_id` under `scope`.
+/// Record that the provider answered "no such model" under `scope`, as the mark `entry`
+/// ([`mark_entry`]).
 ///
 /// One JSON map per scope, read, changed and written back. Two requests marking different
 /// models at the same instant can lose one mark; the next 404 records it again, which is
 /// cheaper than a store round trip per model on every request's read. The map never holds
 /// more than [`MAX_MARKS_PER_SCOPE`] marks.
-pub async fn mark_unavailable(store: &dyn KvStore, scope: &str, model_id: &str) {
+pub async fn mark_unavailable(store: &dyn KvStore, scope: &str, entry: &str) {
     let now = chrono::Utc::now().timestamp();
     let mut marks = read_marks(store, scope).await;
     marks.retain(|_, expires| *expires > now);
-    marks.insert(model_id.to_string(), now + UNAVAILABLE_TTL.as_secs() as i64);
+    marks.insert(entry.to_string(), now + UNAVAILABLE_TTL.as_secs() as i64);
     while marks.len() > MAX_MARKS_PER_SCOPE {
         // Never the mark just made: it is the freshest evidence there is.
         let Some(soonest) = marks
             .iter()
-            .filter(|(model, _)| model.as_str() != model_id)
+            .filter(|(marked, _)| marked.as_str() != entry)
             .min_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)))
-            .map(|(model, _)| model.clone())
+            .map(|(marked, _)| marked.clone())
         else {
             break;
         };
         marks.remove(&soonest);
     }
     write_marks(store, scope, &marks).await;
+    // The model only: under `pool` the entry also names a key's fingerprint, which has no
+    // business in a log line.
     tracing::info!(
         scope = %scope,
-        model = %model_id,
-        "provider has no such model for this credential scope; kept out of routing for 24 h"
+        model = %entry_model(entry),
+        "provider has no such model for this credential; kept out of routing for 24 h"
     );
 }
 
-/// A success under `scope` for `model_id`: whatever the provider said before, it serves
-/// the model now.
-pub async fn clear_unavailable(store: &dyn KvStore, scope: &str, model_id: &str) {
+/// A success under `scope` on the key the mark `entry` names: whatever the provider said
+/// before, it serves the model now.
+pub async fn clear_unavailable(store: &dyn KvStore, scope: &str, entry: &str) {
     let mut marks = read_marks(store, scope).await;
-    if marks.remove(model_id).is_some() {
+    if marks.remove(entry).is_some() {
         write_marks(store, scope, &marks).await;
     }
 }

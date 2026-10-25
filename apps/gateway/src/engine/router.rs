@@ -123,6 +123,12 @@ pub struct RoutingInputs<'a> {
     /// listings and the models they recently answered "no such model" for
     /// ([`crate::engine::reachability`]). `None` restricts nothing.
     pub evidence: Option<&'a crate::engine::reachability::Evidence>,
+    /// True when this request will be dispatched on the platform's pooled keys: the
+    /// organisation has no provider key of its own and the deployment pools some
+    /// (`openai_compat::OrgReach::on_pooled_keys`). A model the table cannot price is then
+    /// refused instead of passed through, because the platform pays the provider for it
+    /// and it would be metered at $0 (track Q review round 3).
+    pub pooled_keys: bool,
 }
 
 /// The routing engine.
@@ -232,6 +238,25 @@ impl Router {
                             request.model
                         )));
                     }
+                    // On the platform's pooled keys, a model nobody priced is refused.
+                    // Passed through, it is dispatched on a key Aegis pays for and metered
+                    // at $0 (`PricingTable::metered_cost`), past the plan ceiling and the
+                    // budget projection, which both read the price. Model discovery used to
+                    // give every id a provider listed a placeholder price; since it records
+                    // such ids as "discovered, unpriced" (track Q), every newly listed id
+                    // would be free on the pool (review round 3). A dated snapshot billed
+                    // as its model (`billing_row`) is priced. ASSUMPTION, for the founder:
+                    // an organisation on its own keys keeps the passthrough — it pays its
+                    // provider — as does a self-hosted model behind a custom endpoint,
+                    // which is always the organisation's own credential.
+                    if inputs.pooled_keys && pricing.billing_row(&request.model).is_none() {
+                        return Err(AegisError::ModelNotAllowed(format!(
+                            "model {} has no price on this platform yet, so it cannot be \
+                             served on Aegis's shared provider keys; add your own key for \
+                             its provider under Providers to use it",
+                            request.model
+                        )));
+                    }
                     return Ok(RoutingDecision {
                         exact: false,
                         served_model: request.model.clone(),
@@ -299,11 +324,14 @@ impl Router {
                     return Ok(self.passthrough(requested, RoutingReason::Policy, true));
                 }
                 if let Some(pinned) = &action.pin_model {
-                    // An inactive pin target (retired at its provider, or a floating name)
+                    // An inactive pin target (retired at its provider, or deactivated)
                     // counts as unknown, exactly as it did before inactive rows were kept
                     // in the table to stay priced: pinning to a model Google answers with a
-                    // 404 would dispatch every matching request there first.
-                    if let Some(model) = pricing.get_active(pinned) {
+                    // 404 would dispatch every matching request there first. A price alias
+                    // (`gemini-flash-latest`) is inactive only so that Aegis never chooses
+                    // it on its own; Google serves it, so a pin to it is enforced
+                    // (`PricingTable::get_pinnable`, track Q review round 3).
+                    if let Some(model) = pricing.get_pinnable(pinned) {
                         return Ok(RoutingDecision {
                             exact: true,
                             served_model: model.model_id.clone(),
@@ -373,12 +401,14 @@ impl Router {
         // affinity from being the one routing path that bypasses tier gating.
         if let Some(pinned_id) = &inputs.affinity_model {
             // A model retired since the conversation began is no longer a pin: its prompt
-            // cache is gone with it.
-            if let Some(pinned) = pricing.get_active(pinned_id) {
+            // cache is gone with it. A price alias the conversation was served on is still
+            // one: the provider serves it, and dropping the pin costs the upstream prompt
+            // cache (track Q review round 3).
+            if let Some(pinned) = pricing.get_pinnable(pinned_id) {
                 if classification.complexity != Complexity::Complex
                     && health.is_available(&pinned.provider)
                     && is_allowed(&pinned.model_id, inputs)
-                    && is_reachable(pinned, pricing, inputs)
+                    && is_reachable_when_named(pinned, pricing, inputs)
                     && (!requirements.tools || (pinned.supports_tools && pinned.tier >= ModelTier::Mid))
                     && (!requirements.vision || pinned.supports_vision)
                     && pinned.context_window >= requirements.min_context
@@ -557,6 +587,10 @@ impl Router {
         // Only what the credentials can reach counts here. The caller named this model, so
         // it is served even if it is retired or unpriced (it stays priced, A-029); what
         // substitutes it is a provider that cannot serve it to this organisation at all.
+        // A provider listing that lacks it is not enough: a listing can be hours old, and
+        // the caller named the model, so it is tried (CLAUDE.md rule 4) — a 404 then marks
+        // it unavailable, and the fallback chain's alternates serve this request (track Q
+        // review round 3).
         let credential_gap = credential_gap(requested, pricing, inputs);
         let provider_configured = credential_gap.is_none();
 
@@ -600,8 +634,8 @@ impl Router {
                 .filter(move |m| health.is_available(&m.provider))
         };
         // The plan, the key's allow-list and the provider's health all permit the model;
-        // only the organisation's credentials cannot reach it (no key for its provider, the
-        // key's listing lacks it, or the provider answered "no such model" for it). Serve
+        // only the organisation's credentials cannot reach it (no key for its provider, or
+        // the provider answered "no such model" for it). Serve
         // the cheapest reachable model at its tier or above — the rule the fallback chain's
         // alternates follow (`openai_compat::alternates_for`): never weaker than what was
         // asked for, and never dearer than it needs to be. The "best available" rule below
@@ -969,13 +1003,6 @@ fn substitution_explanation(
         format!("the best model your keys can reach, {}", served.model_id)
     };
     match credential_gap {
-        Some(Unreachable::NotListedByProvider) => {
-            return format!(
-                "{} is not in the model list {} returns for your organisation's key, so this \
-                 request was served by {chosen}.",
-                requested.model_id, requested.provider
-            );
-        }
         Some(Unreachable::Unavailable) => {
             return format!(
                 "{} answered in the last 24 hours that {} does not exist for your \
@@ -1080,14 +1107,15 @@ fn is_reachable(
     .is_empty()
 }
 
-/// Why this organisation's credentials cannot serve a model it named, if they cannot:
-/// no credential for its provider, the provider's listing for its key lacks it, or the
-/// provider answered "no such model" recently. `None` when they can.
-fn credential_gap(
+/// [`is_reachable`] for the model a conversation's affinity names rather than one the
+/// router would choose by itself: a price alias is inactive only so that Aegis never
+/// offers or picks it on its own (`PricingTable::get_pinnable`), so its inactivity is not
+/// a reason here. Everything else — credentials, listings, learned unavailability — is.
+fn is_reachable_when_named(
     model: &crate::metering::pricing::ModelPricing,
     pricing: &PricingTable,
     inputs: &RoutingInputs<'_>,
-) -> Option<crate::engine::reachability::Unreachable> {
+) -> bool {
     use crate::engine::reachability::Unreachable;
     let reasons = crate::engine::reachability::reasons(
         model,
@@ -1097,13 +1125,30 @@ fn credential_gap(
         None,
         crate::engine::reachability::Surface::Chat,
     );
-    [
-        Unreachable::NotConfigured,
-        Unreachable::NotListedByProvider,
-        Unreachable::Unavailable,
-    ]
-    .into_iter()
-    .find(|reason| reasons.contains(*reason))
+    let reasons = if crate::metering::pricing::is_price_alias(&model.model_id) {
+        reasons.without(Unreachable::Retired)
+    } else {
+        reasons
+    };
+    reasons.is_empty()
+}
+
+/// Why this organisation's credentials cannot serve a model it named, if they cannot
+/// ([`crate::engine::reachability::credential_gap`]): no credential for its provider, or
+/// the provider answered "no such model" for it recently. `None` when they can.
+fn credential_gap(
+    model: &crate::metering::pricing::ModelPricing,
+    pricing: &PricingTable,
+    inputs: &RoutingInputs<'_>,
+) -> Option<crate::engine::reachability::Unreachable> {
+    crate::engine::reachability::credential_gap(crate::engine::reachability::reasons(
+        model,
+        pricing,
+        inputs.configured_providers.as_ref(),
+        inputs.evidence,
+        None,
+        crate::engine::reachability::Surface::Chat,
+    ))
 }
 
 /// Whether a model is on the key / org's allowlist, optionally checking pricing table aliases.
