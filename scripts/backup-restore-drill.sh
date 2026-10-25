@@ -8,10 +8,16 @@
 # end, so running this at any time is safe.
 #
 #   bash scripts/backup-restore-drill.sh
+#   BACKUP_DIR=~/aegis-backups bash scripts/backup-restore-drill.sh
 #
 # Environment:
 #   BACKUP_DIR   local directory holding backups (default ./backups)
 #   PGHOST etc.  standard libpq variables for the target server
+#
+# Formats: plain `*.sql`, gzipped `*.sql.gz` (restored with psql) and custom-format
+# `*.dump` (restored with pg_restore). The custom format is what the pre-deploy backup in
+# docs/runbooks/deploy-claude-overhaul.md §2 produces, so that is the backup most worth
+# drilling.
 #
 # The check that matters is the row counts. A restore that "succeeds" into an empty
 # database exits zero and proves nothing — which is exactly the failure this drill exists
@@ -52,7 +58,7 @@ if [ ! -d "$BACKUP_DIR" ]; then
   exit 1
 fi
 
-BACKUP=$(ls -t "$BACKUP_DIR"/*.sql "$BACKUP_DIR"/*.sql.gz 2>/dev/null | head -1)
+BACKUP=$(ls -t "$BACKUP_DIR"/*.sql "$BACKUP_DIR"/*.sql.gz "$BACKUP_DIR"/*.dump 2>/dev/null | head -1)
 if [ -z "${BACKUP:-}" ]; then
   bad "No backup files found in $BACKUP_DIR"
   exit 1
@@ -77,20 +83,35 @@ fi
 SCRATCH_CREATED=1
 ok "scratch database created"
 
+# Both restore paths stop at the first failed statement. Without ON_ERROR_STOP psql exits
+# 0 after a failed CREATE EXTENSION, constraint or index, and pg_restore without
+# --exit-on-error only counts the errors: either way a partial restore would be reported
+# as clean, the false pass this drill exists to prevent. -X keeps a personal ~/.psqlrc
+# out of the run. --no-owner: a custom dump restores on a server where the original
+# owner role does not exist; a plain dump has its owners baked in.
 case "$BACKUP" in
+  *.dump)
+    RESTORE_CMD=(pg_restore --no-owner --exit-on-error -d "$SCRATCH_DB" "$BACKUP")
+    ;;
   *.gz)
     PLAIN_DUMP=$(mktemp)
-    gunzip -c "$BACKUP" > "$PLAIN_DUMP"
+    # A truncated or corrupt archive must fail here, not restore half a database.
+    if ! gunzip -c "$BACKUP" > "$PLAIN_DUMP"; then
+      bad "Could not decompress $(basename "$BACKUP"): the archive is truncated or corrupt"
+      exit 1
+    fi
+    RESTORE_CMD=(psql -X -q -v ON_ERROR_STOP=1 -d "$SCRATCH_DB" -f "$PLAIN_DUMP")
     ;;
   *)
     PLAIN_DUMP="$BACKUP"
+    RESTORE_CMD=(psql -X -q -v ON_ERROR_STOP=1 -d "$SCRATCH_DB" -f "$PLAIN_DUMP")
     ;;
 esac
 
 # A private temp file, not a fixed /tmp path: the log can quote rows of a production
 # backup (emails, hashes) and a shared fixed name is readable or pre-creatable by others.
 RESTORE_LOG=$(mktemp)
-if ! psql -q -d "$SCRATCH_DB" -f "$PLAIN_DUMP" > "$RESTORE_LOG" 2>&1; then
+if ! "${RESTORE_CMD[@]}" > "$RESTORE_LOG" 2>&1; then
   bad "Restore reported errors. Last 20 lines:"
   tail -20 "$RESTORE_LOG" | sed 's/^/      /'
   exit 1
