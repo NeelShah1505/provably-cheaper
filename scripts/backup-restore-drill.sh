@@ -123,7 +123,7 @@ printf '\n%sRow counts%s\n' "$bold" "$reset"
 
 FAILED=0
 for table in organizations users api_keys usage_records model_pricing invoices; do
-  count=$(psql -tA -d "$SCRATCH_DB" -c "SELECT COUNT(*) FROM ${table};" 2>/dev/null || echo "ERROR")
+  count=$(psql -X -tA -d "$SCRATCH_DB" -c "SELECT COUNT(*) FROM ${table};" 2>/dev/null || echo "ERROR")
 
   if [ "$count" = "ERROR" ]; then
     bad "${table}: table missing from the restore"
@@ -140,8 +140,12 @@ done
 # --- Confirm the schema is complete, not just the data -----------------------------------
 printf '\n%sSchema%s\n' "$bold" "$reset"
 
-partitions=$(psql -tA -d "$SCRATCH_DB" -c \
-  "SELECT COUNT(*) FROM pg_class WHERE relname LIKE 'usage_records_%';" 2>/dev/null || echo 0)
+# The partitions themselves, from pg_inherits. A `relname LIKE 'usage_records_%'` count
+# also matched the table's own indexes (`_` is a LIKE wildcard), so a restore that lost
+# every partition but kept an index still passed.
+partitions=$(psql -X -tA -d "$SCRATCH_DB" -c \
+  "SELECT COUNT(*) FROM pg_inherits WHERE inhparent = 'usage_records'::regclass;" \
+  2>/dev/null || echo 0)
 if [ "$partitions" -gt 0 ]; then
   ok "usage_records partitions: ${partitions}"
 else
@@ -150,10 +154,16 @@ else
 fi
 
 # The constraints are a load-bearing part of billing correctness, so a restore that loses
-# them is a restore that lost a safety net.
-constraints=$(psql -tA -d "$SCRATCH_DB" -c \
-  "SELECT COUNT(*) FROM pg_constraint WHERE conname IN
-     ('fee_within_savings', 'cache_hits_are_free', 'retention_settings_are_consistent');" \
+# them is a restore that lost a safety net. Counted on the parent tables only: every
+# usage_records partition carries its own copy of the two usage constraints, so a count
+# by name alone grew by two with each monthly partition (11 on a database with four) and
+# failed every real drill.
+constraints=$(psql -X -tA -d "$SCRATCH_DB" -c \
+  "SELECT COUNT(*) FROM pg_constraint
+    WHERE (conrelid = 'usage_records'::regclass
+           AND conname IN ('fee_within_savings', 'cache_hits_are_free'))
+       OR (conrelid = 'organizations'::regclass
+           AND conname = 'retention_settings_are_consistent');" \
   2>/dev/null || echo 0)
 if [ "$constraints" -eq 3 ]; then
   ok "billing constraints present"
@@ -164,7 +174,7 @@ fi
 
 # --- Report the recovery point ------------------------------------------------------------
 printf '\n%sRecovery point%s\n' "$bold" "$reset"
-latest=$(psql -tA -d "$SCRATCH_DB" -c "SELECT MAX(created_at) FROM usage_records;" 2>/dev/null)
+latest=$(psql -X -tA -d "$SCRATCH_DB" -c "SELECT MAX(created_at) FROM usage_records;" 2>/dev/null)
 if [ -n "$latest" ]; then
   ok "most recent usage record: ${latest}"
   printf '      Data after this timestamp would be lost in a real restore.\n'
