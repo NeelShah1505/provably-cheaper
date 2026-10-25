@@ -130,7 +130,7 @@ Push to `main`. GitHub Actions runs the full suite, builds a multi-arch image, p
 GHCR, and triggers a Coolify webhook for a rolling restart.
 
 ```
-push → CI (fmt, clippy, tests, audit, licence gate, memory freshness)
+push → CI (fmt, clippy, tests, audit, licence gate, dashboard security headers)
      → build image → GHCR → Coolify webhook → rolling restart
 ```
 
@@ -141,9 +141,17 @@ container before stopping the old one.
 
 ```bash
 cd apps/gateway && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
-cd apps/web && npm run lint && npm run typecheck && npm run build
-bash scripts/check-memory-freshness.sh
+cd apps/web && npm run lint && npm run typecheck && npm test && npm run build
+npm run check:headers          # still in apps/web; the build above set no NEXT_PUBLIC_* values
+# Again on the configuration production runs: an https site and a gateway on its own
+# origin. NEXT_PUBLIC_* values are inlined at build time, so this needs a rebuild.
+NEXT_PUBLIC_SITE_URL=https://aegis.example.com \
+  NEXT_PUBLIC_AEGIS_API_URL=https://api.aegis.example.com \
+  sh -c 'npm run build && npm run check:headers'
 ```
+
+The MEMORY.md freshness check (`scripts/check-memory-freshness.sh`) is retired with the
+ritual it served (decision D-005); `docs/progress.md` is the handoff now.
 
 ### After deploying
 

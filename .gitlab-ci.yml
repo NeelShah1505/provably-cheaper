@@ -90,6 +90,16 @@ web_checks:
           npm test
           npm run build
           npm run check:headers
+          # Again on the configuration production runs (ST11 review): an https site, so
+          # HSTS and upgrade-insecure-requests must be on, and a gateway on an origin of
+          # its own, which connect-src must name exactly. The build above sets neither and
+          # covers the same-host fallback. NEXT_PUBLIC_* values are inlined at build time,
+          # so this needs a second build, but it reuses this container, its npm ci and its
+          # .next/cache: one more build and a few seconds of checks, not a second job.
+          export NEXT_PUBLIC_SITE_URL=https://aegis.example.com
+          export NEXT_PUBLIC_AEGIS_API_URL=https://api.aegis.example.com
+          npm run build
+          npm run check:headers
         '
 
 PROD_deploy:
