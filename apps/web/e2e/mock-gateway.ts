@@ -11,6 +11,37 @@ import type { Page, Route } from "@playwright/test";
  * preflights are answered too.
  */
 
+/**
+ * The gateway origin the dashboard was built against, when it was built against one:
+ * `scripts/e2e.sh` builds with NEXT_PUBLIC_AEGIS_API_URL set to its own gateway and passes
+ * the same URL on as E2E_GATEWAY_URL. A plain `npm run build` sets neither.
+ */
+const CONFIGURED_GATEWAY = process.env.E2E_GATEWAY_URL
+  ? new URL(process.env.E2E_GATEWAY_URL).origin
+  : undefined;
+
+/** The port `getApiUrl()` (lib/api.ts) falls back to when no gateway URL is configured. */
+const FALLBACK_GATEWAY_PORT = "8080";
+
+/**
+ * Whether `url` is a call to the gateway the dashboard under test talks to: the configured
+ * one, or port 8080 on any host, which is where `getApiUrl()` sends it without one.
+ *
+ * Matching `:8080` alone missed every call under `scripts/e2e.sh`, whose build talks to its
+ * gateway's own port: the real gateway answered 401, each dashboard page redirected to
+ * /login, and the page checks passed against the sign-in form instead.
+ */
+export function isGatewayCall(url: URL): boolean {
+  return url.origin === CONFIGURED_GATEWAY || url.port === FALLBACK_GATEWAY_PORT;
+}
+
+/** The gateway origin a dashboard page at `pageUrl` calls, as `getApiUrl()` picks it. */
+export function gatewayOrigin(pageUrl: string): string {
+  if (CONFIGURED_GATEWAY) return CONFIGURED_GATEWAY;
+  const { protocol, hostname } = new URL(pageUrl);
+  return `${protocol}//${hostname}:${FALLBACK_GATEWAY_PORT}`;
+}
+
 function cors(route: Route) {
   return {
     "access-control-allow-origin": route.request().headers().origin ?? "*",
@@ -189,10 +220,10 @@ export async function mockPoliciesSession(page: Page) {
  * the dashboard's page states can be checked against the built app with no gateway, no
  * database and no provider.
  *
- * The browser calls the gateway at `${protocol}//${hostname}:8080` when
- * NEXT_PUBLIC_AEGIS_API_URL is unset (`getApiUrl()` in lib/api.ts), and the CSP already
- * allows that origin (lib/security-headers.ts), so intercepting it exercises the real
- * fetch path, credentials and CSP included.
+ * The browser calls the gateway the build names in NEXT_PUBLIC_AEGIS_API_URL, or
+ * `${protocol}//${hostname}:8080` when that is unset (`getApiUrl()` in lib/api.ts), and the
+ * CSP already allows that origin (lib/security-headers.ts), so intercepting it
+ * ({@link isGatewayCall}) exercises the real fetch path, credentials and CSP included.
  *
  * The data mirrors the live QA account (2026-10-25): an Enterprise organisation with a
  * long referral link, dated model snapshots in the catalogue, sub-cent spend - the inputs
@@ -786,7 +817,7 @@ export async function mockGateway(
   const writer = role === "owner" || role === "admin";
   const seen: string[] = [];
 
-  await page.route(/^https?:\/\/[^/]+:8080\//, async (route) => {
+  await page.route(isGatewayCall, async (route) => {
     const request = route.request();
     const url = new URL(request.url());
     seen.push(`${request.method()} ${url.pathname}${url.search}`);

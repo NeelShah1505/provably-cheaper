@@ -1,5 +1,7 @@
 import { expect, test } from "@playwright/test";
 import {
+  gatewayOrigin,
+  isGatewayCall,
   mockCompressionPreview,
   mockGateway,
   PREVIEW,
@@ -169,7 +171,7 @@ test.describe("the dashboard with no gateway reachable", () => {
     const problems = watchConsole(page);
     // Refuse every gateway call outright, so the test never depends on (or reaches) a
     // gateway that happens to be running on this machine.
-    await page.route(/^https?:\/\/[^/]+:8080\//, (route) =>
+    await page.route(isGatewayCall, (route) =>
       route.abort("connectionrefused"),
     );
     await page.goto("/dashboard");
@@ -207,6 +209,12 @@ for (const viewport of [
           const seen = await mockGateway(page, { role });
           await page.goto(path);
           await settle(page);
+
+          // The page itself, signed in through the stand-in: when the stand-in matched
+          // no call, every page redirected to /login and the checks below passed
+          // against the sign-in form.
+          expect(new URL(page.url()).pathname).toBe(path);
+          expect(seen).toContain("GET /api/auth/me");
 
           await expect(page.locator("h1")).toHaveCount(1);
           if (!OTHER_TRACK_PAGES.has(path)) {
@@ -254,25 +262,27 @@ test.describe("dashboard states", () => {
     await mockGateway(page, { role: "owner" });
     // Registered after the mock, so it is consulted first (Playwright runs the newest
     // matching handler first) until the retry.
-    await page.route(/:8080\/api\/usage\/summary/, (route) =>
-      failing
-        ? route.fulfill({
-            status: 500,
-            contentType: "application/json",
-            headers: {
-              "access-control-allow-origin":
-                route.request().headers()["origin"] ?? "*",
-              "access-control-allow-credentials": "true",
-            },
-            body: JSON.stringify({
-              error: {
-                type: "internal_error",
-                message: "An internal error occurred.",
-                docs_url: "",
+    await page.route(
+      (url) => isGatewayCall(url) && url.pathname === "/api/usage/summary",
+      (route) =>
+        failing
+          ? route.fulfill({
+              status: 500,
+              contentType: "application/json",
+              headers: {
+                "access-control-allow-origin":
+                  route.request().headers()["origin"] ?? "*",
+                "access-control-allow-credentials": "true",
               },
-            }),
-          })
-        : route.fallback(),
+              body: JSON.stringify({
+                error: {
+                  type: "internal_error",
+                  message: "An internal error occurred.",
+                  docs_url: "",
+                },
+              }),
+            })
+          : route.fallback(),
     );
     await page.goto("/dashboard");
     const alert = pageAlert(page);
@@ -422,7 +432,7 @@ test.describe("dashboard states", () => {
       ).toHaveCount(0);
     }
     await expect(
-      dialog.getByText("http://127.0.0.1:8080/api/v1").first(),
+      dialog.getByText(`${gatewayOrigin(page.url())}/api/v1`).first(),
     ).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(dialog).toHaveCount(0);
