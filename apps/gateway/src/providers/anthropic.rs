@@ -16,8 +16,8 @@ use super::sse::is_done;
 use super::{ChunkStream, Credential, Provider, StreamTimeouts};
 use crate::error::{AegisError, Result};
 use crate::types::{
-    Message, NormalizedRequest, NormalizedResponse, Role, StreamChunk, TokenUsage, ToolCallDelta,
-    WireShape,
+    digest_values, AnthropicOriginal, Content, Message, NormalizedRequest, NormalizedResponse,
+    OriginalMessage, Role, StreamChunk, ThinkingDelta, TokenUsage, ToolCallDelta, WireShape,
 };
 use async_trait::async_trait;
 
@@ -48,30 +48,45 @@ const ANTHROPIC_MODELS: &[&str] = &[
     "claude-opus-4-1",
 ];
 
-/// Build an Anthropic Messages request body.
+/// Build an Anthropic Messages request body from the canonical form.
+///
+/// Before live QA (2026-10-25) every message went out as `"content": text`: an assistant
+/// turn that only called tools became an empty turn Anthropic rejects, and tool results
+/// became plain user text with no `tool_use_id`, so a tool loop routed to Claude failed.
+/// Now each canonical message becomes its Anthropic blocks — text, `tool_use`,
+/// `tool_result` (consecutive results merged into one user turn), images, documents —
+/// and a `/v1/messages` request's own messages go out exactly as the client sent them
+/// wherever nothing changed them since (see [`NormalizedRequest::anthropic`]).
 pub fn build_body(request: &NormalizedRequest, model: &str) -> serde_json::Value {
+    let original = request.anthropic.as_deref();
+    let is_cacheable = request.estimated_input_tokens() >= 1024
+        && !original.is_some_and(AnthropicOriginal::has_cache_control);
+
     // System and developer messages are hoisted out of the array into `system`.
     let system_text = request.system_text();
+    let system_original = original.and_then(|o| o.system.as_ref()).filter(|system| {
+        !system_text.is_empty() && system.digest == Message::text(Role::System, &system_text).digest()
+    });
+    // Whether everything before the first message is as the client sent it: the condition,
+    // with every earlier message, under which a thinking block the client replays is still
+    // valid (Anthropic's history-editing check answers 400 to a replayed block after any
+    // change to `system`, `tools` or an earlier message).
+    let system_intact = match original {
+        Some(o) => match &o.system {
+            Some(_) => system_original.is_some(),
+            None => system_text.is_empty(),
+        },
+        None => true,
+    };
+
+    let (tools, tools_intact) = build_tools(request, original, is_cacheable);
+
     let conversation: Vec<&Message> = request
         .messages
         .iter()
         .filter(|m| !matches!(m.role, Role::System | Role::Developer))
         .collect();
-
-    let messages: Vec<serde_json::Value> = conversation
-        .iter()
-        .map(|m| {
-            serde_json::json!({
-                // Anthropic accepts only user and assistant roles; tool results arrive
-                // as user turns.
-                "role": match m.role {
-                    Role::Assistant => "assistant",
-                    _ => "user",
-                },
-                "content": m.text_content(),
-            })
-        })
-        .collect();
+    let messages = build_messages(&conversation, original, system_intact && tools_intact);
 
     let mut body = serde_json::json!({
         "model": model,
@@ -81,9 +96,15 @@ pub fn build_body(request: &NormalizedRequest, model: &str) -> serde_json::Value
 
     let map = body.as_object_mut().expect("constructed as an object");
 
-    let is_cacheable = request.estimated_input_tokens() >= 1024;
-
-    if !system_text.is_empty() {
+    if let Some(system) = system_original {
+        let mut value = system.value.clone();
+        if is_cacheable {
+            if let Some(last) = value.as_array_mut().and_then(|blocks| blocks.last_mut()) {
+                last["cache_control"] = serde_json::json!({"type": "ephemeral"});
+            }
+        }
+        map.insert("system".into(), value);
+    } else if !system_text.is_empty() {
         if is_cacheable {
             map.insert(
                 "system".into(),
@@ -105,11 +126,11 @@ pub fn build_body(request: &NormalizedRequest, model: &str) -> serde_json::Value
     if let Some(top_p) = request.top_p {
         map.insert("top_p".into(), serde_json::json!(top_p));
     }
-    if !request.tools.is_empty() {
-        map.insert(
-            "tools".into(),
-            serde_json::json!(translate_tools(&request.tools, is_cacheable)),
-        );
+    if !tools.is_empty() {
+        map.insert("tools".into(), serde_json::Value::Array(tools));
+        if let Some(choice) = build_tool_choice(request, original) {
+            map.insert("tool_choice".into(), choice);
+        }
     }
     if let Some(stop) = &request.stop {
         // Anthropic calls this stop_sequences and requires an array.
@@ -119,11 +140,365 @@ pub fn build_body(request: &NormalizedRequest, model: &str) -> serde_json::Value
         };
         map.insert("stop_sequences".into(), sequences);
     }
+    // Parameters only a `/v1/messages` client can have set, passed on as sent.
+    if let Some(original) = original {
+        for (key, value) in &original.params {
+            if key != "tool_choice" {
+                map.insert(key.clone(), value.clone());
+            }
+        }
+    }
     if request.stream {
         map.insert("stream".into(), serde_json::json!(true));
     }
 
     body
+}
+
+/// The tool list, and whether it is exactly what a `/v1/messages` client sent.
+fn build_tools(
+    request: &NormalizedRequest,
+    original: Option<&AnthropicOriginal>,
+    is_cacheable: bool,
+) -> (Vec<serde_json::Value>, bool) {
+    let sent = original.and_then(|o| o.tools.as_ref());
+    if let Some(sent) = sent.filter(|t| t.digest == digest_values(&request.tools)) {
+        let mut tools = sent.value.as_array().cloned().unwrap_or_default();
+        if is_cacheable {
+            if let Some(last) = tools.last_mut() {
+                last["cache_control"] = serde_json::json!({"type": "ephemeral"});
+            }
+        }
+        return (tools, true);
+    }
+    let mut tools = translate_tools(&request.tools, false);
+    // Server tools (`web_search_…`, `bash_…`) have no canonical form, so compression could
+    // not have changed them: they go on as sent even when the custom tools were rebuilt.
+    if let Some(sent) = sent.and_then(|t| t.value.as_array()) {
+        tools.extend(
+            sent.iter()
+                .filter(|tool| {
+                    tool.get("type")
+                        .and_then(|t| t.as_str())
+                        .is_some_and(|t| t != "custom")
+                })
+                .cloned(),
+        );
+    }
+    if is_cacheable {
+        if let Some(last) = tools.last_mut().and_then(|t| t.as_object_mut()) {
+            last.insert(
+                "cache_control".into(),
+                serde_json::json!({"type": "ephemeral"}),
+            );
+        }
+    }
+    let intact = sent.is_none() && request.tools.is_empty();
+    (tools, intact)
+}
+
+/// `tool_choice` in Anthropic's shape: a `/v1/messages` client's own, or the canonical
+/// one translated (`required` is `any`, a named function `tool`, `parallel_tool_calls:
+/// false` is `disable_parallel_tool_use`).
+fn build_tool_choice(
+    request: &NormalizedRequest,
+    original: Option<&AnthropicOriginal>,
+) -> Option<serde_json::Value> {
+    if let Some(choice) = original.and_then(|o| o.params.get("tool_choice")) {
+        return Some(choice.clone());
+    }
+    let mut choice = match &request.tool_choice {
+        Some(serde_json::Value::String(mode)) => match mode.as_str() {
+            "required" => serde_json::json!({"type": "any"}),
+            "none" => serde_json::json!({"type": "none"}),
+            _ => serde_json::json!({"type": "auto"}),
+        },
+        Some(named) if named.pointer("/function/name").is_some() => serde_json::json!({
+            "type": "tool",
+            "name": named.pointer("/function/name").cloned().unwrap_or_default(),
+        }),
+        _ => serde_json::json!({"type": "auto"}),
+    };
+    let serial = request
+        .extra
+        .get("parallel_tool_calls")
+        .and_then(|v| v.as_bool())
+        == Some(false);
+    if serial && choice["type"] != "none" {
+        choice["disable_parallel_tool_use"] = serde_json::json!(true);
+    }
+    if request.tool_choice.is_none() && !serial {
+        return None;
+    }
+    Some(choice)
+}
+
+/// The `messages` array. A client's original message is used whenever the canonical
+/// messages it became are all still there and unchanged; everything else is built from
+/// the canonical form. `prefix_intact` says whether `system` and `tools` are as sent.
+fn build_messages(
+    conversation: &[&Message],
+    original: Option<&AnthropicOriginal>,
+    prefix_intact: bool,
+) -> Vec<serde_json::Value> {
+    let originals: &[OriginalMessage] = original.map(|o| o.messages.as_slice()).unwrap_or(&[]);
+    let digests: Vec<String> = if originals.is_empty() {
+        Vec::new()
+    } else {
+        conversation.iter().map(|m| m.digest()).collect()
+    };
+
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    let mut intact = prefix_intact;
+    let mut cursor = 0;
+    let mut index = 0;
+    while index < conversation.len() {
+        let matched = originals.iter().enumerate().skip(cursor).find(|(_, o)| {
+            !o.digests.is_empty()
+                && digests
+                    .get(index..index + o.digests.len())
+                    .is_some_and(|run| run == o.digests.as_slice())
+        });
+        if let Some((position, original)) = matched {
+            // An original skipped over was removed (by compression): what follows no
+            // longer has its exact history.
+            intact &= position == cursor;
+            let mut message = original.message.clone();
+            if !intact {
+                strip_thinking(&mut message);
+            }
+            if message_has_content(&message) {
+                push_merged(&mut out, message);
+            }
+            cursor = position + 1;
+            index += original.digests.len();
+            continue;
+        }
+        // Built from the canonical form, so from here on the history differs from what
+        // any replayed thinking block was produced against.
+        intact = intact && originals.is_empty();
+        if let Some(message) = canonical_message(conversation[index], &out) {
+            push_merged(&mut out, message);
+        }
+        index += 1;
+    }
+    out
+}
+
+/// Remove `thinking` / `redacted_thinking` blocks. Sent after a history edit they are a
+/// 400 (Anthropic's history-editing check); omitted, the model simply answers without
+/// that turn's earlier reasoning, which is the documented recovery.
+fn strip_thinking(message: &mut serde_json::Value) {
+    if let Some(blocks) = message
+        .get_mut("content")
+        .and_then(|c| c.as_array_mut())
+    {
+        blocks.retain(|block| {
+            !matches!(
+                block.get("type").and_then(|t| t.as_str()),
+                Some("thinking") | Some("redacted_thinking")
+            )
+        });
+    }
+}
+
+fn message_has_content(message: &serde_json::Value) -> bool {
+    match message.get("content") {
+        Some(serde_json::Value::String(text)) => !text.trim().is_empty(),
+        Some(serde_json::Value::Array(blocks)) => !blocks.is_empty(),
+        _ => false,
+    }
+}
+
+/// Append `message`, merging it into the previous turn when the roles match: Anthropic
+/// wants every tool result for one assistant turn in a single user turn, followed by any
+/// text the user added.
+fn push_merged(out: &mut Vec<serde_json::Value>, message: serde_json::Value) {
+    if let Some(last) = out.last_mut() {
+        if last.get("role") == message.get("role") {
+            let mut blocks = content_blocks(last.get("content"));
+            blocks.extend(content_blocks(message.get("content")));
+            last["content"] = serde_json::Value::Array(blocks);
+            return;
+        }
+    }
+    out.push(message);
+}
+
+fn content_blocks(content: Option<&serde_json::Value>) -> Vec<serde_json::Value> {
+    match content {
+        Some(serde_json::Value::Array(blocks)) => blocks.clone(),
+        Some(serde_json::Value::String(text)) if !text.trim().is_empty() => {
+            vec![serde_json::json!({"type": "text", "text": text})]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// One canonical message as an Anthropic message, or `None` when nothing in it can be
+/// sent (Anthropic rejects an empty turn and a whitespace-only text block).
+fn canonical_message(message: &Message, built: &[serde_json::Value]) -> Option<serde_json::Value> {
+    match message.role {
+        Role::Assistant => {
+            let mut blocks = Vec::new();
+            if let Some(content) = &message.content {
+                blocks.extend(content_to_blocks(content));
+            }
+            for call in message.tool_call_list() {
+                blocks.push(serde_json::json!({
+                    "type": "tool_use",
+                    "id": crate::types::tool_call_id(call).unwrap_or_default(),
+                    "name": crate::types::tool_call_name(call).unwrap_or_default(),
+                    "input": crate::types::tool_call_arguments(call),
+                }));
+            }
+            (!blocks.is_empty()).then(|| serde_json::json!({"role": "assistant", "content": blocks}))
+        }
+        Role::Tool => {
+            let block = tool_result_block(message, built);
+            Some(serde_json::json!({"role": "user", "content": [block]}))
+        }
+        _ => {
+            let blocks = message
+                .content
+                .as_ref()
+                .map(content_to_blocks)
+                .unwrap_or_default();
+            (!blocks.is_empty()).then(|| serde_json::json!({"role": "user", "content": blocks}))
+        }
+    }
+}
+
+/// A canonical tool message as a `tool_result` block, `is_error` restored from the marker.
+///
+/// A result whose call is not in the turn just before it (history truncated between them,
+/// audit A-014) is a 400 at Anthropic and would end the fallback chain, so it goes as
+/// text instead: the model still sees the output.
+fn tool_result_block(message: &Message, built: &[serde_json::Value]) -> serde_json::Value {
+    let id = message.tool_call_id.as_deref().unwrap_or_default();
+    let mut blocks = message
+        .content
+        .as_ref()
+        .map(content_to_blocks)
+        .unwrap_or_default();
+    let mut is_error = false;
+    if let Some(first) = blocks.first_mut().filter(|b| b["type"] == "text") {
+        let text = first["text"].as_str().unwrap_or_default().to_string();
+        let (rest, marked) = crate::types::strip_tool_error_marker(&text);
+        is_error = marked;
+        first["text"] = serde_json::json!(rest);
+    }
+    blocks.retain(|b| b["type"] != "text" || b["text"].as_str().is_some_and(|t| !t.trim().is_empty()));
+
+    if id.is_empty() || !called_in_previous_turn(built, id) {
+        let mut text = format!("[Output of tool call {id}]");
+        for block in &blocks {
+            if let Some(t) = block["text"].as_str() {
+                text.push('\n');
+                text.push_str(t);
+            }
+        }
+        return serde_json::json!({"type": "text", "text": text});
+    }
+
+    let mut block = serde_json::json!({"type": "tool_result", "tool_use_id": id});
+    match blocks.as_slice() {
+        [] => {}
+        [only] if only["type"] == "text" => block["content"] = only["text"].clone(),
+        _ => block["content"] = serde_json::Value::Array(blocks),
+    }
+    if is_error {
+        block["is_error"] = serde_json::json!(true);
+    }
+    block
+}
+
+/// Whether the most recent assistant turn already built issued the call `id`.
+fn called_in_previous_turn(built: &[serde_json::Value], id: &str) -> bool {
+    built
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "assistant")
+        .and_then(|m| m["content"].as_array())
+        .is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|b| b["type"] == "tool_use" && b["id"] == id)
+        })
+}
+
+/// Canonical content as Anthropic content blocks. Text becomes text blocks (never an
+/// empty one), `image_url` an image block (base64 from a `data:` URL, otherwise by URL), a
+/// `file` with inline data a document block; Anthropic-native parts pass through; audio,
+/// which Claude cannot take, is dropped with a log line.
+fn content_to_blocks(content: &Content) -> Vec<serde_json::Value> {
+    match content {
+        Content::Text(text) => {
+            if text.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![serde_json::json!({"type": "text", "text": text})]
+            }
+        }
+        Content::Parts(parts) => parts.iter().filter_map(part_to_block).collect(),
+    }
+}
+
+fn part_to_block(part: &serde_json::Value) -> Option<serde_json::Value> {
+    match part.get("type").and_then(|t| t.as_str()) {
+        Some("text") | Some("refusal") => {
+            let text = part
+                .get("text")
+                .or_else(|| part.get("refusal"))
+                .and_then(|t| t.as_str())
+                .unwrap_or_default();
+            if text.trim().is_empty() {
+                return None;
+            }
+            let mut block = serde_json::json!({"type": "text", "text": text});
+            if let Some(cache_control) = part.get("cache_control") {
+                block["cache_control"] = cache_control.clone();
+            }
+            Some(block)
+        }
+        Some("image_url") => {
+            let url = part
+                .pointer("/image_url/url")
+                .or_else(|| part.get("image_url"))
+                .and_then(|u| u.as_str())?;
+            Some(match crate::types::parse_data_url(url) {
+                Some((media_type, data)) => serde_json::json!({
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": media_type, "data": data},
+                }),
+                None => serde_json::json!({
+                    "type": "image",
+                    "source": {"type": "url", "url": url},
+                }),
+            })
+        }
+        Some("file") => {
+            let data_url = part.pointer("/file/file_data").and_then(|d| d.as_str());
+            match data_url.and_then(crate::types::parse_data_url) {
+                Some((media_type, data)) => Some(serde_json::json!({
+                    "type": "document",
+                    "source": {"type": "base64", "media_type": media_type, "data": data},
+                })),
+                None => {
+                    tracing::info!("dropping a file part Claude cannot read (no inline data)");
+                    None
+                }
+            }
+        }
+        Some("input_audio") => {
+            tracing::info!("dropping an audio part: Claude does not accept audio input");
+            None
+        }
+        // Anthropic's own blocks (an image by file id, a document, a search result) kept
+        // from a `/v1/messages` request.
+        Some(_) => Some(part.clone()),
+        None => None,
+    }
 }
 
 /// Translate OpenAI-style tool definitions into Anthropic's shape.
@@ -138,14 +513,18 @@ fn translate_tools(tools: &[serde_json::Value], is_cacheable: bool) -> Vec<serde
         .enumerate()
         .map(|(i, tool)| {
             let mut translated = if let Some(function) = tool.get("function") {
-                serde_json::json!({
+                let mut translated = serde_json::json!({
                     "name": function.get("name").cloned().unwrap_or_default(),
                     "description": function.get("description").cloned().unwrap_or_default(),
                     "input_schema": function
                         .get("parameters")
                         .cloned()
                         .unwrap_or_else(|| serde_json::json!({"type": "object"})),
-                })
+                });
+                if let Some(strict) = function.get("strict") {
+                    translated["strict"] = strict.clone();
+                }
+                translated
             } else {
                 // Already in Anthropic shape.
                 tool.clone()
@@ -184,7 +563,12 @@ fn parse_usage(u: &serde_json::Value) -> TokenUsage {
     }
 }
 
-/// Parse an Anthropic Messages response.
+/// Parse an Anthropic Messages response into the canonical form.
+///
+/// `tool_use` blocks become OpenAI-shaped `tool_calls`: live QA found the raw blocks
+/// (`{"caller": …, "id": "toolu_…", "input": …, "type": "tool_use"}`) in OpenAI clients'
+/// `message.tool_calls`, with `finish_reason: "tool_use"`. The raw body is kept, so a
+/// `/v1/messages` client still receives Claude's response exactly, thinking included.
 pub fn parse_response(body: &serde_json::Value) -> Result<NormalizedResponse> {
     let blocks = body
         .get("content")
@@ -200,23 +584,31 @@ pub fn parse_response(body: &serde_json::Value) -> Result<NormalizedResponse> {
         .collect::<Vec<_>>()
         .join("");
 
-    let tool_calls = blocks
+    let calls: Vec<serde_json::Value> = blocks
         .iter()
-        .any(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_use"))
-        .then(|| {
-            serde_json::Value::Array(
-                blocks
-                    .iter()
-                    .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_use"))
-                    .cloned()
-                    .collect(),
+        .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_use"))
+        .map(|b| {
+            let input = b.get("input").cloned().unwrap_or_else(|| serde_json::json!({}));
+            crate::types::canonical_tool_call(
+                b.get("id").and_then(|v| v.as_str()).unwrap_or_default(),
+                b.get("name").and_then(|v| v.as_str()).unwrap_or_default(),
+                &input.to_string(),
             )
-        });
+        })
+        .collect();
 
     let usage = body.get("usage").map(parse_usage).unwrap_or(TokenUsage {
         estimated: true,
         ..Default::default()
     });
+
+    let finish_reason = if calls.is_empty() {
+        body.get("stop_reason")
+            .and_then(|v| v.as_str())
+            .map(finish_reason_for)
+    } else {
+        Some("tool_calls".to_string())
+    };
 
     Ok(NormalizedResponse {
         id: body
@@ -230,14 +622,26 @@ pub fn parse_response(body: &serde_json::Value) -> Result<NormalizedResponse> {
             .unwrap_or("")
             .to_string(),
         content,
-        finish_reason: body
-            .get("stop_reason")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string()),
-        tool_calls,
+        finish_reason,
+        tool_calls: (!calls.is_empty()).then_some(serde_json::Value::Array(calls)),
         usage,
         raw: Some(body.clone()),
     })
+}
+
+/// Anthropic's `stop_reason` in OpenAI's vocabulary, which [`NormalizedResponse`] uses.
+///
+/// A safety `refusal` is OpenAI's `content_filter` (LQ-035); `/v1/messages` clients still
+/// get `refusal`, from the raw body or the raw stream event.
+pub fn finish_reason_for(stop_reason: &str) -> String {
+    match stop_reason {
+        "end_turn" | "stop_sequence" | "pause_turn" => "stop",
+        "max_tokens" | "model_context_window_exceeded" => "length",
+        "tool_use" => "tool_calls",
+        "refusal" => "content_filter",
+        other => other,
+    }
+    .to_string()
 }
 
 /// Parse one Anthropic SSE payload.
@@ -253,6 +657,21 @@ pub fn parse_stream_chunk(data: &str) -> Result<Option<StreamChunk>> {
 
     match json.get("type").and_then(|t| t.as_str()) {
         Some("content_block_delta") => {
+            let delta_type = json.pointer("/delta/type").and_then(|t| t.as_str());
+            // Thinking text and its signature, for an Anthropic client that replays them.
+            if matches!(delta_type, Some("thinking_delta") | Some("signature_delta")) {
+                return Ok(Some(StreamChunk {
+                    raw: Some(data.to_string()),
+                    source_shape: Some(WireShape::Anthropic),
+                    thinking: Some(ThinkingDelta {
+                        index: block_index.unwrap_or_default(),
+                        start: None,
+                        delta: json.get("delta").cloned(),
+                    }),
+                    ..Default::default()
+                }));
+            }
+
             let text_delta = json
                 .pointer("/delta/text")
                 .and_then(|t| t.as_str())
@@ -291,15 +710,28 @@ pub fn parse_stream_chunk(data: &str) -> Result<Option<StreamChunk>> {
                 raw: Some(data.to_string()),
                 source_shape: Some(WireShape::Anthropic),
                 tool_call,
+                thinking: None,
             }))
         }
-        // Announces a new content block. Only a `tool_use` block is meaningful here — a
-        // `text` block opening carries no id/name/content worth forwarding, the deltas
-        // that follow are what carry the actual text.
+        // Announces a new content block. A `tool_use` block carries the call's id and
+        // name; a thinking block (with its signature, or a redacted one with its data) is
+        // kept for Anthropic clients. A `text` block opening carries nothing the deltas
+        // that follow do not.
         Some("content_block_start") => {
-            let is_tool_use =
-                json.pointer("/content_block/type").and_then(|t| t.as_str()) == Some("tool_use");
-            if !is_tool_use {
+            let block_type = json.pointer("/content_block/type").and_then(|t| t.as_str());
+            if matches!(block_type, Some("thinking") | Some("redacted_thinking")) {
+                return Ok(Some(StreamChunk {
+                    raw: Some(data.to_string()),
+                    source_shape: Some(WireShape::Anthropic),
+                    thinking: Some(ThinkingDelta {
+                        index: block_index.unwrap_or_default(),
+                        start: json.get("content_block").cloned(),
+                        delta: None,
+                    }),
+                    ..Default::default()
+                }));
+            }
+            if block_type != Some("tool_use") {
                 return Ok(None);
             }
             Ok(Some(StreamChunk {
@@ -321,23 +753,25 @@ pub fn parse_stream_chunk(data: &str) -> Result<Option<StreamChunk>> {
                     arguments_fragment: String::new(),
                     extra_content: None,
                 }),
+                thinking: None,
             }))
         }
         // The closing event carries the stop reason and the output token count. Input
         // tokens arrived back on message_start, so the caller stitches them together.
+        // The reason is translated to OpenAI's vocabulary; `raw` keeps Anthropic's.
         Some("message_delta") => Ok(Some(StreamChunk {
             delta: String::new(),
             finish_reason: json
                 .pointer("/delta/stop_reason")
                 .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
+                .map(finish_reason_for),
             usage: json.get("usage").map(parse_usage),
             raw: Some(data.to_string()),
             source_shape: Some(WireShape::Anthropic),
             tool_call: None,
+            thinking: None,
         })),
         Some("message_start") => {
-            // Input tokens are only ever reported here.
             // Input and cache token counts are only ever reported here, so a stream that
             // misses this event can never learn them.
             let usage = json.pointer("/message/usage").map(parse_usage);
@@ -348,6 +782,7 @@ pub fn parse_stream_chunk(data: &str) -> Result<Option<StreamChunk>> {
                 raw: Some(data.to_string()),
                 source_shape: Some(WireShape::Anthropic),
                 tool_call: None,
+                thinking: None,
             }))
         }
         _ => Ok(None),
@@ -362,25 +797,61 @@ fn malformed(message: &str) -> AegisError {
     }
 }
 
-/// Whether a Claude model rejects `temperature` and `top_p`.
-///
-/// Anthropic's deprecations page ("API parameter deprecations") says Claude 4.7 and later —
-/// Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.1 — answer 400 to a non-default value. Clients
-/// written for older models send them routinely, and a 400 ends the fallback chain, so they
-/// are dropped for those models (pricing audit PQ-017). Versions are read from the id:
-/// `claude-haiku-5-5` is 5.5, `claude-3-5-sonnet-20241022` is 3.5.
-pub fn rejects_sampling_parameters(native: &str) -> bool {
+/// `(major, minor)` of a Claude model id: `claude-haiku-5-5` is 5.5,
+/// `claude-3-5-sonnet-20241022` is 3.5, `claude-sonnet-5` is 5.0. Date suffixes are not
+/// versions, so one- and two-digit parts only.
+fn claude_version(native: &str) -> Option<(u32, u32)> {
     let numbers: Vec<u32> = native
         .split('-')
         .filter(|part| !part.is_empty() && part.len() <= 2)
         .filter_map(|part| part.parse().ok())
         .collect();
     match numbers.as_slice() {
-        [major, minor, ..] => (*major, *minor) >= (4, 7),
-        [major] => *major >= 5,
-        [] => false,
+        [major, minor, ..] => Some((*major, *minor)),
+        [major] => Some((*major, 0)),
+        [] => None,
     }
 }
+
+/// Whether a Claude model rejects `temperature`, `top_p` and `top_k`.
+///
+/// Anthropic's deprecations page ("API parameter deprecations") says Claude 4.7 and later —
+/// Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.1 — answer 400 to a non-default value. Clients
+/// written for older models send them routinely, and a 400 ends the fallback chain, so they
+/// are dropped for those models (pricing audit PQ-017; `top_k`, which only a `/v1/messages`
+/// client can send, since LQ-035). Versions are read from the id: `claude-haiku-5-5` is
+/// 5.5, `claude-3-5-sonnet-20241022` is 3.5.
+pub fn rejects_sampling_parameters(native: &str) -> bool {
+    claude_version(native).is_some_and(|version| version >= (4, 7))
+}
+
+/// Whether a Claude model thinks when the request says nothing about thinking.
+///
+/// Anthropic's model reference (2026-10): Haiku 5.5, Sonnet 5 and 5.5, Opus 5 and 5.5
+/// run adaptive thinking when `thinking` is omitted, and Fable 5 / 5.1 always think; the
+/// thinking is billed as output and counts against `max_tokens`. Opus 4.7 / 4.8 and every
+/// 4.6-or-older model do not think unless asked. So: Claude 5 and later.
+pub fn thinks_by_default(native: &str) -> bool {
+    native.starts_with("claude-") && claude_version(native).is_some_and(|(major, _)| major >= 5)
+}
+
+/// Whether a Claude model answers 400 to a forced `tool_choice` (`any` or a named tool):
+/// Fable 5.1 (and Mythos 5.1), Opus 5.5 and Sonnet 5.5, per Anthropic's model reference.
+pub fn rejects_forced_tool_choice(native: &str) -> bool {
+    let Some(version) = claude_version(native) else {
+        return false;
+    };
+    if native.contains("fable") || native.contains("mythos") {
+        version >= (5, 1)
+    } else if native.contains("opus") || native.contains("sonnet") {
+        version >= (5, 5)
+    } else {
+        false
+    }
+}
+
+/// The largest `max_tokens` Claude 5 models accept (128K, Anthropic's model reference).
+pub const CLAUDE_MAX_OUTPUT_TOKENS: u32 = 128_000;
 
 /// The Anthropic adapter.
 pub struct AnthropicProvider;
@@ -403,10 +874,43 @@ impl Provider for AnthropicProvider {
         // Anthropic's API knows `claude-…`, never `anthropic/claude-…` (LQ-001).
         let native = super::native_model_id(self.id(), model);
         let mut body = build_body(request, native);
+        let Some(map) = body.as_object_mut() else {
+            return body;
+        };
         if rejects_sampling_parameters(native) {
-            if let Some(map) = body.as_object_mut() {
-                map.remove("temperature");
-                map.remove("top_p");
+            map.remove("temperature");
+            map.remove("top_p");
+            map.remove("top_k");
+        }
+        // LQ-035: a Claude 5 model thinks unless told otherwise, and the thinking counts
+        // against `max_tokens` — live QA got an empty answer with all 300 output tokens
+        // billed (request 269, Haiku 5.5). As for Gemini and OpenAI's reasoning models,
+        // `max_tokens` keeps meaning the answer and thinking gets room on top, billed only
+        // when used. Thinking is never turned off instead: `{type: "disabled"}` and
+        // `budget_tokens` are 400s on several of these models. A client that configured
+        // thinking itself sized `max_tokens` for it.
+        if thinks_by_default(native) && !request.configures_thinking() {
+            if let Some(answer) = map.get("max_tokens").and_then(|v| v.as_u64()) {
+                let answer = answer.min(u64::from(u32::MAX)) as u32;
+                let limit = answer
+                    .saturating_add(super::REASONING_ALLOWANCE_TOKENS)
+                    .min(CLAUDE_MAX_OUTPUT_TOKENS.max(answer));
+                map.insert("max_tokens".into(), serde_json::json!(limit));
+            }
+        }
+        // A forced tool choice is a 400 on these models, and a 400 ends the fallback
+        // chain; the router may have sent a request written for an older model here.
+        // `auto` with the tools still offered is the closest they accept.
+        if rejects_forced_tool_choice(native) {
+            if let Some(choice) = map.get_mut("tool_choice") {
+                if matches!(choice.get("type").and_then(|t| t.as_str()), Some("any") | Some("tool")) {
+                    tracing::info!(model = %native, "forced tool_choice is not accepted by this model; sending auto");
+                    let serial = choice.get("disable_parallel_tool_use").cloned();
+                    *choice = serde_json::json!({"type": "auto"});
+                    if let Some(serial) = serial {
+                        choice["disable_parallel_tool_use"] = serial;
+                    }
+                }
             }
         }
         body

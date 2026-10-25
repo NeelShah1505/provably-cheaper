@@ -2118,6 +2118,16 @@ async fn handle_chat(
         ));
     }
 
+    // ---- [4a] Validation and retired models (LQ-040, LQ-036) -------------------------
+    // The caller's mistake, refused before any budget is reserved or provider called.
+    crate::routes::request_checks::check_request(
+        state,
+        &auth_context,
+        &request,
+        "/v1/chat/completions",
+    )
+    .await?;
+
     // ---- [4b] Token circuit breaker -------------------------------------------------
     // Before the budget reservation below, deliberately: the reservation projects cost
     // from `max_tokens`, so clamping first means the projection reflects the bound that
@@ -3005,7 +3015,7 @@ async fn record_rejection(
 /// A 402 recorded against `unknown` is not much use to a customer asking which model they
 /// were blocked on, and the budget check now runs after parsing, so the real name is
 /// available.
-async fn record_rejection_for_model(
+pub(crate) async fn record_rejection_for_model(
     state: &AppState,
     auth: &AuthContext,
     model: &str,

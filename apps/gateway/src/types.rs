@@ -30,10 +30,14 @@
 //! * A Gemini **thought signature** rides on its tool call as
 //!   `extra_content.google.thought_signature`, the field Google's own OpenAI-compatible API
 //!   uses. Only the Gemini adapters read it; the OpenAI-family builder strips it.
-//! * A `/v1/messages` request keeps the **blocks the client sent** in
+//! * A `/v1/messages` request keeps the **messages the client sent** in
 //!   [`NormalizedRequest::anthropic`], never serialised, so a Claude-served request goes
 //!   upstream exactly as the client sent it — thinking blocks and their signatures,
 //!   `cache_control`, documents — while any other provider gets the canonical form.
+//!
+//! Content parts outside OpenAI's vocabulary (an Anthropic `document` with a file id, a
+//! `search_result`) stay in [`Content::Parts`] as the client sent them: the Anthropic
+//! adapter passes them on, every other adapter drops them with a log line.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -46,6 +50,73 @@ use std::collections::BTreeMap;
 /// message as data. The Anthropic adapter turns the marker back into `is_error` and removes
 /// it; the Gemini adapter sends the text under `error` instead of `output`.
 pub const TOOL_ERROR_MARKER: &str = "[tool error] ";
+
+/// The OpenAI content-part types every OpenAI-compatible provider understands. Anything
+/// else in [`Content::Parts`] is provider-native and is not sent to that family.
+pub const OPENAI_PART_TYPES: &[&str] = &["text", "image_url", "input_audio", "file", "refusal"];
+
+/// A canonical (OpenAI-shaped) tool call.
+pub fn canonical_tool_call(id: &str, name: &str, arguments: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "type": "function",
+        "function": {"name": name, "arguments": arguments},
+    })
+}
+
+/// The `id` of a canonical tool call.
+pub fn tool_call_id(call: &serde_json::Value) -> Option<&str> {
+    call.get("id").and_then(|v| v.as_str())
+}
+
+/// The function name of a canonical tool call.
+pub fn tool_call_name(call: &serde_json::Value) -> Option<&str> {
+    call.pointer("/function/name").and_then(|v| v.as_str())
+}
+
+/// The arguments of a canonical tool call as a JSON value.
+///
+/// OpenAI sends them as a JSON *string*; a call whose string does not parse, or that is
+/// missing, becomes an empty object rather than failing the request, because Anthropic
+/// (`input`) and Gemini (`args`) both require an object and the model can still see what
+/// it called.
+pub fn tool_call_arguments(call: &serde_json::Value) -> serde_json::Value {
+    match call.pointer("/function/arguments") {
+        Some(serde_json::Value::String(text)) if !text.trim().is_empty() => {
+            match serde_json::from_str::<serde_json::Value>(text) {
+                Ok(value @ serde_json::Value::Object(_)) => value,
+                Ok(other) => serde_json::json!({ "value": other }),
+                Err(_) => serde_json::json!({}),
+            }
+        }
+        Some(value @ serde_json::Value::Object(_)) => value.clone(),
+        _ => serde_json::json!({}),
+    }
+}
+
+/// Split a `data:` URL into its media type and base64 payload.
+///
+/// Canonical inline images (and PDFs) are `data:<media type>;base64,<data>`, the form
+/// OpenAI accepts; Anthropic and Gemini want the two halves separately.
+pub fn parse_data_url(url: &str) -> Option<(&str, &str)> {
+    let rest = url.strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(',')?;
+    let media_type = meta.strip_suffix(";base64")?;
+    let media_type = if media_type.is_empty() {
+        "application/octet-stream"
+    } else {
+        media_type
+    };
+    Some((media_type, data))
+}
+
+/// The text of a tool result with [`TOOL_ERROR_MARKER`] removed, and whether it was there.
+pub fn strip_tool_error_marker(text: &str) -> (&str, bool) {
+    match text.strip_prefix(TOOL_ERROR_MARKER) {
+        Some(rest) => (rest, true),
+        None => (text, false),
+    }
+}
 
 /// Who produced a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,28 +247,55 @@ impl Message {
             .unwrap_or(&[])
     }
 
+    /// Whether this message gives a provider anything to read: text or another part, or
+    /// a tool call.
+    pub fn has_substance(&self) -> bool {
+        self.content.as_ref().is_some_and(Content::has_substance) || !self.tool_call_list().is_empty()
+    }
+
     /// A digest of everything a provider would see in this message.
     ///
-    /// Recorded when a `/v1/messages` request is normalised, beside the blocks the client
+    /// Recorded when a `/v1/messages` request is normalised, beside the message the client
     /// sent, and compared when the request is built for Anthropic: equal means nothing
     /// (compression, PII redaction) changed the message since, so the client's own blocks
     /// can go upstream verbatim; different means the canonical form is what has to be sent,
     /// or a redaction would be undone.
     pub fn digest(&self) -> String {
-        let encoded = serde_json::to_vec(self).unwrap_or_default();
-        Sha256::digest(&encoded)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
+        sha256_hex(&serde_json::to_vec(self).unwrap_or_default())
     }
 }
 
-/// The blocks a `/v1/messages` client sent for one canonical message (or for the system
-/// prompt, or the tool list), with the digest of the canonical form they became.
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Digest of a list of JSON values (the canonical tool list, the system text).
+pub fn digest_values(values: &[serde_json::Value]) -> String {
+    sha256_hex(&serde_json::to_vec(values).unwrap_or_default())
+}
+
+/// One message of a `/v1/messages` request exactly as the client sent it.
+///
+/// One Anthropic message can become several canonical ones — a user turn carrying two
+/// `tool_result` blocks and a question is two [`Role::Tool`] messages and a user message —
+/// so the original is matched against the run of canonical messages it produced.
 #[derive(Debug, Clone, PartialEq)]
-pub struct OriginalBlocks {
+pub struct OriginalMessage {
+    /// [`Message::digest`] of each canonical message this one produced, in order.
+    pub digests: Vec<String>,
+    /// `{"role": …, "content": …}` as sent.
+    pub message: serde_json::Value,
+}
+
+/// A part of a `/v1/messages` request other than its messages (the system prompt, the tool
+/// list), as sent, with the digest of the canonical form it became.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OriginalValue {
     pub digest: String,
-    pub blocks: Vec<serde_json::Value>,
+    pub value: serde_json::Value,
 }
 
 /// What a `/v1/messages` request carried that the canonical form cannot hold.
@@ -208,18 +306,18 @@ pub struct OriginalBlocks {
 /// serialised and read back simply loses it and is rendered from the canonical form.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AnthropicOriginal {
-    /// One entry per canonical message that came from a block array, in message order.
-    /// Matched by digest, so a message removed, inserted or changed by compression simply
-    /// stops matching and is rebuilt from its canonical form.
-    pub messages: Vec<OriginalBlocks>,
-    /// The `system` blocks as sent (with their `cache_control`), keyed by the digest of the
-    /// system text they flattened to.
-    pub system: Option<OriginalBlocks>,
+    /// Every message, in order. Matched by digest, so a message compression or redaction
+    /// changed (or removed) simply stops matching and is rebuilt from its canonical form.
+    pub messages: Vec<OriginalMessage>,
+    /// The `system` value as sent (a string or blocks with their `cache_control`), keyed by
+    /// the digest of the system text it flattened to.
+    pub system: Option<OriginalValue>,
     /// The tool definitions as sent (server tools, `cache_control`, `strict`), keyed by the
     /// digest of the canonical tool list.
-    pub tools: Option<OriginalBlocks>,
+    pub tools: Option<OriginalValue>,
     /// Request parameters only Anthropic understands — `thinking`, `top_k`,
-    /// `output_config`, `service_tier`, … — sent only when Claude serves the request.
+    /// `output_config`, `tool_choice` in Anthropic's own shape, … — sent only when Claude
+    /// serves the request.
     pub params: BTreeMap<String, serde_json::Value>,
 }
 
@@ -230,16 +328,41 @@ impl AnthropicOriginal {
         self.params.contains_key("thinking")
     }
 
-    /// Whether any block the client sent carries a prompt-cache breakpoint. Anthropic
+    /// Whether anything the client sent carries a prompt-cache breakpoint. Anthropic
     /// accepts at most four, so the gateway adds none of its own when the client placed any.
     pub fn has_cache_control(&self) -> bool {
-        let blocks = self
-            .messages
+        self.messages
             .iter()
-            .chain(self.system.iter())
-            .chain(self.tools.iter())
-            .flat_map(|original| original.blocks.iter());
-        blocks.into_iter().any(contains_cache_control)
+            .map(|original| &original.message)
+            .chain(self.system.iter().map(|original| &original.value))
+            .chain(self.tools.iter().map(|original| &original.value))
+            .any(contains_cache_control)
+    }
+
+    /// A digest of everything here, for the cache fingerprint: two `/v1/messages`
+    /// requests whose canonical forms agree but whose thinking blocks or Anthropic-only
+    /// parameters (`top_k`, `thinking`) differ must not share a cache entry (A-005).
+    pub fn fingerprint_digest(&self) -> String {
+        let mut hasher = Sha256::new();
+        for original in &self.messages {
+            hasher.update(original.message.to_string().as_bytes());
+            hasher.update(b"\x1e");
+        }
+        for original in self.system.iter().chain(self.tools.iter()) {
+            hasher.update(original.value.to_string().as_bytes());
+            hasher.update(b"\x1e");
+        }
+        for (key, value) in &self.params {
+            hasher.update(key.as_bytes());
+            hasher.update(b"\x1f");
+            hasher.update(value.to_string().as_bytes());
+            hasher.update(b"\x1e");
+        }
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
     }
 }
 
@@ -251,15 +374,6 @@ fn contains_cache_control(value: &serde_json::Value) -> bool {
         serde_json::Value::Array(items) => items.iter().any(contains_cache_control),
         _ => false,
     }
-}
-
-/// Digest of a list of JSON values (the canonical tool list, the system text).
-pub fn digest_values(values: &[serde_json::Value]) -> String {
-    let encoded = serde_json::to_vec(values).unwrap_or_default();
-    Sha256::digest(&encoded)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }
 
 /// A normalised request, the single form the engine operates on.
@@ -317,22 +431,40 @@ impl NormalizedRequest {
         }
     }
 
-    /// The original block of `message` if it is untouched since a `/v1/messages` client
-    /// sent it — see [`AnthropicOriginal`]. `cursor` walks the recorded entries in order so
-    /// two identical canonical messages each get their own original.
-    pub fn original_blocks_for(
-        &self,
-        message: &Message,
-        cursor: &mut usize,
-    ) -> Option<&[serde_json::Value]> {
-        let original = self.anthropic.as_ref()?;
-        let digest = message.digest();
-        let position = original.messages[(*cursor).min(original.messages.len())..]
+    /// Whether the client configured thinking itself on a `/v1/messages` request.
+    pub fn configures_thinking(&self) -> bool {
+        self.anthropic
+            .as_ref()
+            .is_some_and(|original| original.configures_thinking())
+    }
+
+    /// Reject a request no provider could do anything useful with (LQ-040).
+    ///
+    /// Live QA: a message of nothing but whitespace was accepted, answered and billed, and
+    /// a tool whose `function.name` was `42` went all the way to Google and came back as a
+    /// `provider_error` 400 — which also ends the fallback chain. Both are the caller's
+    /// mistake and get a clear `invalid_request` before any routing or spend.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        let conversation = self
+            .messages
             .iter()
-            .position(|entry| entry.digest == digest)?;
-        let index = *cursor + position;
-        *cursor = index + 1;
-        Some(&original.messages[index].blocks)
+            .filter(|m| !matches!(m.role, Role::System | Role::Developer));
+        let mut any_conversation = false;
+        let mut any_substance = false;
+        for message in conversation {
+            any_conversation = true;
+            // A tool result may legitimately be empty (a command with no output).
+            any_substance |= message.has_substance() || message.role == Role::Tool;
+        }
+        if any_conversation && !any_substance {
+            return Err("messages contain no content: every message is empty or whitespace. \
+                 Send at least one message with text or another content part."
+                .to_string());
+        }
+        for (index, tool) in self.tools.iter().enumerate() {
+            validate_tool(tool).map_err(|problem| format!("tools[{index}]: {problem}"))?;
+        }
+        Ok(())
     }
 
     /// Whether the caller asked for a final usage chunk on a streamed response
@@ -411,6 +543,45 @@ impl NormalizedRequest {
             .sum::<u64>();
         text_tokens + framing + tool_tokens
     }
+}
+
+/// Check one tool definition: an OpenAI function (`{type, function: {name, parameters}}`)
+/// or an Anthropic custom tool (`{name, input_schema}`). Other kinds (Anthropic server
+/// tools, which Anthropic itself names) pass.
+fn validate_tool(tool: &serde_json::Value) -> std::result::Result<(), String> {
+    let (name, schema, schema_field) = if let Some(function) = tool.get("function") {
+        (function.get("name"), function.get("parameters"), "function.parameters")
+    } else if tool.get("type").and_then(|t| t.as_str()).is_none_or(|t| t == "custom")
+        && tool.get("name").is_some()
+    {
+        (tool.get("name"), tool.get("input_schema"), "input_schema")
+    } else {
+        return Ok(());
+    };
+    match name {
+        Some(serde_json::Value::String(name)) if is_valid_tool_name(name) => {}
+        Some(serde_json::Value::String(_)) => {
+            return Err(
+                "function name must be 1-64 characters of letters, digits, '_' or '-'"
+                    .to_string(),
+            )
+        }
+        Some(_) => return Err("function name must be a string".to_string()),
+        None => return Err("function name is required".to_string()),
+    }
+    match schema {
+        None | Some(serde_json::Value::Object(_)) => Ok(()),
+        Some(_) => Err(format!("{schema_field} must be a JSON object")),
+    }
+}
+
+/// `^[a-zA-Z0-9_-]{1,64}$`, the name rule OpenAI and Anthropic both document; Gemini
+/// accepts a superset, so a name that passes here is valid on every provider.
+fn is_valid_tool_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// Token counts for one request.
