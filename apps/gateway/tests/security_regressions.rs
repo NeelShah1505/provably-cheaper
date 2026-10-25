@@ -2583,14 +2583,26 @@ fn a001_sql_seeds_with_published_credentials_refuse_to_run_outside_local_databas
         );
         // Postgres `~` and the regex crate agree on a pattern this simple.
         let pattern = regex::Regex::new(&pattern).expect("the name check is a valid regex");
-        for deployed in ["aegis", "aegis_prod", "aegis_production", "postgres", "prod_aegis_test"] {
+        for deployed in [
+            "aegis",
+            "aegis_prod",
+            "aegis_production",
+            "postgres",
+            "prod_aegis_test",
+        ] {
             assert!(
                 !pattern.is_match(deployed),
                 "scripts/{name}'s name check admits `{deployed}`, a name a deployed database \
                  has or could have (docs/runbooks/deploy.md names production `aegis`)"
             );
         }
-        for local in ["aegis_dev", "aegis_local", "aegis_e2e", "aegis_test", "aegis_test_wg"] {
+        for local in [
+            "aegis_dev",
+            "aegis_local",
+            "aegis_e2e",
+            "aegis_test",
+            "aegis_test_wg",
+        ] {
             assert!(
                 pattern.is_match(local),
                 "scripts/{name}'s name check refuses `{local}`, a local dev/test database"
