@@ -2300,6 +2300,15 @@ pub async fn provider_health(State(state): State<AppState>, headers: HeaderMap) 
 // called it, so an organisation wanting SCIM provisioning had no way to get a token
 // without us running a direct database write on their behalf. Found in the enterprise
 // readiness audit.
+//
+// Enterprise only, on the effective plan (audit A-050). `billing::features` puts SCIM
+// under Enterprise and the dashboard hides this section below it, but these three
+// handlers checked role and never plan — so a Free org's owner could mint a token with a
+// direct API call and provision users through `/scim/v2`. Same two guards as SSO and the
+// audit log (`require_writer`/`require_reader`, then `require_plan_feature`); the
+// protocol endpoints refuse a token whose organisation has since dropped below Enterprise
+// (`routes::enterprise::authenticate_scim`), so a token issued here never outlives the
+// plan that pays for it.
 // ---------------------------------------------------------------------------
 
 /// `POST /api/scim-tokens`
@@ -2310,6 +2319,12 @@ pub async fn provider_health(State(state): State<AppState>, headers: HeaderMap) 
 pub async fn create_scim_token(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match async {
         let context = require_writer(&state, &headers).await?;
+        require_plan_feature(
+            &state,
+            context.org_id,
+            crate::billing::features::Feature::Enterprise,
+        )
+        .await?;
         let pool = state.db()?;
 
         let generated = crypto::generate_scim_token();
@@ -2345,6 +2360,12 @@ pub async fn create_scim_token(State(state): State<AppState>, headers: HeaderMap
 pub async fn list_scim_tokens(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match async {
         let context = require_reader(&state, &headers).await?;
+        require_plan_feature(
+            &state,
+            context.org_id,
+            crate::billing::features::Feature::Enterprise,
+        )
+        .await?;
         let pool = state.db()?;
         let tokens = repo::list_scim_tokens(pool, context.org_id).await?;
         Ok::<_, AegisError>(respond(StatusCode::OK, tokens))
@@ -2357,6 +2378,10 @@ pub async fn list_scim_tokens(State(state): State<AppState>, headers: HeaderMap)
 }
 
 /// `DELETE /api/scim-tokens/:id`
+///
+/// Plan-gated like issuing and listing, and like disabling SSO. Below Enterprise a token
+/// cannot be revoked here, but it cannot be used either: `/scim/v2` refuses it until the
+/// organisation is back on a plan that includes SCIM, and it can be revoked then.
 pub async fn revoke_scim_token(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2364,6 +2389,12 @@ pub async fn revoke_scim_token(
 ) -> Response {
     match async {
         let context = require_writer(&state, &headers).await?;
+        require_plan_feature(
+            &state,
+            context.org_id,
+            crate::billing::features::Feature::Enterprise,
+        )
+        .await?;
         let pool = state.db()?;
 
         let revoked = repo::revoke_scim_token(pool, context.org_id, token_id).await?;
@@ -4494,7 +4525,9 @@ pub async fn billing_plan(State(state): State<AppState>, headers: HeaderMap) -> 
                 "savings_share_percent": org.savings_share_bp as f64 / 100.0,
                 "subscription_mc": crate::billing::invoice::subscription_price(&org.plan).as_i64(),
                 "limits": {
-                    "requests_per_minute": rate_limit::org_limit_for_plan(effective_plan),
+                    // The window the limiter enforces: never below the stored plan's own
+                    // (an `api` org under a Pro or Team floor keeps its 10,000).
+                    "requests_per_minute": rate_limit::effective_org_limit(&state.config, &org.plan),
                     "monthly_request_allowance": if effective_plan == "free" {
                         Some(state.config.free_tier_monthly_requests)
                     } else {
@@ -4542,9 +4575,22 @@ pub async fn model_catalogue(State(state): State<AppState>, headers: HeaderMap) 
         // Like dispatch, the ceiling comes from the effective plan (`Config::effective_plan`)
         // and never from the environment: Dev and SelfHosted used to show a free org no
         // ceiling at all (audit A-006). `plan` in the response stays the stored plan.
-        let plan_ceiling = crate::routes::openai_compat::plan_tier_ceiling(
-            state.config.effective_plan(&context.plan),
-        );
+        //
+        // And like dispatch, there is no ceiling at all once the organisation has a
+        // provider key of its own (`openai_compat::has_byok_credentials`): every request
+        // path (chat, streaming, `/v1/messages`, `/v1/models`) lifts it for a BYOK org, so
+        // a catalogue that kept it marked models "above your plan" that a real request is
+        // routed to (ST5 review). This mirrors those call sites line for line; change them
+        // together.
+        let byok_configured =
+            crate::routes::openai_compat::has_byok_credentials(&state, context.org_id).await;
+        let plan_ceiling = if byok_configured {
+            None
+        } else {
+            crate::routes::openai_compat::plan_tier_ceiling(
+                state.config.effective_plan(&context.plan),
+            )
+        };
 
         let pricing = state.pricing();
         let all: Vec<_> = pricing.all().collect();
@@ -5225,7 +5271,7 @@ mod tests {
 
     fn runtime_pricing() -> crate::metering::pricing::PricingTable {
         crate::metering::pricing::PricingTable::from_models(
-            crate::metering::pricing::merge_with_seed(Vec::new(), &Default::default()),
+            crate::metering::pricing::merge_with_seed(Vec::new()),
         )
     }
 

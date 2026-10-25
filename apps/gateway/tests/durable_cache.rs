@@ -12,6 +12,16 @@ use aegis_gateway::crypto::MasterKeys;
 use aegis_gateway::types::{NormalizedResponse, TokenUsage};
 use common::{create_org, skip, test_pool};
 
+/// Held by every test here that backdates a row past expiry or runs the purge.
+///
+/// `repo::purge_expired_cache_entries` is deliberately global — the platform's maintenance
+/// sweep, not a per-org call — so it deletes every expired row in the table, including the
+/// one `an_expired_entry_is_a_miss_even_though_the_row_still_exists` backdates on purpose
+/// and then counts. Tests in one binary run in parallel, and about one run in fifteen the
+/// purge landed between that backdate and that count. A tokio mutex rather than `std`'s:
+/// it is held across awaits, by tests that each run on their own runtime.
+static EXPIRED_ROWS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn response(content: &str) -> NormalizedResponse {
     NormalizedResponse {
         id: "r".into(),
@@ -158,6 +168,8 @@ async fn an_expired_entry_is_a_miss_even_though_the_row_still_exists() {
     let Some(pool) = test_pool().await else {
         return skip("an_expired_entry_is_a_miss_even_though_the_row_still_exists");
     };
+    // From the backdate to the count, no purge may run (see `EXPIRED_ROWS`).
+    let _no_purge = EXPIRED_ROWS.lock().await;
     let fixture = create_org(&pool, "durable-cache-expiry").await;
     let master_key = [3u8; 32];
     let cache = DurableCache::new(&pool, MasterKeys::single(&master_key), 30);
@@ -202,6 +214,9 @@ async fn purge_removes_only_expired_rows() {
     let Some(pool) = test_pool().await else {
         return skip("purge_removes_only_expired_rows");
     };
+    // The purge below is global: wait until no other test is relying on an expired row of
+    // its own surviving (see `EXPIRED_ROWS`).
+    let _purging = EXPIRED_ROWS.lock().await;
     let fixture = create_org(&pool, "durable-cache-purge").await;
     let master_key = [3u8; 32];
     let cache = DurableCache::new(&pool, MasterKeys::single(&master_key), 30);

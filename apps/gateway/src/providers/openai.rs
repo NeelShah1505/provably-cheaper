@@ -90,13 +90,22 @@ fn parse_usage(u: &serde_json::Value) -> TokenUsage {
         .and_then(|v| v.as_u64())
         .unwrap_or(0)
         .min(prompt_tokens);
+    // GPT-5.6 and later write eligible prompts to the cache by default and bill those
+    // tokens at 1.25x input, reported as `prompt_tokens_details.cache_write_tokens` inside
+    // `prompt_tokens` (pricing audit PQ-011). Older models omit the field: zero.
+    let cache_write = u
+        .pointer("/prompt_tokens_details/cache_write_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(prompt_tokens.saturating_sub(cached));
 
     TokenUsage {
-        input_tokens: prompt_tokens.saturating_sub(cached),
+        input_tokens: prompt_tokens
+            .saturating_sub(cached)
+            .saturating_sub(cache_write),
         output_tokens: field("completion_tokens"),
         cached_input_tokens: cached,
-        // OpenAI populates its cache automatically and does not charge separately for it.
-        cache_write_tokens: 0,
+        cache_write_tokens: cache_write,
         estimated: false,
     }
 }
@@ -376,6 +385,93 @@ const OPENAI_MODELS: &[&str] = &[
     "text-embedding-3-large",
 ];
 
+/// Whether a bare OpenAI model id belongs to a reasoning family: the o-series (`o1`, `o3`,
+/// `o4-mini`, …) or GPT-5 onward (`gpt-5`, `gpt-5.1`, `gpt-5-nano`, `gpt-6-astra`, …).
+pub fn is_reasoning_model(native: &str) -> bool {
+    let id = native.to_ascii_lowercase();
+    // The chat-tuned GPT-5 variants (`gpt-5-chat-latest`) are not reasoning models: they
+    // take temperature and top_p like any chat model.
+    if id.contains("-chat") {
+        return false;
+    }
+    let o_series = id.len() >= 2 && id.starts_with('o') && id.as_bytes()[1].is_ascii_digit();
+    let gpt_five_onward = id
+        .strip_prefix("gpt-")
+        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|major| major.parse::<u32>().ok())
+        .is_some_and(|major| major >= 5);
+    o_series || gpt_five_onward
+}
+
+/// The largest completion OpenAI's reasoning models accept (o3/o4-mini: 100,000).
+const OPENAI_REASONING_MAX_OUTPUT_TOKENS: u64 = 100_000;
+
+/// Whether `native` is an OpenAI reasoning model that will reason on this request — the
+/// condition under which it gets the reasoning allowance. For budget projections.
+pub fn reasons_by_default_for(native: &str, effort: Option<&serde_json::Value>) -> bool {
+    is_reasoning_model(native) && reasons_by_default(native, effort)
+}
+
+/// Whether an OpenAI reasoning model will actually reason on this request.
+///
+/// `reasoning_effort: "none"` turns it off, and GPT-5.1 and 5.2 default to `none` when the
+/// caller says nothing (OpenAI's model pages); for those the reasoning allowance would only
+/// loosen the caller's bound on the answer (hotfix final review).
+fn reasons_by_default(model: &str, effort: Option<&serde_json::Value>) -> bool {
+    match effort.and_then(|v| v.as_str()) {
+        Some("none") => false,
+        Some(_) => true,
+        None => {
+            let id = model.to_ascii_lowercase();
+            !(id.starts_with("gpt-5.1") || id.starts_with("gpt-5.2"))
+        }
+    }
+}
+
+/// Rewrite a chat body into the shape OpenAI's reasoning models accept.
+///
+/// They reject `max_tokens` ("use max_completion_tokens instead") and non-default
+/// sampling, penalty and `stop` parameters with a 400. The gateway sets `max_tokens` on
+/// every request (`clamp_max_tokens`) and the router can send a request that set
+/// `temperature` to `gpt-5-nano`, so without this every such call failed — and a 400 ends
+/// the fallback chain (hotfix review of LQ-001).
+///
+/// `max_completion_tokens` becomes the smaller of the client's own value and the clamped
+/// `max_tokens`: keeping a larger client value let one request bypass the per-request
+/// token ceiling the budget reservation is sized from (hotfix re-review).
+fn adapt_for_reasoning_model(body: &mut serde_json::Value, model: &str) {
+    let Some(map) = body.as_object_mut() else {
+        return;
+    };
+    let reasons = reasons_by_default(model, map.get("reasoning_effort"));
+    if let Some(clamped) = map.remove("max_tokens").and_then(|v| v.as_u64()) {
+        let effective = match map.get("max_completion_tokens").and_then(|v| v.as_u64()) {
+            // The caller used the reasoning-aware parameter itself: respected, within the cap.
+            Some(client) => client.min(clamped),
+            // A classic `max_tokens` sizes the answer; the reasoning gets room on top, or
+            // a routed simple request came back empty (LQ-026, as on Gemini). Not when the
+            // model will not reason: then max_tokens alone bounds the answer.
+            None if reasons => clamped
+                .saturating_add(u64::from(super::REASONING_ALLOWANCE_TOKENS))
+                .min(OPENAI_REASONING_MAX_OUTPUT_TOKENS.max(clamped)),
+            None => clamped,
+        };
+        map.insert("max_completion_tokens".into(), serde_json::json!(effective));
+    }
+    for unsupported in [
+        "temperature",
+        "top_p",
+        "presence_penalty",
+        "frequency_penalty",
+        "logprobs",
+        "top_logprobs",
+        "logit_bias",
+        "stop",
+    ] {
+        map.remove(unsupported);
+    }
+}
+
 /// The OpenAI adapter.
 pub struct OpenAiProvider;
 
@@ -396,7 +492,12 @@ impl Provider for OpenAiProvider {
     fn build_body(&self, request: &NormalizedRequest, model: &str) -> serde_json::Value {
         // The free `build_body` is shared with OpenRouter, whose ids keep their vendor
         // prefix, so the canonical id is narrowed here, in OpenAI's own adapter (LQ-001).
-        build_body(request, super::native_model_id(self.id(), model))
+        let native = super::native_model_id(self.id(), model);
+        let mut body = build_body(request, native);
+        if is_reasoning_model(native) {
+            adapt_for_reasoning_model(&mut body, native);
+        }
+        body
     }
 
     fn parse_response(&self, body: &serde_json::Value) -> Result<NormalizedResponse> {
@@ -452,6 +553,25 @@ impl Provider for OpenAiProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_write_tokens_are_split_out_of_the_prompt_total() {
+        // PQ-011: GPT-5.6 and later bill cache writes at 1.25x input and report them inside
+        // prompt_tokens.
+        let usage = parse_usage(&serde_json::json!({
+            "prompt_tokens": 5_000,
+            "completion_tokens": 10,
+            "prompt_tokens_details": {"cached_tokens": 1_000, "cache_write_tokens": 3_000}
+        }));
+        assert_eq!(usage.cached_input_tokens, 1_000);
+        assert_eq!(usage.cache_write_tokens, 3_000);
+        assert_eq!(usage.input_tokens, 1_000);
+        assert_eq!(
+            usage.total_input(),
+            5_000,
+            "every prompt token is billed exactly once"
+        );
+    }
 
     #[test]
     fn cached_tokens_are_subtracted_from_the_prompt_total() {
@@ -515,6 +635,91 @@ mod tests {
             temperature: Some(0.2),
             max_tokens: Some(256),
             ..NormalizedRequest::simple("gpt-4o", "What is 2+2?")
+        }
+    }
+
+    #[test]
+    fn reasoning_models_get_max_completion_tokens_and_no_sampling_parameters() {
+        // OpenAI answers 400 to `max_tokens` or a non-default temperature on these models,
+        // and the router can send any request (temperature 0.2 here) to gpt-5-nano.
+        for model in ["openai/gpt-5-nano", "openai/gpt-6-astra", "openai/o3-mini"] {
+            let body = OpenAiProvider.build_body(&request(), model);
+            assert_eq!(body["model"], model.trim_start_matches("openai/"));
+            assert_eq!(
+                body["max_completion_tokens"],
+                256 + super::super::REASONING_ALLOWANCE_TOKENS,
+                "{model}"
+            );
+            assert!(body.get("max_tokens").is_none(), "{model}");
+            assert!(body.get("temperature").is_none(), "{model}");
+        }
+        // GPT-5.1 does not reason unless asked (default effort "none"): no allowance, but
+        // still the reasoning-family parameter shape.
+        let body = OpenAiProvider.build_body(&request(), "openai/gpt-5.1");
+        assert_eq!(body["max_completion_tokens"], 256);
+        assert!(body.get("temperature").is_none());
+        let mut high = request();
+        high.extra
+            .insert("reasoning_effort".into(), serde_json::json!("high"));
+        let body = OpenAiProvider.build_body(&high, "openai/gpt-5.1");
+        assert_eq!(
+            body["max_completion_tokens"],
+            256 + super::super::REASONING_ALLOWANCE_TOKENS
+        );
+        // An explicit "none" turns the allowance off for any family.
+        let mut off = request();
+        off.extra
+            .insert("reasoning_effort".into(), serde_json::json!("none"));
+        let body = OpenAiProvider.build_body(&off, "openai/gpt-5-nano");
+        assert_eq!(body["max_completion_tokens"], 256);
+        // Everything else keeps the classic parameters.
+        for model in ["openai/gpt-4.1", "openai/gpt-4o-mini"] {
+            let body = OpenAiProvider.build_body(&request(), model);
+            assert_eq!(body["max_tokens"], 256, "{model}");
+            assert_eq!(body["temperature"], 0.2, "{model}");
+            assert!(body.get("max_completion_tokens").is_none(), "{model}");
+        }
+        // OpenRouter shares the free builder and must not be rewritten.
+        let body = build_body(&request(), "openai/gpt-5-nano");
+        assert_eq!(body["max_tokens"], 256);
+
+        // A client's own max_completion_tokens never exceeds the clamped ceiling.
+        let mut with_client_value = request();
+        with_client_value
+            .extra
+            .insert("max_completion_tokens".into(), serde_json::json!(100_000));
+        let body = OpenAiProvider.build_body(&with_client_value, "openai/gpt-5");
+        assert_eq!(body["max_completion_tokens"], 256);
+        let mut smaller = request();
+        smaller
+            .extra
+            .insert("max_completion_tokens".into(), serde_json::json!(100));
+        let body = OpenAiProvider.build_body(&smaller, "openai/gpt-5");
+        assert_eq!(body["max_completion_tokens"], 100);
+    }
+
+    #[test]
+    fn reasoning_families_are_recognised_by_id() {
+        for id in [
+            "gpt-5",
+            "gpt-5-mini",
+            "gpt-5.1",
+            "gpt-6-astra",
+            "o1",
+            "o3-mini",
+            "o4-mini",
+        ] {
+            assert!(is_reasoning_model(id), "{id}");
+        }
+        for id in [
+            "gpt-4o",
+            "gpt-4.1-mini",
+            "gpt-4-turbo",
+            "omni-moderation-latest",
+            "gpt-3.5-turbo",
+            "gpt-5-chat-latest",
+        ] {
+            assert!(!is_reasoning_model(id), "{id}");
         }
     }
 

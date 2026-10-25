@@ -61,6 +61,11 @@ pub struct RoutingDecision {
     pub complexity_score: Option<f32>,
     /// Number of cheaper candidates considered.
     pub candidates_considered: usize,
+    /// True when the caller or an organisation policy named this exact model, so the
+    /// request must not be answered by a different one: no cross-model alternates go into
+    /// the fallback chain (LQ-002). Set for the passthrough hint, policy passthrough and a
+    /// policy pin; never for a model the router chose itself.
+    pub exact: bool,
     /// A human-readable account of *why*, in the customer's terms.
     ///
     /// Returned on `X-Aegis-Routing-Explanation` and stored on the usage record. A
@@ -224,6 +229,7 @@ impl Router {
                         )));
                     }
                     return Ok(RoutingDecision {
+                        exact: false,
                         served_model: request.model.clone(),
                         provider: infer_provider(&request.model),
                         reason: RoutingReason::Passthrough,
@@ -250,7 +256,7 @@ impl Router {
                     requested.model_id
                 )));
             }
-            return Ok(self.passthrough(requested, RoutingReason::UserOverride));
+            return Ok(self.passthrough(requested, RoutingReason::UserOverride, true));
         }
 
         let classification = self.classifier.classify(request);
@@ -278,7 +284,7 @@ impl Router {
                 estimated_input_tokens: request.estimated_input_tokens(),
             };
 
-            if let Some(action) = policy.evaluate(&context) {
+            if let Some(action) = policy.evaluate_routing(&context) {
                 if action.is_deny() {
                     return Err(AegisError::ModelNotAllowed(format!(
                         "an organisation policy forbids routing {} for this request",
@@ -286,7 +292,7 @@ impl Router {
                     )));
                 }
                 if action.is_passthrough() {
-                    return Ok(self.passthrough(requested, RoutingReason::Policy));
+                    return Ok(self.passthrough(requested, RoutingReason::Policy, true));
                 }
                 if let Some(pinned) = &action.pin_model {
                     // An inactive pin target (retired at its provider, or a floating name)
@@ -295,6 +301,7 @@ impl Router {
                     // 404 would dispatch every matching request there first.
                     if let Some(model) = pricing.get_active(pinned) {
                         return Ok(RoutingDecision {
+                            exact: true,
                             served_model: model.model_id.clone(),
                             provider: model.provider.clone(),
                             reason: RoutingReason::Policy,
@@ -313,7 +320,7 @@ impl Router {
                         model = %pinned,
                         "policy pins an unknown or retired model; passing through"
                     );
-                    return Ok(self.passthrough(requested, RoutingReason::Policy));
+                    return Ok(self.passthrough(requested, RoutingReason::Policy, true));
                 }
 
                 let ceiling = combine_ceilings(action.tier_ceiling(), inputs.plan_tier_ceiling);
@@ -331,7 +338,7 @@ impl Router {
                     ) {
                         return Ok(decision);
                     }
-                    return Ok(self.passthrough(requested, RoutingReason::Policy));
+                    return Ok(self.passthrough(requested, RoutingReason::Policy, false));
                 }
 
                 if let Some(mode) = action.routing_mode_hint() {
@@ -344,7 +351,7 @@ impl Router {
                     // Matched, but named no actionable field at all: the safest reading is
                     // passthrough, unchanged from this function's behaviour before
                     // `routing_mode` existed.
-                    return Ok(self.passthrough(requested, RoutingReason::Policy));
+                    return Ok(self.passthrough(requested, RoutingReason::Policy, false));
                 }
             }
         }
@@ -381,6 +388,7 @@ impl Router {
                         .is_none_or(|ceiling| pinned.tier <= ceiling)
                 {
                     return Ok(RoutingDecision {
+                        exact: false,
                         served_model: pinned.model_id.clone(),
                         provider: pinned.provider.clone(),
                         reason: RoutingReason::Complexity,
@@ -416,6 +424,7 @@ impl Router {
                     classification.score
                 ));
                 return Ok(RoutingDecision {
+                    exact: false,
                     served_model: requested.model_id.clone(),
                     provider: requested.provider.clone(),
                     reason: RoutingReason::Complexity,
@@ -485,12 +494,18 @@ impl Router {
         self.classifier.classify(request)
     }
 
+    /// Serve the requested model unchanged. `exact` is true only when the caller or a
+    /// policy named this model (the hint, a policy passthrough, an unknown pin): then no
+    /// other model may answer. A tier policy that found nothing cheaper is not exact and
+    /// keeps its failover (hotfix re-review).
     fn passthrough(
         &self,
         requested: &crate::metering::pricing::ModelPricing,
         reason: RoutingReason,
+        exact: bool,
     ) -> RoutingDecision {
         RoutingDecision {
+            exact,
             served_model: requested.model_id.clone(),
             provider: requested.provider.clone(),
             reason,
@@ -554,6 +569,7 @@ impl Router {
                 ]
             };
             return Ok(RoutingDecision {
+                exact: false,
                 served_model: requested.model_id.clone(),
                 provider: requested.provider.clone(),
                 reason,
@@ -582,6 +598,7 @@ impl Router {
 
         match fallback {
             Some(model) => Ok(RoutingDecision {
+                exact: false,
                 served_model: model.model_id.clone(),
                 provider: model.provider.clone(),
                 // Substitution, not policy. Recording an outage-driven substitution as
@@ -610,6 +627,7 @@ impl Router {
                     )));
                 }
                 Ok(RoutingDecision {
+                    exact: false,
                     served_model: requested.model_id.clone(),
                     provider: requested.provider.clone(),
                     reason: RoutingReason::Passthrough,
@@ -808,6 +826,7 @@ impl Router {
         }
 
         Some(RoutingDecision {
+            exact: false,
             served_model: model.model_id.clone(),
             provider: model.provider.clone(),
             reason,
@@ -1744,10 +1763,7 @@ mod tests {
     /// applied (`with_seed_data` keeps the Gemini 2.5 models active for the replayed
     /// routing baselines).
     fn runtime_pricing() -> PricingTable {
-        PricingTable::from_models(crate::metering::pricing::merge_with_seed(
-            Vec::new(),
-            &Default::default(),
-        ))
+        PricingTable::from_models(crate::metering::pricing::merge_with_seed(Vec::new()))
     }
 
     #[test]

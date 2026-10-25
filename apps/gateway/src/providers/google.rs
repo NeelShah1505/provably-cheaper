@@ -32,7 +32,7 @@ const GOOGLE_MODELS: &[&str] = &[
 ];
 
 /// Build a Gemini `generateContent` body.
-pub fn build_body(request: &NormalizedRequest, _model: &str) -> serde_json::Value {
+pub fn build_body(request: &NormalizedRequest, model: &str) -> serde_json::Value {
     let contents: Vec<serde_json::Value> = request
         .messages
         .iter()
@@ -64,7 +64,22 @@ pub fn build_body(request: &NormalizedRequest, _model: &str) -> serde_json::Valu
         generation_config.insert("topP".into(), serde_json::json!(top_p));
     }
     if let Some(max_tokens) = request.max_tokens {
-        generation_config.insert("maxOutputTokens".into(), serde_json::json!(max_tokens));
+        // On thinking models `maxOutputTokens` covers the thinking too, so a budget sized
+        // for the visible answer was spent thinking and the answer came back cut off:
+        // live QA got 10-16 visible tokens and `finish_reason: length` at max_tokens 400
+        // (LQ-026; Google's thinking guide documents the truncated-or-empty outcome).
+        // `max_tokens` keeps its meaning — the answer — and thinking gets room on top,
+        // billed only when used.
+        let bare = model.rsplit('/').next().unwrap_or(model);
+        let limit = if thinks_by_default(bare) {
+            // Never above the API's accepted range (1..=65536 for 2.5+ and 3.x).
+            max_tokens
+                .saturating_add(super::REASONING_ALLOWANCE_TOKENS)
+                .min(GEMINI_MAX_OUTPUT_TOKENS.max(max_tokens))
+        } else {
+            max_tokens
+        };
+        generation_config.insert("maxOutputTokens".into(), serde_json::json!(limit));
     }
     if let Some(stop) = &request.stop {
         let sequences = match stop {
@@ -126,6 +141,42 @@ fn sanitize_gemini_schema(val: &mut serde_json::Value) {
         _ => {}
     }
 }
+/// The largest `maxOutputTokens` Gemini 2.5+ and 3.x accept.
+const GEMINI_MAX_OUTPUT_TOKENS: u32 = 65_536;
+
+/// Whether a Gemini model thinks unless told not to, and so needs the reasoning allowance.
+///
+/// Narrower than [`is_thinking_model`] (which picks the longer timeout for anything that
+/// *can* think): Google's thinking guide lists 2.5 Flash-Lite as "Default Thinking: Off",
+/// so for it the caller's `max_tokens` already bounds the answer alone (hotfix final
+/// review).
+pub fn thinks_by_default(bare: &str) -> bool {
+    is_thinking_model(bare) && !bare.starts_with("gemini-2.5-flash-lite")
+}
+
+/// Gemini models that think by default: 2.5 and later, and the `-latest` aliases that
+/// point at them.
+pub fn is_thinking_model(bare: &str) -> bool {
+    let Some(rest) = bare.strip_prefix("gemini-") else {
+        return false;
+    };
+    if rest.ends_with("-latest") {
+        return true;
+    }
+    let version: Vec<u32> = rest
+        .split('-')
+        .next()
+        .unwrap_or("")
+        .split('.')
+        .map_while(|part| part.parse().ok())
+        .collect();
+    match version.as_slice() {
+        [major, ..] if *major >= 3 => true,
+        [2, minor, ..] => *minor >= 5,
+        _ => false,
+    }
+}
+
 /// Read Google's `usageMetadata` into normalised token counts.
 ///
 /// Google follows OpenAI's convention: `promptTokenCount` **includes** the cached portion,
@@ -402,6 +453,40 @@ mod tests {
     }
 
     #[test]
+    fn thinking_models_get_room_to_think_on_top_of_the_answer_budget() {
+        // LQ-026: at max_tokens 400 the thinking used ~385 tokens and the answer stopped
+        // after a dozen words.
+        let request = NormalizedRequest {
+            max_tokens: Some(400),
+            ..NormalizedRequest::simple("google/gemini-flash-latest", "Write three sentences.")
+        };
+        for model in [
+            "google/gemini-flash-latest",
+            "gemini-3.8-flash",
+            "google/gemini-2.5-pro",
+            "gemini-pro-latest",
+        ] {
+            let body = build_body(&request, model);
+            assert_eq!(
+                body["generationConfig"]["maxOutputTokens"],
+                400 + super::super::REASONING_ALLOWANCE_TOKENS,
+                "{model}"
+            );
+        }
+        for model in [
+            "gemini-2.0-flash",
+            "gemini-1.5-pro",
+            "gemini-2.5-flash-lite",
+        ] {
+            assert_eq!(
+                build_body(&request, model)["generationConfig"]["maxOutputTokens"],
+                400,
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
     fn thinking_tokens_are_billed_as_output() {
         // LQ-005: a thinking model that spends its whole budget reasoning returns no text,
         // `candidatesTokenCount` 0 and a non-zero `thoughtsTokenCount`, and Google bills
@@ -467,7 +552,9 @@ mod tests {
 
     #[test]
     fn sampling_parameters_move_into_generation_config_with_google_names() {
-        let body = build_body(&request(), "gemini-2.5-flash");
+        // A non-thinking model, so maxOutputTokens is the caller's figure unchanged; the
+        // thinking allowance has its own test.
+        let body = build_body(&request(), "gemini-2.0-flash");
         assert_eq!(body["generationConfig"]["temperature"], 0.4);
         assert_eq!(body["generationConfig"]["maxOutputTokens"], 512);
         // The OpenAI spellings must not appear at the top level.

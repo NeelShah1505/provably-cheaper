@@ -48,7 +48,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures::StreamExt;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// Everything the pipeline produced for one request.
@@ -647,6 +647,9 @@ pub async fn execute_with_headroom(
         }
     }
 
+    // ---- [5] PII redaction, before any cache tier sees the request ------------------
+    let (policy, redact_pii) = apply_pii_policy(state, auth, &mut request, hint).await;
+
     // ---- [5a] Exact cache: tiered lookup (L1 in-process → L2 Redis → L3 durable) ----
     // Semantic caching (and the durable tier's promotion) is a Pro/Enterprise feature —
     // MASTER_BUILD.md lists it under the Pro plan, and free-tier traffic already runs on
@@ -847,6 +850,9 @@ pub async fn execute_with_headroom(
         CompressorConfig::default()
     };
     let compression = compressor::compress(&mut request, &compressor_config);
+    if redact_pii {
+        crate::engine::pii::redact_request_pii(&mut request);
+    }
     // ---- [6] Routing with Conversation Affinity ----------------------------------
     // `affinity_key` was already computed before the semantic lookup (its
     // same-conversation guard needs the same partition) and is reused here.
@@ -857,17 +863,6 @@ pub async fn execute_with_headroom(
     };
 
     let configured_providers = get_configured_providers(state, auth.org_id).await;
-    let policy = load_policy(state, auth).await;
-
-    // ---- [6d] Enterprise PII & Privacy Redaction Shield --------------------------
-    let should_redact_pii = policy
-        .as_ref()
-        .and_then(|p| p.rules.iter().find_map(|r| r.action.redact_pii))
-        .unwrap_or(false);
-
-    if should_redact_pii {
-        crate::engine::pii::redact_request_pii(&mut request);
-    }
     // Lift the free-tier model ceiling only when the org has BYOK credentials stored in
     // the database. Shared pooled keys (config-sourced) do NOT qualify — those are Aegis
     // platform keys and the ceiling still protects platform economics on the free plan.
@@ -908,7 +903,7 @@ pub async fn execute_with_headroom(
     let chain = FallbackChain::build_scoped(
         &decision.served_model,
         &decision.provider,
-        &requested_model,
+        &chain_tail(state, &decision, &requested_model),
         &requested_provider,
         &alternates_for(
             state,
@@ -1187,10 +1182,15 @@ async fn execute_with_fallback(
             continue;
         };
 
-        // A circuit-open provider is skipped without spending a timeout on it.
-        if !state.health.is_available(provider.id()) || !state.health.try_probe(provider.id()) {
+        // A circuit-open provider is skipped without spending a timeout on it. The claim
+        // holds a half-open circuit's probe slot for this attempt and gives it back however
+        // the attempt ends, including cancellation.
+        if !state.health.is_available(provider.id()) {
             continue;
         }
+        let Some(_probe) = state.health.claim_probe(provider.id()) else {
+            continue;
+        };
 
         let (actual_provider, credential) = match resolve_credential(state, auth, provider.id())
             .await
@@ -1358,7 +1358,7 @@ pub(crate) async fn open_stream_for(
     let chain = FallbackChain::build_scoped(
         &decision.served_model,
         &decision.provider,
-        requested_model,
+        &chain_tail(state, decision, requested_model),
         &requested_provider,
         &alternates_for(
             state,
@@ -1401,9 +1401,12 @@ async fn open_stream_with_fallback(
         let Some(provider) = state.providers.for_model(&attempt.model_id) else {
             continue;
         };
-        if !state.health.is_available(provider.id()) || !state.health.try_probe(provider.id()) {
+        if !state.health.is_available(provider.id()) {
             continue;
         }
+        let Some(_probe) = state.health.claim_probe(provider.id()) else {
+            continue;
+        };
 
         let (actual_provider, credential) = match resolve_credential(state, auth, provider.id())
             .await
@@ -1571,7 +1574,10 @@ async fn open_stream_with_fallback(
                 Err(e) => {
                     // `tries` already counts this open, so this allows `MAX_RETRIES` retries
                     // after the first try, exactly as before.
-                    if tries <= fallback::MAX_RETRIES && fallback::is_retryable(&e) {
+                    if tries <= fallback::MAX_RETRIES
+                        && fallback::is_retryable(&e)
+                        && retry_fits_deadline(&state.config, &e, timeouts.response)
+                    {
                         tokio::time::sleep(fallback::retry_delay(tries)).await;
                         continue;
                     }
@@ -1606,7 +1612,8 @@ fn record_provider_failure(state: &AppState, provider_id: &str, error: &AegisErr
         .metrics
         .record_provider_error(provider_id, error.error_type());
     // Only provider-side failures move the shared circuit (LQ-003); a 4xx is the
-    // request's or the credential's problem and says nothing about the provider.
+    // request's or the credential's problem and says nothing about the provider. Any probe
+    // slot this attempt held goes back when its `ProbeClaim` drops.
     if !fallback::counts_toward_circuit(error) {
         return;
     }
@@ -1615,6 +1622,40 @@ fn record_provider_failure(state: &AppState, provider_id: &str, error: &AegisErr
         state
             .metrics
             .record_circuit_change(provider_id, state_after.as_str());
+    }
+}
+
+/// The canonical id of a model name as the caller wrote it (`gpt-4o-mini` →
+/// `openai/gpt-4o-mini`), or the name unchanged when the table does not know it.
+///
+/// The fallback chain appends the requested model as its last resort and dedupes by id.
+/// Comparing the raw name meant a bare or aliased request got the same model twice — two
+/// billable calls and two circuit failures per outage — and the tail was then resolved by
+/// a bare-name scan that could pick `vertex/` for a Gemini name (hotfix review).
+fn canonical_model_id(state: &AppState, model: &str) -> String {
+    state
+        .pricing()
+        .get(model)
+        .map(|m| m.model_id.clone())
+        .unwrap_or_else(|| model.to_string())
+}
+
+/// The model the fallback chain ends on.
+///
+/// Normally the caller's requested model, so a total failure of our optimisation still
+/// ends on what they asked for. For an exact decision (the passthrough hint, a policy
+/// passthrough or pin) it is the decided model itself: ending a pinned request on the
+/// model the policy pinned it away from was the last way a pin could still be answered
+/// by a different model (hotfix re-review of LQ-002).
+fn chain_tail(
+    state: &AppState,
+    decision: &crate::engine::router::RoutingDecision,
+    requested_model: &str,
+) -> String {
+    if decision.exact {
+        decision.served_model.clone()
+    } else {
+        canonical_model_id(state, requested_model)
     }
 }
 
@@ -1640,13 +1681,13 @@ fn alternates_for(
     configured_providers: Option<&std::collections::HashSet<String>>,
     allowed_models: Option<&Vec<String>>,
 ) -> Vec<(String, String)> {
-    // `X-Aegis-Routing-Hint: passthrough` is the caller saying "this model and no other".
-    // Answering it from another provider's model turned a provider error into a different
-    // model's answer behind the caller's back — live QA saw a passthrough request for
-    // `openai/gpt-4.1-mini` served by `google/gemini-pro-latest` (LQ-002). The caller gets
-    // the provider's error instead and decides for itself. Complex requests the router
-    // keeps on the requested model (`Passthrough`) still get same-tier redundancy.
-    if decision.reason == RoutingReason::UserOverride {
+    // A passthrough hint, a policy passthrough or a policy pin names one model and no
+    // other. Answering it from another provider's model turned a provider error into a
+    // different model's answer behind the caller's back — live QA saw a passthrough request
+    // for `openai/gpt-4.1-mini` served by `google/gemini-pro-latest` (LQ-002). The caller
+    // gets the provider's error instead and decides for itself. Requests the router merely
+    // keeps on their requested model (`Passthrough`) still get same-tier redundancy.
+    if decision.exact {
         return Vec::new();
     }
     let pricing = state.pricing();
@@ -1733,13 +1774,32 @@ async fn call_with_retries(
             Ok(response) => return Ok(response),
             Err(e) => {
                 attempt += 1;
-                if attempt > fallback::MAX_RETRIES || !fallback::is_retryable(&e) {
+                if attempt > fallback::MAX_RETRIES
+                    || !fallback::is_retryable(&e)
+                    || !retry_fits_deadline(&state.config, &e, timeout)
+                {
                     return Err(e);
                 }
                 tokio::time::sleep(fallback::retry_delay(attempt)).await;
             }
         }
     }
+}
+
+/// Whether retrying after `error` can still finish before the request deadline.
+///
+/// A timed-out call retried with the same timeout needs that much time again. With the
+/// 120 s reasoning timeout a retry could never finish inside the 180 s request deadline:
+/// the deadline cancelled it mid-flight, so the timeout was never recorded, the half-open
+/// probe was never settled, and the chain never reached its alternates (hotfix re-review).
+/// Returning the timeout instead lets the circuit hear about it and the chain move on.
+fn retry_fits_deadline(
+    config: &crate::config::Config,
+    error: &AegisError,
+    timeout: Duration,
+) -> bool {
+    !matches!(error, AegisError::ProviderTimeout(_))
+        || timeout.saturating_mul(2) < config.request_deadline
 }
 
 /// Whether a stream's first chunk reads like the model declining to answer.
@@ -1783,7 +1843,16 @@ fn stream_timeouts_for(config: &crate::config::Config, model: &str) -> StreamTim
 /// slow success into a billed failure.
 fn is_reasoning_model(model: &str) -> bool {
     let bare = model.split_once('/').map(|(_, m)| m).unwrap_or(model);
-    bare.starts_with('o') || bare.contains("reasoner") || bare.contains("thinking")
+    // The model's own id, also behind a vendor path (`openrouter/google/gemini-2.5-pro`).
+    let last = model.rsplit('/').next().unwrap_or(model);
+    bare.starts_with('o')
+        || bare.contains("reasoner")
+        || bare.contains("thinking")
+        // GPT-5 onward and Gemini 2.5+ think silently before the first token too. Under
+        // the 30 s ceiling a long reasoning turn was cut off and retried, each attempt
+        // billed (hotfix review of LQ-001).
+        || crate::providers::openai::is_reasoning_model(last)
+        || crate::providers::google::is_thinking_model(last)
 }
 
 /// Find a credential for a provider: the organisation's own key first, ours second.
@@ -1861,6 +1930,43 @@ fn resolve_usage(response: &NormalizedResponse, request: &NormalizedRequest) -> 
 }
 
 /// Load and parse the organisation's active routing policy.
+/// Load the organisation's policy and apply the PII redaction its matching rules ask for.
+///
+/// Runs before every cache tier. Redacting after the lookup (as the pipeline did) hashed
+/// raw PII into cache keys and sent it to the embedding API, and after redaction was
+/// switched on an answer cached from the unredacted request was still served — live QA
+/// got a raw email back from the exact cache with redaction on (LQ-023). Only rules whose
+/// conditions match this request apply (LQ-024; audit A-031 for both).
+///
+/// Returns whether redaction applies, so a path that compresses afterwards redacts again:
+/// compression strips terminal escape codes and collapses whitespace, which can turn text
+/// the first pass could not match into text it can (hotfix final review).
+pub(crate) async fn apply_pii_policy(
+    state: &AppState,
+    auth: &AuthContext,
+    request: &mut NormalizedRequest,
+    hint: RoutingHint,
+) -> (Option<RoutingPolicy>, bool) {
+    let policy = load_policy(state, auth).await;
+    let mut redact = false;
+    if let Some(policy) = policy.as_ref() {
+        let context = crate::engine::policy::PolicyContext {
+            complexity: None,
+            model_requested: request.model.clone(),
+            team: auth.team_name.clone(),
+            user: auth.user_email.clone(),
+            routing_mode: Some(hint.as_str().to_string()),
+            requires_tools: request.requires_tools(),
+            estimated_input_tokens: request.estimated_input_tokens(),
+        };
+        if policy.redacts_pii_for(&context) {
+            crate::engine::pii::redact_request_pii(request);
+            redact = true;
+        }
+    }
+    (policy, redact)
+}
+
 pub(crate) async fn load_policy(state: &AppState, auth: &AuthContext) -> Option<RoutingPolicy> {
     let cache_key = format!("aegis:policy:{}", auth.org_id);
 
@@ -1869,10 +1975,20 @@ pub(crate) async fn load_policy(state: &AppState, auth: &AuthContext) -> Option<
     }
 
     let pool = state.db.as_ref()?;
-    let stored = crate::db::repo::find_active_policy(pool, auth.org_id)
-        .await
-        .ok()
-        .flatten()?;
+    let stored = match crate::db::repo::find_active_policy(pool, auth.org_id).await {
+        Ok(Some(stored)) => stored,
+        Ok(None) => {
+            // Cache "no policy" too: the policy is now read before the cache lookup, so an
+            // org without one would otherwise pay a database round trip on every request,
+            // cache hits included. create_policy/delete_policy invalidate this key.
+            let _ = state
+                .store
+                .set_ex(&cache_key, "[]", std::time::Duration::from_secs(300))
+                .await;
+            return None;
+        }
+        Err(_) => return None,
+    };
 
     let json = stored.rules.to_string();
     // Five-minute TTL: long enough to keep the database out of the hot path, short
@@ -2161,7 +2277,12 @@ async fn stream_chat(
         }
     }
 
-    // ---- [5-Streaming] Exact cache: tiered lookup, replayed as SSE -----------------
+    // ---- [5-Streaming] PII redaction, before any cache tier sees the request -------
+    // stream_chat compresses before this point, so this single pass already sees the
+    // compressed text; no second pass is needed here.
+    let (policy, _) = apply_pii_policy(state, auth_context, &mut request, hint).await;
+
+    // ---- [5a-Streaming] Exact cache: tiered lookup, replayed as SSE -----------------
     // Over 80% of agent and IDE traffic is streaming; before this, streaming requests
     // were structurally excluded from every cache tier. A hit is replayed as a valid
     // SSE stream with sub-millisecond time-to-first-token — and, unlike the first cut
@@ -2373,17 +2494,6 @@ async fn stream_chat(
     }
 
     let configured_providers = get_configured_providers(state, auth_context.org_id).await;
-    let policy = load_policy(state, auth_context).await;
-
-    // ---- [6d-Streaming] Enterprise PII & Privacy Redaction Shield -----------------
-    let should_redact_pii = policy
-        .as_ref()
-        .and_then(|p| p.rules.iter().find_map(|r| r.action.redact_pii))
-        .unwrap_or(false);
-
-    if should_redact_pii {
-        crate::engine::pii::redact_request_pii(&mut request);
-    }
     let byok_configured = has_byok_credentials(state, auth_context.org_id).await;
     let plan_ceiling = if byok_configured {
         None
@@ -2413,7 +2523,7 @@ async fn stream_chat(
     let chain = FallbackChain::build_scoped(
         &decision.served_model,
         &decision.provider,
-        &requested_model,
+        &chain_tail(state, &decision, &requested_model),
         &requested_provider,
         &alternates_for(
             state,
@@ -2443,6 +2553,10 @@ async fn stream_chat(
         used_fallback,
         ttft_ms,
     } = opened;
+    // The model that actually opened, which after a failover is not the router's pick.
+    // The header used `decision.served_model` while the usage record used this, so the two
+    // disagreed whenever a stream failed over (hotfix review).
+    let served_model_header = served_model.clone();
 
     let request_for_stream = request.clone();
     let request_fingerprint_for_stream = request_fingerprint.clone();
@@ -2759,7 +2873,7 @@ async fn stream_chat(
     response_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     response_headers.insert(
         HeaderName::from_static("x-aegis-model"),
-        HeaderValue::from_str(&decision.served_model)
+        HeaderValue::from_str(&served_model_header)
             .unwrap_or_else(|_| HeaderValue::from_static("unknown")),
     );
     response_headers.insert(
@@ -3370,7 +3484,7 @@ mod tests {
     use crate::db::repo::KeyContext;
     use crate::providers::mock::{MockBehavior, MockProvider};
     use crate::providers::ProviderRegistry;
-    use crate::types::{ModelTier, ToolCallDelta};
+    use crate::types::{Message, ModelTier, Role, ToolCallDelta};
     use std::sync::Arc;
 
     #[test]
@@ -3604,7 +3718,8 @@ mod tests {
             ..state
         };
         let request = NormalizedRequest::simple("mock/mock-premium", "What is 2+2?");
-        let decision = |reason| crate::engine::router::RoutingDecision {
+        let decision = |reason, exact| crate::engine::router::RoutingDecision {
+            exact,
             served_model: "mock/mock-premium".into(),
             provider: "mock".into(),
             reason,
@@ -3616,7 +3731,7 @@ mod tests {
         let kept = alternates_for(
             &state,
             &request,
-            &decision(RoutingReason::Passthrough),
+            &decision(RoutingReason::Passthrough, false),
             None,
             None,
         );
@@ -3626,17 +3741,332 @@ mod tests {
             "a request the router keeps on its model still gets same-tier redundancy"
         );
 
-        let forced = alternates_for(
-            &state,
-            &request,
-            &decision(RoutingReason::UserOverride),
-            None,
-            None,
-        );
+        for (reason, what) in [
+            (RoutingReason::UserOverride, "an explicit passthrough"),
+            (RoutingReason::Policy, "a policy pin or policy passthrough"),
+        ] {
+            let forced = alternates_for(&state, &request, &decision(reason, true), None, None);
+            assert!(
+                forced.is_empty(),
+                "{what} must never be answered by a different model"
+            );
+        }
+    }
+
+    #[test]
+    fn lq003_a_4xx_on_the_half_open_probe_gives_the_probe_slot_back() {
+        // Hotfix review: with 4xx no longer counting toward the circuit, nothing cleared
+        // `probing` after a 4xx probe, so the provider stayed half-open and skipped by
+        // every caller until a restart.
+        let state = test_state(Arc::new(MockProvider::returning("x")));
+        state.health.force_half_open("mock");
+        let probe = state
+            .health
+            .claim_probe("mock")
+            .expect("the first caller probes");
+        assert!(probe.is_probe());
         assert!(
-            forced.is_empty(),
-            "an explicit passthrough must never be answered by a different model"
+            state.health.claim_probe("mock").is_none(),
+            "and holds the only slot"
         );
+
+        let not_found = AegisError::Provider {
+            provider: "mock".into(),
+            status: 404,
+            message: "model not found".into(),
+        };
+        record_provider_failure(&state, "mock", &not_found);
+        drop(probe); // the attempt ends, as the chain loop's iteration does
+
+        assert_eq!(
+            state.health.state("mock"),
+            fallback::CircuitState::HalfOpen,
+            "a 4xx says nothing about the provider, so the circuit does not re-open"
+        );
+        let next = state.health.claim_probe("mock");
+        assert!(
+            next.is_some(),
+            "the slot is free again, so the next request can probe"
+        );
+
+        // A provider-side failure on the probe still re-opens the circuit as before.
+        let unavailable = AegisError::Provider {
+            provider: "mock".into(),
+            status: 503,
+            message: "overloaded".into(),
+        };
+        record_provider_failure(&state, "mock", &unavailable);
+        drop(next);
+        assert_eq!(state.health.state("mock"), fallback::CircuitState::Open);
+    }
+
+    #[test]
+    fn a_timeout_retry_is_skipped_when_it_cannot_finish_before_the_deadline() {
+        let config = crate::config::Config::for_tests();
+        let timed_out = AegisError::ProviderTimeout(120);
+        assert!(retry_fits_deadline(
+            &config,
+            &timed_out,
+            config.provider_timeout
+        ));
+        assert!(
+            !retry_fits_deadline(&config, &timed_out, config.provider_timeout_reasoning),
+            "two 120 s calls cannot fit a 180 s deadline; the deadline would cancel the retry"
+        );
+        let unavailable = AegisError::Provider {
+            provider: "openai".into(),
+            status: 503,
+            message: String::new(),
+        };
+        assert!(retry_fits_deadline(
+            &config,
+            &unavailable,
+            config.provider_timeout_reasoning
+        ));
+    }
+
+    #[test]
+    fn thinking_models_get_the_reasoning_timeout() {
+        for model in [
+            "openai/gpt-5",
+            "gpt-5.1",
+            "openai/gpt-6-astra",
+            "openai/o3-mini",
+            "google/gemini-2.5-pro",
+            "google/gemini-3.8-flash",
+            "google/gemini-flash-latest",
+            "deepseek/deepseek-reasoner",
+        ] {
+            assert!(is_reasoning_model(model), "{model}");
+        }
+        for model in [
+            "openai/gpt-4.1",
+            "openai/gpt-4o-mini",
+            "google/gemini-2.0-flash",
+            "anthropic/claude-haiku-5-5",
+        ] {
+            assert!(!is_reasoning_model(model), "{model}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lq002_a_pinned_request_whose_pin_fails_never_reaches_the_requested_model() {
+        // Re-review: alternates were gone, but the chain still ended on the caller's
+        // requested model, so a failing pin was answered by the model the policy pinned away
+        // from.
+        let mock = Arc::new(MockProvider::failing(404, "model not found"));
+        let state = test_state(Arc::clone(&mock));
+        let auth = auth_context("pro");
+        set_policy(
+            &state,
+            &auth,
+            r#"[{"when": {}, "then": {"pin_model": "mock/mock-cheap"}}]"#,
+        )
+        .await;
+
+        let request = NormalizedRequest::simple("mock/mock-premium", "What is 2+2?");
+        let result = execute(&state, &auth, request, RoutingHint::Auto).await;
+
+        assert!(result.is_err(), "the pin's error surfaces");
+        let models: Vec<String> = mock.calls().into_iter().map(|c| c.model).collect();
+        assert!(!models.is_empty());
+        assert!(
+            models.iter().all(|m| m == "mock/mock-cheap"),
+            "only the pinned model may be called: {models:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_redaction_only_policy_leaves_smart_routing_on() {
+        // The dashboard's PII template matched every request and, naming no routing field,
+        // sent every request down the policy passthrough: PII protection turned smart
+        // routing off for the whole organisation (re-review).
+        let mock = Arc::new(MockProvider::returning("4"));
+        let state = test_state(Arc::clone(&mock));
+        let auth = auth_context("pro");
+        set_policy(
+            &state,
+            &auth,
+            r#"[{"when": {}, "then": {"redact_pii": true}}]"#,
+        )
+        .await;
+
+        let request = NormalizedRequest::simple("mock/mock-premium", "What is 2+2?");
+        let outcome = execute(&state, &auth, request, RoutingHint::Auto)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            outcome.served_model, "mock/mock-cheap",
+            "still routed to the cheaper model"
+        );
+        assert_eq!(outcome.routing_reason, RoutingReason::Complexity);
+    }
+
+    #[test]
+    fn lq002_the_router_marks_hint_pin_and_policy_passthrough_decisions_exact() {
+        let pricing = crate::metering::pricing::PricingTable::with_seed_data();
+        let health = fallback::ProviderHealth::new();
+        let router = Router::with_classifier(Classifier::new());
+        let request = NormalizedRequest::simple("openai/gpt-4o", "What is 2+2?");
+
+        let hint = RoutingInputs {
+            hint: RoutingHint::Passthrough,
+            ..Default::default()
+        };
+        assert!(
+            router
+                .route(&request, &pricing, &health, &hint)
+                .unwrap()
+                .exact
+        );
+
+        let pin = RoutingPolicy::from_json(
+            r#"[{"when": {}, "then": {"pin_model": "anthropic/claude-sonnet-4-5"}}]"#,
+        );
+        let pinned = RoutingInputs {
+            policy: Some(&pin),
+            ..Default::default()
+        };
+        let decision = router.route(&request, &pricing, &health, &pinned).unwrap();
+        assert_eq!(decision.served_model, "anthropic/claude-sonnet-4-5");
+        assert!(decision.exact, "a pinned decision must not be substituted");
+
+        let routed = router
+            .route(&request, &pricing, &health, &RoutingInputs::default())
+            .unwrap();
+        assert!(
+            !routed.exact,
+            "a model the router chose itself may fail over"
+        );
+    }
+
+    /// Put a policy where `load_policy` reads it first, the per-org policy cache.
+    async fn set_policy(state: &AppState, auth: &AuthContext, rules: &str) {
+        state
+            .store
+            .set_ex(
+                &format!("aegis:policy:{}", auth.org_id),
+                rules,
+                std::time::Duration::from_secs(300),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn lq023_redaction_happens_before_the_cache_and_the_provider() {
+        let mock = Arc::new(MockProvider::returning("noted"));
+        let state = test_state(Arc::clone(&mock));
+        let auth = auth_context("pro");
+        let request = NormalizedRequest::simple(
+            "mock/mock-premium",
+            "My email is priya.kulkarni@fernwood.example, please confirm.",
+        );
+
+        // Seeded before any policy exists: the provider sees the raw email and the
+        // answer is cached under the unredacted request.
+        execute(&state, &auth, request.clone(), RoutingHint::Passthrough)
+            .await
+            .unwrap();
+        assert!(mock.calls()[0]
+            .sent_text
+            .contains("priya.kulkarni@fernwood.example"));
+
+        // Redaction switched on: the same request must neither hit the entry cached from
+        // the raw text (live QA got the raw email back from the exact cache, LQ-023) nor
+        // send the email upstream.
+        set_policy(
+            &state,
+            &auth,
+            r#"[{"when": {}, "then": {"redact_pii": true}}]"#,
+        )
+        .await;
+        let redacted = execute(&state, &auth, request.clone(), RoutingHint::Passthrough)
+            .await
+            .unwrap();
+        assert_eq!(
+            redacted.cache,
+            CacheOutcome::Miss,
+            "no pre-redaction cache hit"
+        );
+        assert_eq!(mock.call_count(), 2);
+        let sent = &mock.calls()[1].sent_text;
+        assert!(
+            !sent.contains("priya.kulkarni@fernwood.example"),
+            "sent: {sent}"
+        );
+
+        // A rule written for someone else leaves this caller's request alone (LQ-024).
+        set_policy(
+            &state,
+            &auth,
+            r#"[{"when": {"user": "someone-else@example.com"}, "then": {"redact_pii": true}}]"#,
+        )
+        .await;
+        let unscoped = execute(&state, &auth, request, RoutingHint::Passthrough)
+            .await
+            .unwrap();
+        assert_eq!(
+            unscoped.cache,
+            CacheOutcome::Exact,
+            "unredacted again, so it matches the entry cached from the raw request"
+        );
+    }
+
+    #[tokio::test]
+    async fn redaction_catches_pii_in_parts_colour_codes_and_doubled_spaces() {
+        // Hotfix final review: redacting before compression let PII through in array
+        // content, in terminal-coloured tool output and with doubled spaces.
+        let mock = Arc::new(MockProvider::returning("ok"));
+        let state = test_state(Arc::clone(&mock));
+        let auth = auth_context("pro");
+        set_policy(
+            &state,
+            &auth,
+            r#"[{"when": {}, "then": {"redact_pii": true}}]"#,
+        )
+        .await;
+
+        let parts = Message {
+            role: Role::User,
+            content: Some(crate::types::Content::Parts(vec![serde_json::json!({
+                "type": "text",
+                "text": "My email is priya.kulkarni@fernwood.example  please confirm."
+            })])),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+        };
+        let coloured = Message::text(
+            Role::User,
+            "env: \u{1b}[1mAKIAABCDEFGHIJKLMNOP\u{1b}[0m set",
+        );
+        let spaced = Message::text(
+            Role::User,
+            "card 4111  2222  3333  4444 and ssn 123  45  6789",
+        );
+        for (label, message, secrets) in [
+            ("parts", parts, vec!["priya.kulkarni@fernwood.example"]),
+            ("ansi", coloured, vec!["AKIAABCDEFGHIJKLMNOP"]),
+            ("spaces", spaced, vec!["4111", "6789"]),
+        ] {
+            mock.reset();
+            let request = NormalizedRequest {
+                messages: vec![message],
+                ..NormalizedRequest::simple("mock/mock-premium", "")
+            };
+            execute(&state, &auth, request, RoutingHint::Passthrough)
+                .await
+                .unwrap();
+            let sent = &mock.calls()[0].sent_text;
+            for secret in secrets {
+                assert!(
+                    !sent.contains(secret),
+                    "{label}: {secret} reached the provider: {sent}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -5413,7 +5843,7 @@ mod tests {
 
     fn runtime_pricing() -> crate::metering::pricing::PricingTable {
         crate::metering::pricing::PricingTable::from_models(
-            crate::metering::pricing::merge_with_seed(Vec::new(), &Default::default()),
+            crate::metering::pricing::merge_with_seed(Vec::new()),
         )
     }
 

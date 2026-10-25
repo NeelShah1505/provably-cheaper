@@ -50,32 +50,38 @@ unit-tests with no database, no Redis, and no API keys — that is deliberate
 You can also just run it:
 
 ```bash
-cd apps/gateway && cargo run
+cd apps/gateway && AEGIS_ENV=dev cargo run
 curl http://localhost:8080/health
 ```
 
-It starts in degraded mode: an in-process store, no persistence, and management endpoints
-returning an error. That is enough to exercise the gateway pipeline.
+`AEGIS_ENV` is required: unset or unrecognised, the gateway refuses to start instead of
+guessing `dev`. It starts in degraded mode: an in-process store, no persistence, and
+management endpoints returning an error. That is enough to exercise the gateway pipeline.
+(If a `.env` exists at the repository root, the gateway reads it, `DATABASE_URL` included.)
 
 ### With Docker (full stack)
 
 ```bash
 docker compose -f infra/docker-compose.yml up -d
+export AEGIS_ENV=dev
 export DATABASE_URL=postgres://aegis:aegis_dev_password@localhost:5432/aegis
 export REDIS_URL=redis://localhost:6379
 export QDRANT_URL=http://localhost:6333
 cd apps/gateway && cargo run
 ```
 
-Migrations run automatically at startup. To run the DB-backed integration tests:
+`[ -f .env ] || cp .env.example .env` at the repository root does the same once, so a later
+plain `cargo run` works. Migrations run automatically at startup. To run the DB-backed
+integration tests:
 
 ```bash
-export AEGIS_TEST_DATABASE_URL=postgres://aegis:aegis_dev_password@localhost:5432/aegis
-cargo test --tests
+bash scripts/test-integration.sh
 ```
 
-Without that variable those tests skip themselves rather than failing, so a contributor
-without Docker still gets a green `cargo test`.
+It runs them against a separate `aegis_test` database and Redis DB 15, never the `aegis`
+development database, which holds real local data (`docs/decisions.md` D-004). Without
+`AEGIS_TEST_DATABASE_URL` (the script sets it) those tests skip themselves rather than
+failing, so a contributor without Docker still gets a green `cargo test`.
 
 ### Dashboard
 

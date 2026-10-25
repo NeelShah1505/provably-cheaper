@@ -838,14 +838,17 @@ pub async fn get_org_email_settings(
     pool: &PgPool,
     org_id: Uuid,
 ) -> Result<Option<OrgEmailSettings>> {
-    let row: Option<(serde_json::Value,)> =
+    // `Option` inside the tuple: an organisation that never saved email settings has no
+    // `email` key, which is SQL NULL here. Decoding that into a bare JSON value failed, so
+    // the owner's Settings and Team pages got a 500 on the live deployment (LQ-017).
+    let row: Option<(Option<serde_json::Value>,)> =
         sqlx::query_as("SELECT settings->'email' FROM organizations WHERE id = $1")
             .bind(org_id)
             .fetch_optional(pool)
             .await
             .map_err(AegisError::Database)?;
 
-    match row.and_then(|(v,)| if v.is_null() { None } else { Some(v) }) {
+    match row.and_then(|(v,)| v).filter(|v| !v.is_null()) {
         Some(val) => serde_json::from_value(val)
             .map(Some)
             .map_err(|e| AegisError::Internal(format!("failed to parse email settings: {e}"))),
@@ -3078,11 +3081,13 @@ impl Default for PricingRow {
 
 /// Load the current pricing table: every model's current row, **inactive ones included**.
 ///
-/// Inactive rows used to be filtered out here. A deactivated model then had no price at
-/// all, and the router passes an unpriced model straight through, so an explicit request
-/// for one the provider still answers was served and metered at $0 (pricing audit
-/// PQ-003). The in-memory table keeps inactive models out of every routing candidate set
-/// and out of the catalogue; it only needs them to price.
+/// An inactive model must stay *priced*. Inactive rows used to be filtered out here; a
+/// deactivated model then had no price at all, the router passes an unpriced model
+/// straight through, and an explicit request for one the provider still answers was
+/// served and metered at $0 (pricing audit PQ-003, audit A-029), while the seed union
+/// revived it. The in-memory table keeps inactive models out of every routing candidate
+/// set and out of the catalogue ([`crate::metering::pricing::PricingTable::all`] skips
+/// them); it only needs them to price.
 pub async fn load_pricing(pool: &PgPool) -> Result<Vec<PricingRow>> {
     sqlx::query_as::<_, PricingRow>(concat!(
         "SELECT model_id, provider, display_name, tier, input_cost_per_mtok_mc, ",
@@ -3097,19 +3102,6 @@ pub async fn load_pricing(pool: &PgPool) -> Result<Vec<PricingRow>> {
     .fetch_all(pool)
     .await
     .map_err(AegisError::Database)
-}
-
-/// Every model with a current pricing row, active or not.
-///
-/// The seed must not re-add a model the database has deliberately deactivated (audit
-/// A-029), so the loaders need the inactive ids too, which [`load_pricing`] filters out.
-pub async fn current_model_ids(pool: &PgPool) -> Result<std::collections::HashSet<String>> {
-    let ids: Vec<String> =
-        sqlx::query_scalar("SELECT model_id FROM model_pricing WHERE effective_to IS NULL")
-            .fetch_all(pool)
-            .await
-            .map_err(AegisError::Database)?;
-    Ok(ids.into_iter().collect())
 }
 
 /// Supersede a model's price with a new one, closing the previous row.

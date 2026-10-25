@@ -49,6 +49,13 @@ fn scim_error(status: StatusCode, error: ScimError) -> Response {
 /// Deliberately does not fall back to session or API-key auth. A SCIM token can
 /// deprovision every user in an organisation, so it lives in its own namespace and is
 /// accepted only here.
+///
+/// A valid token is honoured only while its organisation's effective plan includes SCIM
+/// (Enterprise, audit A-050). Tokens outlive plans: one minted by a Free org before the
+/// token endpoints were gated, or by an Enterprise org that has since downgraded, would
+/// otherwise keep provisioning — and that org can no longer list or revoke it, because
+/// those endpoints are gated too. Checked after the token, so a caller without one learns
+/// nothing about any organisation's plan.
 async fn authenticate_scim(state: &AppState, headers: &HeaderMap) -> Result<Uuid> {
     let token = headers
         .get(axum::http::header::AUTHORIZATION)
@@ -58,9 +65,16 @@ async fn authenticate_scim(state: &AppState, headers: &HeaderMap) -> Result<Uuid
         .ok_or_else(|| AegisError::Unauthorized("SCIM requires a bearer token".into()))?;
 
     let pool = state.db()?;
-    repo::find_org_by_scim_token(pool, &crypto::hash_token(token))
+    let org_id = repo::find_org_by_scim_token(pool, &crypto::hash_token(token))
         .await?
-        .ok_or_else(|| AegisError::Unauthorized("invalid SCIM token".into()))
+        .ok_or_else(|| AegisError::Unauthorized("invalid SCIM token".into()))?;
+    crate::routes::management::require_plan_feature(
+        state,
+        org_id,
+        crate::billing::features::Feature::Enterprise,
+    )
+    .await?;
+    Ok(org_id)
 }
 
 /// SCIM list filter, e.g. `userName eq "jane@acme.com"`.

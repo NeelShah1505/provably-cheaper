@@ -221,9 +221,12 @@ async fn the_roster_attributes_allocations_and_usage_to_one_member_in_one_projec
         .await
         .expect("team creation");
 
+    // Unique per run, like every address `common::create_org` makes: a fixed one outlived
+    // any run that failed before its cleanup, and every later run then failed on the
+    // unique email.
     let colleague = repo::create_user(
         &pool,
-        "roster-mate@test.invalid",
+        &format!("roster-mate-{}@test.invalid", Uuid::new_v4().simple()),
         Some("$argon2id$fake"),
         None,
     )
@@ -469,9 +472,14 @@ async fn a_writer_sets_and_clears_an_allocation_through_the_handler() {
     );
 
     // An allocation for someone not on the roster is refused rather than stored.
-    let stranger = repo::create_user(&pool, "stranger@test.invalid", Some("$argon2id$fake"), None)
-        .await
-        .expect("user creation");
+    let stranger = repo::create_user(
+        &pool,
+        &format!("stranger-{}@test.invalid", Uuid::new_v4().simple()),
+        Some("$argon2id$fake"),
+        None,
+    )
+    .await
+    .expect("user creation");
     repo::add_member(&pool, org.org_id, stranger.id, "member", None)
         .await
         .expect("org membership — but no project membership");
@@ -685,7 +693,7 @@ async fn the_request_log_narrows_to_one_member_and_names_them() {
 
     let colleague = repo::create_user(
         &pool,
-        "log-mate@test.invalid",
+        &format!("log-mate-{}@test.invalid", Uuid::new_v4().simple()),
         Some("$argon2id$fake"),
         Some("Log Mate"),
     )

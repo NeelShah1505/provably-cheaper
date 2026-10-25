@@ -186,6 +186,31 @@ Correction (2026-10-25): an earlier version of this entry named `OPENAI_API_KEY`
 variables and a `scripts/eval.sh --live` flag. Neither exists; the gateway reads pooled keys
 from `SHARED_<PROVIDER>_KEYS`.
 
+## FA-017 — URGENT: purge the nginx proxy cache in front of the dashboard (home, Keys and Providers are broken for every visitor)
+
+Live QA 2026-10-25 (LQ-013). Something in front of the app (the aaPanel nginx site's reverse-proxy
+cache, by every sign) still serves **year-old copies of three pages from the previous build** —
+`/` (the home page), `/keys` and `/providers` — to every browser. The previous build marked those
+pages static (`Cache-Control: s-maxage=31536000`), the proxy cached them for a year, and it keeps
+serving them although the new build sends `no-store`. The cached HTML points at JavaScript files
+that no longer exist, so the pages render blank (Keys, Providers) or stale (home). It only
+affects requests whose `Accept-Encoding` is exactly what Chrome sends
+(`gzip, deflate, br, zstd`), which is why a quick `curl` looks fine.
+
+Fix (on the office host, a few minutes):
+
+1. aaPanel → Websites → `aegis.aitglobalindia.com` → Reverse proxy → open the proxy entry →
+   **turn the cache off** (Next.js already sets correct cache headers for its static files;
+   page HTML must not be cached because every page carries a per-request CSP nonce).
+2. Clear the existing cache: aaPanel's "clear cache" button for the site, or on the shell
+   `grep -rn proxy_cache_path /www/server/nginx/conf/ /www/server/panel/vhost/nginx/` to find
+   the cache directory, delete its contents, then `nginx -t && nginx -s reload`.
+3. Check: `curl -s --compressed -H 'accept-encoding: gzip, deflate, br, zstd' https://aegis.aitglobalindia.com/keys | grep -o '1255-[a-f0-9]*\.js'`
+   must print `1255-dc3ddf72a1dc71a7.js` (or the next build's hash) — not `1255-a20f6c5e797a687b.js`
+   — and the response header must say `cache-control: private, no-cache, no-store…`.
+4. Add "purge the proxy cache" to every deploy until the cache is off
+   (`docs/runbooks/deploy-claude-overhaul.md` step 5 says so now).
+
 ## FA-014 — Public gateway URL: open port 8080 or document the nginx path
 
 From outside the office network `https://aegis.aitglobalindia.com:8080` does not connect (TCP
@@ -200,14 +225,30 @@ connect times out), while nginx already proxies the gateway at
 Pick one, and make the dashboard's "Connect" page, README and docs print that URL. Until then the
 live QA uses the nginx path. (LQ-007 in `docs/qa/2026-10-25-live/03-defect-register.md`.)
 
-## FA-015 — Deploy the hotfix for the P0 provider bug as soon as it lands on the branch
+## FA-015 — Deploy the live-QA hotfix (needed before the paid tests and the demo)
 
-Live QA found that direct OpenAI and Anthropic calls fail because the gateway sends the
-`provider/model` id upstream (LQ-001), and that a few failing requests open the circuit breaker
-for every tenant for 30 s (LQ-003). The hotfix is being built and reviewed on `claude-overhaul`;
-`docs/progress.md` says when it is merged. Deploy it with
-`docs/runbooks/deploy-claude-overhaul.md`. Also remove the duplicate `Strict-Transport-Security`
-header nginx adds in front of the dashboard (LQ-008): the app already sends the correct one.
+Branch `claude-overhaul` now carries, each with a regression test and adversarial review:
+
+- OpenAI and Anthropic answer again: provider-native model ids (LQ-001); GPT-5 / o-series
+  get `max_completion_tokens` and no unsupported sampling parameters.
+- The circuit breaker counts only provider-side failures and can no longer get stuck
+  half-open (LQ-003, A-024); a passthrough hint or policy pin is never answered by another
+  model (LQ-002).
+- Billing: Gemini thinking tokens billed (LQ-005); Gemini prices corrected to Google's list
+  prices, versioned (LQ-031, migration 0027); retired Gemini 2.5 rows priced but not routed
+  (migration 0026).
+- Thinking models no longer return truncated answers (LQ-026).
+- PII redaction runs before every cache tier and only for matching rules (LQ-023, LQ-024);
+  a redaction-only policy no longer switches smart routing off.
+- Owner Settings/Team pages no longer 500 (LQ-017); the request id a client gets is the one
+  in the request log (LQ-018).
+- Plan/billing hardening: SCIM gated on Enterprise (A-050), default plan check (A-057).
+
+Deploy exactly as before (`docs/runbooks/deploy-claude-overhaul.md`): take a database backup,
+`git checkout main && git merge --ff-only claude-overhaul && git push origin main`, let the
+pipeline's checks pass, then **purge the nginx proxy cache (FA-017)** and verify with the
+commands in the runbook. Migrations 0026 and 0027 run at start-up; both are non-destructive
+and versioned.
 
 ## FA-016 — Provider usage exports for cost reconciliation
 
@@ -215,6 +256,13 @@ For the reconciliation phase of the live QA, export each provider's usage/cost f
 window (UTC day) from the OpenAI, Anthropic and Google Cloud consoles and share the exports
 (they contain no keys). Without them the platform's costs can only be checked against the
 official price lists, not against what the providers actually billed.
+
+## FA-018 — Scheduled price changes to apply on time
+
+Google's pricing page lists 3.x Flash (3.8 and 3.6) at $0.75/$3.75 until 2026-12-31, then
+$1.50/$7.50, and Gemini 4 Argon at $2/$10 until 2026-11-30, then $4/$20. The gateway bills from
+its pricing table, so on those dates a versioned price update is needed (a migration like 0027,
+or `docs/runbooks/pricing-update.md`). Put both dates in the team calendar.
 
 ## FA-012 — Decide whether the "99% uptime SLA" is a real commitment
 
