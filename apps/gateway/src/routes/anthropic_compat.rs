@@ -1124,6 +1124,76 @@ mod tests {
     use crate::types::{CacheOutcome, NormalizedResponse, RoutingReason, TokenUsage};
     use uuid::Uuid;
 
+    #[tokio::test]
+    async fn a_messages_stream_the_router_refuses_gives_its_budget_reservation_back() {
+        // Track Q review round 3: the `/v1/messages` stream handler returned a routing error
+        // with `?`, keeping the projection reserved until reconciliation. An organisation
+        // with no key of its own naming a model the table cannot price is refused on the
+        // pooled keys before anything is sent.
+        use crate::middleware::budget;
+        use std::sync::Arc;
+        let mock = Arc::new(crate::providers::mock::MockProvider::returning("answer"));
+        let mut registry = crate::providers::ProviderRegistry::with_builtins();
+        registry.register(mock.clone());
+        let mut config = crate::config::Config::for_tests();
+        config
+            .shared_provider_keys
+            .insert("mock".into(), vec!["pooled-test-key".into()]);
+        let state = AppState {
+            config: Arc::new(config),
+            providers: Arc::new(registry),
+            ..AppState::for_tests()
+        };
+        let auth = crate::middleware::auth::AuthContext::from_key(crate::db::repo::KeyContext {
+            api_key_id: Uuid::new_v4(),
+            org_id: Uuid::new_v4(),
+            team_id: None,
+            assigned_to_user_id: None,
+            rate_limit_per_minute: 1_000,
+            monthly_budget_mc: None,
+            allowed_models: None,
+            plan: "free".to_string(),
+            savings_share_bp: 2_000,
+            zero_retention: false,
+            org_region: "test".into(),
+            team_name: None,
+            user_email: None,
+            key_default_routing_mode: None,
+            team_default_routing_mode: None,
+            org_default_routing_mode: None,
+        });
+        let budget::BudgetOutcome::Allowed(reservation) = budget::check_and_reserve(
+            state.store.as_ref(),
+            &auth,
+            &budget::BudgetLimits::default(),
+            None,
+            250_000,
+            0,
+        )
+        .await
+        .unwrap() else {
+            panic!("no limit is configured");
+        };
+        let spend = || async {
+            crate::metering::usage::current_spend(state.store.as_ref(), auth.org_id)
+                .await
+                .as_i64()
+        };
+        assert_eq!(spend().await, 250_000);
+
+        let request = NormalizedRequest {
+            stream: true,
+            ..NormalizedRequest::simple("mock/mock-unpriced", "hello")
+        };
+        match stream_messages(&state, &auth, request, RoutingHint::Auto, reservation).await {
+            Err(crate::error::AegisError::ModelNotAllowed(_)) => {}
+            Err(other) => panic!("refused for the wrong reason: {other:?}"),
+            Ok(_) => panic!("the stream was opened"),
+        }
+        assert_eq!(spend().await, 0, "the projection is given back");
+        assert_eq!(mock.call_count(), 0);
+    }
+
     fn parse(json: serde_json::Value) -> NormalizedRequest {
         serde_json::from_value::<AnthropicRequest>(json)
             .unwrap()

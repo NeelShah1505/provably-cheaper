@@ -4094,6 +4094,46 @@ mod tests {
         assert_eq!(mock.call_count(), 0);
     }
 
+    #[tokio::test]
+    async fn a_stream_the_router_refuses_gives_its_budget_reservation_back() {
+        // Track Q review round 3: `stream_chat` returned a routing error with `?`, so a
+        // refused stream (here an unpriced model on the pooled keys) kept its projection
+        // reserved until reconciliation, and each refusal shrank the scope's headroom.
+        let mock = Arc::new(MockProvider::returning("answer"));
+        let state = test_state(Arc::clone(&mock));
+        let auth = auth_context("free");
+        let budget::BudgetOutcome::Allowed(reservation) = budget::check_and_reserve(
+            state.store.as_ref(),
+            &auth,
+            &budget::BudgetLimits::default(),
+            None,
+            250_000,
+            0,
+        )
+        .await
+        .unwrap() else {
+            panic!("no limit is configured");
+        };
+        let spend = || async {
+            crate::metering::usage::current_spend(state.store.as_ref(), auth.org_id)
+                .await
+                .as_i64()
+        };
+        assert_eq!(spend().await, 250_000);
+
+        let request = NormalizedRequest {
+            stream: true,
+            ..NormalizedRequest::simple("mock/mock-unpriced", "hello")
+        };
+        match stream_chat(&state, &auth, request, RoutingHint::Auto, reservation).await {
+            Err(AegisError::ModelNotAllowed(_)) => {}
+            Err(other) => panic!("refused for the wrong reason: {other:?}"),
+            Ok(_) => panic!("the stream was opened"),
+        }
+        assert_eq!(spend().await, 0, "the projection is given back");
+        assert_eq!(mock.call_count(), 0);
+    }
+
     /// [`test_state`] with two pooled keys for the mock provider, so the gateway's
     /// confirmation probe goes to the in-process mock and never leaves the process.
     fn two_pooled_mock_keys(mock: Arc<MockProvider>) -> AppState {
