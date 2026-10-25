@@ -231,6 +231,9 @@ pub struct TaskProfile {
     /// phrases in the instruction — strong lexical evidence of a hard request, independent
     /// of the regression (which shrinks rare signals toward the mean).
     pub hard_signals: usize,
+    /// A request shape the regression underrates, which floors the difficulty (see
+    /// [`HardShape`]).
+    pub hard_shape: Option<HardShape>,
     pub needs: Needs,
     pub input_tokens: u64,
     pub expected_output_tokens: u32,
@@ -1295,6 +1298,154 @@ pub fn estimate_input_tokens(request: &NormalizedRequest) -> u64 {
     (chars + tools) / 4 + request.messages.len() as u64 * 4 + images * IMAGE_TOKENS
 }
 
+/// Request shapes that look short and plain to the lexical regression but that small
+/// models get wrong. Live QA against production (docs/qa/2026-10-25-live, phase P2) sent
+/// all four of these to cheap models and three of them came back wrong: a multi-step
+/// train-timetable problem (estimated 0.23, answered wrong by gpt-4o-mini), a verified
+/// arithmetic task, the three-mislabelled-boxes puzzle and an exactly specified
+/// `merge_intervals` function. Their words are ordinary, so no feature the regression was
+/// fitted on fires; their structure is what makes them hard — several quantities chained
+/// through steps, a constraint puzzle, a function whose spec a test would grade. Each shape
+/// is detected structurally and floors the difficulty at [`HARD_SHAPE_DIFFICULTY_FLOOR`],
+/// the same kind of floor a critical request gets: an estimate is allowed to be wrong
+/// upward on these, never downward. The routing eval measures what the floors cost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HardShape {
+    /// Three or more quantities and a chained or verified computation.
+    MultiStepQuantitative,
+    /// A constraint or deduction puzzle (mislabelled boxes, liars and truth-tellers).
+    LogicPuzzle,
+    /// A named function with a parameter list and a behavioural specification: the kind of
+    /// answer a test suite grades exactly.
+    FunctionSpec,
+}
+
+impl HardShape {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HardShape::MultiStepQuantitative => "multi-step quantitative problem",
+            HardShape::LogicPuzzle => "logic puzzle",
+            HardShape::FunctionSpec => "exactly specified function",
+        }
+    }
+
+    /// The task this shape is, whatever the vocabulary suggested: a word problem asking
+    /// "at what time" is maths, not a factual question; a puzzle about labels is reasoning,
+    /// not classification.
+    fn task(self, classified: TaskType) -> TaskType {
+        match self {
+            HardShape::MultiStepQuantitative => TaskType::Math,
+            HardShape::LogicPuzzle => TaskType::Reasoning,
+            HardShape::FunctionSpec => match classified {
+                TaskType::Agentic => TaskType::Agentic,
+                _ => TaskType::Coding,
+            },
+        }
+    }
+}
+
+/// The difficulty a [`HardShape`] is planned at, at least. High enough that a model of a
+/// small tier's ability is outside every mode's tolerance of the best capable model, and at
+/// the threshold where a hard request on a deliberately chosen top model counts as critical.
+pub const HARD_SHAPE_DIFFICULTY_FLOOR: f64 = 0.65;
+
+lexicon!(
+    MULTI_STEP_CUES,
+    [
+        "then",
+        "after that",
+        "afterwards",
+        "verify",
+        "double-check",
+        "check your answer",
+        "show your steps",
+        "show your work",
+        "show the steps",
+        "step by step",
+        "step-by-step",
+        "at what time",
+        "what time",
+        "how long",
+        "how far",
+        "how many",
+        "how much",
+        "final answer",
+    ]
+);
+
+lexicon!(
+    LOGIC_PUZZLE,
+    [
+        "every label is wrong",
+        "all labels are wrong",
+        "all the labels are wrong",
+        "labels are wrong",
+        "label is wrong",
+        "mislabeled",
+        "mislabelled",
+        "relabel",
+        "without looking",
+        "always lies",
+        "always tells the truth",
+        "tells the truth",
+        "truth-teller",
+        "knights and knaves",
+        "logic puzzle",
+        "riddle",
+        "puzzle",
+    ]
+);
+
+/// A standalone number: `85`, `09:40`, `1,500`, `2.5`. Whole-word, so the digits inside an
+/// identifier or a hex reference (`6875f30eef`) are not quantities.
+static QUANTITY_PATTERN: Lazy<regex::Regex> =
+    Lazy::new(|| regex::Regex::new(r"\b\d+(?:[.:,]\d+)*\b").expect("static regex"));
+
+/// `merge_intervals(intervals)`, `parse_duration(s, unit)`: an identifier applied to a
+/// parameter list, in prose.
+static FUNCTION_SIGNATURE: Lazy<regex::Regex> = Lazy::new(|| {
+    regex::Regex::new(r"\b[A-Za-z_][A-Za-z0-9_]*\(\s*[A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*\s*\)")
+        .expect("static regex")
+});
+
+/// Detect a [`HardShape`] in the instruction. Tasks whose answer is a transformation of
+/// given text (translation, summarisation, rewrite, extraction) are never reshaped: their
+/// numbers are content, not a computation.
+fn hard_shape(
+    instruction: &str,
+    w: &[String],
+    task: TaskType,
+    has_tools: bool,
+) -> Option<HardShape> {
+    if matches!(
+        task,
+        TaskType::Translation | TaskType::Summarization | TaskType::Rewrite | TaskType::Extraction
+    ) {
+        return None;
+    }
+    if LOGIC_PUZZLE.hits(w) >= 2 && !matches!(task, TaskType::Creative | TaskType::Coding) {
+        return Some(HardShape::LogicPuzzle);
+    }
+    if matches!(task, TaskType::Coding | TaskType::Agentic)
+        && w.len() >= 20
+        && FUNCTION_SIGNATURE.is_match(instruction)
+    {
+        return Some(HardShape::FunctionSpec);
+    }
+    if !has_tools
+        && matches!(
+            task,
+            TaskType::Math | TaskType::Reasoning | TaskType::FactualQa | TaskType::Chat
+        )
+        && QUANTITY_PATTERN.find_iter(instruction).count() >= 3
+        && MULTI_STEP_CUES.any(w)
+    {
+        return Some(HardShape::MultiStepQuantitative);
+    }
+    None
+}
+
 /// Everything the profile needs that is not on the request itself.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProfileHints {
@@ -1414,7 +1565,7 @@ pub fn analyze(
         },
     };
 
-    let (task, task_margin) = classify_task(
+    let (mut task, task_margin) = classify_task(
         &w,
         &TaskSignals {
             has_tools,
@@ -1428,7 +1579,14 @@ pub fn analyze(
         },
     );
 
-    let difficulty = model.difficulty.predict(task, &features).clamp(0.0, 1.0);
+    let hard_shape = hard_shape(&instruction, &w, task, has_tools);
+    if let Some(shape) = hard_shape {
+        task = shape.task(task);
+    }
+    let mut difficulty = model.difficulty.predict(task, &features).clamp(0.0, 1.0);
+    if hard_shape.is_some() {
+        difficulty = difficulty.max(HARD_SHAPE_DIFFICULTY_FLOOR);
+    }
     let expected_output_tokens = model
         .output_tokens
         .predict(task, &features)
@@ -1453,6 +1611,7 @@ pub fn analyze(
         difficulty_sd: model.residual_sd,
         critical,
         hard_signals: strong_signals,
+        hard_shape,
         needs: Needs {
             tools: has_tools,
             vision,

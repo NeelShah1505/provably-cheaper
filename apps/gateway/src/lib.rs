@@ -27,6 +27,7 @@ pub mod router;
 pub mod routes;
 pub mod store;
 pub mod telemetry;
+pub mod testing;
 pub mod types;
 pub mod workers;
 
