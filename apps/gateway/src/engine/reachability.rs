@@ -867,6 +867,122 @@ mod tests {
         assert_eq!(r.first(), Some(Unreachable::Unpriced));
     }
 
+    #[test]
+    fn a_mark_covers_the_bare_name_twin_of_the_model_it_was_learned_for() {
+        // Track Q review round 3: production holds bare-name twins (`gpt-4.1` beside
+        // `openai/gpt-4.1`, both active, separate candidates). A mark keyed by canonical
+        // id left the twin routable for one more guaranteed 404 per scope.
+        let mut rows = merge_with_seed(Vec::new());
+        let canonical = rows
+            .iter()
+            .find(|m| m.model_id == "openai/gpt-4.1")
+            .expect("seeded")
+            .clone();
+        rows.push(ModelPricing {
+            model_id: "gpt-4.1".to_string(),
+            ..canonical.clone()
+        });
+        let pricing = PricingTable::from_models(rows);
+        let twin = pricing.get_exact("gpt-4.1").expect("the twin row").clone();
+        assert!(twin.is_active && canonical.is_active);
+        assert_eq!(availability_id(&canonical, &pricing), "openai/gpt-4.1");
+        assert_eq!(availability_id(&twin, &pricing), "openai/gpt-4.1");
+
+        let mut evidence = Evidence::default();
+        evidence
+            .unavailable
+            .insert(availability_id(&canonical, &pricing));
+        for model in [&canonical, &twin] {
+            let r = reasons(model, &pricing, None, Some(&evidence), None, Surface::Chat);
+            assert_eq!(r.first(), Some(Unreachable::Unavailable), "{}", model.model_id);
+        }
+    }
+
+    #[test]
+    fn under_the_pool_a_model_is_unavailable_only_once_every_pooled_key_was_told() {
+        // Track Q review round 3: the deployment can pool several keys per provider, from
+        // projects with different model access; one key's 404 took the model away from
+        // every pooled organisation for a day while the other keys served it.
+        let (one, two) = (key_fingerprint("sk-pool-one"), key_fingerprint("sk-pool-two"));
+        let openai_keys = |provider: &str| -> HashSet<String> {
+            match provider {
+                "openai" => [one.clone(), two.clone()].into_iter().collect(),
+                _ => HashSet::new(),
+            }
+        };
+        let mut marks: HashSet<String> =
+            [mark_entry("openai/gpt-6-astra", Some(&one))].into_iter().collect();
+        assert!(models_marked_on_every_key(&marks, openai_keys).is_empty());
+
+        marks.insert(mark_entry("openai/gpt-6-astra", Some(&two)));
+        assert_eq!(
+            models_marked_on_every_key(&marks, openai_keys),
+            ["openai/gpt-6-astra".to_string()].into_iter().collect()
+        );
+
+        // With one pooled key its mark is enough, as the one shared mark was.
+        let single = |_: &str| -> HashSet<String> { [one.clone()].into_iter().collect() };
+        let marks: HashSet<String> =
+            [mark_entry("openai/gpt-6-astra", Some(&one))].into_iter().collect();
+        assert_eq!(models_marked_on_every_key(&marks, single).len(), 1);
+        // An entry that names no key counts for every key.
+        let marks: HashSet<String> = ["openai/gpt-6-astra".to_string()].into_iter().collect();
+        assert_eq!(models_marked_on_every_key(&marks, openai_keys).len(), 1);
+        // An organisation's own scope names no key: every mark is its model.
+        assert_eq!(
+            models_marked(&marks),
+            ["openai/gpt-6-astra".to_string()].into_iter().collect()
+        );
+    }
+
+    #[test]
+    fn a_key_fingerprint_is_short_stable_and_not_the_key() {
+        let key = "sk-proj-0123456789abcdefghijklmnopqrstuvwxyz";
+        let fingerprint = key_fingerprint(key);
+        assert_eq!(fingerprint, key_fingerprint(key));
+        assert_eq!(fingerprint.len(), 12);
+        assert!(!key.contains(&fingerprint));
+        assert_ne!(fingerprint, key_fingerprint("sk-proj-another-key"));
+    }
+
+    #[test]
+    fn only_a_missing_credential_or_the_providers_own_404_substitutes_a_named_model() {
+        // Track Q review round 3 (CLAUDE.md rule 4): a listing that lacks the model, a
+        // retirement or a placeholder price does not move a request off the model it names.
+        let mut weak = Reasons::default();
+        for reason in [
+            Unreachable::NotListedByProvider,
+            Unreachable::Retired,
+            Unreachable::Unpriced,
+            Unreachable::NotChat,
+            Unreachable::AbovePlanTier,
+        ] {
+            weak.insert(reason);
+        }
+        assert_eq!(credential_gap(weak), None);
+        let mut learned = weak;
+        learned.insert(Unreachable::Unavailable);
+        assert_eq!(credential_gap(learned), Some(Unreachable::Unavailable));
+        learned.insert(Unreachable::NotConfigured);
+        assert_eq!(credential_gap(learned), Some(Unreachable::NotConfigured));
+    }
+
+    #[test]
+    fn a_listing_is_parsed_from_either_shape_and_a_further_page_makes_it_incomplete() {
+        let openai = serde_json::json!({"object": "list", "data": [{"id": "gpt-4.1"}]});
+        assert_eq!(listed_model_ids(&openai), ["gpt-4.1"]);
+        assert!(listing_is_complete(&openai));
+        let google = serde_json::json!({
+            "models": [{"name": "models/gemini-3.8-flash"}], "nextPageToken": "abc"
+        });
+        assert_eq!(listed_model_ids(&google), ["gemini-3.8-flash"]);
+        assert!(!listing_is_complete(&google));
+        let anthropic = serde_json::json!({"data": [{"id": "claude-haiku-5-5"}], "has_more": true});
+        assert!(!listing_is_complete(&anthropic));
+        assert_eq!(listing_page_query("google"), "?pageSize=1000");
+        assert_eq!(listing_page_query("openai"), "");
+    }
+
     #[tokio::test]
     async fn a_scope_never_holds_more_than_its_cap_and_drops_the_soonest_expiry_first() {
         let store = crate::store::MemoryStore::new();

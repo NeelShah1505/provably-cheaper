@@ -1940,6 +1940,117 @@ mod tests {
     }
 
     #[test]
+    fn a_policy_pinning_a_price_alias_serves_that_alias_exactly() {
+        // Track Q review round 3: price aliases are inactive so that Aegis never offers or
+        // chooses them by itself, and a pin looked its target up with `get_active`, so a
+        // pin to `gemini-flash-latest` read as an unknown pin and the request passed
+        // through on the model the caller named — Fable 5.1 at $10 / $50 instead of Google
+        // at $0.75 / $3.75 — under an explanation saying the policy required that.
+        let pricing = runtime_pricing();
+        for (alias, _, _) in crate::metering::pricing::PRICE_ALIASES {
+            assert!(!pricing.get(alias).unwrap().is_active, "{alias} is inactive");
+            let policy = RoutingPolicy::from_json(&format!(
+                r#"[{{"when": {{}}, "then": {{"pin_model": "{alias}"}}}}]"#
+            ));
+            let inputs = RoutingInputs {
+                policy: Some(&policy),
+                ..Default::default()
+            };
+            let decision = Router::new()
+                .route(
+                    &NormalizedRequest::simple("anthropic/claude-fable-5-1", "hi"),
+                    &pricing,
+                    &healthy(),
+                    &inputs,
+                )
+                .unwrap();
+            assert_eq!(decision.served_model, *alias);
+            assert_eq!(decision.provider, "google");
+            assert!(decision.exact, "a pin is served by its model only (LQ-002)");
+            assert_eq!(decision.reason, RoutingReason::Policy);
+            assert!(
+                decision.explanation[0].contains("pins this request to"),
+                "{:?}",
+                decision.explanation
+            );
+        }
+    }
+
+    #[test]
+    fn conversation_affinity_to_a_price_alias_holds() {
+        // A conversation served on `gemini-flash-latest` (named by the caller) keeps its
+        // upstream prompt cache: the alias is inactive only so that Aegis never picks it
+        // by itself (track Q review round 3).
+        let pricing = runtime_pricing();
+        let inputs = RoutingInputs {
+            affinity_model: Some("google/gemini-flash-latest".to_string()),
+            ..RoutingInputs::default()
+        };
+        let decision = Router::new()
+            .route(&simple_request(), &pricing, &healthy(), &inputs)
+            .unwrap();
+        assert_eq!(decision.served_model, "google/gemini-flash-latest");
+        assert!(!decision.exact);
+        assert!(decision.explanation[0].contains("conversation affinity"));
+
+        // The rest of reachability still applies: Google said it has no such model.
+        let alias = pricing.get("google/gemini-flash-latest").unwrap();
+        let mut evidence = crate::engine::reachability::Evidence::default();
+        evidence
+            .unavailable
+            .insert(crate::engine::reachability::availability_id(alias, &pricing));
+        let inputs = RoutingInputs {
+            evidence: Some(&evidence),
+            ..inputs
+        };
+        let decision = Router::new()
+            .route(&simple_request(), &pricing, &healthy(), &inputs)
+            .unwrap();
+        assert_ne!(decision.served_model, "google/gemini-flash-latest");
+    }
+
+    #[test]
+    fn on_pooled_keys_a_model_the_table_cannot_price_is_refused() {
+        // Track Q review round 3: discovery records a newly listed id as "discovered,
+        // unpriced", so the table cannot price it; passed through on the platform's
+        // pooled keys it was dispatched on a key Aegis pays for and metered at $0.
+        let pricing = runtime_pricing();
+        let request = NormalizedRequest::simple("openai/gpt-7-preview", "hi");
+        assert!(pricing.billing_row(&request.model).is_none());
+        for hint in [RoutingHint::Auto, RoutingHint::Passthrough] {
+            let pooled = RoutingInputs {
+                hint,
+                pooled_keys: true,
+                ..RoutingInputs::default()
+            };
+            match Router::new().route(&request, &pricing, &healthy(), &pooled) {
+                Err(AegisError::ModelNotAllowed(message)) => {
+                    assert!(message.contains("no price on this platform"), "{message}")
+                }
+                other => panic!("{hint:?}: {other:?}"),
+            }
+        }
+
+        // On the organisation's own keys it passes through as before: it pays its provider.
+        let decision = Router::new()
+            .route(&request, &pricing, &healthy(), &RoutingInputs::default())
+            .unwrap();
+        assert_eq!(decision.served_model, "openai/gpt-7-preview");
+
+        // A dated snapshot with no row of its own is billed as its model, so it is priced.
+        let snapshot = NormalizedRequest::simple("anthropic/claude-haiku-4-5-20251001", "hi");
+        assert!(pricing.billing_row(&snapshot.model).is_some());
+        let pooled = RoutingInputs {
+            hint: RoutingHint::Passthrough,
+            pooled_keys: true,
+            ..RoutingInputs::default()
+        };
+        assert!(Router::new()
+            .route(&snapshot, &pricing, &healthy(), &pooled)
+            .is_ok());
+    }
+
+    #[test]
     fn pq003_conversation_affinity_to_a_retired_model_is_dropped() {
         // GPT-4.1 nano is cheaper than the requested GPT-4o, so before it was retired the
         // affinity pin would have held; a shut-down model's prompt cache is gone with it.
@@ -2812,7 +2923,11 @@ mod tests {
     }
 
     #[test]
-    fn a_named_model_the_keys_listing_lacks_is_served_no_dearer_than_needed() {
+    fn a_named_model_the_keys_listing_lacks_is_tried_rather_than_substituted() {
+        // Track Q review round 3: a listing can be hours old (a model priced or granted
+        // since), so it keeps a model out of the router's own choices and the catalogues,
+        // but a request naming the model is sent to it (CLAUDE.md rule 4). A 404 then marks
+        // it unavailable, and the next request naming it is substituted like for like.
         let table = pricing();
         let requested = table.get("google/gemini-3.6-flash").unwrap().clone();
         let mut evidence = crate::engine::reachability::Evidence::default();
@@ -2828,6 +2943,7 @@ mod tests {
             evidence: Some(&evidence),
             ..RoutingInputs::default()
         };
+        assert!(!is_reachable(&requested, &table, &inputs));
         let decision = Router::new()
             .route(
                 &complex_naming(&requested.model_id),
@@ -2836,22 +2952,33 @@ mod tests {
                 &inputs,
             )
             .unwrap();
-        let served = table.get(&decision.served_model).unwrap();
-        let cheapest = cheapest_reachable_at_or_above(&table, &requested.model_id, &inputs);
-        assert_eq!(served.model_id, cheapest);
-        assert!(
-            served.blended_per_mtok()
-                <= table
-                    .get("google/gemini-3.1-pro-preview")
-                    .unwrap()
-                    .blended_per_mtok(),
-            "{} is dearer than the listed Pro preview",
-            served.model_id
-        );
-        assert!(decision
+        assert_eq!(decision.served_model, requested.model_id);
+        assert!(!decision.exact, "a 404 still fails over to alternates");
+        assert!(!decision
             .explanation
             .join(" ")
-            .contains("not in the model list google returns"));
+            .contains("not in the model list"));
+
+        evidence.unavailable.insert(
+            crate::engine::reachability::availability_id(&requested, &table),
+        );
+        let inputs = RoutingInputs {
+            configured_providers: Some(three_providers()),
+            evidence: Some(&evidence),
+            ..RoutingInputs::default()
+        };
+        let decision = Router::new()
+            .route(
+                &complex_naming(&requested.model_id),
+                &table,
+                &healthy(),
+                &inputs,
+            )
+            .unwrap();
+        assert_eq!(
+            decision.served_model,
+            cheapest_reachable_at_or_above(&table, &requested.model_id, &inputs)
+        );
     }
 
     #[test]

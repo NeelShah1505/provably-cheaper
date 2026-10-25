@@ -3981,6 +3981,152 @@ mod tests {
         assert_eq!(outcome.routing_reason, RoutingReason::UserOverride);
     }
 
+    #[tokio::test]
+    async fn on_pooled_keys_an_unpriced_model_is_refused_rather_than_served_at_no_cost() {
+        // This state's organisation has no key of its own, so it is served on the pooled
+        // keys. An unpriced model used to pass through here, metered at $0 on a key the
+        // platform pays for (this test asserted exactly that); it is refused before any
+        // provider call now (track Q review round 3). An organisation on its own keys
+        // still gets the passthrough without an invented cost:
+        // `security_regressions::pq015_a_discovered_unpriced_id_is_recorded_but_never_billed_listed_or_routed`
+        // and `router::tests::on_pooled_keys_a_model_the_table_cannot_price_is_refused`.
+        let mock = Arc::new(MockProvider::returning("answer"));
+        let state = test_state(Arc::clone(&mock));
+        for (plan, model) in [("free", "mock/mock-unpriced"), ("pro", "mock-model")] {
+            let auth = auth_context(plan);
+            let request = NormalizedRequest::simple(model, "hello");
+            match execute(&state, &auth, request, RoutingHint::Auto).await {
+                Err(AegisError::ModelNotAllowed(message)) => {
+                    assert!(message.contains("no price on this platform"), "{message}")
+                }
+                Err(other) => panic!("{model}: refused for the wrong reason: {other:?}"),
+                Ok(outcome) => panic!("{model}: served on {}", outcome.served_model),
+            }
+        }
+        assert_eq!(mock.call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn one_pooled_keys_404_does_not_take_a_model_away_while_another_pooled_key_serves_it() {
+        // Track Q review round 3: pooled keys are handed out round-robin and may come from
+        // projects with different model access. A model is unavailable on the pool once
+        // every pooled key for its provider has said it does not exist.
+        let mut config = crate::config::Config::for_tests();
+        config.shared_provider_keys.insert(
+            "openai".into(),
+            vec!["sk-pool-one".into(), "sk-pool-two".into()],
+        );
+        let state = AppState {
+            config: Arc::new(config),
+            ..AppState::for_tests()
+        };
+        let org = Uuid::new_v4();
+        let not_found = AegisError::Provider {
+            provider: "openai".into(),
+            status: 404,
+            message: "The model `gpt-4.1` does not exist or you do not have access to it."
+                .into(),
+        };
+        let unavailable = || async { load_org_reach(&state, org, "free").await };
+        let reach = unavailable().await;
+        assert!(reach.is_pool_scope() && reach.on_pooled_keys());
+
+        let key_one = Credential::new("sk-pool-one");
+        let key_two = Credential::new("sk-pool-two");
+        learn_availability(
+            &state,
+            &reach,
+            "openai/gpt-4.1",
+            "openai",
+            &key_one,
+            Err(&not_found),
+        )
+        .await;
+        let reach = unavailable().await;
+        assert!(
+            !reach.evidence.unavailable.contains("openai/gpt-4.1"),
+            "the second pooled key may serve it"
+        );
+        assert!(reach.marks.iter().all(|mark| !mark.contains("sk-pool")));
+
+        learn_availability(
+            &state,
+            &reach,
+            "openai/gpt-4.1",
+            "openai",
+            &key_two,
+            Err(&not_found),
+        )
+        .await;
+        let reach = unavailable().await;
+        assert!(reach.evidence.unavailable.contains("openai/gpt-4.1"));
+
+        // Access granted to the first key's project: its success clears its own mark.
+        learn_availability(&state, &reach, "openai/gpt-4.1", "openai", &key_one, Ok(())).await;
+        let reach = unavailable().await;
+        assert!(!reach.evidence.unavailable.contains("openai/gpt-4.1"));
+        assert_eq!(reach.marks.len(), 1, "key two's mark stands: {:?}", reach.marks);
+    }
+
+    #[test]
+    fn the_fallback_chain_never_ends_on_a_named_model_the_credentials_cannot_serve() {
+        // Track Q review round 3: a named model substituted because the org's credentials
+        // cannot serve it was appended as the chain's last attempt anyway, so an outage of
+        // the substitute ended on a guaranteed 404 that refreshed the mark and replaced
+        // the real error.
+        let state = AppState::for_tests();
+        let decision = crate::engine::router::RoutingDecision {
+            exact: false,
+            served_model: "openai/gpt-5.1".into(),
+            provider: "openai".into(),
+            reason: RoutingReason::Policy,
+            complexity_score: None,
+            candidates_considered: 1,
+            explanation: Vec::new(),
+        };
+        let openai_byok = || OrgReach {
+            configured_providers: Some(["openai".to_string()].into_iter().collect()),
+            scope: crate::engine::reachability::credential_scope(Uuid::new_v4(), true),
+            ..OrgReach::default()
+        };
+        let tail = |reach: &OrgReach| chain_tail(&state, &decision, "openai/gpt-4.1", reach);
+
+        // Reachable: a total failure still ends on what the caller asked for.
+        assert_eq!(tail(&openai_byok()), "openai/gpt-4.1");
+        // A listing that lacks it is not enough to drop it (CLAUDE.md rule 4).
+        let mut listed = openai_byok();
+        listed
+            .evidence
+            .add_listing("openai", ["gpt-5.1".to_string()]);
+        assert_eq!(tail(&listed), "openai/gpt-4.1");
+
+        // OpenAI said it has no such model for this key, or there is no OpenAI key.
+        let mut marked = openai_byok();
+        marked
+            .evidence
+            .unavailable
+            .insert("openai/gpt-4.1".to_string());
+        let no_key = OrgReach {
+            configured_providers: Some(["google".to_string()].into_iter().collect()),
+            ..openai_byok()
+        };
+        for reach in [marked, no_key] {
+            assert_eq!(tail(&reach), "openai/gpt-5.1");
+            let chain = FallbackChain::build_scoped(
+                &decision.served_model,
+                &decision.provider,
+                &tail(&reach),
+                "openai",
+                &[],
+                None,
+            );
+            assert!(chain
+                .attempts
+                .iter()
+                .all(|attempt| attempt.model_id != "openai/gpt-4.1"));
+        }
+    }
+
     #[test]
     fn lq002_a_passthrough_request_gets_no_cross_provider_alternates() {
         // A table where another provider offers a same-tier substitute, so the only thing
@@ -4837,22 +4983,6 @@ mod tests {
         );
         assert_eq!(event.aegis_fee_mc, outcome.savings.aegis_fee.as_i64());
         assert!(event.gross_savings_mc >= event.aegis_fee_mc);
-    }
-
-    #[tokio::test]
-    async fn an_unpriced_model_passes_through_without_inventing_a_cost() {
-        let mock = Arc::new(MockProvider::returning("answer"));
-        let state = test_state(Arc::clone(&mock));
-        let auth = auth_context("pro");
-
-        let request = NormalizedRequest::simple("mock-model", "hello");
-        let outcome = execute(&state, &auth, request, RoutingHint::Auto)
-            .await
-            .unwrap();
-
-        assert_eq!(outcome.served_model, "mock-model");
-        assert_eq!(outcome.routing_reason, RoutingReason::Passthrough);
-        assert_eq!(outcome.savings.gross_savings, MicroCents::ZERO);
     }
 
     #[tokio::test]
