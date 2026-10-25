@@ -3613,26 +3613,55 @@ pub struct DiscoveredUnpricedModel {
     pub discovered_at: DateTime<Utc>,
 }
 
-/// Every current "discovered, unpriced" row: ids a provider listed that the catalogue has
-/// no official price for, for an operator to price (`docs/runbooks/pricing-update.md`).
+/// Current "discovered, unpriced" rows: ids a provider listed that the catalogue has no
+/// official price for, for an operator to price (`docs/runbooks/pricing-update.md`). At
+/// most `limit` rows from `offset`, by provider and id; [`count_discovered_unpriced_models`]
+/// gives the total. The listing used to return every row in one response, and a tenant's
+/// listings can add them (integration review, release 2).
 ///
 /// Not tenant-scoped: `model_pricing` is the platform's price list, holding no
 /// organisation data, and these rows name only a provider's model ids.
 pub async fn list_discovered_unpriced_models(
     pool: &PgPool,
+    limit: i64,
+    offset: i64,
 ) -> Result<Vec<DiscoveredUnpricedModel>> {
     sqlx::query_as::<_, DiscoveredUnpricedModel>(
         "SELECT model_id, provider, display_name, supports_chat,
                 effective_from AS discovered_at
          FROM model_pricing
          WHERE effective_to IS NULL AND source LIKE $1
-         ORDER BY provider, model_id",
+         ORDER BY provider, model_id
+         LIMIT $2 OFFSET $3",
     )
     .bind(format!(
         "{}%",
         crate::engine::reachability::DISCOVERED_UNPRICED
     ))
+    .bind(limit)
+    .bind(offset)
     .fetch_all(pool)
+    .await
+    .map_err(AegisError::Database)
+}
+
+/// How many current "discovered, unpriced" rows there are — for one provider, or all of
+/// them with `None`.
+pub async fn count_discovered_unpriced_models(
+    pool: &PgPool,
+    provider: Option<&str>,
+) -> Result<i64> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM model_pricing
+         WHERE effective_to IS NULL AND source LIKE $1
+           AND ($2::TEXT IS NULL OR provider = $2)",
+    )
+    .bind(format!(
+        "{}%",
+        crate::engine::reachability::DISCOVERED_UNPRICED
+    ))
+    .bind(provider)
+    .fetch_one(pool)
     .await
     .map_err(AegisError::Database)
 }

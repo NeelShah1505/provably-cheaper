@@ -5531,8 +5531,37 @@ async fn pq015_a_discovered_unpriced_id_is_recorded_but_never_billed_listed_or_r
     assert_eq!(listings[0].0, "openai");
     assert!(listings[0].1.contains(&unpriced) && listings[0].1.contains(&tts));
 
-    // No guessed price: an inactive "discovered, unpriced" row, shown to an operator...
+    // The listing came from the tenant's own base URL (a loopback fake here), so none of
+    // its ids is written to the platform's shared price list: a custom endpoint's ids can
+    // be anything, names private to the tenant included (integration review, release 2).
     let canonical = format!("openai/{unpriced}");
+    let recorded: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM model_pricing WHERE model_id = ANY($1) AND effective_to IS NULL",
+    )
+    .bind(vec![canonical.clone(), format!("openai/{tts}")])
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        recorded, 0,
+        "a custom endpoint's listing adds no price-list row"
+    );
+
+    // The provider's own endpoint records the id as "discovered, unpriced"
+    // (`management::discovered_unpriced_row`, written as the credential test writes it);
+    // from here on, what such a row does.
+    let inserted = repo::batch_upsert_discovered_models(
+        &pool,
+        &[management::discovered_unpriced_row("openai", &unpriced)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(inserted, 1);
+    aegis_gateway::workers::pricing_refresh::refresh_once(&state)
+        .await
+        .unwrap();
+
+    // No guessed price: an inactive "discovered, unpriced" row, shown to an operator...
     let (source, active, input, output): (String, bool, i64, i64) = sqlx::query_as(
         "SELECT source, is_active, input_cost_per_mtok_mc, output_cost_per_mtok_mc
          FROM model_pricing WHERE model_id = $1 AND effective_to IS NULL",
@@ -5547,13 +5576,19 @@ async fn pq015_a_discovered_unpriced_id_is_recorded_but_never_billed_listed_or_r
     );
     assert!(!active);
     assert_eq!((input, output), (0, 0));
-    assert!(repo::list_discovered_unpriced_models(&pool)
+    assert!(repo::list_discovered_unpriced_models(&pool, i64::MAX, 0)
         .await
         .unwrap()
         .iter()
         .any(|m| m.model_id == canonical));
+    assert!(
+        repo::count_discovered_unpriced_models(&pool, Some("openai"))
+            .await
+            .unwrap()
+            >= 1
+    );
 
-    // ...that the pricing table never loads (the credential test reloaded it), so nothing
+    // ...that the pricing table never loads (it was reloaded above), so nothing
     // bills or routes it at a made-up price,
     assert!(state.pricing().get(&canonical).is_none());
     // nor lists it, for the key or for anyone.

@@ -2596,7 +2596,7 @@ pub async fn delete_provider(
 ///
 /// The tier and capability flags are the name heuristics' reading, kept as hints for
 /// whoever prices the row; nothing reads them until a verified row supersedes this one.
-fn discovered_unpriced_row(provider: &str, raw_id: &str) -> repo::PricingRow {
+pub fn discovered_unpriced_row(provider: &str, raw_id: &str) -> repo::PricingRow {
     let canonical_id = if raw_id.starts_with(&format!("{provider}/")) {
         raw_id.to_string()
     } else {
@@ -2784,6 +2784,58 @@ fn discovered_model_row(
             .filter(verified)
     });
     known.is_none().then_some(row)
+}
+
+/// The most "discovered, unpriced" rows one credential test adds to the platform's shared
+/// price list. A listing may hold [`crate::engine::reachability::MAX_LISTED_IDS`] ids, and
+/// each new one was a row, one `INSERT` at a time, on every test call (integration review,
+/// release 2).
+pub(crate) const MAX_DISCOVERED_ROWS_PER_TEST: usize = 200;
+
+/// The most current "discovered, unpriced" rows the shared price list holds for one
+/// provider; a credential test past it adds none, so repeated tests with fresh listings
+/// cannot grow the table without bound.
+pub(crate) const MAX_DISCOVERED_ROWS_PER_PROVIDER: i64 = 1_000;
+
+/// Whether a credential reaches the provider's own API — its default base URL (or, for
+/// Z.ai, one of the platform-known endpoints the adapter falls back through) — rather than
+/// a base URL the organisation chose. Only the provider's own listing is evidence about
+/// the provider's catalogue: a custom base URL is a server the tenant controls, whose ids
+/// can be anything, including names private to that tenant, and they would land in the
+/// platform-wide price list every operator reads (integration review, release 2).
+fn is_platform_endpoint(provider_id: &str, default_base_url: &str, base_url: Option<&str>) -> bool {
+    let Some(base_url) = base_url else {
+        return true;
+    };
+    let base_url = base_url.trim().trim_end_matches('/');
+    base_url == default_base_url.trim_end_matches('/')
+        || (provider_id == "zai"
+            && crate::providers::zai::FALLBACK_BASE_URLS
+                .iter()
+                .any(|known| known.trim_end_matches('/') == base_url))
+}
+
+/// The "discovered, unpriced" rows a credential test records for `candidates`: none from
+/// a custom endpoint, none once `provider` already holds
+/// [`MAX_DISCOVERED_ROWS_PER_PROVIDER`], and at most [`MAX_DISCOVERED_ROWS_PER_TEST`].
+fn discovered_rows_to_record(
+    pricing: &crate::metering::pricing::PricingTable,
+    provider: &str,
+    candidates: &[String],
+    platform_endpoint: bool,
+    already_recorded: i64,
+) -> Vec<repo::PricingRow> {
+    if !platform_endpoint {
+        return Vec::new();
+    }
+    let room = (MAX_DISCOVERED_ROWS_PER_PROVIDER - already_recorded).max(0) as usize;
+    let mut seen = std::collections::HashSet::new();
+    candidates
+        .iter()
+        .filter_map(|id| discovered_model_row(pricing, provider, id))
+        .filter(|row| seen.insert(row.model_id.clone()))
+        .take(room.min(MAX_DISCOVERED_ROWS_PER_TEST))
+        .collect()
 }
 
 /// `POST /api/providers/:id/test`
@@ -2974,12 +3026,34 @@ pub async fn test_provider(
         // no row, and an org's own fine-tune gets none (`discovered_model_row`). Existing
         // rows are never touched (pricing audit PQ-015). The static fallback list is the
         // adapter's own, not the provider's, so it records nothing.
+        //
+        // Only from the provider's own endpoint, and bounded: see `is_platform_endpoint` and
+        // `discovered_rows_to_record`.
         if !listed.is_empty() {
+            let platform_endpoint = is_platform_endpoint(
+                &credential.provider,
+                provider.default_base_url(),
+                credential.base_url.as_deref(),
+            );
+            let already_recorded = if platform_endpoint {
+                repo::count_discovered_unpriced_models(pool, Some(&credential.provider))
+                    .await
+                    .unwrap_or(MAX_DISCOVERED_ROWS_PER_PROVIDER)
+            } else {
+                tracing::info!(
+                    provider = %credential.provider,
+                    "listing came from a custom base URL; its ids are not added to the shared price list"
+                );
+                0
+            };
             let pricing = state.pricing();
-            let rows: Vec<repo::PricingRow> = candidates
-                .iter()
-                .filter_map(|id| discovered_model_row(&pricing, &credential.provider, id))
-                .collect();
+            let rows = discovered_rows_to_record(
+                &pricing,
+                &credential.provider,
+                &candidates,
+                platform_endpoint,
+                already_recorded,
+            );
             if !rows.is_empty() {
                 let _ = repo::batch_upsert_discovered_models(pool, &rows).await;
                 let _ = crate::workers::pricing_refresh::refresh_once(&state).await;
@@ -5232,6 +5306,64 @@ mod tests {
         // header gets, not an opaque constraint-violation 500.
         assert_eq!(validate_routing_mode("Balanced").unwrap(), "balanced");
         assert_eq!(validate_routing_mode("  ECONOMY  ").unwrap(), "economy");
+    }
+
+    #[test]
+    fn discovered_rows_come_only_from_the_providers_own_endpoint_and_are_bounded() {
+        // Integration review (release 2): one credential test could write up to 5000 rows
+        // from a tenant's own server into the platform's shared price list, and repeat it.
+        let pricing = crate::metering::pricing::PricingTable::with_seed_data();
+        let listing: Vec<String> = (0..5_000).map(|i| format!("gpt-unlisted-{i}")).collect();
+
+        assert!(is_platform_endpoint(
+            "openai",
+            "https://api.openai.com/v1",
+            None
+        ));
+        assert!(is_platform_endpoint(
+            "openai",
+            "https://api.openai.com/v1",
+            Some("https://api.openai.com/v1/")
+        ));
+        assert!(is_platform_endpoint(
+            "zai",
+            crate::providers::zai::INTERNATIONAL_BASE_URL,
+            Some(crate::providers::zai::FALLBACK_BASE_URLS[1])
+        ));
+        assert!(!is_platform_endpoint(
+            "openai",
+            "https://api.openai.com/v1",
+            Some("https://llm.tenant.example/v1")
+        ));
+
+        assert!(
+            discovered_rows_to_record(&pricing, "openai", &listing, false, 0).is_empty(),
+            "a custom endpoint's listing adds nothing to the shared table"
+        );
+        let rows = discovered_rows_to_record(&pricing, "openai", &listing, true, 0);
+        assert_eq!(rows.len(), MAX_DISCOVERED_ROWS_PER_TEST);
+        let rows = discovered_rows_to_record(
+            &pricing,
+            "openai",
+            &listing,
+            true,
+            MAX_DISCOVERED_ROWS_PER_PROVIDER - 10,
+        );
+        assert_eq!(rows.len(), 10, "only up to the provider's cap");
+        assert!(discovered_rows_to_record(
+            &pricing,
+            "openai",
+            &listing,
+            true,
+            MAX_DISCOVERED_ROWS_PER_PROVIDER
+        )
+        .is_empty());
+        // A listing that repeats an id records it once.
+        let repeated = vec!["gpt-dup".to_string(), "gpt-dup".to_string()];
+        assert_eq!(
+            discovered_rows_to_record(&pricing, "openai", &repeated, true, 0).len(),
+            1
+        );
     }
 
     #[test]

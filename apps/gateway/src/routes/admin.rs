@@ -164,25 +164,56 @@ pub async fn routing_intelligence(State(state): State<AppState>, headers: Header
 /// official price (`engine::reachability::DISCOVERED_UNPRICED`). They are not in the
 /// table at all — discovery no longer guesses a price for them — so this is where an
 /// operator finds what to price.
-pub async fn pricing_table(State(state): State<AppState>, headers: HeaderMap) -> Response {
+///
+/// The discovered list is paged: at most [`DISCOVERED_PAGE_SIZE`] rows, from
+/// `?discovered_offset=N`; `discovered_unpriced_count` is the total and
+/// `discovered_unpriced_next_offset` the next page's offset, or null on the last page.
+pub async fn pricing_table(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(page): Query<DiscoveredPage>,
+) -> Response {
     match require_admin(&state, &headers).await {
         Ok(_) => {
             let mut body = pricing_table_json(&state.pricing_snapshot());
-            let discovered = match state.db.as_ref() {
-                Some(pool) => repo::list_discovered_unpriced_models(pool)
-                    .await
-                    .unwrap_or_else(|e| {
-                        tracing::warn!(error = %e, "discovered, unpriced models could not be listed");
-                        Vec::new()
-                    }),
-                None => Vec::new(),
+            let offset = page.discovered_offset.unwrap_or(0).max(0);
+            let (discovered, total) = match state.db.as_ref() {
+                Some(pool) => {
+                    let listed =
+                        repo::list_discovered_unpriced_models(pool, DISCOVERED_PAGE_SIZE, offset)
+                            .await;
+                    let total = repo::count_discovered_unpriced_models(pool, None).await;
+                    match (listed, total) {
+                        (Ok(listed), Ok(total)) => (listed, total),
+                        (Err(e), _) | (_, Err(e)) => {
+                            tracing::warn!(error = %e, "discovered, unpriced models could not be listed");
+                            (Vec::new(), 0)
+                        }
+                    }
+                }
+                None => (Vec::new(), 0),
             };
-            body["discovered_unpriced_count"] = discovered.len().into();
+            let next = offset + discovered.len() as i64;
+            body["discovered_unpriced_count"] = total.into();
+            body["discovered_unpriced_next_offset"] = if next < total {
+                next.into()
+            } else {
+                serde_json::Value::Null
+            };
             body["discovered_unpriced"] = serde_json::json!(discovered);
             Json(body).into_response()
         }
         Err(e) => e.into_response(),
     }
+}
+
+/// Rows of the discovered-unpriced list one `GET /api/admin/pricing` returns.
+pub const DISCOVERED_PAGE_SIZE: i64 = 500;
+
+/// `GET /api/admin/pricing`'s paging of the discovered-unpriced list.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct DiscoveredPage {
+    pub discovered_offset: Option<i64>,
 }
 
 /// The body of [`pricing_table`]: every row the table can bill, sorted by id.
@@ -749,7 +780,12 @@ mod tests {
         for response in [
             system_metrics(State(state.clone()), headers.clone()).await,
             routing_intelligence(State(state.clone()), headers.clone()).await,
-            pricing_table(State(state.clone()), headers.clone()).await,
+            pricing_table(
+                State(state.clone()),
+                headers.clone(),
+                Query(DiscoveredPage::default()),
+            )
+            .await,
             reload_pricing(State(state.clone()), headers.clone()).await,
             refresh_openrouter_reference(State(state.clone()), headers.clone()).await,
             audit_log(
