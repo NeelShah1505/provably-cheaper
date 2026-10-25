@@ -1173,6 +1173,8 @@ async fn stream_messages(
 
     let mut input_tokens: u64 = 0;
     let mut output_tokens: u64 = 0;
+    let mut cached_input_tokens: u64 = 0;
+    let mut cache_write_tokens: u64 = 0;
     let mut output_chars: u64 = 0;
     let mut stop_reason = "end_turn".to_string();
     // Set the moment the upstream stream reports a failure. Without it a provider that
@@ -1223,6 +1225,14 @@ async fn stream_messages(
                         }
                         if usage.output_tokens > 0 {
                             output_tokens = usage.output_tokens;
+                        }
+                        // Billed at their own rates (cache reads at a tenth of input on
+                        // Claude); tracking only the two counts above dropped them.
+                        if usage.cached_input_tokens > 0 {
+                            cached_input_tokens = usage.cached_input_tokens;
+                        }
+                        if usage.cache_write_tokens > 0 {
+                            cache_write_tokens = usage.cache_write_tokens;
                         }
                     }
                     if let Some(reason) = &chunk.finish_reason {
@@ -1289,10 +1299,16 @@ async fn stream_messages(
         // Meter after the stream closes. This runs even if the client disconnected: the
         // provider produced those tokens and they are billable.
         let tokens = TokenUsage {
-            input_tokens: if input_tokens > 0 { input_tokens } else { estimated_input },
+            // A fully cached prompt reports no uncached input; it is not missing usage.
+            input_tokens: if input_tokens > 0 || cached_input_tokens > 0 {
+                input_tokens
+            } else {
+                estimated_input
+            },
             output_tokens: final_output,
+            cached_input_tokens,
+            cache_write_tokens,
             estimated: input_tokens == 0 || output_tokens == 0,
-            ..Default::default()
         };
 
         // Cache the assembled streaming response if the stream completed cleanly
@@ -1792,7 +1808,7 @@ mod tests {
             output_tokens, 3,
             "output tokens only appear on message_delta"
         );
-        assert_eq!(finish.as_deref(), Some("end_turn"));
+        assert_eq!(finish.as_deref(), Some("stop"), "normalised to OpenAI's vocabulary");
     }
 
     #[test]
@@ -2035,10 +2051,10 @@ mod tests {
         assert_eq!(normalize_stop_reason(Some("stop")), "end_turn");
         assert_eq!(normalize_stop_reason(Some("length")), "max_tokens");
         assert_eq!(normalize_stop_reason(Some("tool_calls")), "tool_use");
-        assert_eq!(
-            normalize_stop_reason(Some("content_filter")),
-            "stop_sequence"
-        );
+        // A provider's safety stop is Anthropic's `refusal`, not a matched stop sequence.
+        assert_eq!(normalize_stop_reason(Some("content_filter")), "refusal");
+        assert_eq!(normalize_stop_reason(Some("refusal")), "refusal");
+        assert_eq!(normalize_stop_reason(Some("pause_turn")), "pause_turn");
         assert_eq!(normalize_stop_reason(None), "end_turn");
     }
 

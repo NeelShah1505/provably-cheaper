@@ -853,13 +853,16 @@ fn projected_token_counts(request: &NormalizedRequest) -> (u64, u64) {
         .unwrap_or_else(|| (input_tokens / 3).max(256));
     // A model that thinks gets the reasoning allowance on top of `max_tokens` (LQ-026), so
     // the reservation covers it too; otherwise a hard cap could be overshot by up to the
-    // allowance at the model's output price on every in-flight request.
+    // allowance at the model's output price on every in-flight request. Claude 5 thinks
+    // by default too (LQ-035), unless a `/v1/messages` client configured thinking itself.
     let bare = request.model.rsplit('/').next().unwrap_or(&request.model);
     if crate::providers::google::thinks_by_default(bare)
         || crate::providers::openai::reasons_by_default_for(
             bare,
             request.extra.get("reasoning_effort"),
         )
+        || (crate::providers::anthropic::thinks_by_default(bare)
+            && !request.configures_thinking())
     {
         projected_output = projected_output
             .saturating_add(u64::from(crate::providers::REASONING_ALLOWANCE_TOKENS));
@@ -898,6 +901,32 @@ mod tests {
             ..NormalizedRequest::simple("openai/gpt-5.1", "hi")
         };
         assert_eq!(projected_token_counts(&off_by_default).1, 400);
+        // LQ-035: Claude 5 thinks by default; Claude 4.6 does not.
+        let claude = NormalizedRequest {
+            max_tokens: Some(300),
+            ..NormalizedRequest::simple("anthropic/claude-haiku-5-5", "hi")
+        };
+        assert_eq!(
+            projected_token_counts(&claude).1,
+            300 + u64::from(crate::providers::REASONING_ALLOWANCE_TOKENS)
+        );
+        let older_claude = NormalizedRequest {
+            max_tokens: Some(300),
+            ..NormalizedRequest::simple("anthropic/claude-sonnet-4-6", "hi")
+        };
+        assert_eq!(projected_token_counts(&older_claude).1, 300);
+        // A /v1/messages client that configured thinking sized max_tokens for it.
+        let configured = NormalizedRequest {
+            max_tokens: Some(300),
+            anthropic: Some(Box::new(crate::types::AnthropicOriginal {
+                params: [("thinking".to_string(), serde_json::json!({"type": "adaptive"}))]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            })),
+            ..NormalizedRequest::simple("anthropic/claude-haiku-5-5", "hi")
+        };
+        assert_eq!(projected_token_counts(&configured).1, 300);
     }
 
     fn auth(plan: &str) -> AuthContext {

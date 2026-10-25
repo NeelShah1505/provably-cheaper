@@ -797,6 +797,26 @@ fn malformed(message: &str) -> AegisError {
     }
 }
 
+/// Number a Claude stream's tool calls 0, 1, 2… in the order they open.
+///
+/// Anthropic numbers content blocks, thinking and text included, so a thinking model's
+/// first call is block 1 or 2; forwarded as the call's `index`, an OpenAI client that keeps
+/// calls in an array by index got a hole at 0. Thinking blocks keep their block index (the
+/// `/v1/messages` renderer keys them separately).
+pub fn sequence_tool_calls(upstream: ChunkStream) -> ChunkStream {
+    use futures::StreamExt;
+    let mut ordinals: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    Box::pin(upstream.map(move |item| {
+        item.map(|mut chunk| {
+            if let Some(call) = chunk.tool_call.as_mut() {
+                let next = ordinals.len() as u32;
+                call.index = *ordinals.entry(call.index).or_insert(next);
+            }
+            chunk
+        })
+    }))
+}
+
 /// `(major, minor)` of a Claude model id: `claude-haiku-5-5` is 5.5,
 /// `claude-3-5-sonnet-20241022` is 3.5, `claude-sonnet-5` is 5.0. Date suffixes are not
 /// versions, so one- and two-digit parts only.
@@ -966,6 +986,7 @@ impl Provider for AnthropicProvider {
             parse_stream_chunk,
         )
         .await
+        .map(sequence_tool_calls)
     }
 }
 
@@ -1175,7 +1196,9 @@ mod tests {
         let parsed = parse_response(&body).unwrap();
         assert_eq!(parsed.content, "The answer is 4.");
         assert_eq!(parsed.id, "msg_01");
-        assert_eq!(parsed.finish_reason.as_deref(), Some("end_turn"));
+        // NormalizedResponse speaks OpenAI's vocabulary; the raw body keeps Anthropic's.
+        assert_eq!(parsed.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(parsed.raw.as_ref().unwrap()["stop_reason"], "end_turn");
         assert_eq!(parsed.usage.input_tokens, 15);
         assert_eq!(parsed.usage.output_tokens, 8);
         assert!(!parsed.usage.estimated);
@@ -1197,22 +1220,32 @@ mod tests {
     }
 
     #[test]
-    fn tool_use_blocks_are_surfaced() {
+    fn tool_use_blocks_become_canonical_tool_calls() {
+        // Shaped exactly like live QA's claude-sonnet-4-6 response, whose raw block reached
+        // an OpenAI client's message.tool_calls with finish_reason "tool_use".
         let body = serde_json::json!({
-            "id": "msg_03", "model": "claude-sonnet-4-5",
+            "id": "msg_03", "model": "claude-sonnet-4-6", "type": "message", "role": "assistant",
             "content": [{
-                "type": "tool_use", "id": "toolu_1", "name": "get_weather",
-                "input": {"city": "Paris"}
+                "caller": {"type": "direct"},
+                "id": "toolu_01ABC", "input": {"city": "Paris"},
+                "name": "get_weather", "type": "tool_use"
             }],
             "stop_reason": "tool_use",
             "usage": {"input_tokens": 30, "output_tokens": 12}
         });
         let parsed = parse_response(&body).unwrap();
         assert_eq!(
-            parsed.tool_calls.as_ref().unwrap()[0]["name"],
-            "get_weather"
+            parsed.tool_calls,
+            Some(serde_json::json!([{
+                "id": "toolu_01ABC",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}
+            }]))
         );
+        assert_eq!(parsed.finish_reason.as_deref(), Some("tool_calls"));
         assert_eq!(parsed.content, "");
+        // The raw body, `caller` and all, is what a /v1/messages client still receives.
+        assert_eq!(parsed.raw.unwrap()["content"][0]["caller"]["type"], "direct");
     }
 
     #[test]
@@ -1297,7 +1330,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(chunk.finish_reason.as_deref(), Some("end_turn"));
+        assert_eq!(chunk.finish_reason.as_deref(), Some("stop"));
         assert_eq!(chunk.usage.unwrap().output_tokens, 25);
     }
 
@@ -1351,7 +1384,7 @@ mod tests {
         assert_eq!(text, "2 + 2 = 4");
         assert_eq!(input_tokens, 10);
         assert_eq!(output_tokens, 7);
-        assert_eq!(finish.as_deref(), Some("end_turn"));
+        assert_eq!(finish.as_deref(), Some("stop"));
     }
 
     #[test]

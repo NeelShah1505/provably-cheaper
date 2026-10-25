@@ -2618,6 +2618,10 @@ async fn stream_chat(
     // distinguish "this failed" from "this succeeded" in the usage record it produced.
     let mut stream_error: Option<String> = None;
     let requested_model_header = requested_model.clone();
+    // LQ-034: whether the client asked for OpenAI's final usage chunk, and whether the
+    // provider already sent it one in OpenAI's shape (so it is never sent twice).
+    let client_wants_usage = request.wants_stream_usage();
+    let mut usage_chunk_sent = false;
 
     let sse = async_stream::stream! {
         let mut upstream = upstream;
@@ -2635,6 +2639,20 @@ async fn stream_chat(
                         if usage.output_tokens > 0 {
                             merged.output_tokens = usage.output_tokens;
                         }
+                        // Cache reads and writes are billed at their own rates; merging
+                        // only the two counts above dropped them from every stream.
+                        if usage.cached_input_tokens > 0 {
+                            merged.cached_input_tokens = usage.cached_input_tokens;
+                        }
+                        if usage.cache_write_tokens > 0 {
+                            merged.cache_write_tokens = usage.cache_write_tokens;
+                        }
+                        if client_wants_usage
+                            && chunk.source_shape == Some(crate::types::WireShape::OpenAiCompatible)
+                            && chunk.raw.is_some()
+                        {
+                            usage_chunk_sent = true;
+                        }
                     }
                     // `raw` is the literal bytes the *serving* provider sent, in that
                     // provider's own wire format — safe to forward verbatim only when the
@@ -2647,20 +2665,16 @@ async fn stream_chat(
                     // Anthropic adapter or Gemini — forwarding *their* raw SSE bytes here
                     // would hand an OpenAI-SDK client JSON it cannot parse. Reconstruct
                     // from the normalised fields instead whenever the shapes don't match.
-                    let payload = match chunk.source_shape {
-                        Some(crate::types::WireShape::OpenAiCompatible) => chunk
-                            .raw
-                            .clone()
-                            .unwrap_or_else(|| {
-                                to_openai_stream_chunk(&request_id, &served_model, &chunk)
-                                    .to_string()
-                            }),
-                        _ => to_openai_stream_chunk(&request_id, &served_model, &chunk)
-                            .to_string(),
-                    };
-                    yield Ok::<_, std::convert::Infallible>(
-                        axum::body::Bytes::from(format!("data: {payload}\n\n"))
-                    );
+                    if let Some(payload) = openai_stream_payload(
+                        &request_id,
+                        &served_model,
+                        &chunk,
+                        client_wants_usage,
+                    ) {
+                        yield Ok::<_, std::convert::Infallible>(
+                            axum::body::Bytes::from(format!("data: {payload}\n\n"))
+                        );
+                    }
                 }
                 Err(e) => {
                     stream_error = Some(e.error_type().to_string());
@@ -2705,10 +2719,6 @@ async fn stream_chat(
         // cut off by the idle or maximum-duration limit (A-016). Sending it anyway made a
         // truncated answer look finished to any client that does not inspect the error
         // payload.
-        if stream_error.is_none() {
-            yield Ok(axum::body::Bytes::from_static(b"data: [DONE]\n\n"));
-        }
-
         // Meter after the stream closes. This runs even when the client has already
         // disconnected, because the provider tokens were produced and are billable.
         let tokens = final_usage.unwrap_or(TokenUsage {
@@ -2717,6 +2727,15 @@ async fn stream_chat(
             estimated: true,
             ..Default::default()
         });
+
+        if stream_error.is_none() {
+            // The same figures the usage record gets, whichever provider served.
+            if client_wants_usage && !usage_chunk_sent {
+                let usage_chunk = openai_usage_chunk(&request_id, &served_model, &tokens);
+                yield Ok(axum::body::Bytes::from(format!("data: {usage_chunk}\n\n")));
+            }
+            yield Ok(axum::body::Bytes::from_static(b"data: [DONE]\n\n"));
+        }
 
         let actual_cost = state_for_stream
             .pricing()
@@ -3054,13 +3073,36 @@ pub fn to_openai_response(outcome: &PipelineOutcome) -> serde_json::Value {
             return raw.clone();
         }
     }
+    // The response's tool calls are canonical whichever provider made them (live QA found
+    // Gemini `functionCall` parts and Anthropic `tool_use` blocks here). A Gemini call
+    // keeps its `extra_content`, which an OpenAI SDK sends back on the next turn and the
+    // Gemini adapter needs. `content` is null on a turn that only calls tools, as OpenAI
+    // sends it.
+    let tool_calls = outcome
+        .response
+        .tool_calls
+        .as_ref()
+        .and_then(|calls| calls.as_array())
+        .filter(|calls| !calls.is_empty());
     let mut message = serde_json::json!({
         "role": "assistant",
-        "content": outcome.response.content,
+        "content": if outcome.response.content.is_empty() && tool_calls.is_some() {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!(outcome.response.content)
+        },
     });
-    if let Some(tool_calls) = &outcome.response.tool_calls {
-        message["tool_calls"] = tool_calls.clone();
-    }
+    let finish_reason = match tool_calls {
+        Some(calls) => {
+            message["tool_calls"] = serde_json::Value::Array(calls.clone());
+            "tool_calls".to_string()
+        }
+        None => outcome
+            .response
+            .finish_reason
+            .clone()
+            .unwrap_or_else(|| "stop".into()),
+    };
     serde_json::json!({
         "id": if outcome.response.id.is_empty() {
             format!("chatcmpl-{}", outcome.request_id)
@@ -3073,14 +3115,76 @@ pub fn to_openai_response(outcome: &PipelineOutcome) -> serde_json::Value {
         "choices": [{
             "index": 0,
             "message": message,
-            "finish_reason": outcome.response.finish_reason.clone().unwrap_or_else(|| "stop".into()),
+            "finish_reason": finish_reason,
         }],
-        "usage": {
-            "prompt_tokens": outcome.tokens.input_tokens,
-            "completion_tokens": outcome.tokens.output_tokens,
-            "total_tokens": outcome.tokens.total(),
-        }
+        "usage": openai_usage(&outcome.tokens),
     })
+}
+
+/// Token counts in OpenAI's `usage` shape. OpenAI's `prompt_tokens` includes the cached
+/// part, reported again under `prompt_tokens_details.cached_tokens`.
+fn openai_usage(tokens: &TokenUsage) -> serde_json::Value {
+    let mut usage = serde_json::json!({
+        "prompt_tokens": tokens.total_input(),
+        "completion_tokens": tokens.output_tokens,
+        "total_tokens": tokens.total(),
+    });
+    if tokens.cached_input_tokens > 0 {
+        usage["prompt_tokens_details"] =
+            serde_json::json!({"cached_tokens": tokens.cached_input_tokens});
+    }
+    usage
+}
+
+/// OpenAI's final usage chunk (`choices: []`), sent when the client asked for
+/// `stream_options.include_usage` and the provider that served the stream did not send
+/// one in OpenAI's shape (LQ-034: a Claude-served stream ended with none).
+fn openai_usage_chunk(request_id: &Uuid, model: &str, tokens: &TokenUsage) -> serde_json::Value {
+    serde_json::json!({
+        "id": format!("chatcmpl-{request_id}"),
+        "object": "chat.completion.chunk",
+        "created": chrono::Utc::now().timestamp(),
+        "model": model,
+        "choices": [],
+        "usage": openai_usage(tokens),
+    })
+}
+
+/// What one upstream chunk becomes on the OpenAI-shaped stream, if anything.
+///
+/// An OpenAI-shaped provider's own bytes are forwarded, except its usage when the client
+/// did not ask for usage: the gateway always asks upstream for it (billing must not fall
+/// back to an estimate), so forwarding it would hand that client a chunk it never
+/// requested. Any other provider's chunk is rebuilt, and one with nothing to say in
+/// OpenAI's shape (Anthropic's thinking and usage events) is skipped rather than sent as
+/// an empty delta.
+fn openai_stream_payload(
+    request_id: &Uuid,
+    model: &str,
+    chunk: &crate::types::StreamChunk,
+    client_wants_usage: bool,
+) -> Option<String> {
+    if chunk.source_shape == Some(crate::types::WireShape::OpenAiCompatible) {
+        if let Some(raw) = &chunk.raw {
+            if chunk.usage.is_none() || client_wants_usage {
+                return Some(raw.clone());
+            }
+            let Ok(mut event) = serde_json::from_str::<serde_json::Value>(raw) else {
+                return Some(raw.clone());
+            };
+            if let Some(map) = event.as_object_mut() {
+                map.remove("usage");
+            }
+            let has_choices = event["choices"]
+                .as_array()
+                .is_some_and(|choices| !choices.is_empty());
+            return has_choices.then(|| event.to_string());
+        }
+    }
+    if chunk.delta.is_empty() && chunk.tool_call.is_none() && chunk.finish_reason.is_none() {
+        return None;
+    }
+    Some(to_openai_stream_chunk(request_id, model, chunk).to_string())
 }
 
 /// Render a chunk in OpenAI streaming shape — when the served provider's own raw payload
@@ -3114,6 +3218,10 @@ fn to_openai_stream_chunk(
                 .unwrap_or_else(|| format!("call_{}_{}", request_id, tc.index)));
             entry["type"] = serde_json::json!("function");
             entry["function"]["name"] = serde_json::json!(tc.name.clone().unwrap_or_default());
+        }
+        // A Gemini thought signature, which the client must send back with the call.
+        if let Some(extra) = &tc.extra_content {
+            entry["extra_content"] = extra.clone();
         }
         delta["tool_calls"] = serde_json::json!([entry]);
     }

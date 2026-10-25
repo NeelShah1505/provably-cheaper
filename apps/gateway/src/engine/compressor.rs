@@ -19,7 +19,7 @@
 //!   and the most recent turns, and leaves an explicit marker so the model knows the
 //!   history is partial rather than believing it is complete.
 
-use crate::types::{Message, NormalizedRequest, Role};
+use crate::types::{Content, Message, NormalizedRequest, Role};
 
 /// Conversations longer than this are candidates for truncation.
 pub const TRUNCATE_THRESHOLD: usize = 40;
@@ -215,28 +215,62 @@ pub fn compress(request: &mut NormalizedRequest, config: &CompressorConfig) -> C
     result
 }
 
-/// Remove system messages whose text exactly duplicates an earlier one.
+/// Rewrite every piece of text in `content` in place — the whole string, or each text
+/// part's `text` — with `edit`, which returns `None` to leave a piece alone.
+///
+/// The one way the transformations below touch content. They used to replace the whole
+/// content with `Content::Text(content.as_text())`, which turned multi-part content into
+/// its text and deleted images, `tool_use`/`tool_result` blocks and `cache_control` (audit
+/// A-012). Here the shape never changes: only text is edited, part by part.
+fn edit_text(content: &mut Content, mut edit: impl FnMut(&str) -> Option<String>) {
+    match content {
+        Content::Text(text) => {
+            if let Some(edited) = edit(text) {
+                *text = edited;
+            }
+        }
+        Content::Parts(parts) => {
+            for part in parts.iter_mut() {
+                if part.get("type").and_then(|t| t.as_str()) != Some("text") {
+                    continue;
+                }
+                let Some(text) = part.get("text").and_then(|t| t.as_str()) else {
+                    continue;
+                };
+                if let Some(edited) = edit(text) {
+                    part["text"] = serde_json::Value::String(edited);
+                }
+            }
+        }
+    }
+}
+
+/// Remove system messages whose content exactly duplicates an earlier one.
 ///
 /// Agent frameworks routinely re-send the whole system prompt on every turn. On a long
 /// conversation with a 2000-token system prompt, that is the single largest waste in the
-/// request. Only exact duplicates go — a modified system message is a deliberate change.
+/// request. Only exact duplicates go — a modified system message is a deliberate change —
+/// and "exact" covers every part, not just the text, so two system messages that differ
+/// only in an attached image are both kept.
 fn dedupe_system_messages(messages: &mut Vec<Message>) -> usize {
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: Vec<Content> = Vec::new();
     let mut removed = 0;
 
     messages.retain(|message| {
         if !matches!(message.role, Role::System | Role::Developer) {
             return true;
         }
-        let text = message.text_content();
-        if text.is_empty() {
+        let Some(content) = &message.content else {
+            return true;
+        };
+        if message.text_content().is_empty() {
             return true;
         }
-        if seen.contains(&text) {
+        if seen.contains(content) {
             removed += 1;
             false
         } else {
-            seen.push(text);
+            seen.push(content.clone());
             true
         }
     });
@@ -267,38 +301,35 @@ fn strip_ansi_escapes(messages: &mut [Message]) -> usize {
         if !matches!(message.role, Role::Tool) {
             continue;
         }
-        let Some(content) = &message.content else {
+        let Some(content) = message.content.as_mut() else {
             continue;
         };
-        let original = content.as_text();
-        if !original.contains('\x1b') {
-            continue;
-        }
-
-        let mut cleaned = String::with_capacity(original.len());
-        let mut sequences = 0usize;
-        let mut chars = original.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\x1b' && chars.peek() == Some(&'[') {
-                // Consume the CSI sequence: everything up to and including the first
-                // alphabetic final byte. A malformed sequence that never terminates
-                // consumes the rest of the message — dropping garbage, not meaning.
-                chars.next();
-                for final_byte in chars.by_ref() {
-                    if final_byte.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-                sequences += 1;
-            } else {
-                cleaned.push(c);
+        edit_text(content, |original| {
+            if !original.contains('\x1b') {
+                return None;
             }
-        }
-
-        if sequences > 0 {
-            message.content = Some(crate::types::Content::Text(cleaned));
+            let mut cleaned = String::with_capacity(original.len());
+            let mut sequences = 0usize;
+            let mut chars = original.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '\x1b' && chars.peek() == Some(&'[') {
+                    // Consume the CSI sequence: everything up to and including the first
+                    // alphabetic final byte. A malformed sequence that never terminates
+                    // consumes the rest of the message — dropping garbage, not meaning.
+                    chars.next();
+                    for final_byte in chars.by_ref() {
+                        if final_byte.is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                    sequences += 1;
+                } else {
+                    cleaned.push(c);
+                }
+            }
             removed += sequences;
-        }
+            (sequences > 0).then_some(cleaned)
+        });
     }
     removed
 }
@@ -313,29 +344,32 @@ fn compact_terminal_logs(messages: &mut [Message]) -> usize {
         if !matches!(message.role, Role::Tool) {
             continue;
         }
-        let Some(content) = &message.content else {
+        let Some(content) = message.content.as_mut() else {
             continue;
         };
-        let original = content.as_text();
-        if !original.contains('\r') {
-            continue;
-        }
-        let mut compacted_lines = Vec::new();
-        for line in original.split('\n') {
-            if line.contains('\r') {
-                let segments: Vec<&str> = line.split('\r').filter(|s| !s.is_empty()).collect();
-                if let Some(last) = segments.last() {
-                    compacted_lines.push(*last);
-                }
-            } else {
-                compacted_lines.push(line);
+        edit_text(content, |original| {
+            if !original.contains('\r') {
+                return None;
             }
-        }
-        let result = compacted_lines.join("\n");
-        if result.len() < original.len() {
-            chars_saved += original.len() - result.len();
-            message.content = Some(crate::types::Content::Text(result));
-        }
+            let mut compacted_lines = Vec::new();
+            for line in original.split('\n') {
+                if line.contains('\r') {
+                    let segments: Vec<&str> = line.split('\r').filter(|s| !s.is_empty()).collect();
+                    if let Some(last) = segments.last() {
+                        compacted_lines.push(*last);
+                    }
+                } else {
+                    compacted_lines.push(line);
+                }
+            }
+            let result = compacted_lines.join("\n");
+            if result.len() < original.len() {
+                chars_saved += original.len() - result.len();
+                Some(result)
+            } else {
+                None
+            }
+        });
     }
     chars_saved
 }
@@ -359,21 +393,31 @@ fn minify_tool_schemas(tools: &mut [serde_json::Value]) -> usize {
 }
 
 /// Collapse runs of whitespace outside fenced code blocks.
+///
+/// Never in a tool result: tool output is data — a file's source, YAML, a Makefile —
+/// where whitespace is meaning, and an agent that edits by exact match needs the file as
+/// it is (audit A-013).
 fn collapse_whitespace(messages: &mut [Message]) -> usize {
     let mut removed = 0;
     for message in messages.iter_mut() {
-        let Some(content) = &message.content else {
+        if message.role == Role::Tool {
+            continue;
+        }
+        let Some(content) = message.content.as_mut() else {
             continue;
         };
-        let original = content.as_text();
-        if original.is_empty() {
-            continue;
-        }
-        let collapsed = collapse_outside_code_fences(&original);
-        if collapsed.len() < original.len() {
-            removed += original.len() - collapsed.len();
-            message.content = Some(crate::types::Content::Text(collapsed));
-        }
+        edit_text(content, |original| {
+            if original.is_empty() {
+                return None;
+            }
+            let collapsed = collapse_outside_code_fences(original);
+            if collapsed.len() < original.len() {
+                removed += original.len() - collapsed.len();
+                Some(collapsed)
+            } else {
+                None
+            }
+        });
     }
     removed
 }
@@ -381,7 +425,9 @@ fn collapse_whitespace(messages: &mut [Message]) -> usize {
 /// Collapse whitespace runs, leaving fenced code blocks untouched.
 ///
 /// Indentation inside a code fence is semantic — in Python it *is* the program — so the
-/// fence state is tracked and content inside is copied verbatim.
+/// fence state is tracked and content inside is copied verbatim. A line's leading
+/// indentation is kept outside fences too: code pasted without a fence is still code
+/// (audit A-013); only runs after the first non-blank character collapse.
 fn collapse_outside_code_fences(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut in_fence = false;
@@ -400,10 +446,13 @@ fn collapse_outside_code_fences(input: &str) -> String {
             continue;
         }
 
-        // Collapse internal runs of spaces and tabs, and drop trailing whitespace.
+        // Keep the indentation, collapse internal runs of spaces and tabs, and drop
+        // trailing whitespace.
+        let body = line.trim_start_matches([' ', '\t']);
+        out.push_str(&line[..line.len() - body.len()]);
         let mut last_was_space = false;
-        let mut collapsed = String::with_capacity(line.len());
-        for ch in line.chars() {
+        let mut collapsed = String::with_capacity(body.len());
+        for ch in body.chars() {
             if ch == ' ' || ch == '\t' {
                 if !last_was_space {
                     collapsed.push(' ');
@@ -424,7 +473,19 @@ fn collapse_outside_code_fences(input: &str) -> String {
     out
 }
 
+/// Whether a message is a tool result: a canonical tool message, or (in a request built
+/// from Anthropic blocks directly) a user turn carrying `tool_result` blocks.
+fn is_tool_result(message: &Message) -> bool {
+    message.role == Role::Tool
+        || matches!(&message.content, Some(Content::Parts(parts))
+            if parts.iter().any(|p| p.get("type").and_then(|t| t.as_str()) == Some("tool_result")))
+}
+
 /// Drop the middle of an over-long conversation, keeping system messages and recent turns.
+///
+/// The kept window never starts on a tool result: it reaches back to the assistant turn
+/// that made the call. Cutting between them orphaned the result, which every provider
+/// rejects with a 400 — and a 400 ends the fallback chain (audit A-014).
 ///
 /// Returns the number of messages removed.
 fn truncate_history(
@@ -456,8 +517,15 @@ fn truncate_history(
         return 0;
     }
 
-    let removed = conversation.len() - keep_recent;
-    let recent = &conversation[conversation.len() - keep_recent..];
+    let mut start = conversation.len() - keep_recent;
+    while start > 0 && is_tool_result(&conversation[start]) {
+        start -= 1;
+    }
+    if start == 0 {
+        return 0;
+    }
+    let removed = start;
+    let recent = &conversation[start..];
 
     let mut rebuilt = system;
     // Tell the model its history is partial. Without this it may assume the conversation
@@ -490,30 +558,30 @@ pub fn warrants_summarization(request: &NormalizedRequest) -> bool {
 /// This matters because tool results are overwhelmingly pretty-printed JSON, and
 /// indentation is routinely 20-40% of such a payload. It is the largest safe saving
 /// available on agentic traffic, and unlike every other transformation here it cannot
-/// change meaning even in principle.
+/// change meaning even in principle. Applied to each text piece on its own, so a
+/// multi-part message keeps its other parts.
 fn minify_json_blocks(messages: &mut [Message]) -> usize {
     let mut minified = 0;
     for message in messages.iter_mut() {
-        let Some(content) = &message.content else {
+        let Some(content) = message.content.as_mut() else {
             continue;
         };
-        let original = content.as_text();
-        let trimmed = original.trim();
-        // Cheap gate before attempting a parse: only `{`/`[` can start a JSON document
-        // worth minifying, and a short one has nothing to gain.
-        if trimmed.len() < 64 || !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-            continue;
-        };
-        let Ok(compact) = serde_json::to_string(&value) else {
-            continue;
-        };
-        if compact.len() < trimmed.len() {
-            message.content = Some(crate::types::Content::Text(compact));
-            minified += 1;
-        }
+        edit_text(content, |original| {
+            let trimmed = original.trim();
+            // Cheap gate before attempting a parse: only `{`/`[` can start a JSON document
+            // worth minifying, and a short one has nothing to gain.
+            if trimmed.len() < 64 || !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+                return None;
+            }
+            let value = serde_json::from_str::<serde_json::Value>(trimmed).ok()?;
+            let compact = serde_json::to_string(&value).ok()?;
+            if compact.len() < trimmed.len() {
+                minified += 1;
+                Some(compact)
+            } else {
+                None
+            }
+        });
     }
     minified
 }
@@ -527,7 +595,10 @@ fn minify_json_blocks(messages: &mut [Message]) -> usize {
 ///
 /// Only *byte-identical* bodies are referenced — never merely similar ones — and only
 /// above [`LARGE_BLOCK_CHARS`], below which the marker would cost more than it saves.
-/// System messages are excluded because [`dedupe_system_messages`] already handles them.
+/// System messages are excluded because [`dedupe_system_messages`] already handles them,
+/// and so is multi-part content: two messages with the same text and different images are
+/// not duplicates, and replacing one with a marker would delete its image (audit A-012).
+/// A message's tool calls are never touched; only its text is replaced.
 fn reference_duplicate_blocks(messages: &mut [Message]) -> usize {
     let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut referenced = 0;
@@ -536,25 +607,24 @@ fn reference_duplicate_blocks(messages: &mut [Message]) -> usize {
         if matches!(message.role, Role::System | Role::Developer) {
             continue;
         }
-        let Some(content) = &message.content else {
+        let Some(Content::Text(text)) = &message.content else {
             continue;
         };
-        let text = content.as_text();
         if text.len() < LARGE_BLOCK_CHARS {
             continue;
         }
-        match seen.get(&text) {
+        match seen.get(text) {
             Some(first) => {
                 let marker = format!(
                     "[Identical to the content already provided in message {} of this \
                      conversation; omitted here to save context.]",
                     first + 1
                 );
-                message.content = Some(crate::types::Content::Text(marker));
+                message.content = Some(Content::Text(marker));
                 referenced += 1;
             }
             None => {
-                seen.insert(text, index);
+                seen.insert(text.clone(), index);
             }
         }
     }
@@ -571,7 +641,8 @@ fn reference_duplicate_blocks(messages: &mut [Message]) -> usize {
 /// marker stating exactly how much was removed so the model knows the payload is partial.
 ///
 /// Deliberately not applied to the most recent [`STALE_TOOL_RESULT_AGE`] messages: the
-/// tool output a model is actively reasoning about must arrive whole.
+/// tool output a model is actively reasoning about must arrive whole. Each text piece is
+/// trimmed on its own, so a result's images survive.
 fn trim_stale_tool_results(messages: &mut [Message], stale_age: usize, keep_edge: usize) -> usize {
     let total = messages.len();
     if total <= stale_age {
@@ -584,25 +655,24 @@ fn trim_stale_tool_results(messages: &mut [Message], stale_age: usize, keep_edge
         if !matches!(message.role, Role::Tool) {
             continue;
         }
-        let Some(content) = &message.content else {
+        let Some(content) = message.content.as_mut() else {
             continue;
         };
-        let text = content.as_text();
-        // Needs to be long enough that removing the middle beats the marker's own cost.
-        if text.chars().count() < keep_edge * 2 + LARGE_BLOCK_CHARS {
-            continue;
-        }
-
-        let chars: Vec<char> = text.chars().collect();
-        let head: String = chars[..keep_edge].iter().collect();
-        let tail: String = chars[chars.len() - keep_edge..].iter().collect();
-        let removed = chars.len() - (keep_edge * 2);
-        let rebuilt = format!(
-            "{head}\n[... {removed} characters of earlier tool output omitted to save \
-             context ...]\n{tail}"
-        );
-        message.content = Some(crate::types::Content::Text(rebuilt));
-        trimmed += 1;
+        edit_text(content, |text| {
+            // Needs to be long enough that removing the middle beats the marker's own cost.
+            if text.chars().count() < keep_edge * 2 + LARGE_BLOCK_CHARS {
+                return None;
+            }
+            let chars: Vec<char> = text.chars().collect();
+            let head: String = chars[..keep_edge].iter().collect();
+            let tail: String = chars[chars.len() - keep_edge..].iter().collect();
+            let removed = chars.len() - (keep_edge * 2);
+            trimmed += 1;
+            Some(format!(
+                "{head}\n[... {removed} characters of earlier tool output omitted to save \
+                 context ...]\n{tail}"
+            ))
+        });
     }
 
     trimmed

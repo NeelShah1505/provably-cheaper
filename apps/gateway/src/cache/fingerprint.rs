@@ -15,7 +15,7 @@
 //! therefore no code path, including a future refactor that forgets a `WHERE`, in which
 //! one organisation's key can name another's entry: the keys simply do not collide.
 
-use crate::types::NormalizedRequest;
+use crate::types::{Content, NormalizedRequest};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -56,82 +56,133 @@ impl std::fmt::Display for Fingerprint {
 /// Compute the fingerprint of a request for one organisation.
 ///
 /// Everything that can change the response is hashed: the tenant, the requested model,
-/// the full message sequence, and every sampling parameter. Two requests share a
+/// the full message sequence — every content part, tool call and tool-call id — every
+/// sampling parameter, the tool definitions and choice, the response format, and what a
+/// `/v1/messages` request carried beyond the canonical form. Two requests share a
 /// fingerprint only when a provider would be expected to produce the same answer for both.
+///
+/// Version 2 (audit A-005): version 1 hashed each message's *text*, which leaves out
+/// images, and Anthropic `tool_use`/`tool_result` blocks were kept as parts with no text
+/// to hash, so two requests that differed only in an attached screenshot or a tool's
+/// output shared a key and one user could be served the answer about another's image.
+/// Every field is now length-prefixed, so no two different requests can encode alike.
+/// Version 1 keys simply stop matching: the first request after the upgrade misses, which
+/// is the safe direction.
 pub fn compute(request: &NormalizedRequest, org_id: Uuid) -> Fingerprint {
     let mut hasher = Sha256::new();
 
     // Tenant first, so the digest is structurally scoped.
-    hasher.update(b"aegis-fingerprint-v1\0");
-    hasher.update(org_id.as_bytes());
-    hasher.update(b"\0model\0");
-    hasher.update(request.model.as_bytes());
+    hasher.update(b"aegis-fingerprint-v2\0");
+    field(&mut hasher, b"org", org_id.as_bytes());
+    field(&mut hasher, b"model", request.model.as_bytes());
 
-    hasher.update(b"\0messages\0");
+    count(&mut hasher, b"messages", request.messages.len());
     for message in &request.messages {
-        hasher.update(message.role.as_str().as_bytes());
-        hasher.update(b"\x1f");
-        hasher.update(message.text_content().as_bytes());
-        if let Some(tool_calls) = &message.tool_calls {
-            hasher.update(b"\x1ftool_calls\x1f");
-            hasher.update(tool_calls.to_string().as_bytes());
+        field(&mut hasher, b"role", message.role.as_str().as_bytes());
+        match &message.content {
+            None => field(&mut hasher, b"no-content", b""),
+            Some(Content::Text(text)) => field(&mut hasher, b"text", text.as_bytes()),
+            // Each part whole: an image by its data or URL, a document, a tool block.
+            Some(Content::Parts(parts)) => {
+                count(&mut hasher, b"parts", parts.len());
+                for part in parts {
+                    field(&mut hasher, b"part", part.to_string().as_bytes());
+                }
+            }
         }
-        if let Some(tool_call_id) = &message.tool_call_id {
-            hasher.update(b"\x1ftool_call_id\x1f");
-            hasher.update(tool_call_id.as_bytes());
-        }
-        // A field separator that cannot appear in the content, so ("ab", "c") and
-        // ("a", "bc") cannot hash identically.
-        hasher.update(b"\x1e");
+        optional(&mut hasher, b"name", message.name.as_deref().map(str::as_bytes));
+        optional(
+            &mut hasher,
+            b"tool_calls",
+            message.tool_calls.as_ref().map(|c| c.to_string().into_bytes()).as_deref(),
+        );
+        optional(
+            &mut hasher,
+            b"tool_call_id",
+            message.tool_call_id.as_deref().map(str::as_bytes),
+        );
     }
 
     // Sampling parameters change the output distribution, so they change the identity.
-    hasher.update(b"\0params\0");
-    hasher.update(format_option(request.temperature).as_bytes());
-    hasher.update(b"\x1f");
-    hasher.update(format_option(request.top_p).as_bytes());
-    hasher.update(b"\x1f");
-    hasher.update(
+    field(&mut hasher, b"temperature", format_option(request.temperature).as_bytes());
+    field(&mut hasher, b"top_p", format_option(request.top_p).as_bytes());
+    field(
+        &mut hasher,
+        b"max_tokens",
         request
             .max_tokens
             .map(|v| v.to_string())
             .unwrap_or_default()
             .as_bytes(),
     );
-
-    if let Some(format) = &request.response_format {
-        hasher.update(b"\0format\0");
-        hasher.update(format.to_string().as_bytes());
+    optional(
+        &mut hasher,
+        b"response_format",
+        request.response_format.as_ref().map(|f| f.to_string().into_bytes()).as_deref(),
+    );
+    optional(
+        &mut hasher,
+        b"stop",
+        request.stop.as_ref().map(|s| s.to_string().into_bytes()).as_deref(),
+    );
+    count(&mut hasher, b"tools", request.tools.len());
+    for tool in &request.tools {
+        field(&mut hasher, b"tool", tool.to_string().as_bytes());
     }
-    if let Some(stop) = &request.stop {
-        hasher.update(b"\0stop\0");
-        hasher.update(stop.to_string().as_bytes());
-    }
-    if !request.tools.is_empty() {
-        hasher.update(b"\0tools\0");
-        for tool in &request.tools {
-            hasher.update(tool.to_string().as_bytes());
-            hasher.update(b"\x1f");
-        }
-    }
-    if let Some(choice) = &request.tool_choice {
-        hasher.update(b"\0tool_choice\0");
-        hasher.update(choice.to_string().as_bytes());
-    }
+    optional(
+        &mut hasher,
+        b"tool_choice",
+        request.tool_choice.as_ref().map(|c| c.to_string().into_bytes()).as_deref(),
+    );
 
     // Unmodelled parameters (seed, logit_bias, ...) also change the answer. `extra` is a
     // BTreeMap, so iteration order is deterministic.
-    if !request.extra.is_empty() {
-        hasher.update(b"\0extra\0");
-        for (key, value) in &request.extra {
-            hasher.update(key.as_bytes());
-            hasher.update(b"\x1f");
-            hasher.update(value.to_string().as_bytes());
-            hasher.update(b"\x1e");
-        }
+    count(&mut hasher, b"extra", request.extra.len());
+    for (key, value) in &request.extra {
+        field(&mut hasher, b"key", key.as_bytes());
+        field(&mut hasher, b"value", value.to_string().as_bytes());
     }
 
+    // Thinking blocks, `top_k`, `thinking`: what a `/v1/messages` request carries that the
+    // canonical form does not.
+    optional(
+        &mut hasher,
+        b"anthropic",
+        request
+            .anthropic
+            .as_ref()
+            .map(|original| original.fingerprint_digest().into_bytes())
+            .as_deref(),
+    );
+
     Fingerprint(hex::encode(hasher.finalize()))
+}
+
+/// One tagged, length-prefixed field: no value can run into the next one.
+fn field(hasher: &mut Sha256, tag: &[u8], bytes: &[u8]) {
+    hasher.update((tag.len() as u64).to_le_bytes());
+    hasher.update(tag);
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+/// A field that may be absent, encoded distinctly from present-and-empty.
+fn optional(hasher: &mut Sha256, tag: &[u8], bytes: Option<&[u8]>) {
+    match bytes {
+        Some(bytes) => {
+            hasher.update([1u8]);
+            field(hasher, tag, bytes);
+        }
+        None => {
+            hasher.update([0u8]);
+            field(hasher, tag, b"");
+        }
+    }
+}
+
+/// The number of entries in a list that follows.
+fn count(hasher: &mut Sha256, tag: &[u8], n: usize) {
+    field(hasher, tag, &(n as u64).to_le_bytes());
 }
 
 /// Format an optional float stably.
