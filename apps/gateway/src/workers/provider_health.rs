@@ -146,12 +146,27 @@ pub async fn sweep_once(state: &AppState) -> crate::error::Result<SweepReport> {
 /// sweep after a deploy would narrow every BYOK organisation's routing at once, on
 /// listings no one has looked at, for every provider whose listing ids the catalogue has
 /// never been checked against.
+///
+/// The listing body is asked for only when there is a listing to refresh: the dispatch key
+/// of an organisation and provider that has one. The sweep downloaded and parsed every
+/// dispatch key's whole `/models` body on every replica, for organisations with nothing to
+/// refresh, from base URLs a tenant may control (track Q review round 3); the body is read
+/// up to [`crate::engine::reachability::MAX_LISTING_BYTES`] even then.
 pub async fn sweep_credential(
     state: &AppState,
     credential: &repo::ProviderCredential,
     is_dispatch_key: bool,
 ) -> Option<bool> {
-    let probe = probe(state, credential, is_dispatch_key).await;
+    let want_listing = is_dispatch_key
+        && match state.db() {
+            Ok(pool) => {
+                repo::has_provider_model_discovery(pool, credential.org_id, &credential.provider)
+                    .await
+                    .unwrap_or(false)
+            }
+            Err(_) => false,
+        };
+    let probe = probe(state, credential, want_listing).await;
     if let (Some(listed), Ok(pool)) = (probe.listing, state.db()) {
         if let Err(e) = repo::refresh_dispatch_key_listing(
             pool,
@@ -301,8 +316,9 @@ async fn probe(
                 reachable: Some(true),
                 listing: body.and_then(|json| {
                     let listed = crate::engine::reachability::listed_model_ids(&json);
-                    (!listed.is_empty() && crate::engine::reachability::listing_is_complete(&json))
-                        .then_some(listed)
+                    (crate::engine::reachability::listing_is_recordable(&listed)
+                        && crate::engine::reachability::listing_is_complete(&json))
+                    .then_some(listed)
                 }),
             },
             // This provider has no listing endpoint. That is a fact about the provider,
@@ -324,7 +340,8 @@ async fn probe(
 }
 
 /// GET one `/models` URL with the given auth headers, returning the response status and,
-/// when `want_body` and the status is a success, the body as JSON (`None` if it is not).
+/// when `want_body` and the status is a success, the body as JSON (`None` if it is not, or
+/// if it is longer than [`crate::engine::reachability::MAX_LISTING_BYTES`]).
 ///
 /// `None` means the request never got an HTTP answer (timeout, DNS, connection refused)
 /// — distinct from any status the provider itself returned.
@@ -341,7 +358,7 @@ async fn fetch_models(
     let response = request.send().await.ok()?;
     let status = response.status();
     let body = if want_body && status.is_success() {
-        response.json::<serde_json::Value>().await.ok()
+        crate::engine::reachability::read_listing(response).await
     } else {
         None
     };

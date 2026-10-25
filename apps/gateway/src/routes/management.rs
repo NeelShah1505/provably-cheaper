@@ -2877,15 +2877,30 @@ pub async fn test_provider(
 
         // Every id the provider listed, as its API names it, and whether the list was
         // complete. Only a complete list is recorded as the key's reach.
+        //
+        // Read up to `MAX_LISTING_BYTES` and kept only up to `MAX_LISTED_IDS`: a custom
+        // endpoint's base URL is a server the tenant controls, and every id listed becomes
+        // a probe candidate, a discovery row and part of a listing read on every request
+        // (track Q review round 3). A longer listing is ignored whole, as an unreadable one
+        // is: the adapter's own model list is probed instead.
         let mut listed: Vec<String> = Vec::new();
         let mut listing_complete = false;
         if let Some(res) = models_res {
             if res.status().is_success() {
-                if let Ok(json) = res.json::<serde_json::Value>().await {
+                if let Some(json) = crate::engine::reachability::read_listing(res).await {
                     listed = crate::engine::reachability::listed_model_ids(&json);
                     listing_complete = crate::engine::reachability::listing_is_complete(&json);
                 }
             }
+        }
+        if listed.len() > crate::engine::reachability::MAX_LISTED_IDS {
+            tracing::warn!(
+                provider = %credential.provider,
+                listed = listed.len(),
+                "the provider's model listing is longer than any real one; ignored"
+            );
+            listed.clear();
+            listing_complete = false;
         }
         // Chat candidates to probe and to record prices for; the listing itself keeps
         // every id.

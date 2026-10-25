@@ -1449,6 +1449,15 @@ pub(crate) async fn load_org_reach(state: &AppState, org_id: Uuid, plan: &str) -
 /// The mark is the model's provider and native id (`reachability::availability_id`), so a
 /// bare-name twin row of the same model is covered by it, and under `pool` it names the
 /// pooled key that was told (track Q review round 3).
+///
+/// Only the provider's own not-found answer about the id it was sent counts
+/// (`reachability::is_model_unavailable`). Under an organisation's own scope that answer
+/// marks the model at once: whatever its requests make the provider say, only that
+/// organisation's routing hears it. Under `pool` it does not: every organisation without
+/// keys of its own shares the scope, and an answer to a tenant's request is shaped by what
+/// that tenant sent. It is a reason to ask, and the gateway then asks the pooled key itself
+/// ([`confirm_on_pooled_key`]); only the provider's answer to that probe marks the model
+/// for every pooled organisation (track Q review round 3).
 async fn learn_availability(
     state: &AppState,
     reach: &OrgReach,
@@ -1468,6 +1477,9 @@ async fn learn_availability(
         &crate::engine::reachability::availability_id(model, &pricing),
         fingerprint.as_deref(),
     );
+    // The id the adapter put in this attempt's request (LQ-001): the answer must be
+    // about exactly this one.
+    let sent = crate::providers::native_model_id(provider_id, model_id);
     match outcome {
         Ok(()) => {
             // A mark stored under the canonical id (before marks were named by native
@@ -1484,18 +1496,82 @@ async fn learn_availability(
                 }
             }
         }
+        Err(e) if crate::engine::reachability::is_model_unavailable(e, sent) => {
+            if reach.is_pool_scope() {
+                confirm_on_pooled_key(state, &reach.scope, &entry, model_id, provider_id, credential)
+                    .await;
+            } else {
+                crate::engine::reachability::mark_unavailable(
+                    state.store.as_ref(),
+                    &reach.scope,
+                    &entry,
+                )
+                .await;
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+/// Ask the pooled key a request was sent on, with the gateway's own probe
+/// (`reachability::confirmation_probe`), whether it can call `model_id`, after the provider
+/// answered that request "no such model". Only the probe's own not-found answer places the
+/// `pool` mark `entry`; a success clears it.
+///
+/// Why a probe, and not a second organisation's 404 or a shorter mark: a second
+/// organisation is one more free sign-up, and a short mark that anyone can renew is still a
+/// mark anyone can place. The probe carries nothing a tenant wrote, so the provider's reply
+/// is evidence about the key and the model alone: a forged answer is never confirmed, and a
+/// model the pooled key genuinely cannot call is confirmed by the provider at once and kept
+/// out of routing for [`crate::engine::reachability::UNAVAILABLE_TTL`], as before.
+///
+/// One probe per model and pooled key per `POOL_PROBE_INTERVAL`, across replicas
+/// (`reachability::claim_pool_probe`), so what a tenant can make the platform spend is a
+/// one-word request per model every ten minutes. It awaits the probe, bounded by
+/// `POOL_PROBE_TIMEOUT`, so the mark exists before the request moves on; it runs only
+/// after a not-found answer, which ends that attempt anyway. Never a circuit event and
+/// never metered: the platform asked, not the tenant.
+async fn confirm_on_pooled_key(
+    state: &AppState,
+    scope: &str,
+    entry: &str,
+    model_id: &str,
+    provider_id: &str,
+    credential: &Credential,
+) {
+    use crate::engine::reachability;
+    let Some(adapter) = state.providers.get(provider_id) else {
+        return;
+    };
+    if !reachability::claim_pool_probe(state.store.as_ref(), entry).await {
+        return;
+    }
+    let probe = reachability::confirmation_probe(model_id);
+    let answer = adapter
+        .chat(
+            &state.http,
+            &probe,
+            model_id,
+            credential,
+            reachability::POOL_PROBE_TIMEOUT,
+            None,
+        )
+        .await;
+    match answer {
         Err(e)
-            if crate::engine::reachability::is_model_unavailable(
-                e,
+            if reachability::is_model_unavailable(
+                &e,
                 crate::providers::native_model_id(provider_id, model_id),
             ) =>
         {
-            crate::engine::reachability::mark_unavailable(
-                state.store.as_ref(),
-                &reach.scope,
-                &entry,
-            )
-            .await;
+            reachability::mark_unavailable(state.store.as_ref(), scope, entry).await;
+        }
+        Ok(_) => {
+            tracing::info!(
+                model = %model_id,
+                "a pooled request's not-found answer was not confirmed by the pooled key; the model stays routable"
+            );
+            reachability::clear_unavailable(state.store.as_ref(), scope, entry).await;
         }
         Err(_) => {}
     }
@@ -2747,7 +2823,18 @@ async fn stream_chat(
         pooled_keys: reach.on_pooled_keys(),
     };
     let router = Router::with_classifier(Classifier::new());
-    let decision = router.route(&request, &state.pricing(), &state.health, &inputs)?;
+    let decision = match router.route(&request, &state.pricing(), &state.health, &inputs) {
+        Ok(decision) => decision,
+        Err(e) => {
+            // Refused before anything was sent (a policy deny, the key's allow-list, an
+            // unpriced model on the pooled keys): give the projection back, as a failure to
+            // open the stream does. A `?` here kept the token reservation held until
+            // reconciliation, shrinking the scope's headroom with every refusal (track Q
+            // review round 3).
+            reservation.release(state.store.as_ref()).await;
+            return Err(e);
+        }
+    };
 
     let requested_provider = state
         .pricing()
@@ -4007,44 +4094,64 @@ mod tests {
         assert_eq!(mock.call_count(), 0);
     }
 
+    /// [`test_state`] with two pooled keys for the mock provider, so the gateway's
+    /// confirmation probe goes to the in-process mock and never leaves the process.
+    fn two_pooled_mock_keys(mock: Arc<MockProvider>) -> AppState {
+        let mut config = crate::config::Config::for_tests();
+        config.shared_provider_keys.insert(
+            "mock".into(),
+            vec!["sk-pool-one".into(), "sk-pool-two".into()],
+        );
+        AppState {
+            config: Arc::new(config),
+            ..test_state(mock)
+        }
+    }
+
+    fn mock_not_found(status: u16) -> AegisError {
+        AegisError::Provider {
+            provider: "mock".into(),
+            status,
+            message: "The model `mock-premium` does not exist or you do not have access to it."
+                .into(),
+        }
+    }
+
     #[tokio::test]
     async fn one_pooled_keys_404_does_not_take_a_model_away_while_another_pooled_key_serves_it() {
         // Track Q review round 3: pooled keys are handed out round-robin and may come from
         // projects with different model access. A model is unavailable on the pool once
-        // every pooled key for its provider has said it does not exist.
-        let mut config = crate::config::Config::for_tests();
-        config.shared_provider_keys.insert(
-            "openai".into(),
-            vec!["sk-pool-one".into(), "sk-pool-two".into()],
-        );
-        let state = AppState {
-            config: Arc::new(config),
-            ..AppState::for_tests()
-        };
+        // every pooled key for its provider has said it does not exist — each to the
+        // gateway's own probe.
+        let mock = Arc::new(MockProvider::failing(
+            404,
+            "The model `mock-premium` does not exist or you do not have access to it.",
+        ));
+        let state = two_pooled_mock_keys(Arc::clone(&mock));
         let org = Uuid::new_v4();
-        let not_found = AegisError::Provider {
-            provider: "openai".into(),
-            status: 404,
-            message: "The model `gpt-4.1` does not exist or you do not have access to it.".into(),
-        };
         let unavailable = || async { load_org_reach(&state, org, "free").await };
         let reach = unavailable().await;
         assert!(reach.is_pool_scope() && reach.on_pooled_keys());
 
         let key_one = Credential::new("sk-pool-one");
         let key_two = Credential::new("sk-pool-two");
+        let not_found = mock_not_found(404);
         learn_availability(
             &state,
             &reach,
-            "openai/gpt-4.1",
-            "openai",
+            "mock/mock-premium",
+            "mock",
             &key_one,
             Err(&not_found),
         )
         .await;
+        // The request's 404 was only a reason to ask: the mark comes from the probe.
+        assert_eq!(mock.call_count(), 1, "one confirmation probe");
+        assert_eq!(mock.calls()[0].sent_text, "ping");
         let reach = unavailable().await;
+        assert_eq!(reach.marks.len(), 1, "{:?}", reach.marks);
         assert!(
-            !reach.evidence.unavailable.contains("openai/gpt-4.1"),
+            !reach.evidence.unavailable.contains("mock/mock-premium"),
             "the second pooled key may serve it"
         );
         assert!(reach.marks.iter().all(|mark| !mark.contains("sk-pool")));
@@ -4052,24 +4159,104 @@ mod tests {
         learn_availability(
             &state,
             &reach,
-            "openai/gpt-4.1",
-            "openai",
+            "mock/mock-premium",
+            "mock",
             &key_two,
             Err(&not_found),
         )
         .await;
         let reach = unavailable().await;
-        assert!(reach.evidence.unavailable.contains("openai/gpt-4.1"));
+        assert!(reach.evidence.unavailable.contains("mock/mock-premium"));
 
         // Access granted to the first key's project: its success clears its own mark.
-        learn_availability(&state, &reach, "openai/gpt-4.1", "openai", &key_one, Ok(())).await;
+        learn_availability(&state, &reach, "mock/mock-premium", "mock", &key_one, Ok(())).await;
         let reach = unavailable().await;
-        assert!(!reach.evidence.unavailable.contains("openai/gpt-4.1"));
+        assert!(!reach.evidence.unavailable.contains("mock/mock-premium"));
         assert_eq!(
             reach.marks.len(),
             1,
             "key two's mark stands: {:?}",
             reach.marks
+        );
+    }
+
+    #[tokio::test]
+    async fn on_the_pool_a_not_found_answer_the_pooled_key_does_not_confirm_marks_nothing() {
+        // Track Q review round 3: an answer to a tenant's request is shaped by what that
+        // tenant sent, and under `pool` a mark takes the model away from every pooled
+        // organisation. The pooled key still serves the model, so the probe succeeds and
+        // nothing is marked; a repeat inside the probe interval does not probe again.
+        let mock = Arc::new(MockProvider::returning("pong"));
+        let state = two_pooled_mock_keys(Arc::clone(&mock));
+        let org = Uuid::new_v4();
+        let reach = load_org_reach(&state, org, "free").await;
+        let key_one = Credential::new("sk-pool-one");
+        for _ in 0..3 {
+            learn_availability(
+                &state,
+                &reach,
+                "mock/mock-premium",
+                "mock",
+                &key_one,
+                Err(&mock_not_found(404)),
+            )
+            .await;
+        }
+        assert_eq!(mock.call_count(), 1, "one probe per model and key per interval");
+        let reach = load_org_reach(&state, org, "free").await;
+        assert!(reach.marks.is_empty(), "{:?}", reach.marks);
+
+        // A 400 that merely contains a not-found sentence is not even a reason to ask.
+        learn_availability(
+            &state,
+            &reach,
+            "mock/mock-cheap",
+            "mock",
+            &key_one,
+            Err(&AegisError::Provider {
+                provider: "mock".into(),
+                status: 400,
+                message: "Unrecognized request argument supplied: model_not_found_mock-cheap"
+                    .into(),
+            }),
+        )
+        .await;
+        assert_eq!(mock.call_count(), 1);
+        assert!(load_org_reach(&state, org, "free").await.marks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn on_an_organisations_own_keys_the_providers_not_found_answer_marks_at_once() {
+        // Only the organisation's own routing hears what its requests made the provider
+        // say, so no probe is spent confirming it.
+        let mock = Arc::new(MockProvider::returning("pong"));
+        let state = two_pooled_mock_keys(Arc::clone(&mock));
+        let org = Uuid::new_v4();
+        let reach = OrgReach {
+            scope: crate::engine::reachability::credential_scope(org, true),
+            ..OrgReach::default()
+        };
+        learn_availability(
+            &state,
+            &reach,
+            "mock/mock-premium",
+            "mock",
+            &Credential::new("sk-own"),
+            Err(&mock_not_found(404)),
+        )
+        .await;
+        assert_eq!(mock.call_count(), 0);
+        let marks =
+            crate::engine::reachability::load_unavailable(state.store.as_ref(), &reach.scope)
+                .await;
+        assert_eq!(
+            marks,
+            ["mock/mock-premium".to_string()].into_iter().collect()
+        );
+        assert!(
+            crate::engine::reachability::load_unavailable(state.store.as_ref(), "pool")
+                .await
+                .is_empty()
         );
     }
 

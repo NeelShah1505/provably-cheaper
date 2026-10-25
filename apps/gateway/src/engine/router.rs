@@ -686,6 +686,7 @@ impl Router {
                     allowed_by_plan,
                     allowed_by_list,
                     credential_gap,
+                    inputs.pooled_keys,
                 )],
             }),
             // Nothing at all is available. If the model was disallowed by the key's allowed scope,
@@ -980,6 +981,7 @@ fn substitution_explanation(
     allowed_by_plan: bool,
     allowed_by_list: bool,
     credential_gap: Option<crate::engine::reachability::Unreachable>,
+    pooled_keys: bool,
 ) -> String {
     use crate::engine::reachability::Unreachable;
     if !provider_up {
@@ -1004,10 +1006,18 @@ fn substitution_explanation(
     };
     match credential_gap {
         Some(Unreachable::Unavailable) => {
+            // Whose key it was: on the pooled keys the provider told the platform's shared
+            // key (confirmed by the gateway's own probe), not a key of this organisation's,
+            // which has none (track Q review round 3).
+            let whose = if pooled_keys {
+                "the platform's shared key"
+            } else {
+                "your organisation's key"
+            };
             return format!(
-                "{} answered in the last 24 hours that {} does not exist for your \
-                 organisation's key, so this request was served by {chosen}. Send \
-                 X-Aegis-Routing-Hint: passthrough to ask {} anyway.",
+                "{} answered in the last 24 hours that {} does not exist for {whose}, so \
+                 this request was served by {chosen}. Send X-Aegis-Routing-Hint: \
+                 passthrough to ask {} anyway.",
                 requested.provider, requested.model_id, requested.provider
             );
         }
@@ -2924,6 +2934,46 @@ mod tests {
             explanation.contains("does not exist for your organisation's key")
                 && explanation.contains("cheapest model your keys can reach at its tier"),
             "{explanation}"
+        );
+    }
+
+    #[test]
+    fn on_the_pooled_keys_the_explanation_names_the_platforms_shared_key_not_the_orgs() {
+        // Track Q review round 3: under the `pool` scope the provider told the platform's
+        // pooled key (confirmed by the gateway's own probe); a pooled organisation has no
+        // key of its own, so "your organisation's key" was false.
+        let table = pricing();
+        let requested = table.get("google/gemini-3.6-flash").unwrap().clone();
+        let mut evidence = crate::engine::reachability::Evidence::default();
+        evidence.unavailable.insert(requested.model_id.clone());
+        let explanation = |pooled_keys: bool| {
+            let inputs = RoutingInputs {
+                configured_providers: Some(three_providers()),
+                evidence: Some(&evidence),
+                pooled_keys,
+                ..RoutingInputs::default()
+            };
+            Router::new()
+                .route(
+                    &complex_naming(&requested.model_id),
+                    &table,
+                    &healthy(),
+                    &inputs,
+                )
+                .unwrap()
+                .explanation
+                .join(" ")
+        };
+        let pooled = explanation(true);
+        assert!(
+            pooled.contains("does not exist for the platform's shared key"),
+            "{pooled}"
+        );
+        assert!(!pooled.contains("your organisation's key"), "{pooled}");
+        let own = explanation(false);
+        assert!(
+            own.contains("does not exist for your organisation's key"),
+            "{own}"
         );
     }
 

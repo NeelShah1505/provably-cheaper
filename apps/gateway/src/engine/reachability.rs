@@ -251,6 +251,46 @@ pub fn listing_is_complete(json: &serde_json::Value) -> bool {
     !more && !next_page
 }
 
+/// The most of a `/models` response body the gateway reads. OpenAI's, Google's and
+/// Anthropic's whole listings are tens of KB. A custom endpoint's base URL points at a
+/// server the tenant controls, and the provider-health sweep reads its listing on every
+/// replica, unattended: an unbounded body (one that streams JSON for the whole probe
+/// timeout) was buffered in full and parsed into a value several times its size, on the
+/// office server's memory (track Q review round 3).
+pub const MAX_LISTING_BYTES: usize = 4 * 1024 * 1024;
+
+/// The most ids one listing may hold to be recorded. A listing is read back on every
+/// request of the organisation (`openai_compat::load_org_reach`); the largest real one is
+/// a few hundred ids. A longer one is not recorded at all — a truncated listing would hide
+/// every model past the cut — so it narrows nothing, like an incomplete one.
+pub const MAX_LISTED_IDS: usize = 5_000;
+
+/// A `/models` response body as JSON, read up to [`MAX_LISTING_BYTES`]: `None` when it is
+/// longer (by its `Content-Length`, or as it arrives), unreadable or not JSON. Shared by the
+/// credential test (`management::test_provider`) and the provider-health sweep.
+pub async fn read_listing(mut response: reqwest::Response) -> Option<serde_json::Value> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_LISTING_BYTES as u64)
+    {
+        return None;
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if body.len() + chunk.len() > MAX_LISTING_BYTES {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).ok()
+}
+
+/// Whether `listed` (from [`listed_model_ids`]) may be recorded as a key's reach: not
+/// empty, and no longer than [`MAX_LISTED_IDS`]. [`listing_is_complete`] is the other half.
+pub fn listing_is_recordable(listed: &[String]) -> bool {
+    !listed.is_empty() && listed.len() <= MAX_LISTED_IDS
+}
+
 /// The id the provider's API receives for `model`: aliases resolved by the table, then
 /// the adapter's own prefix removed (LQ-001). A price alias (`gemini-flash-latest`)
 /// resolves to itself — it is sent as requested — so it is matched as itself.
@@ -401,20 +441,36 @@ pub fn mark_entry(model: &str, key_fingerprint: Option<&str>) -> String {
     }
 }
 
-/// The model a mark entry is for.
-fn entry_model(entry: &str) -> &str {
-    entry.split_once('@').map_or(entry, |(model, _)| model)
+/// A `pool` mark entry split into its model and the fingerprint of the pooled key it
+/// names ([`key_fingerprint`]: exactly 12 lower-case hex digits after the *last* `@`);
+/// an entry with no such suffix names no key and is the model as a whole.
+///
+/// A model id can contain `@` itself: Vertex spells dated snapshots `@YYYYMMDD`, and
+/// migration 0028 keeps such rows (`anthropic/claude-opus-4-5@20251101`). Splitting at
+/// the first `@` read a mark for that snapshot as one for `anthropic/claude-opus-4-5`
+/// (the model that never 404'd), and under `pool` read `20251101@<fingerprint>` as the
+/// key, so the snapshot could never be marked (track Q review round 3).
+fn split_pool_entry(entry: &str) -> (&str, Option<&str>) {
+    match entry.rsplit_once('@') {
+        Some((model, fingerprint))
+            if fingerprint.len() == 12
+                && fingerprint
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+        {
+            (model, Some(fingerprint))
+        }
+        _ => (entry, None),
+    }
 }
 
 /// The models an organisation's own keys were told do not exist, from its scope's marks
-/// ([`load_unavailable`]). Dispatch spends one key per provider for it
-/// (`openai_compat::dispatch_credential`), and adding or deleting one clears the
-/// provider's marks, so every mark speaks for the key requests use.
+/// ([`load_unavailable`]): the entries themselves, which never name a key
+/// ([`mark_entry`]), so a model id containing `@` is read whole. Dispatch spends one key
+/// per provider for it (`openai_compat::dispatch_credential`), and adding or deleting one
+/// clears the provider's marks, so every mark speaks for the key requests use.
 pub fn models_marked(marks: &HashSet<String>) -> HashSet<String> {
-    marks
-        .iter()
-        .map(|entry| entry_model(entry).to_string())
-        .collect()
+    marks.clone()
 }
 
 /// The models unavailable on the platform's pooled keys: those that *every* pooled key
@@ -435,12 +491,12 @@ pub fn models_marked_on_every_key(
     let mut told: HashMap<&str, HashSet<&str>> = HashMap::new();
     let mut every_key: HashSet<String> = HashSet::new();
     for entry in marks {
-        match entry.split_once('@') {
-            Some((model, fingerprint)) => {
+        match split_pool_entry(entry) {
+            (model, Some(fingerprint)) => {
                 told.entry(model).or_default().insert(fingerprint);
             }
-            None => {
-                every_key.insert(entry.clone());
+            (model, None) => {
+                every_key.insert(model.to_string());
             }
         }
     }
@@ -460,37 +516,147 @@ fn unavailable_key(scope: &str) -> String {
     format!("aegis:model_unavailable:{scope}")
 }
 
-/// Whether `error` is the provider saying that `native_id` — the id it was sent — does not
-/// exist, or not for this key: OpenAI's `404 The model `…` does not exist or you do not
-/// have access to it`, Google's `404 models/… is not found` and `… is no longer available
-/// to new users`, Anthropic's `404 model: …`.
+/// How a provider's not-found answer names the model, in lower case: the words before the
+/// id, and the quote that closes it. Longest first, so `model models/` is tried before
+/// `model `.
+const NOT_FOUND_LEADS: [(&str, &str); 7] = [
+    // Google, LQ-004: "This model models/gemini-2.5-flash is no longer available to new
+    // users."
+    ("model models/", ""),
+    // Google: "models/gemini-x is not found for API version v1beta, or is not supported…"
+    ("models/", ""),
+    // OpenAI and the OpenAI-compatible servers: "The model `gpt-4.1-nano` does not exist
+    // or you do not have access to it."
+    ("model `", "`"),
+    ("model '", "'"),
+    // Ollama: `model "llama3" not found, try pulling it first`.
+    ("model \"", "\""),
+    // Anthropic: its `not_found_error` message is exactly "model: claude-…".
+    ("model: ", ""),
+    // xAI: "The model grok-x does not exist or your team … does not have access to it."
+    ("model ", ""),
+];
+
+/// What a not-found answer says about the model it names, right after the name.
+const NOT_FOUND_PHRASES: [&str; 3] = ["does not exist", "not found", "no longer available"];
+
+/// Whether `message` (lower case) *opens* with the provider saying that the model `id`
+/// (lower case) is not found: one of [`NOT_FOUND_LEADS`], then exactly `id` — closed by
+/// its quote, or followed by a space, so `gpt-4o` never matches a sentence about
+/// `gpt-4o-mini` — then one of [`NOT_FOUND_PHRASES`]; or Anthropic's bare `model: <id>`.
 ///
-/// Both halves are required, because one mark keeps the model out of routing for a day
-/// and, under the `pool` scope, for every organisation on the pooled keys (fix round 2
-/// review):
+/// Anchored at the start of the message, never found anywhere in it: a provider that
+/// echoes a request value inside its own error (`Invalid value: '…'`, `Unrecognized
+/// request argument supplied: …`, `No such File object: …`) puts the caller's text
+/// after its own words, and the caller writes that text (track Q review round 3).
+fn opens_with_not_found(message: &str, id: &str) -> bool {
+    let sentence = message.trim_start();
+    let sentence = ["the ", "this "]
+        .into_iter()
+        .find_map(|article| sentence.strip_prefix(article))
+        .unwrap_or(sentence);
+    NOT_FOUND_LEADS.into_iter().any(|(lead, close)| {
+        let Some(rest) = sentence
+            .strip_prefix(lead)
+            .and_then(|rest| rest.strip_prefix(id))
+            .and_then(|rest| rest.strip_prefix(close))
+        else {
+            return false;
+        };
+        if lead == "model: " && rest.trim().is_empty() {
+            return true;
+        }
+        if close.is_empty() && !rest.starts_with(char::is_whitespace) {
+            return false;
+        }
+        let rest = rest.trim_start();
+        let rest = ["is ", "was "]
+            .into_iter()
+            .find_map(|verb| rest.strip_prefix(verb))
+            .unwrap_or(rest);
+        NOT_FOUND_PHRASES
+            .into_iter()
+            .any(|phrase| rest.starts_with(phrase))
+    })
+}
+
+/// Whether `error` is the provider saying that `sent_id` — exactly the id its API was sent
+/// for this attempt — does not exist, or not for this key: OpenAI's `404 The model `…` does
+/// not exist or you do not have access to it`, Google's `404 models/… is not found` and
+/// `404 This model models/… is no longer available to new users`, Anthropic's
+/// `404 model: …`.
 ///
-/// * a not-found answer: HTTP 404 or 410, or an explicit `model_not_found` /
-///   `not_found_error` code. A 400 rejecting one of the request's own features ("this
-///   parameter is no longer available") or a 503 ("service is no longer available") says
-///   nothing about the model;
-/// * naming the model that was sent. A bare 404 (a wrong base URL answering with a web
-///   server's page) or one about another resource is not evidence about this model.
-pub fn is_model_unavailable(error: &AegisError, native_id: &str) -> bool {
+/// One mark keeps the model out of routing for a day, so every part is required (fix
+/// round 2 review; track Q review round 3):
+///
+/// * HTTP 404 or 410, and nothing else. OpenAI's `model_not_found`, Anthropic's
+///   `not_found_error` and Google's `NOT_FOUND` all arrive as 404. The message the adapters
+///   keep is the provider's `error.message` (`providers::extract_provider_error`), never
+///   its `code` or `type`, so a code word *in the message* only ever came from the request:
+///   a 400 echoing a `response_format` value or an unknown top-level field the caller
+///   wrote (`"model_not_found gpt-4o-mini"`) marked the model, and under the `pool` scope
+///   that took it away from every pooled organisation for a day. A 400 rejecting one of
+///   the request's own features, or a 503, says nothing about the model either;
+/// * the message opens with the provider's own not-found sentence about `sent_id`
+///   ([`opens_with_not_found`]). A bare 404 (a wrong base URL answering with a web
+///   server's page), one about another resource or another model, and one that merely
+///   quotes the id somewhere are not evidence about this model.
+///
+/// Under the `pool` scope even this is not enough on its own: the gateway confirms it on
+/// the pooled key with a probe it composes itself before anything is marked
+/// (`openai_compat::confirm_on_pooled_key`, [`confirmation_probe`]).
+pub fn is_model_unavailable(error: &AegisError, sent_id: &str) -> bool {
     let AegisError::Provider {
         status, message, ..
     } = error
     else {
         return false;
     };
-    let native = native_id.trim().to_ascii_lowercase();
-    if native.is_empty() {
+    if !matches!(*status, 404 | 410) {
         return false;
     }
-    let message = message.to_ascii_lowercase();
-    let not_found = matches!(*status, 404 | 410)
-        || message.contains("model_not_found")
-        || message.contains("not_found_error");
-    not_found && message.contains(&native)
+    let id = sent_id.trim().to_ascii_lowercase();
+    !id.is_empty() && opens_with_not_found(&message.to_ascii_lowercase(), &id)
+}
+
+/// How often, at most, the gateway asks one pooled key itself whether it serves one model
+/// ([`claim_pool_probe`]). A not-found answer a tenant's request got is only a reason to
+/// ask; this bounds what asking can cost the platform, whoever triggers it.
+pub const POOL_PROBE_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+/// How long the gateway's own confirmation probe may take. A model the key cannot call is
+/// refused at once; anything slower is not a confirmation, and nothing is marked.
+pub const POOL_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Claim the one confirmation probe of the mark `entry` (a model on one pooled key) for the
+/// next [`POOL_PROBE_INTERVAL`], across every replica. A store error claims nothing: no
+/// probe, so no mark, and the model stays routable, as it was before marks existed.
+pub async fn claim_pool_probe(store: &dyn KvStore, entry: &str) -> bool {
+    matches!(
+        store
+            .incr_by(
+                &format!("aegis:model_unavailable_probe:{entry}"),
+                1,
+                Some(POOL_PROBE_INTERVAL),
+            )
+            .await,
+        Ok(1)
+    )
+}
+
+/// The request the gateway sends a pooled key to confirm that it cannot call `model_id`.
+///
+/// Built here and never from the request that got the not-found answer, so nothing a
+/// tenant wrote — no message, field or format — reaches the provider or its answer: the
+/// pooled key's mark rests on the provider's reply to the gateway alone (track Q review
+/// round 3). A one-word prompt and at most 16 output tokens (OpenAI's Responses API
+/// minimum, so no provider refuses the limit itself); a key that cannot call the model is
+/// refused before any token is billed.
+pub fn confirmation_probe(model_id: &str) -> crate::types::NormalizedRequest {
+    crate::types::NormalizedRequest {
+        max_tokens: Some(16),
+        ..crate::types::NormalizedRequest::simple(model_id, "ping")
+    }
 }
 
 /// The marks under `scope` that have not expired, as stored ([`mark_entry`]):
@@ -542,7 +708,7 @@ pub async fn mark_unavailable(store: &dyn KvStore, scope: &str, entry: &str) {
     // business in a log line.
     tracing::info!(
         scope = %scope,
-        model = %entry_model(entry),
+        model = %split_pool_entry(entry).0,
         "provider has no such model for this credential; kept out of routing for 24 h"
     );
 }
@@ -786,8 +952,20 @@ mod tests {
             "claude-3-opus-20240229"
         ));
         assert!(is_model_unavailable(
-            &err(410, "Model Gemini-Old has been shut down"),
+            &err(
+                404,
+                "models/gemini-2.5-pro is not found for API version v1beta, or is not \
+                 supported for generateContent."
+            ),
+            "gemini-2.5-pro"
+        ));
+        assert!(is_model_unavailable(
+            &err(410, "The model Gemini-Old is no longer available."),
             "gemini-old"
+        ));
+        assert!(is_model_unavailable(
+            &err(404, r#"model "llama3" not found, try pulling it first"#),
+            "llama3"
         ));
         assert!(!is_model_unavailable(
             &err(404, "<html>Not Found</html>"),
@@ -838,8 +1016,10 @@ mod tests {
             &err(404, "file-abc123 not found; check the model's files"),
             "gpt-4o"
         ));
-        // An explicit not-found code on another status still counts, when it names the model.
-        assert!(is_model_unavailable(
+        // A not-found code word on another status no longer counts: the adapters keep only
+        // the provider's message, so the word came from the request (track Q review
+        // round 3; this assertion pinned the hole).
+        assert!(!is_model_unavailable(
             &err(
                 400,
                 r#"{"code":"model_not_found","message":"glm-9 unknown"}"#
@@ -847,6 +1027,186 @@ mod tests {
             "glm-9"
         ));
         assert!(!is_model_unavailable(&err(404, "anything"), ""));
+    }
+
+    #[test]
+    fn an_echoed_request_value_never_reads_as_the_provider_saying_the_model_is_not_found() {
+        // Track Q review round 3: providers echo request values in their errors, and the
+        // caller writes those values. On the shared `pool` scope one such echo marked a
+        // model unavailable for every pooled organisation for a day.
+        let err = |status: u16, message: &str| AegisError::Provider {
+            provider: "openai".into(),
+            status,
+            message: message.into(),
+        };
+        // `response_format: {"type": "model_not_found gpt-4.1"}`.
+        assert!(!is_model_unavailable(
+            &err(
+                400,
+                "Invalid value: 'model_not_found gpt-4.1'. Supported values are: 'text', \
+                 'json_object', and 'json_schema'."
+            ),
+            "gpt-4.1"
+        ));
+        // An unknown top-level field, forwarded verbatim through `extra`.
+        assert!(!is_model_unavailable(
+            &err(
+                400,
+                "Unrecognized request argument supplied: model_not_found_gpt-4o-mini"
+            ),
+            "gpt-4o-mini"
+        ));
+        // Anthropic's error type, echoed through a 400 rather than sent as one.
+        assert!(!is_model_unavailable(
+            &err(400, "not_found_error model: claude-haiku-5-5"),
+            "claude-haiku-5-5"
+        ));
+        // Even on a 404, a not-found sentence the caller wrote into another resource's
+        // name is not at the start of the provider's message.
+        assert!(!is_model_unavailable(
+            &err(
+                404,
+                "No such File object: The model `gpt-4o-mini` does not exist or you do not \
+                 have access to it."
+            ),
+            "gpt-4o-mini"
+        ));
+        assert!(!is_model_unavailable(
+            &err(404, "Invalid file id 'model_not_found gpt-4o-mini'"),
+            "gpt-4o-mini"
+        ));
+    }
+
+    #[test]
+    fn a_not_found_answer_counts_only_for_exactly_the_id_that_was_sent() {
+        let err = |message: &str| AegisError::Provider {
+            provider: "openai".into(),
+            status: 404,
+            message: message.into(),
+        };
+        // About a longer id that starts with the one sent.
+        assert!(!is_model_unavailable(
+            &err("The model `gpt-4o-mini` does not exist or you do not have access to it."),
+            "gpt-4o"
+        ));
+        assert!(!is_model_unavailable(
+            &err("models/gemini-3.8-flash-lite is not found for API version v1beta"),
+            "gemini-3.8-flash"
+        ));
+        assert!(!is_model_unavailable(
+            &err("model: claude-haiku-5-5-20261001"),
+            "claude-haiku-5-5"
+        ));
+        // The model named, but the sentence is not a not-found one.
+        assert!(!is_model_unavailable(
+            &err("The model `gpt-4.1` is temporarily overloaded."),
+            "gpt-4.1"
+        ));
+        assert!(!is_model_unavailable(
+            &err("model: claude-haiku-5-5 is busy"),
+            "claude-haiku-5-5"
+        ));
+        // Case and surrounding space do not matter; the id does.
+        assert!(is_model_unavailable(
+            &err("  THE MODEL `GPT-4.1` DOES NOT EXIST or you do not have access to it."),
+            "gpt-4.1"
+        ));
+    }
+
+    #[test]
+    fn a_mark_for_an_id_containing_an_at_sign_is_read_as_that_model_under_both_scopes() {
+        // Track Q review round 3: Vertex spells snapshots `@YYYYMMDD`, and 0028 keeps such
+        // rows active. Splitting an entry at the first `@` attributed the snapshot's mark
+        // to the dateless model and, under `pool`, read the date as the key.
+        let snapshot = "anthropic/claude-opus-4-5@20251101";
+        let byok: HashSet<String> = [snapshot.to_string()].into_iter().collect();
+        assert_eq!(models_marked(&byok), byok);
+
+        let fingerprint = key_fingerprint("sk-pool-one");
+        let keys = |_: &str| -> HashSet<String> { [fingerprint.clone()].into_iter().collect() };
+        let pooled: HashSet<String> = [mark_entry(snapshot, Some(&fingerprint))]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            models_marked_on_every_key(&pooled, keys),
+            [snapshot.to_string()].into_iter().collect()
+        );
+        // An entry naming no key is the model whole, `@` and all.
+        let unnamed: HashSet<String> = [snapshot.to_string()].into_iter().collect();
+        assert_eq!(
+            models_marked_on_every_key(&unnamed, keys),
+            [snapshot.to_string()].into_iter().collect()
+        );
+        // Another key's mark on the snapshot is not this key's.
+        let other: HashSet<String> = [mark_entry(snapshot, Some(&key_fingerprint("sk-two")))]
+            .into_iter()
+            .collect();
+        assert!(models_marked_on_every_key(&other, keys).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pool_confirmation_probe_is_claimed_once_per_interval_and_carries_nothing_of_the_request(
+    ) {
+        let store = crate::store::MemoryStore::new();
+        let entry = mark_entry("openai/gpt-4o-mini", Some(&key_fingerprint("sk-pool")));
+        assert!(claim_pool_probe(&store, &entry).await);
+        assert!(!claim_pool_probe(&store, &entry).await, "one per interval");
+        let other = mark_entry("openai/gpt-4o-mini", Some(&key_fingerprint("sk-other")));
+        assert!(claim_pool_probe(&store, &other).await, "per pooled key");
+
+        let probe = confirmation_probe("openai/gpt-4o-mini");
+        assert_eq!(probe.model, "openai/gpt-4o-mini");
+        assert_eq!(probe.all_text(), "ping");
+        assert_eq!(probe.max_tokens, Some(16));
+        assert!(probe.extra.is_empty() && probe.response_format.is_none());
+        assert!(probe.tools.is_empty() && !probe.stream);
+    }
+
+    #[tokio::test]
+    async fn a_listing_body_longer_than_the_cap_is_not_read() {
+        // Track Q review round 3: the sweep buffered a tenant endpoint's whole `/models`.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let huge = format!(
+            r#"{{"data":[{{"id":"{}"}}]}}"#,
+            "x".repeat(MAX_LISTING_BYTES)
+        );
+        let app = axum::Router::new()
+            .route(
+                "/huge",
+                axum::routing::get(move || {
+                    let huge = huge.clone();
+                    async move { huge }
+                }),
+            )
+            .route(
+                "/small",
+                axum::routing::get(|| async { r#"{"data":[{"id":"gpt-4.1"}]}"# }),
+            )
+            .route(
+                "/chunked",
+                axum::routing::get(|| async {
+                    let chunk = axum::body::Bytes::from(vec![b' '; 1024 * 1024]);
+                    let chunks = (0..5).map(move |_| Ok::<_, std::io::Error>(chunk.clone()));
+                    axum::body::Body::from_stream(futures::stream::iter(chunks))
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let http = reqwest::Client::new();
+        let get = |path: &str| http.get(format!("http://{address}{path}")).send();
+
+        let small = read_listing(get("/small").await.unwrap()).await.unwrap();
+        assert_eq!(listed_model_ids(&small), ["gpt-4.1"]);
+        assert!(read_listing(get("/huge").await.unwrap()).await.is_none());
+        // No Content-Length: cut off as it arrives.
+        assert!(read_listing(get("/chunked").await.unwrap()).await.is_none());
+
+        let too_many: Vec<String> = (0..=MAX_LISTED_IDS).map(|i| format!("m-{i}")).collect();
+        assert!(!listing_is_recordable(&too_many));
+        assert!(listing_is_recordable(&too_many[..MAX_LISTED_IDS]));
+        assert!(!listing_is_recordable(&[]));
     }
 
     #[test]

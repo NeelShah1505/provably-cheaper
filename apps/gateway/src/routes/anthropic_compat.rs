@@ -744,7 +744,18 @@ async fn stream_messages(
         pooled_keys: reach.on_pooled_keys(),
     };
     let router = Router::with_classifier(Classifier::new());
-    let decision = router.route(&request, &state.pricing(), &state.health, &inputs)?;
+    let decision = match router.route(&request, &state.pricing(), &state.health, &inputs) {
+        Ok(decision) => decision,
+        Err(e) => {
+            // Refused before anything was sent (a policy deny, the key's allow-list, an
+            // unpriced model on the pooled keys): give the projection back, as a failure to
+            // open the stream does. A `?` here kept the token reservation held until
+            // reconciliation, shrinking the scope's headroom with every refusal (track Q
+            // review round 3).
+            reservation.release(state.store.as_ref()).await;
+            return Err(e);
+        }
+    };
 
     // Retry and fail over while opening the stream, exactly as the OpenAI-compatible
     // endpoint does. Until the first byte reaches the client nothing is observable, so a

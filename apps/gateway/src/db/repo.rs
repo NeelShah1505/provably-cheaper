@@ -3339,6 +3339,25 @@ pub async fn refresh_dispatch_key_listing(
     Ok(refreshed > 0)
 }
 
+/// Whether this organisation has a listing recorded for `provider`, of any age: exactly
+/// the rows [`refresh_dispatch_key_listing`] can refresh. The provider-health sweep asks
+/// for a key's `/models` body only when there is one.
+pub async fn has_provider_model_discovery(
+    pool: &PgPool,
+    org_id: Uuid,
+    provider: &str,
+) -> Result<bool> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM provider_model_discovery
+                        WHERE org_id = $1 AND provider = $2)",
+    )
+    .bind(org_id)
+    .bind(provider)
+    .fetch_one(pool)
+    .await
+    .map_err(AegisError::Database)
+}
+
 /// Every provider listing recorded for this organisation in the last
 /// [`crate::engine::reachability::LISTING_MAX_AGE_DAYS`]: (provider, native ids). An older
 /// one is no evidence of what the key can call now, so it restricts nothing.
