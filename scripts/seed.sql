@@ -1,8 +1,26 @@
--- Development seed data.
+-- Development seed data — LOCAL DATABASES ONLY; refuses to run anywhere else.
 --
---   psql "$DATABASE_URL" -f scripts/seed.sql
+--   psql "$DATABASE_URL" -v i_am_local_dev=yes -f scripts/seed.sql
 --
 -- Creates one organisation, one owner, one API key, and the model pricing table.
+--
+-- # Why it refuses to run against anything but a local database
+--
+-- The owner it creates, dev@aegis.local, is a platform ADMIN (`is_admin = true`) whose
+-- password is written in this file, and the API key's plaintext is written in this file
+-- too. On any database reachable by anyone but one developer that is the account-takeover
+-- hole audit A-001 closed for migration 0019 — and the deploy runbooks used to run this
+-- file as a deploy step. So it checks two things before it writes anything, and stops
+-- with a non-zero exit if either fails:
+--
+--   1. the target database is named like a local one — `aegis`, `aegis_dev`,
+--      `aegis_local`, `aegis_e2e` or `aegis_test*` (a deployed database should not be; if
+--      yours is called `aegis` anyway, the second check is what protects it);
+--   2. you passed `-v i_am_local_dev=yes` to confirm the target is local.
+--
+-- A deployed instance gets its pricing rows from migrations and the in-code seed
+-- (`PricingTable::with_seed_data`), and verified changes through
+-- docs/runbooks/pricing-update.md — never from this file.
 --
 -- # About the prices below
 --
@@ -25,6 +43,28 @@
 -- exactly the data a wrong invoice depends on. Found live: a missing `source` value
 -- made the model_pricing INSERT fail, and the script still exited 0.
 \set ON_ERROR_STOP on
+
+-- The two refusals described in the header. `\quit` alone would exit 0 and look like
+-- success to a calling script, so each refusal raises a SQL error first: with
+-- ON_ERROR_STOP that stops psql with exit status 3.
+\if :{?i_am_local_dev}
+\else
+  \echo 'Refusing to run: scripts/seed.sql is for LOCAL development databases only (see its header).'
+  \echo 'If this really is one, confirm with:  psql ... -v i_am_local_dev=yes -f scripts/seed.sql'
+  DO $$ BEGIN RAISE EXCEPTION 'scripts/seed.sql: target not confirmed as a local database (-v i_am_local_dev=yes)'; END $$;
+  \quit
+\endif
+
+SELECT current_database() ~ '^aegis(_dev|_local|_e2e|_test[a-z0-9_]*)?$' AS target_is_local \gset
+\if :target_is_local
+\else
+  \echo 'Refusing to run: the target database is not named like a local development or test database.'
+  DO $$ BEGIN RAISE EXCEPTION 'scripts/seed.sql: refusing to seed a non-local database'; END $$;
+  \quit
+\endif
+
+-- Belt and braces: the flag must be exactly "yes", not merely present.
+SELECT CASE WHEN :'i_am_local_dev' = 'yes' THEN 1 ELSE 1 / 0 END AS confirmed;
 
 BEGIN;
 

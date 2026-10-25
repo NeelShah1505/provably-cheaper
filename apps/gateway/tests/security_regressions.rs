@@ -2183,3 +2183,64 @@ async fn a016_a_stalled_byok_stream_is_cut_with_an_error_and_never_cached() {
 
     common::cleanup(&pool, &fixture).await;
 }
+
+// ---------------------------------------------------------------------------------------
+// A-001 class — SQL seeds that create logins with passwords published in this repository
+// ---------------------------------------------------------------------------------------
+
+/// `scripts/seed.sql` creates a platform admin and `scripts/dev-demo-accounts.sql`
+/// re-enables ten demo accounts, every one with a password written into the repository —
+/// the hole migration 0019 shipped (audit A-001), one `psql -f` away on any deployed
+/// database. Such a script must refuse to run unless the operator confirms the target is
+/// local AND the database is named like a local one, and both checks must come before
+/// the first statement that writes.
+#[test]
+fn a001_sql_seeds_with_published_passwords_refuse_to_run_outside_local_databases() {
+    let scripts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+    let mut checked = Vec::new();
+    for entry in std::fs::read_dir(&scripts).expect("scripts/ directory") {
+        let path = entry.expect("directory entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("sql") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("read the script");
+        if !(text.contains("password_hash") && text.contains("$argon2id$")) {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+
+        // Only statements count, not prose about them: drop comment lines first.
+        let code: String = text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("--"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let first_write = ["INSERT INTO", "UPDATE "]
+            .iter()
+            .filter_map(|keyword| code.find(keyword))
+            .min()
+            .unwrap_or_else(|| panic!("scripts/{name} seeds a login but never writes"));
+        for guard in ["\\if :{?i_am_local_dev}", "current_database() ~"] {
+            let at = code.find(guard).unwrap_or_else(|| {
+                panic!(
+                    "scripts/{name} seeds a login with a password published in this \
+                     repository but has no `{guard}` guard: it must refuse to run unless \
+                     the target is a local development database (audit A-001)"
+                )
+            });
+            assert!(
+                at < first_write,
+                "scripts/{name}: the `{guard}` guard must come before the first statement \
+                 that writes"
+            );
+        }
+        checked.push(name);
+    }
+    for expected in ["seed.sql", "dev-demo-accounts.sql"] {
+        assert!(
+            checked.iter().any(|name| name == expected),
+            "scripts/{expected} carries a published password and must be covered here; \
+             checked: {checked:?}"
+        );
+    }
+}

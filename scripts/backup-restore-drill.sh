@@ -152,5 +152,5 @@ if [ "$FAILED" -eq 1 ]; then
 fi
 
 printf '%sDRILL PASSED.%s\n\n' "$green" "$reset"
-printf 'Record this in MEMORY.md:\n'
+printf 'Record this as a log entry in docs/progress.md:\n'
 printf '  Last restore drill: %s — passed\n\n' "$(date -u '+%Y-%m-%d')"
