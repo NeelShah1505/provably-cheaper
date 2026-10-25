@@ -1,5 +1,10 @@
 # HANDOFF.md — Picking this project up cold
 
+> **Historical record — not maintained.** This is the pre-handoff onboarding guide, kept
+> for context only. The current state is `docs/progress.md`; the decisions are
+> `docs/decisions.md`; the working commands are in `CLAUDE.md`. `scripts/status.sh`, named
+> below, has been removed (audit A-042, A-048).
+
 You have just been handed the Aegis repository. This document gets you from nothing to
 productively contributing. It assumes no prior context and no conversation with whoever
 worked on it last.

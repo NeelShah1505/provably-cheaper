@@ -1,5 +1,10 @@
 # MEMORY.md — Living Project State
 
+> **Historical record — not maintained.** This is the pre-handoff project log (to
+> 2026-10-12), kept for context only: it is no longer updated and parts of it no longer
+> match the code. The current state is `docs/progress.md`; the decisions are
+> `docs/decisions.md`. Do not update this file (audit A-048).
+
 > **If you are an AI agent or a new engineer picking this project up: start here.**
 > This file is the handoff protocol. It tells you where the project is, what genuinely
 > works, what does not, what was decided and why, and exactly what to do next.
