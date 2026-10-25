@@ -582,8 +582,14 @@ impl PricingTable {
 
     /// Cost of serving a request on `model`. Returns `None` for unknown models rather
     /// than guessing — an invented price is worse than an absent one.
+    ///
+    /// Priced by [`PricingTable::billing_row`], as [`PricingTable::cost_of`] is: a dated
+    /// snapshot with no row of its own is billed as its model, so its budget projection
+    /// (`budget::project_cost`) must be too. It read `get` and projected such a request at
+    /// $0, so a hard budget never held it (integration review, release 2).
     pub fn cost(&self, model: &str, input_tokens: u64, output_tokens: u64) -> Option<MicroCents> {
-        self.get(model).map(|m| m.cost(input_tokens, output_tokens))
+        self.billing_row(model)
+            .map(|m| m.cost(input_tokens, output_tokens))
     }
 
     /// Cost of serving a request, honouring cached tokens and long-context tiers.
@@ -4005,9 +4011,25 @@ mod tests {
                 table.metered_cost(snapshot, &usage),
                 "a request for the snapshot is its own baseline"
             );
+            // The two-count form the budget projection uses prices it the same way
+            // (integration review, release 2: it read `get` and projected $0).
+            assert_eq!(
+                table.cost(snapshot, 10_000, 1_000),
+                table.cost(model, 10_000, 1_000),
+                "{snapshot} projects as {model}"
+            );
+            assert_eq!(
+                table.billing_row(snapshot).unwrap().input_cost_of(&usage),
+                table.get(model).unwrap().input_cost_of(&usage),
+                "{snapshot}'s input/output split is its model's"
+            );
         }
         // Not a snapshot: still no invented price.
         assert_eq!(table.cost_of("anthropic/claude-haiku-9-9", &usage), None);
+        assert_eq!(
+            table.cost("anthropic/claude-haiku-9-9", 10_000, 1_000),
+            None
+        );
     }
 
     #[test]

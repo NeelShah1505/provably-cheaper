@@ -1025,7 +1025,7 @@ async fn stream_messages(
 
         event.tokens_saved_by_compression = compression.tokens_saved();
         event.techniques_fired = crate::routes::openai_compat::techniques_fired_json(&compression);
-        if let Some(pricing) = state_for_stream.pricing().get(&served_model) {
+        if let Some(pricing) = state_for_stream.pricing().billing_row(&served_model) {
             event.input_cost_mc = pricing.input_cost_of(&tokens).as_i64();
             event.output_cost_mc = pricing.output_cost_of(&tokens).as_i64();
         }

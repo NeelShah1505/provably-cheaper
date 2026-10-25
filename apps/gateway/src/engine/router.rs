@@ -251,6 +251,29 @@ impl Router {
                             request.model
                         )));
                     }
+                    // A dated snapshot with no row of its own is billed as its model
+                    // (`billing_row`), so the plan's tier ceiling applies to it as it does
+                    // to that model: above the ceiling, it is served as its model would be
+                    // — by the best model the plan allows. Passed through as unknown, a
+                    // free-plan org on the pooled keys reached a frontier snapshot
+                    // (`anthropic/claude-fable-5-1-<date>`) and was billed at Fable's price
+                    // (integration review, release 2).
+                    if let Some(base) = pricing.billing_row(&request.model) {
+                        if inputs
+                            .plan_tier_ceiling
+                            .is_some_and(|ceiling| base.tier > ceiling)
+                        {
+                            return self.passthrough_capped(
+                                base,
+                                pricing,
+                                health,
+                                requirements,
+                                inputs,
+                                None,
+                                false,
+                            );
+                        }
+                    }
                     // On the platform's pooled keys a model nobody priced is refused
                     // (`refuse_unpriced_on_the_pool`, applied to every decision).
                     return Ok(RoutingDecision {
@@ -2207,6 +2230,48 @@ mod tests {
             )
             .unwrap();
         assert_eq!(decision.served_model, "openai/gpt-5.4");
+    }
+
+    #[test]
+    fn a_dated_snapshot_is_held_to_its_models_plan_ceiling() {
+        // Integration review (release 2): a snapshot billed as its model (`billing_row`)
+        // took the unknown-model passthrough, which applies no plan ceiling, so a free plan
+        // (ceiling Cheap) on the pooled keys was served a frontier snapshot at Fable's price.
+        let table = runtime_pricing();
+        let snapshot = "anthropic/claude-fable-5-1-20261001";
+        assert!(table.get(snapshot).is_none());
+        assert_eq!(
+            table.billing_row(snapshot).unwrap().model_id,
+            "anthropic/claude-fable-5-1"
+        );
+        for hint in [RoutingHint::Auto, RoutingHint::Passthrough] {
+            let free = RoutingInputs {
+                hint,
+                plan_tier_ceiling: Some(ModelTier::Cheap),
+                pooled_keys: true,
+                ..RoutingInputs::default()
+            };
+            let decision = Router::new()
+                .route(&complex_naming(snapshot), &table, &healthy(), &free)
+                .unwrap();
+            let served = table.get(&decision.served_model).unwrap();
+            assert!(served.tier <= ModelTier::Cheap, "{hint:?}: {served:?}");
+            assert!(
+                decision.explanation.join(" ").contains("above your plan"),
+                "{:?}",
+                decision.explanation
+            );
+        }
+        // Within the plan it is still sent exactly as requested.
+        let decision = Router::new()
+            .route(
+                &complex_naming(snapshot),
+                &table,
+                &healthy(),
+                &RoutingInputs::default(),
+            )
+            .unwrap();
+        assert_eq!(decision.served_model, snapshot);
     }
 
     #[test]

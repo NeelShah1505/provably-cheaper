@@ -1203,6 +1203,25 @@ mod tests {
     }
 
     #[test]
+    fn a_dated_snapshot_projects_at_its_models_price_as_it_is_billed() {
+        // Integration review (release 2): the bill priced a dated snapshot without a row of
+        // its own as its model (`billing_row`), but the projection read `get` and reserved
+        // $0, so a hard budget never held the request.
+        let pricing = crate::metering::pricing::PricingTable::from_models(
+            crate::metering::pricing::merge_with_seed(Vec::new()),
+        );
+        let snapshot = "anthropic/claude-fable-5-1-20261001";
+        assert!(pricing.get(snapshot).is_none());
+        let base = NormalizedRequest::simple("anthropic/claude-fable-5-1", "hi there");
+        let dated = NormalizedRequest::simple(snapshot, "hi there");
+        assert!(project_cost(&dated, &pricing) > MicroCents::ZERO);
+        assert_eq!(
+            project_cost(&dated, &pricing),
+            project_cost(&base, &pricing)
+        );
+    }
+
+    #[test]
     fn an_unpriced_model_projects_zero_rather_than_guessing() {
         let pricing = PricingTable::with_seed_data();
         let request = NormalizedRequest::simple("unknown-private-model", "hi");

@@ -1128,14 +1128,17 @@ pub async fn execute_with_headroom(
         .metrics
         .record_routing(routing_reason.as_str(), &served_model);
 
+    // The split of the bill, from the row the bill itself uses (`billing_row`): a dated
+    // snapshot without a row of its own showed "in $0 / out $0" beside a non-zero total
+    // (integration review, release 2).
     let input_cost = state
         .pricing()
-        .get(&served_model)
+        .billing_row(&served_model)
         .map(|m| m.input_cost_of(&tokens))
         .unwrap_or(MicroCents::ZERO);
     let output_cost = state
         .pricing()
-        .get(&served_model)
+        .billing_row(&served_model)
         .map(|m| m.output_cost_of(&tokens))
         .unwrap_or(MicroCents::ZERO);
 
@@ -1144,7 +1147,7 @@ pub async fn execute_with_headroom(
     // Routing absorbs whatever of `gross_savings` those two do not explain — see
     // `SavingsComponents::compute`'s own doc comment for why that is the honest way to do
     // this without a second, harder-to-verify hypothetical price lookup.
-    let served_pricing = state.pricing().get(&served_model).cloned();
+    let served_pricing = state.pricing().billing_row(&served_model).cloned();
     let compression_savings_raw = served_pricing
         .as_ref()
         .map(|m| {
@@ -3175,7 +3178,7 @@ async fn stream_chat(
 
         event.tokens_saved_by_compression = compression.tokens_saved();
         event.techniques_fired = techniques_fired_json(&compression);
-        if let Some(pricing) = state_for_stream.pricing().get(&served_model) {
+        if let Some(pricing) = state_for_stream.pricing().billing_row(&served_model) {
             event.input_cost_mc = pricing.input_cost_of(&tokens).as_i64();
             event.output_cost_mc = pricing.output_cost_of(&tokens).as_i64();
         }
@@ -5577,6 +5580,27 @@ mod tests {
             response.is_ok(),
             "a matching region must be served: {response:?}"
         );
+    }
+
+    // ---- Model name length -----------------------------------------------------------
+
+    #[test]
+    fn a_model_name_longer_than_the_cap_is_refused_before_it_reaches_shared_state() {
+        // Integration review (release 2): a tenant-chosen 1 MB model name per request grew
+        // the process-wide unpriced-model report set and the routing metrics label.
+        assert!(check_model_name("openai/gpt-4o").is_ok());
+        assert!(check_model_name(
+            "bedrock/arn:aws:bedrock:us-east-1:123456789012:inference-profile/\
+             us.anthropic.claude-sonnet-4-6-20260101-v1:0"
+        )
+        .is_ok());
+        assert!(check_model_name(&"m".repeat(MAX_MODEL_NAME_BYTES)).is_ok());
+        match check_model_name(&"m".repeat(MAX_MODEL_NAME_BYTES + 1)) {
+            Err(AegisError::BadRequest(message)) => {
+                assert!(message.contains("at most 256 bytes"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     // ---- Token circuit breaker -----------------------------------------------------
