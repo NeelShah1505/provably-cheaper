@@ -166,10 +166,16 @@ pub async fn pricing_table(State(state): State<AppState>, headers: HeaderMap) ->
             .map(|m| {
                 serde_json::json!({
                     "model_id": m.model_id,
+                    "display_name": m.display_name,
                     "provider": m.provider,
                     "tier": m.tier.as_str(),
                     "input_per_mtok_mc": m.input_per_mtok.as_i64(),
                     "output_per_mtok_mc": m.output_per_mtok.as_i64(),
+                    // The audit surface shows every rate that bills, not two of them
+                    // (pricing audit PQ-007).
+                    "cached_input_per_mtok_mc": m.cached_input_per_mtok().as_i64(),
+                    "cache_write_per_mtok_mc": m.cache_write_per_mtok().as_i64(),
+                    "long_context": m.price_fields()["long_context"],
                     "blended_per_mtok_mc": m.blended_per_mtok().as_i64(),
                     "context_window": m.context_window,
                     "source": m.source,

@@ -298,6 +298,35 @@ impl UsageEvent {
     }
 }
 
+/// Fold one streamed usage report into the running total for a stream.
+///
+/// Providers report streaming usage cumulatively — OpenAI once, on the final chunk;
+/// Anthropic split across `message_start` (input and cache counts) and `message_delta`
+/// (output); Gemini on every chunk, growing — so the latest non-zero figure for each token
+/// class is the stream's total.
+///
+/// Both streaming handlers used to copy only `input_tokens` and `output_tokens` out of each
+/// report, silently dropping cache reads and cache writes: a streamed Anthropic request
+/// that wrote a 10,000-token prompt cache was metered as if the cache had never been
+/// touched — the 125% write premium never billed — and a streamed OpenAI request lost its
+/// cached tokens from the bill altogether, because OpenAI's adapter subtracts them from
+/// `input_tokens` (pricing audit PQ-005). Non-streaming requests always billed them.
+pub fn merge_stream_usage(total: &mut TokenUsage, reported: &TokenUsage) {
+    if reported.input_tokens > 0 {
+        total.input_tokens = reported.input_tokens;
+    }
+    if reported.output_tokens > 0 {
+        total.output_tokens = reported.output_tokens;
+    }
+    if reported.cached_input_tokens > 0 {
+        total.cached_input_tokens = reported.cached_input_tokens;
+    }
+    if reported.cache_write_tokens > 0 {
+        total.cache_write_tokens = reported.cache_write_tokens;
+    }
+    total.estimated |= reported.estimated;
+}
+
 /// Redis key for an org's monthly spend counter, in micro-cents.
 pub fn org_spend_key(org_id: Uuid, at: DateTime<Utc>) -> String {
     format!("aegis:org:{}:spend:{}{:02}", org_id, at.year(), at.month())
@@ -655,6 +684,58 @@ mod tests {
             Some(0.21),
             200,
         )
+    }
+
+    #[test]
+    fn pq005_a_streamed_anthropic_usage_split_across_events_keeps_its_cache_counts() {
+        // message_start carries the input and cache counts (and an output of 1);
+        // message_delta carries the final output count.
+        let mut total = TokenUsage::default();
+        merge_stream_usage(
+            &mut total,
+            &TokenUsage {
+                input_tokens: 50,
+                cached_input_tokens: 8_000,
+                cache_write_tokens: 1_200,
+                output_tokens: 1,
+                estimated: false,
+            },
+        );
+        merge_stream_usage(
+            &mut total,
+            &TokenUsage {
+                output_tokens: 500,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            total,
+            TokenUsage {
+                input_tokens: 50,
+                cached_input_tokens: 8_000,
+                cache_write_tokens: 1_200,
+                output_tokens: 500,
+                estimated: false,
+            }
+        );
+    }
+
+    #[test]
+    fn pq005_a_streamed_openai_final_usage_keeps_its_cached_tokens() {
+        let mut total = TokenUsage::default();
+        // Content chunks carry no usage; the final chunk carries all of it.
+        merge_stream_usage(
+            &mut total,
+            &TokenUsage {
+                input_tokens: 1_000,
+                cached_input_tokens: 1_000,
+                output_tokens: 1_500,
+                ..Default::default()
+            },
+        );
+        assert_eq!(total.cached_input_tokens, 1_000);
+        assert_eq!(total.total_input(), 2_000);
+        assert!(!total.estimated);
     }
 
     #[test]

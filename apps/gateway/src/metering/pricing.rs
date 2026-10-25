@@ -13,6 +13,12 @@
 //! procedure in `docs/runbooks/pricing-update.md`, which re-checks every row against the
 //! provider's published price sheet and writes the confirmed values into the
 //! `model_pricing` table. The database, not this file, is authoritative in production.
+//!
+//! The OpenAI, Anthropic and Google rows were last re-read against the providers' own
+//! pages on 2026-10-25. Those official figures live, machine-readable, in
+//! `docs/pricing/official-prices-2026-10-25.json`; the `official_prices` tests below load
+//! that file and fail when this seed drifts from it, and migration 0027 carries the same
+//! numbers into existing databases (see `docs/pricing/2026-10-25-audit.md`).
 
 use crate::money::MicroCents;
 use crate::types::ModelTier;
@@ -71,7 +77,8 @@ pub struct ModelPricing {
     /// raises its output rate by half past 200,000 tokens, against a context window of
     /// 1,048,576 — so a flat price under-bills any long-context request by a wide margin
     /// on a model explicitly sold for long context. Found in the enterprise readiness
-    /// audit.
+    /// audit. OpenAI's GPT-5.4-and-later models (past 272,000) and Claude Haiku 5.5
+    /// (past 100,000) bill the same way.
     pub long_context: Option<LongContextTier>,
 }
 
@@ -79,12 +86,24 @@ pub struct ModelPricing {
 ///
 /// Stored as basis points rather than a float, for the same reason every other money
 /// figure here is an integer: a rate that drifts by a rounding error produces invoices
-/// that do not reconcile.
+/// that do not reconcile. Every published cache price for OpenAI, Anthropic and Google is
+/// an exact number of basis points of its model's input price (2.5%, 5%, 10%, 25%, 50%,
+/// 125%), so nothing is lost; the per-Mtok cache price is derived from the input rate
+/// that applies to the request, which is also how the providers state their long-context
+/// cache prices ("2x input and cache rates").
+///
+/// Anthropic's 1-hour cache writes (200% of input) and OpenAI's 12-hour writes (250%)
+/// are not modelled: the gateway only ever creates the default-lifetime entry (the
+/// Anthropic adapter emits `cache_control: {"type": "ephemeral"}`, which is 5 minutes, and
+/// the 12-hour lifetime exists only on OpenAI's Responses API), so every cache-write
+/// token it can be billed for is a default-lifetime one (audit PQ-008).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CachePricing {
     /// Rate for a cache *read*, in basis points of the input rate. 1,000 bp = 10%.
     pub read_bp: u32,
     /// Rate for a cache *write*, in basis points of the input rate. 12,500 bp = 125%.
+    /// 10,000 when the provider makes no separate write charge: a written token is then
+    /// an ordinary input token.
     pub write_bp: u32,
 }
 
@@ -113,9 +132,14 @@ impl CachePricing {
         }
     }
 
-    /// Apply a basis-point rate to a per-million-token price.
+    /// Apply a basis-point rate to a per-million-token price, rounding half up.
+    ///
+    /// Integer division used to truncate here. Every rate this table carries today
+    /// divides exactly, but a truncated derived rate would under-bill by a fraction of a
+    /// micro-cent per million tokens the first time one did not — the one direction this
+    /// module never rounds in.
     fn scale(rate: MicroCents, bp: u32) -> MicroCents {
-        MicroCents(rate.0.saturating_mul(bp as i64) / 10_000)
+        rate.mul_basis_points(bp)
     }
 }
 
@@ -128,7 +152,14 @@ impl Default for CachePricing {
 /// A second, higher price that applies to prompts past a threshold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LongContextTier {
-    /// Total input tokens at or above which the higher rates apply.
+    /// The higher rates apply to a request whose total input (uncached, cache reads and
+    /// cache writes) is **strictly more than** this many tokens.
+    ///
+    /// Strictly more, because that is how the providers word it: Google bills "prompts
+    /// <= 200k tokens" at the base rate, OpenAI "≤272K" as short context, Anthropic
+    /// "prompts over 100,000 tokens" at the higher Haiku 5.5 price. This used to be
+    /// "at or above", which billed a prompt of exactly 200,000 tokens at Gemini's
+    /// long-context rate. A provider that switches at "reaches N" is entered as N − 1.
     pub threshold_tokens: u64,
     pub input_per_mtok: MicroCents,
     pub output_per_mtok: MicroCents,
@@ -196,11 +227,70 @@ impl ModelPricing {
     /// The input and output rates that apply to a prompt of this size.
     pub fn rates_for(&self, input_tokens: u64) -> (MicroCents, MicroCents) {
         match self.long_context {
-            Some(tier) if input_tokens >= tier.threshold_tokens => {
+            Some(tier) if input_tokens > tier.threshold_tokens => {
                 (tier.input_per_mtok, tier.output_per_mtok)
             }
             _ => (self.input_per_mtok, self.output_per_mtok),
         }
+    }
+
+    /// The cache-read price per million tokens at the base (short-prompt) rate.
+    ///
+    /// Derived from the input rate and [`CachePricing::read_bp`], exactly as
+    /// [`ModelPricing::input_cost_of`] bills it — the catalogue shows the number the
+    /// invoice uses, never a separately typed copy that could disagree with it.
+    pub fn cached_input_per_mtok(&self) -> MicroCents {
+        CachePricing::scale(self.input_per_mtok, self.cache.read_bp)
+    }
+
+    /// The cache-write price per million tokens at the base (short-prompt) rate. Equal to
+    /// the input price for providers that make no separate write charge.
+    pub fn cache_write_per_mtok(&self) -> MicroCents {
+        CachePricing::scale(self.input_per_mtok, self.cache.write_bp)
+    }
+
+    /// Every per-token price this model bills, in the shape the `/v1/models` catalogue
+    /// and the dashboard's models API publish (micro-cents per million tokens).
+    ///
+    /// One function for both so the two surfaces can never show different numbers, and
+    /// both show exactly what [`ModelPricing::cost_of`] charges: cached input, cache
+    /// writes and the long-context band were all billed before this existed but none was
+    /// visible to a customer checking a price (audit PQ-007).
+    pub fn price_fields(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut fields = serde_json::Map::new();
+        fields.insert(
+            "input_cost_per_mtok_micro_cents".into(),
+            self.input_per_mtok.as_i64().into(),
+        );
+        fields.insert(
+            "output_cost_per_mtok_micro_cents".into(),
+            self.output_per_mtok.as_i64().into(),
+        );
+        fields.insert(
+            "cached_input_cost_per_mtok_micro_cents".into(),
+            self.cached_input_per_mtok().as_i64().into(),
+        );
+        fields.insert(
+            "cache_write_cost_per_mtok_micro_cents".into(),
+            self.cache_write_per_mtok().as_i64().into(),
+        );
+        fields.insert(
+            "long_context".into(),
+            match self.long_context {
+                Some(tier) => serde_json::json!({
+                    "applies_above_input_tokens": tier.threshold_tokens,
+                    "input_cost_per_mtok_micro_cents": tier.input_per_mtok.as_i64(),
+                    "output_cost_per_mtok_micro_cents": tier.output_per_mtok.as_i64(),
+                    "cached_input_cost_per_mtok_micro_cents":
+                        CachePricing::scale(tier.input_per_mtok, self.cache.read_bp).as_i64(),
+                    "cache_write_cost_per_mtok_micro_cents":
+                        CachePricing::scale(tier.input_per_mtok, self.cache.write_bp).as_i64(),
+                }),
+                None => serde_json::Value::Null,
+            },
+        );
+        fields.insert("price_source".into(), self.source.clone().into());
+        fields
     }
 
     /// A single comparable price per million tokens, blending input and output 3:1.
@@ -274,13 +364,45 @@ impl PricingTable {
     }
 
     /// Register default aliases for legacy identifiers, dated snapshots, and common shorthands.
+    ///
+    /// An alias may name a canonical id that also has a row of its own (the floating
+    /// `google/gemini-flash-latest`, the deprecated `google/gemini-3.7-flash`): the alias
+    /// wins, so the request is served — and priced — as the pinned model the provider
+    /// itself routes it to, never as a floating name whose price moves without notice
+    /// (audit PQ-004).
     pub fn register_default_aliases(&mut self) {
         self.add_alias("gpt-4o-latest", "openai/gpt-4o");
         self.add_alias("chatgpt-4o-latest", "openai/gpt-4o");
+        // Claude 3.5 Sonnet was retired 2025-10-28. Sonnet 4.5, the target here, is itself
+        // deprecated and retires 2026-11-30; Anthropic names Sonnet 5.5 as the replacement
+        // for both. Repoint before that date (audit PQ-013) — the routing tests pin this
+        // alias today, so it moves with them, not silently here.
         self.add_alias("claude-3-5-sonnet", "anthropic/claude-sonnet-4-5");
         self.add_alias("claude-sonnet-4-5-20250929", "anthropic/claude-sonnet-4-5");
         self.add_alias("claude-opus-4-5-20251101", "anthropic/claude-opus-4-5");
-        self.add_alias("gemini-flash", "google/gemini-2.5-flash");
+        self.add_alias("claude-haiku-4-5-20251001", "anthropic/claude-haiku-4-5");
+        // Was google/gemini-2.5-flash, which Google no longer serves to new users
+        // (live QA LQ-004). 3.8 Flash is the Flash Google recommends for new work.
+        self.add_alias("gemini-flash", "google/gemini-3.8-flash");
+        // Floating and deprecated Gemini names, pinned to what Google serves for them
+        // today (changelog, 2026-10-25): `gemini-flash-latest` points at
+        // gemini-3.5-flash, whose requests Google routes to gemini-3.6-flash;
+        // gemini-3.7-flash is routed to gemini-3.8-flash. `gemini-pro-latest` last
+        // pointed at gemini-3-pro-preview, shut down 2026-03-09 with
+        // gemini-3.1-pro-preview as its replacement; Google documents no newer target,
+        // so the pinned replacement is an ASSUMPTION recorded in the audit (PQ-004).
+        for (alias, target) in [
+            ("gemini-flash-latest", "google/gemini-3.6-flash"),
+            ("google/gemini-flash-latest", "google/gemini-3.6-flash"),
+            ("gemini-pro-latest", "google/gemini-3.1-pro-preview"),
+            ("google/gemini-pro-latest", "google/gemini-3.1-pro-preview"),
+            ("gemini-3.7-flash", "google/gemini-3.8-flash"),
+            ("google/gemini-3.7-flash", "google/gemini-3.8-flash"),
+            ("gemini-3.5-flash", "google/gemini-3.6-flash"),
+            ("google/gemini-3.5-flash", "google/gemini-3.6-flash"),
+        ] {
+            self.add_alias(alias, target);
+        }
         // Mistral retired the floating `-latest` ids; the aliases keep historical
         // request bodies pricing correctly while the active rows are version-pinned.
         // Both spellings are registered: bare, as Mistral's API accepts, and
@@ -308,10 +430,22 @@ impl PricingTable {
 
         // The bare name resolves to this model unless another provider already claimed
         // it. First registration wins, which keeps `gpt-4o` pointing at OpenAI even after
-        // an aggregator that also serves it is added.
-        self.aliases
-            .entry(bare)
-            .or_insert_with(|| canonical.clone());
+        // an aggregator that also serves it is added — except that an active model takes
+        // the name from an inactive one. Retired rows now stay in the table so they
+        // remain priced; without this, a retired `google/gemini-2.5-flash` loaded first
+        // would keep the bare `gemini-2.5-flash` away from an active Vertex row.
+        let claimed_by_inactive = self
+            .aliases
+            .get(&bare)
+            .and_then(|owner| self.by_canonical.get(owner))
+            .is_some_and(|owner| !owner.is_active && owner.model_id != canonical);
+        if claimed_by_inactive && model.is_active {
+            self.aliases.insert(bare, canonical.clone());
+        } else {
+            self.aliases
+                .entry(bare)
+                .or_insert_with(|| canonical.clone());
+        }
         self.aliases.insert(canonical.clone(), canonical.clone());
         self.by_canonical.insert(canonical, model);
     }
@@ -368,6 +502,49 @@ impl PricingTable {
     /// figure that reaches an invoice goes through this one.
     pub fn cost_of(&self, model: &str, usage: &crate::types::TokenUsage) -> Option<MicroCents> {
         self.get(model).map(|m| m.cost_of(usage))
+    }
+
+    /// What a request actually served by `served_model` is metered at.
+    ///
+    /// [`PricingTable::cost_of`] for a model the table can price. A model it cannot price —
+    /// an unknown id the router passed straight through, a self-hosted custom model — is
+    /// still metered at zero, because there is no honest number to put there, but never
+    /// *silently*: each one logs an error naming the model, so an unpriced production
+    /// model is visible the first time it is served rather than in a reconciliation a
+    /// month later. Every call site used to write `.unwrap_or(MicroCents::ZERO)` with
+    /// nothing said at all (audit PQ-006).
+    pub fn metered_cost(&self, served_model: &str, usage: &crate::types::TokenUsage) -> MicroCents {
+        match self.cost_of(served_model, usage) {
+            Some(cost) => cost,
+            None => {
+                tracing::error!(
+                    model = %served_model,
+                    tokens = usage.total(),
+                    "served model has no price in the pricing table; this request is \
+                     metered at $0 — add the model to model_pricing \
+                     (docs/runbooks/pricing-update.md)"
+                );
+                MicroCents::ZERO
+            }
+        }
+    }
+
+    /// The row stored under exactly this canonical id, ignoring aliases.
+    ///
+    /// [`PricingTable::get`] follows aliases, and some canonical ids are deliberately
+    /// aliased to the model the provider serves in their place (a deprecated Gemini id
+    /// to its successor); audits and tests that need the row itself use this.
+    pub fn get_exact(&self, canonical: &str) -> Option<&ModelPricing> {
+        self.by_canonical.get(canonical)
+    }
+
+    /// Every model in the table, retired ones included.
+    ///
+    /// [`PricingTable::all`] is what the router and the catalogue draw from and holds
+    /// active models only; this is for the loaders, which must carry retired rows forward
+    /// so that a historical record or an explicit request for one still prices.
+    pub fn all_including_inactive(&self) -> impl Iterator<Item = &ModelPricing> {
+        self.by_canonical.values()
     }
 
     /// What this request *would* have cost on the model the caller asked for.
@@ -573,137 +750,310 @@ impl PricingTable {
         // every request the router served on those models was metered at a fraction of
         // its true cost. Individual rows carry the date they were last actually checked.
         //
-        // Three conservative choices, applied consistently, because every one of these
+        // The OpenAI, Anthropic and Google blocks were re-read on 2026-10-25 against the
+        // providers' pricing, model and deprecation pages
+        // (docs/pricing/official-prices-2026-10-25.md). That pass added the models each
+        // provider now leads with (GPT-6, Claude Opus/Sonnet/Haiku 5.5, Gemini 4 Argon and
+        // the 3.5/3.1 Flash-Lite pair), retired what was shut down, and moved every
+        // display name to the provider's own.
+        //
+        // Two conservative choices, applied consistently, because every one of these
         // numbers becomes a savings claim on a customer invoice:
         //
         //   * UNCACHED input rates. Assuming a cache discount we do not always receive
-        //     would understate cost and therefore overstate savings.
-        //   * BASE context tier. Gemini 2.5 Pro charges more above 200k tokens; quoting
-        //     the base rate means long-context requests cost us margin, not the customer.
+        //     would understate cost and therefore overstate savings. Cache rates are set
+        //     per model in the pass below, from each provider's published cache prices.
         //   * PEAK rates for DeepSeek, which halves prices off-peak. Billing the off-peak
         //     rate for a peak-hour request would under-state what the request really cost.
+        //
+        // Long-context bands are not a conservative choice but a real price: they are
+        // attached in the pass below (`long_context_tier_for`).
         let models = vec![
             // ---------------- OpenAI ----------------
-            // developers.openai.com/api/docs/pricing
+            // developers.openai.com/api/docs/pricing (Standard tier), the model pages and
+            // the deprecations page, read 2026-10-25. The GPT-6 family and GPT-5.6 are the
+            // current lineup; GPT-4o/4.1 shut down 2027-01-14, GPT-5/5-mini/5-nano and o3
+            // on 2026-12-11, GPT-5.1 and GPT-5.4 nano on 2027-04-01 — still served until
+            // then, so still priced and routable, and named "(deprecated)".
             m(
-                "openai/gpt-5",
+                "openai/gpt-6-astra",
                 "openai",
-                "GPT-5",
+                "GPT-6 Astra",
+                ModelTier::Frontier,
+                10.00,
+                50.00,
+                1_050_000,
+                true,
+                true,
+                s("OpenAI", "2026-10-25"),
+            ),
+            m(
+                "openai/gpt-6.1-sol",
+                "openai",
+                "GPT-6.1 Sol",
+                ModelTier::Frontier,
+                2.00,
+                10.00,
+                1_050_000,
+                true,
+                true,
+                s("OpenAI", "2026-10-25"),
+            ),
+            m(
+                "openai/gpt-6-sol",
+                "openai",
+                "GPT-6 Sol",
+                ModelTier::Premium,
+                2.00,
+                10.00,
+                1_050_000,
+                true,
+                true,
+                s("OpenAI", "2026-10-25"),
+            ),
+            m(
+                "openai/gpt-6-luna",
+                "openai",
+                "GPT-6 Luna",
+                ModelTier::Cheap,
+                0.10,
+                0.50,
+                1_050_000,
+                true,
+                true,
+                s("OpenAI", "2026-10-25"),
+            ),
+            m(
+                "openai/gpt-5.6-sol",
+                "openai",
+                "GPT-5.6 Sol",
+                ModelTier::Frontier,
+                // Promotional; OpenAI commits to it "at least through November 21, 2026".
+                4.00,
+                20.00,
+                1_050_000,
+                true,
+                true,
+                s("OpenAI", "2026-10-25"),
+            ),
+            m(
+                "openai/gpt-5.6-terra",
+                "openai",
+                "GPT-5.6 Terra",
+                ModelTier::Premium,
+                2.00,
+                12.00,
+                1_050_000,
+                true,
+                true,
+                s("OpenAI", "2026-10-25"),
+            ),
+            m(
+                "openai/gpt-5.6-luna",
+                "openai",
+                "GPT-5.6 Luna",
+                ModelTier::Cheap,
+                0.20,
+                1.20,
+                1_050_000,
+                true,
+                true,
+                s("OpenAI", "2026-10-25"),
+            ),
+            m(
+                "openai/gpt-5.5",
+                "openai",
+                "GPT-5.5",
+                ModelTier::Frontier,
+                5.00,
+                30.00,
+                1_050_000,
+                true,
+                true,
+                s("OpenAI", "2026-10-25"),
+            ),
+            m(
+                "openai/gpt-5.4",
+                "openai",
+                "GPT-5.4",
+                ModelTier::Premium,
+                2.50,
+                15.00,
+                1_050_000,
+                true,
+                true,
+                s("OpenAI", "2026-10-25"),
+            ),
+            m(
+                "openai/gpt-5.4-mini",
+                "openai",
+                "GPT-5.4 mini",
+                ModelTier::Mid,
+                0.75,
+                4.50,
+                400_000,
+                true,
+                true,
+                s("OpenAI", "2026-10-25"),
+            ),
+            m(
+                "openai/gpt-5.4-nano",
+                "openai",
+                "GPT-5.4 nano (deprecated)",
+                ModelTier::Cheap,
+                0.20,
+                1.25,
+                400_000,
+                true,
+                true,
+                s("OpenAI", "2026-10-25"),
+            ),
+            m(
+                "openai/gpt-5.2",
+                "openai",
+                "GPT-5.2",
+                ModelTier::Premium,
+                1.75,
+                14.00,
+                400_000,
+                true,
+                true,
+                s("OpenAI", "2026-10-25"),
+            ),
+            m(
+                "openai/gpt-5.1",
+                "openai",
+                "GPT-5.1 (deprecated)",
                 ModelTier::Frontier,
                 1.25,
                 10.00,
                 400_000,
                 true,
                 true,
-                s("OpenAI", "2026-09-21"),
+                s("OpenAI", "2026-10-25"),
+            ),
+            m(
+                "openai/gpt-5",
+                "openai",
+                "GPT-5 (deprecated)",
+                ModelTier::Frontier,
+                1.25,
+                10.00,
+                400_000,
+                true,
+                true,
+                s("OpenAI", "2026-10-25"),
             ),
             m(
                 "openai/gpt-5-mini",
                 "openai",
-                "GPT-5 mini",
+                "GPT-5 mini (deprecated)",
                 ModelTier::Mid,
                 0.25,
                 2.00,
                 400_000,
                 true,
                 true,
-                s("OpenAI", "2026-09-21"),
+                s("OpenAI", "2026-10-25"),
             ),
             m(
                 "openai/gpt-5-nano",
                 "openai",
-                "GPT-5 nano",
+                "GPT-5 nano (deprecated)",
                 ModelTier::Cheap,
                 0.05,
                 0.40,
                 400_000,
                 true,
                 true,
-                s("OpenAI", "2026-09-21"),
+                s("OpenAI", "2026-10-25"),
             ),
             m(
                 "openai/gpt-4o",
                 "openai",
-                "GPT-4o",
+                "GPT-4o (deprecated)",
                 ModelTier::Premium,
                 2.50,
                 10.00,
                 128_000,
                 true,
                 true,
-                s("OpenAI", "2026-09-21"),
+                s("OpenAI", "2026-10-25"),
             ),
             m(
                 "openai/gpt-4o-mini",
                 "openai",
-                "GPT-4o mini",
+                "GPT-4o mini (deprecated)",
                 ModelTier::Cheap,
                 0.15,
                 0.60,
                 128_000,
                 true,
                 true,
-                s("OpenAI", "2026-09-21"),
+                s("OpenAI", "2026-10-25"),
             ),
             m(
                 "openai/gpt-4.1",
                 "openai",
-                "GPT-4.1",
+                "GPT-4.1 (deprecated)",
                 ModelTier::Premium,
                 2.00,
                 8.00,
                 1_047_576,
                 true,
                 true,
-                s("OpenAI", "2026-09-21"),
+                s("OpenAI", "2026-10-25"),
             ),
             m(
                 "openai/gpt-4.1-mini",
                 "openai",
-                "GPT-4.1 mini",
+                "GPT-4.1 mini (deprecated)",
                 ModelTier::Mid,
                 0.40,
                 1.60,
                 1_047_576,
                 true,
                 true,
-                s("OpenAI", "2026-09-21"),
-            ),
-            m(
-                "openai/gpt-4.1-nano",
-                "openai",
-                "GPT-4.1 nano",
-                ModelTier::Cheap,
-                0.10,
-                0.40,
-                1_047_576,
-                true,
-                true,
-                s("OpenAI", "2026-09-21"),
+                s("OpenAI", "2026-10-25"),
             ),
             m(
                 "openai/o3",
                 "openai",
-                "o3",
+                "o3 (deprecated)",
                 ModelTier::Frontier,
                 2.00,
                 8.00,
                 200_000,
                 true,
                 true,
-                s("OpenAI", "2026-09-21"),
+                s("OpenAI", "2026-10-25"),
+            ),
+            // Shut down by OpenAI on 2026-10-23. Their prices are still printed on the
+            // pricing page, and kept here so a historical record still prices; both are
+            // retired in the pass below.
+            m(
+                "openai/gpt-4.1-nano",
+                "openai",
+                "GPT-4.1 nano (retired)",
+                ModelTier::Cheap,
+                0.10,
+                0.40,
+                1_047_576,
+                true,
+                true,
+                s("OpenAI", "2026-10-25"),
             ),
             m(
                 "openai/o4-mini",
                 "openai",
-                "o4-mini",
+                "o4-mini (retired)",
                 ModelTier::Premium,
                 1.10,
                 4.40,
                 200_000,
                 true,
                 true,
-                s("OpenAI", "2026-09-21"),
+                s("OpenAI", "2026-10-25"),
             ),
             m(
                 "openai/text-embedding-3-small",
@@ -715,7 +1065,7 @@ impl PricingTable {
                 8_191,
                 false,
                 false,
-                s("OpenAI", "2026-09-21"),
+                s("OpenAI", "2026-10-25"),
             ),
             m(
                 "openai/text-embedding-3-large",
@@ -727,14 +1077,13 @@ impl PricingTable {
                 8_191,
                 false,
                 false,
-                s("OpenAI", "2026-09-21"),
+                s("OpenAI", "2026-10-25"),
             ),
             // ---------------- Anthropic ----------------
-            // platform.claude.com/docs/en/about-claude/pricing
-            //
-            // Sonnet 5 at $2/$10 is cheaper than Sonnet 4.5 at $3/$15, so the router now
-            // prefers it — a real saving that exists only because this table is current.
-            // That is the case for the monthly pricing runbook in one line.
+            // platform.claude.com/docs/en/about-claude/pricing, the models overview, each
+            // model's page and the deprecations page, read 2026-10-25. Fable 5.1 and the
+            // 5.5 Opus/Sonnet/Haiku trio are current; the rest are "legacy" (still served,
+            // no retirement date), except Sonnet 4.5, which retires 2026-11-30.
             m(
                 "anthropic/claude-fable-5-1",
                 "anthropic",
@@ -745,7 +1094,7 @@ impl PricingTable {
                 1_000_000,
                 true,
                 true,
-                s("Anthropic", "2026-09-21"),
+                s("Anthropic", "2026-10-25"),
             ),
             m(
                 "anthropic/claude-fable-5",
@@ -757,7 +1106,19 @@ impl PricingTable {
                 1_000_000,
                 true,
                 true,
-                s("Anthropic", "2026-09-21"),
+                s("Anthropic", "2026-10-25"),
+            ),
+            m(
+                "anthropic/claude-opus-5-5",
+                "anthropic",
+                "Claude Opus 5.5",
+                ModelTier::Frontier,
+                4.00,
+                20.00,
+                1_000_000,
+                true,
+                true,
+                s("Anthropic", "2026-10-25"),
             ),
             m(
                 "anthropic/claude-opus-5",
@@ -769,7 +1130,7 @@ impl PricingTable {
                 1_000_000,
                 true,
                 true,
-                s("Anthropic", "2026-09-21"),
+                s("Anthropic", "2026-10-25"),
             ),
             m(
                 "anthropic/claude-opus-4-8",
@@ -781,7 +1142,7 @@ impl PricingTable {
                 1_000_000,
                 true,
                 true,
-                s("Anthropic", "2026-09-21"),
+                s("Anthropic", "2026-10-25"),
             ),
             m(
                 "anthropic/claude-opus-4-7",
@@ -793,7 +1154,7 @@ impl PricingTable {
                 1_000_000,
                 true,
                 true,
-                s("Anthropic", "2026-08-21"),
+                s("Anthropic", "2026-10-25"),
             ),
             m(
                 "anthropic/claude-opus-4-6",
@@ -805,7 +1166,7 @@ impl PricingTable {
                 1_000_000,
                 true,
                 true,
-                s("Anthropic", "2026-08-21"),
+                s("Anthropic", "2026-10-25"),
             ),
             m(
                 "anthropic/claude-opus-4-5",
@@ -814,10 +1175,24 @@ impl PricingTable {
                 ModelTier::Frontier,
                 5.00,
                 25.00,
+                // 200K, not the 1M of the later Opus models; migration 0023 had widened
+                // the live row to 1M with an `ILIKE '%opus%'` rewrite.
                 200_000,
                 true,
                 true,
-                s("Anthropic", "2026-08-21"),
+                s("Anthropic", "2026-10-25"),
+            ),
+            m(
+                "anthropic/claude-sonnet-5-5",
+                "anthropic",
+                "Claude Sonnet 5.5",
+                ModelTier::Premium,
+                2.00,
+                10.00,
+                1_000_000,
+                true,
+                true,
+                s("Anthropic", "2026-10-25"),
             ),
             m(
                 "anthropic/claude-sonnet-5",
@@ -829,7 +1204,7 @@ impl PricingTable {
                 1_000_000,
                 true,
                 true,
-                s("Anthropic", "2026-09-21"),
+                s("Anthropic", "2026-10-25"),
             ),
             m(
                 "anthropic/claude-sonnet-4-6",
@@ -841,19 +1216,33 @@ impl PricingTable {
                 1_000_000,
                 true,
                 true,
-                s("Anthropic", "2026-09-21"),
+                s("Anthropic", "2026-10-25"),
             ),
             m(
                 "anthropic/claude-sonnet-4-5",
                 "anthropic",
-                "Claude Sonnet 4.5",
+                "Claude Sonnet 4.5 (deprecated)",
                 ModelTier::Premium,
                 3.00,
                 15.00,
                 200_000,
                 true,
                 true,
-                s("Anthropic", "2026-08-21"),
+                s("Anthropic", "2026-10-25"),
+            ),
+            m(
+                "anthropic/claude-haiku-5-5",
+                "anthropic",
+                "Claude Haiku 5.5",
+                ModelTier::Cheap,
+                // The price for prompts up to 100,000 tokens; the higher band is attached
+                // as a long-context tier in the pass below.
+                0.10,
+                0.50,
+                1_000_000,
+                true,
+                true,
+                s("Anthropic", "2026-10-25"),
             ),
             m(
                 "anthropic/claude-haiku-4-5",
@@ -865,17 +1254,30 @@ impl PricingTable {
                 200_000,
                 true,
                 true,
-                s("Anthropic", "2026-09-21"),
+                s("Anthropic", "2026-10-25"),
             ),
             // ---------------- Google ----------------
-            // ai.google.dev/gemini-api/docs/pricing — base context tier. Re-verified
-            // 2026-09-21: 3.6 Flash is $0.75/$3.75 (the seed previously carried
-            // $0.30/$2.50, which under-billed every request it served by ~60%), and
-            // 3.1 Pro Preview is $2.00/$12.00 with a >200k tier at $4.00/$18.00.
-            // Google has scheduled a 3.6-Flash increase to $1.50/$7.50 for 2027-01-01;
-            // nothing in this table tracks future-dated changes yet — see the pricing
-            // runbook. Audio-input tokens on the 2.5 Flash pair bill at a higher rate
-            // than the text rates modelled here; the gateway meters text tokens.
+            // ai.google.dev/gemini-api/docs/pricing (paid tier, Standard), the models,
+            // deprecations and changelog pages, read 2026-10-25. Base-tier rates here;
+            // the >200k bands of the Pro models are attached in the pass below.
+            //
+            // Scheduled increases nothing here tracks automatically (see
+            // SCHEDULED_PRICE_CHANGES, which logs an error once one is overdue): Gemini 4
+            // Argon doubles to $4.00/$20.00 on 2026-12-01, 3.6 and 3.8 Flash double to
+            // $1.50/$7.50 on 2027-01-01. Audio-input tokens bill at higher rates than the
+            // text rates modelled here; the gateway meters text tokens.
+            m(
+                "google/gemini-4-argon",
+                "google",
+                "Gemini 4 Argon",
+                ModelTier::Frontier,
+                2.00,
+                10.00,
+                1_048_576,
+                true,
+                true,
+                s("Google", "2026-10-25"),
+            ),
             m(
                 "google/gemini-3.8-flash",
                 "google",
@@ -886,19 +1288,7 @@ impl PricingTable {
                 1_048_576,
                 true,
                 true,
-                s("Google", "2026-09-21"),
-            ),
-            m(
-                "google/gemini-3.7-flash",
-                "google",
-                "Gemini 3.7 Flash",
-                ModelTier::Mid,
-                0.75,
-                3.75,
-                1_048_576,
-                true,
-                true,
-                s("Google", "2026-09-21"),
+                s("Google", "2026-10-25"),
             ),
             m(
                 "google/gemini-3.6-flash",
@@ -910,7 +1300,31 @@ impl PricingTable {
                 1_048_576,
                 true,
                 true,
-                s("Google", "2026-09-21"),
+                s("Google", "2026-10-25"),
+            ),
+            m(
+                "google/gemini-3.5-flash-lite",
+                "google",
+                "Gemini 3.5 Flash-Lite",
+                ModelTier::Cheap,
+                0.30,
+                2.50,
+                1_048_576,
+                true,
+                true,
+                s("Google", "2026-10-25"),
+            ),
+            m(
+                "google/gemini-3.1-flash-lite",
+                "google",
+                "Gemini 3.1 Flash-Lite",
+                ModelTier::Cheap,
+                0.25,
+                1.50,
+                1_048_576,
+                true,
+                true,
+                s("Google", "2026-10-25"),
             ),
             m(
                 "google/gemini-3.1-pro-preview",
@@ -922,45 +1336,78 @@ impl PricingTable {
                 1_048_576,
                 true,
                 true,
-                s("Google", "2026-09-21"),
+                s("Google", "2026-10-25"),
             ),
+            // Deprecated 2026-10-08: Google routes its requests to gemini-3.8-flash and
+            // bills them at that model's rates, and the alias above does the same here.
+            // Retired in the pass below.
+            m(
+                "google/gemini-3.7-flash",
+                "google",
+                "Gemini 3.7 Flash (deprecated)",
+                ModelTier::Mid,
+                0.75,
+                3.75,
+                1_048_576,
+                true,
+                true,
+                s("Google", "2026-10-25"),
+            ),
+            // Google's "legacy Flash model", still priced and served; Google recommends
+            // gemini-3.6-flash instead, so it is retired here (priced, never routed).
+            m(
+                "google/gemini-3-flash-preview",
+                "google",
+                "Gemini 3 Flash Preview (legacy)",
+                ModelTier::Mid,
+                0.50,
+                3.00,
+                1_048_576,
+                true,
+                true,
+                s("Google", "2026-10-25"),
+            ),
+            // Since 2026-09-18 Google serves the 2.5 models only to users who used them
+            // before; a new user's request is a 404 (live QA LQ-004). Still on the price
+            // sheet, so still priced here. They are kept active in this raw seed only
+            // because the offline routing eval and the routing tests replay it with
+            // recorded baselines; every runtime loader retires them through
+            // RETIRED_MODEL_IDS.
             m(
                 "google/gemini-2.5-pro",
                 "google",
-                "Gemini 2.5 Pro",
+                "Gemini 2.5 Pro (existing users only)",
                 ModelTier::Premium,
                 1.25,
                 10.00,
                 1_048_576,
                 true,
                 true,
-                s("Google", "2026-09-21"),
+                s("Google", "2026-10-25"),
             ),
             m(
                 "google/gemini-2.5-flash",
                 "google",
-                "Gemini 2.5 Flash",
+                "Gemini 2.5 Flash (existing users only)",
                 ModelTier::Mid,
                 0.30,
                 2.50,
                 1_048_576,
                 true,
                 true,
-                s("Google", "2026-09-21"),
+                s("Google", "2026-10-25"),
             ),
             m(
                 "google/gemini-2.5-flash-lite",
                 "google",
-                "Gemini 2.5 Flash Lite",
+                "Gemini 2.5 Flash-Lite (existing users only)",
                 ModelTier::Cheap,
                 0.10,
                 0.40,
                 1_048_576,
                 true,
                 true,
-                // Retirement announced for 2026-10-16. Nothing in this pricing table
-                // tracks upcoming provider deprecations; see the audit's pricing section.
-                s("Google", "2026-09-21"),
+                s("Google", "2026-10-25"),
             ),
             // ---------------- Vertex AI ----------------
             // Google's stated policy is that Vertex charges the identical per-token rate
@@ -972,16 +1419,11 @@ impl PricingTable {
             // `google/` rows above, since the primary pricing page did not render through
             // the fetch tool used.
             //
-            // NOT MODELLED, and a real gap: Gemini 2.5 Pro bills prompts over 200K tokens
-            // at $2.50 / $15.00 per Mtok instead of the base $1.25 / $10.00 used below.
-            // `ModelPricing::cost()` has no concept of a context-length-dependent tier —
-            // every request is priced at the flat per-model rate regardless of prompt
-            // size. A request to gemini-2.5-pro (context window 1,048,576 tokens) with a
-            // prompt anywhere past 200K is under-billed by this gateway relative to what
-            // Google actually charges the organisation's own provider account under BYOK.
-            // See the pricing/metering section of the enterprise audit for the fix this
-            // needs; not attempted here because it changes `ModelPricing`'s shape for
-            // every provider, not just Google's.
+            // NOT re-verified by the 2026-10-25 audit, which covered the Gemini API only:
+            // Google's own pricing page now says Vertex (Gemini Enterprise Agent Platform)
+            // prices "may differ" from the Gemini API's, so the parity assumption above
+            // needs its own check (audit PQ-014). The >200K bands of the two Pro rows are
+            // attached in the long-context pass below.
             m(
                 "vertex/gemini-2.5-pro",
                 "vertex",
@@ -1887,80 +2329,24 @@ impl PricingTable {
                 false,
                 s("Mistral", "2026-09-21"),
             ),
-        ];
-
-        // ---- Prompt-cache and long-context rates ------------------------------------
-        //
-        // Applied here rather than as ten more positional arguments on `m()`, which is
-        // already at the limit of what a reader can follow.
-        //
-        // Cache rates are *proportions* of each model's own input rate, not absolute
-        // prices, which is why one arm covers a whole provider and why a base-rate change
-        // cannot leave the cache rate stale behind it.
-        let mut models: Vec<ModelPricing> = models
-            .into_iter()
-            .map(|mut model| {
-                // An embedding model has no prompt cache regardless of provider.
-                if model.model_id.contains("embed") {
-                    model.cache = CachePricing::none();
-                } else {
-                    model.cache = cache_rates_for(&model);
-                }
-                long_context_tier_for(model)
-            })
-            .collect();
-
-        // ---- Retire the dead rows still seeded above --------------------------------
-        //
-        // Each of these keeps its last-public price with a dated source so a
-        // historical usage record can still be priced, but the router must never
-        // select one: the model is free-tier (a $0 row would win every price sort),
-        // enterprise-only, delisted, or discontinued. Mirrored in the database by
-        // the same-flavoured UPDATE in scripts/seed.sql.
-        const RETIRED_SEED_IDS: &[&str] = &[
-            // Z.ai free-tier models: $0 list prices. Active they would win every
-            // cheapness sort and route real traffic onto rate-limited free endpoints,
-            // and $0 makes the savings math degenerate.
-            "zai/glm-4.7-flash",
-            "zai/glm-4.5-flash",
-            // Groq moved the public llama-3.x models behind Enterprise plans.
-            "groq/llama-3.3-70b-versatile",
-            "groq/llama-3.1-8b-instant",
-            // Moonshot discontinued the kimi-k2 generation on 2026-05-25.
-            "moonshot/kimi-k2",
-            // NVIDIA publishes no per-token NIM pricing at all.
-            "nvidia/llama-3.1-nemotron-70b-instruct",
-            "nvidia/llama-3.1-70b-instruct",
-            "nvidia/llama-3.1-8b-instruct",
-            "nvidia/llama-3.1-405b-instruct",
-            "nvidia/llama-3.3-70b-instruct",
-            "nvidia/deepseek-r1",
-            "nvidia/deepseek-v3",
-            // Superseded on Bedrock by Claude Sonnet 4.6 / Haiku 4.5.
-            "bedrock/claude-3-5-sonnet",
-            "bedrock/claude-3-5-haiku",
-            // Delisted from MiniMax's price sheet.
-            "minimax/MiniMax-Text-01",
-            "minimax/abab6.5s-chat",
-            // Absent from xAI's current lineup.
-            "grok/grok-2-latest",
-            "grok/grok-2-vision-1212",
-            "grok/grok-beta",
-            // Off Alibaba's Model Studio billing page.
-            "qwen/qwen2.5-72b-instruct",
-            "qwen/qwen2.5-coder-32b-instruct",
-        ];
-        for model in &mut models {
-            if RETIRED_SEED_IDS.contains(&model.model_id.as_str()) {
-                model.is_active = false;
-            }
-        }
-
-        let mut table = PricingTable::from_models(models);
-
-        // Retired and deprecated models. Retained but INACTIVE, so a historical usage
-        // record can still be priced while the router will never select one.
-        for retired in [
+            // ---------------- Retired at the provider ----------------
+            // Retained so a historical usage record — or an explicit request a provider
+            // still answers on another platform — can still be priced; every one is in
+            // RETIRED_SEED_IDS below, so the router never selects it.
+            m(
+                "openai/gpt-4-turbo",
+                "openai",
+                "GPT-4 Turbo (retired)",
+                ModelTier::Mid,
+                // gpt-4-turbo-2024-04-09, shut down 2026-10-23; still printed on the
+                // pricing page. The live catalogue was offering it (audit PQ-002).
+                10.00,
+                30.00,
+                128_000,
+                true,
+                true,
+                s("OpenAI", "2026-10-25"),
+            ),
             m(
                 "anthropic/claude-opus-4-1",
                 "anthropic",
@@ -1971,7 +2357,7 @@ impl PricingTable {
                 200_000,
                 true,
                 true,
-                s("Anthropic", "2026-08-21"),
+                s("Anthropic", "2026-10-25"),
             ),
             m(
                 "anthropic/claude-3-5-haiku",
@@ -1983,13 +2369,14 @@ impl PricingTable {
                 200_000,
                 true,
                 true,
-                s("Anthropic", "2026-08-21"),
+                s("Anthropic", "2026-10-25"),
             ),
             m(
                 "google/gemini-2.0-flash",
                 "google",
-                "Gemini 2.0 Flash (deprecated)",
+                "Gemini 2.0 Flash (retired)",
                 ModelTier::Cheap,
+                // Shut down 2026-06-01 and gone from the price sheet; last public price.
                 0.10,
                 0.40,
                 1_048_576,
@@ -1999,7 +2386,7 @@ impl PricingTable {
             ),
             // A later commit added these to the provider adapter's accepted-model list
             // (providers/google.rs) without a matching pricing entry. Every cost lookup
-            // in the pipeline does `.unwrap_or(MicroCents::ZERO)` on a miss, so leaving
+            // in the pipeline did `.unwrap_or(MicroCents::ZERO)` on a miss, so leaving
             // these unpriced meant a real request served by either one would be metered
             // at exactly $0 — understating a customer's baseline cost if requested, and
             // silently under-counting spend against their budget if ever served. Retired
@@ -2032,16 +2419,92 @@ impl PricingTable {
                 true,
                 UNVERIFIED.to_string(),
             ),
-        ] {
-            table.insert(ModelPricing {
-                is_active: false,
-                ..retired
-            });
+        ];
+
+        // ---- Prompt-cache and long-context rates ------------------------------------
+        //
+        // Applied here rather than as ten more positional arguments on `m()`, which is
+        // already at the limit of what a reader can follow.
+        //
+        // Cache rates are *proportions* of each model's own input rate, not absolute
+        // prices, which is why one arm covers a whole provider family and why a base-rate
+        // change cannot leave the cache rate stale behind it.
+        let mut models: Vec<ModelPricing> = models
+            .into_iter()
+            .map(|mut model| {
+                // An embedding model has no prompt cache regardless of provider.
+                if model.model_id.contains("embed") {
+                    model.cache = CachePricing::none();
+                } else {
+                    model.cache = cache_rates_for(&model);
+                }
+                long_context_tier_for(model)
+            })
+            .collect();
+
+        // ---- Retire the dead rows still seeded above --------------------------------
+        //
+        // Each of these keeps its last-public price with a dated source so a
+        // historical usage record can still be priced, but the router must never
+        // select one: the model is free-tier (a $0 row would win every price sort),
+        // enterprise-only, delisted, discontinued or shut down. Mirrored in the database
+        // by the same-flavoured UPDATE in scripts/seed.sql and, for the OpenAI,
+        // Anthropic and Google rows, by migration 0027.
+        const RETIRED_SEED_IDS: &[&str] = &[
+            // Z.ai free-tier models: $0 list prices. Active they would win every
+            // cheapness sort and route real traffic onto rate-limited free endpoints,
+            // and $0 makes the savings math degenerate.
+            "zai/glm-4.7-flash",
+            "zai/glm-4.5-flash",
+            // Groq moved the public llama-3.x models behind Enterprise plans.
+            "groq/llama-3.3-70b-versatile",
+            "groq/llama-3.1-8b-instant",
+            // Moonshot discontinued the kimi-k2 generation on 2026-05-25.
+            "moonshot/kimi-k2",
+            // NVIDIA publishes no per-token NIM pricing at all.
+            "nvidia/llama-3.1-nemotron-70b-instruct",
+            "nvidia/llama-3.1-70b-instruct",
+            "nvidia/llama-3.1-8b-instruct",
+            "nvidia/llama-3.1-405b-instruct",
+            "nvidia/llama-3.3-70b-instruct",
+            "nvidia/deepseek-r1",
+            "nvidia/deepseek-v3",
+            // Superseded on Bedrock by Claude Sonnet 4.6 / Haiku 4.5.
+            "bedrock/claude-3-5-sonnet",
+            "bedrock/claude-3-5-haiku",
+            // Delisted from MiniMax's price sheet.
+            "minimax/MiniMax-Text-01",
+            "minimax/abab6.5s-chat",
+            // Absent from xAI's current lineup.
+            "grok/grok-2-latest",
+            "grok/grok-2-vision-1212",
+            "grok/grok-beta",
+            // Off Alibaba's Model Studio billing page.
+            "qwen/qwen2.5-72b-instruct",
+            "qwen/qwen2.5-coder-32b-instruct",
+            // Shut down by OpenAI on 2026-10-23.
+            "openai/gpt-4.1-nano",
+            "openai/o4-mini",
+            "openai/gpt-4-turbo",
+            // Retired by Anthropic (2026-08-05 and 2026-02-19).
+            "anthropic/claude-opus-4-1",
+            "anthropic/claude-3-5-haiku",
+            // Shut down by Google, or deprecated with requests routed to a successor
+            // (3.7 Flash to 3.8 Flash), or a legacy preview Google tells users to leave.
+            "google/gemini-2.0-flash",
+            "google/gemini-1.5-flash",
+            "google/gemini-1.5-pro",
+            "google/gemini-3.7-flash",
+            "google/gemini-3-flash-preview",
+        ];
+        for model in &mut models {
+            if RETIRED_SEED_IDS.contains(&model.model_id.as_str()) {
+                model.is_active = false;
+            }
         }
 
-        // Aliases callers actually send.
-        table.register_default_aliases();
-        table
+        // `from_models` also registers the aliases callers actually send.
+        PricingTable::from_models(models)
     }
 }
 
@@ -2068,43 +2531,199 @@ impl PricingSource {
     }
 }
 
-/// Models the provider no longer serves, which the code seed still lists.
+/// Models the provider no longer serves (or no longer serves to new users), in every
+/// spelling a row for one may carry — canonical and bare.
 ///
 /// Google answers `404 This model models/gemini-2.5-… is no longer available to new users`
 /// for all three 2.5 models (live QA 2026-10-25, LQ-004). Routing to them failed every
 /// time and, before LQ-003 was fixed, tripped Google's circuit for every customer.
 /// Migration 0026 deactivates their database rows; this list keeps the seed from adding
 /// them straight back.
+///
+/// The 2026-10-25 pricing audit extended it to everything OpenAI, Anthropic and Google
+/// have shut down that a database could still hold an active row for — seeded, inserted
+/// by an old migration, or written by the credential test's model discovery, which
+/// re-activates any row it finds on conflict (`repo::batch_upsert_discovered_models`),
+/// so a deactivation in the database alone does not stick. It also holds the floating
+/// and deprecated Gemini names that `PricingTable::register_default_aliases` pins to a
+/// successor, so none of them is offered under its own name. Migration 0027 deactivates
+/// the same ids in the database.
+///
+/// Every runtime loader applies it — [`merge_with_seed`] and [`PricingSnapshot::seed`] —
+/// by marking a row inactive, never by dropping it: a retired model stays priced, so an
+/// explicit request a provider still answers (Gemini 2.5 for a user who used it before,
+/// Opus 4.1 on Bedrock) or a historical record is never metered at $0.
 pub const RETIRED_MODEL_IDS: &[&str] = &[
+    // Google: restricted to existing users since 2026-09-18 (LQ-004).
     "google/gemini-2.5-flash",
     "gemini-2.5-flash",
     "google/gemini-2.5-flash-lite",
     "gemini-2.5-flash-lite",
     "google/gemini-2.5-pro",
     "gemini-2.5-pro",
+    // Google: shut down.
+    "google/gemini-2.0-flash",
+    "gemini-2.0-flash",
+    "google/gemini-2.0-flash-001",
+    "gemini-2.0-flash-001",
+    "google/gemini-2.0-flash-lite",
+    "gemini-2.0-flash-lite",
+    "google/gemini-2.0-flash-lite-001",
+    "gemini-2.0-flash-lite-001",
+    "google/gemini-1.5-flash",
+    "gemini-1.5-flash",
+    "google/gemini-1.5-pro",
+    "gemini-1.5-pro",
+    "google/gemini-3-pro-preview",
+    "gemini-3-pro-preview",
+    "google/gemini-3.1-flash-lite-preview",
+    "gemini-3.1-flash-lite-preview",
+    // Google: deprecated with requests routed to a successor, a legacy preview, and the
+    // floating aliases — each pinned to its successor by an alias.
+    "google/gemini-3.7-flash",
+    "gemini-3.7-flash",
+    "google/gemini-3.5-flash",
+    "gemini-3.5-flash",
+    "google/gemini-3-flash-preview",
+    "gemini-3-flash-preview",
+    "google/gemini-flash-latest",
+    "gemini-flash-latest",
+    "google/gemini-pro-latest",
+    "gemini-pro-latest",
+    // OpenAI: shut down 2026-10-23 (deprecations page, "Legacy GPT model snapshots").
+    "openai/gpt-4.1-nano",
+    "gpt-4.1-nano",
+    "openai/o4-mini",
+    "o4-mini",
+    "openai/o3-mini",
+    "o3-mini",
+    "openai/o1",
+    "o1",
+    "openai/o1-pro",
+    "o1-pro",
+    "openai/gpt-4-turbo",
+    "gpt-4-turbo",
+    "openai/gpt-4-turbo-2024-04-09",
+    "gpt-4-turbo-2024-04-09",
+    "openai/gpt-4-1106-preview",
+    "gpt-4-1106-preview",
+    "openai/gpt-4",
+    "gpt-4",
+    "openai/gpt-4-0613",
+    "gpt-4-0613",
+    "openai/gpt-3.5-turbo",
+    "gpt-3.5-turbo",
+    "openai/gpt-3.5-turbo-0125",
+    "gpt-3.5-turbo-0125",
+    "openai/gpt-4o-2024-05-13",
+    "gpt-4o-2024-05-13",
+    // OpenAI: shut down earlier in 2025-2026.
+    "openai/o1-mini",
+    "o1-mini",
+    "openai/chatgpt-4o-latest",
+    "chatgpt-4o-latest",
+    "openai/codex-mini-latest",
+    "codex-mini-latest",
+    "openai/gpt-5-chat-latest",
+    "gpt-5-chat-latest",
+    "openai/gpt-5.1-chat-latest",
+    "gpt-5.1-chat-latest",
+    "openai/gpt-5.2-chat-latest",
+    "gpt-5.2-chat-latest",
+    "openai/gpt-5.3-chat-latest",
+    "gpt-5.3-chat-latest",
+    "openai/gpt-5-codex",
+    "gpt-5-codex",
+    "openai/gpt-5.1-codex",
+    "gpt-5.1-codex",
+    "openai/gpt-5.1-codex-max",
+    "gpt-5.1-codex-max",
+    "openai/gpt-5.1-codex-mini",
+    "gpt-5.1-codex-mini",
+    "openai/gpt-5.2-codex",
+    "gpt-5.2-codex",
+    "openai/o3-deep-research",
+    "o3-deep-research",
+    "openai/o4-mini-deep-research",
+    "o4-mini-deep-research",
+    "openai/computer-use-preview",
+    "computer-use-preview",
+    "openai/gpt-5.4-cyber",
+    "gpt-5.4-cyber",
+    // Anthropic: retired on the Claude API (model deprecations page).
+    "anthropic/claude-opus-4-1",
+    "claude-opus-4-1",
+    "anthropic/claude-opus-4-1-20250805",
+    "claude-opus-4-1-20250805",
+    "anthropic/claude-opus-4",
+    "claude-opus-4",
+    "anthropic/claude-opus-4-20250514",
+    "claude-opus-4-20250514",
+    "anthropic/claude-sonnet-4",
+    "claude-sonnet-4",
+    "anthropic/claude-sonnet-4-20250514",
+    "claude-sonnet-4-20250514",
+    "anthropic/claude-3-7-sonnet",
+    "claude-3-7-sonnet",
+    "anthropic/claude-3-7-sonnet-20250219",
+    "claude-3-7-sonnet-20250219",
+    "anthropic/claude-3-5-haiku",
+    "claude-3-5-haiku",
+    "anthropic/claude-3-5-haiku-20241022",
+    "claude-3-5-haiku-20241022",
+    "anthropic/claude-3-haiku",
+    "claude-3-haiku",
+    "anthropic/claude-3-haiku-20240307",
+    "claude-3-haiku-20240307",
+    "anthropic/claude-3-5-sonnet",
+    "claude-3-5-sonnet",
+    "anthropic/claude-3-5-sonnet-20240620",
+    "claude-3-5-sonnet-20240620",
+    "anthropic/claude-3-5-sonnet-20241022",
+    "claude-3-5-sonnet-20241022",
+    "anthropic/claude-3-opus",
+    "claude-3-opus",
+    "anthropic/claude-3-opus-20240229",
+    "claude-3-opus-20240229",
 ];
 
+/// Whether `model_id` is retired at its provider (see [`RETIRED_MODEL_IDS`]).
+pub fn is_retired(model_id: &str) -> bool {
+    RETIRED_MODEL_IDS.contains(&model_id)
+}
+
 /// The live table's models: the database's, plus seed models the database has never
-/// heard of.
+/// heard of, with every retired model marked inactive.
 ///
 /// `known_ids` is every model the database has a current row for, **active or not**.
 /// Using only the active ids — as both loaders did — meant a model deactivated in the
 /// database was missing from the set and came straight back from the seed as active, so
 /// deactivation never worked (audit A-029).
+///
+/// Inactive rows are carried, not dropped. `repo::load_pricing` used to skip them and this
+/// function used to remove retired ones, which left a deactivated model with no price at
+/// all: the router passes an unpriced model straight through, so an explicit request for
+/// one the provider still answers was served and metered at $0 (audit PQ-003). Inactive
+/// models never reach the router's candidate set or the catalogue — both read
+/// [`PricingTable::all`] — but they still price.
 pub fn merge_with_seed(
     mut models: Vec<ModelPricing>,
     known_ids: &std::collections::HashSet<String>,
 ) -> Vec<ModelPricing> {
     let present: std::collections::HashSet<String> =
         models.iter().map(|m| m.model_id.clone()).collect();
-    for seed_model in PricingTable::with_seed_data().all() {
+    for seed_model in PricingTable::with_seed_data().all_including_inactive() {
         let id = seed_model.model_id.as_str();
-        if known_ids.contains(id) || present.contains(id) || RETIRED_MODEL_IDS.contains(&id) {
+        if known_ids.contains(id) || present.contains(id) {
             continue;
         }
         models.push(seed_model.clone());
     }
-    models.retain(|m| !RETIRED_MODEL_IDS.contains(&m.model_id.as_str()));
+    for model in &mut models {
+        if is_retired(&model.model_id) {
+            model.is_active = false;
+        }
+    }
     models
 }
 
@@ -2123,9 +2742,16 @@ pub struct PricingSnapshot {
 
 impl PricingSnapshot {
     /// The development bootstrap: seed data, timestamped now.
+    ///
+    /// Built through [`merge_with_seed`] with no database rows, so the seed fallback — no
+    /// `DATABASE_URL`, or an empty `model_pricing` — retires exactly what a database-backed
+    /// replica retires, instead of offering models the provider has shut down.
     pub fn seed() -> PricingSnapshot {
         PricingSnapshot {
-            table: Arc::new(PricingTable::with_seed_data()),
+            table: Arc::new(PricingTable::from_models(merge_with_seed(
+                Vec::new(),
+                &std::collections::HashSet::new(),
+            ))),
             loaded_at: Utc::now(),
             source: PricingSource::SeedFallback,
         }
@@ -2265,40 +2891,48 @@ fn cache_rates_for(model: &ModelPricing) -> CachePricing {
         .unwrap_or(&model.model_id);
     match model.provider.as_str() {
         // Anthropic: reads at 10% of input, writes at 125% (the cost of populating a
-        // five-minute cache entry). Fable 5.1 introduced a cheaper read class at 2.5%,
-        // which no other model in the family has. Verified 2026-09-21.
-        "anthropic" => {
-            if bare == "claude-fable-5-1" {
-                CachePricing {
-                    read_bp: 250,
-                    write_bp: 12_500,
-                }
-            } else {
-                CachePricing::anthropic()
-            }
-        }
-        // OpenAI charges nothing to write the cache anywhere. Reads: gpt-5 family at
-        // 10% of input, gpt-4o family at 50%, everything else (gpt-4.1, o3, o4-mini)
-        // at 25%. Verified 2026-09-21.
+        // five-minute cache entry, the only lifetime the adapter creates). Two cheaper
+        // read classes: 2.5% on Fable 5.1, 5% on Opus 5.5 and Sonnet 5.5. Verified
+        // 2026-10-25 against the pricing page's cache table and footnotes.
+        "anthropic" => CachePricing {
+            read_bp: match bare {
+                "claude-fable-5-1" => 250,
+                "claude-opus-5-5" | "claude-sonnet-5-5" => 500,
+                _ => 1_000,
+            },
+            write_bp: 12_500,
+        },
+        // OpenAI, verified 2026-10-25 against the pricing table and the prompt-caching
+        // guide. GPT-5.6 and later (the GPT-6 family included) charge for cache writes —
+        // 1.25x input for the default 30-minute lifetime, the only one Chat Completions
+        // can create — and read at 10% (5% on GPT-6.1 Sol). Earlier models make no
+        // separate write charge and read at 10% (GPT-5 to 5.5), 25% (GPT-4.1, o3,
+        // o4-mini) or 50% (GPT-4o). GPT-4 Turbo and older have no cached price at all.
+        // The family is matched by name prefix, so the more specific prefixes come first.
         "openai" => {
-            let read_bp = if bare.starts_with("gpt-5") {
-                1_000
+            let (read_bp, write_bp) = if bare.starts_with("gpt-6.1-sol") {
+                (500, 12_500)
+            } else if bare.starts_with("gpt-6") || bare.starts_with("gpt-5.6") {
+                (1_000, 12_500)
+            } else if bare.starts_with("gpt-5") {
+                (1_000, 10_000)
             } else if bare.starts_with("gpt-4o") {
-                5_000
+                (5_000, 10_000)
+            } else if bare.starts_with("gpt-4.1") || bare == "o3" || bare == "o4-mini" {
+                (2_500, 10_000)
             } else {
-                2_500
+                (10_000, 10_000)
             };
-            CachePricing {
-                read_bp,
-                write_bp: 10_000,
-            }
+            CachePricing { read_bp, write_bp }
         }
         // Google AI Studio and Vertex bill identically: implicit cache reads at 10% of
         // input, no separate write charge. (Previously seeded at 25% — a stale figure
-        // that over-billed every cached token two and a half times.) Verified
-        // 2026-09-21.
+        // that over-billed every cached token two and a half times.) Gemini 4 Argon reads
+        // at 5% ($0.10 against $2.00). Verified 2026-10-25 for the Gemini API; Vertex's
+        // parity is not re-verified (PQ-014). Explicit-cache *storage* is billed per
+        // token-hour, not per request, and is not something the gateway creates.
         "google" | "vertex" => CachePricing {
-            read_bp: 1_000,
+            read_bp: if bare == "gemini-4-argon" { 500 } else { 1_000 },
             write_bp: 10_000,
         },
         // Z.ai GLM: implicit cache reads at 20% of input, no separate write charge.
@@ -2380,10 +3014,11 @@ fn cache_rates_for(model: &ModelPricing) -> CachePricing {
 /// The long-context second pricing band a seed row carries, if its model has one.
 ///
 /// The models here all publish two rates: a headline rate for prompts up to a
-/// threshold, and a higher rate for the *whole* prompt once it crosses it — Google and
-/// xAI bill this way, against context windows several times the threshold. A flat
-/// price under-bills every long-context request on a model sold specifically for long
-/// context, so each row here carries its real second band.
+/// threshold, and a higher rate for the *whole* request once it crosses it — Google,
+/// OpenAI, Anthropic (Haiku 5.5) and xAI bill this way, against context windows several
+/// times the threshold. A flat price under-bills every long-context request on a model
+/// sold specifically for long context, so each row here carries its real second band.
+/// Thresholds are "strictly more than" ([`LongContextTier::threshold_tokens`]).
 fn long_context_tier_for(model: ModelPricing) -> ModelPricing {
     let bare = model
         .model_id
@@ -2391,22 +3026,112 @@ fn long_context_tier_for(model: ModelPricing) -> ModelPricing {
         .map(|(_, bare)| bare)
         .unwrap_or(&model.model_id);
     match (model.provider.as_str(), bare) {
-        // Gemini Pro tiers double in price past 200k: 2.5 Pro to $2.50/$15.00, 3.1 Pro
-        // Preview to $4.00/$18.00. Verified 2026-09-21.
+        // Gemini Pro tiers rise past 200k ("prompts > 200k tokens"): 2.5 Pro to
+        // $2.50/$15.00, 3.1 Pro Preview to $4.00/$18.00. Verified 2026-10-25.
         ("google" | "vertex", "gemini-2.5-pro") => with_long_context(model, 200_000, 2.50, 15.00),
         ("google" | "vertex", "gemini-3.1-pro-preview") => {
             with_long_context(model, 200_000, 4.00, 18.00)
         }
-        // xAI bills ALL tokens at the higher band once the prompt reaches 200k.
-        // 4.6/4.5: $4.00/$12.00; 4.3: $2.50/$5.00. Verified 2026-09-21.
-        ("grok", "grok-4.6" | "grok-4.5") => with_long_context(model, 200_000, 4.00, 12.00),
-        ("grok", "grok-4.3") => with_long_context(model, 200_000, 2.50, 5.00),
+        // OpenAI: ">272K input tokens" bills the full request at 2x input (and cache) and
+        // 1.5x output, on the GPT-6 family, GPT-5.6, GPT-5.5 and GPT-5.4. Verified
+        // 2026-10-25 against the pricing table's long-context columns.
+        ("openai", "gpt-6-astra") => with_long_context(model, 272_000, 20.00, 75.00),
+        ("openai", "gpt-6.1-sol" | "gpt-6-sol") => with_long_context(model, 272_000, 4.00, 15.00),
+        ("openai", "gpt-6-luna") => with_long_context(model, 272_000, 0.20, 0.75),
+        ("openai", "gpt-5.6-sol") => with_long_context(model, 272_000, 8.00, 30.00),
+        ("openai", "gpt-5.6-terra") => with_long_context(model, 272_000, 4.00, 18.00),
+        ("openai", "gpt-5.6-luna") => with_long_context(model, 272_000, 0.40, 1.80),
+        ("openai", "gpt-5.5") => with_long_context(model, 272_000, 10.00, 45.00),
+        ("openai", "gpt-5.4") => with_long_context(model, 272_000, 5.00, 22.50),
+        // Claude Haiku 5.5 is priced by prompt length: over 100,000 tokens (cache reads
+        // and writes included) the whole request bills at $0.50/$2.50. Every other
+        // current Claude model bills its full 1M window at the standard rate. Verified
+        // 2026-10-25.
+        ("anthropic", "claude-haiku-5-5") => with_long_context(model, 100_000, 0.50, 2.50),
+        // xAI bills ALL tokens at the higher band once the prompt *reaches* 200k, hence
+        // 199,999 under the strictly-more-than rule. 4.6/4.5: $4.00/$12.00; 4.3:
+        // $2.50/$5.00. Verified 2026-09-21 (outside the 2026-10-25 audit).
+        ("grok", "grok-4.6" | "grok-4.5") => with_long_context(model, 199_999, 4.00, 12.00),
+        ("grok", "grok-4.3") => with_long_context(model, 199_999, 2.50, 5.00),
         // MiniMax M3 doubles past 512k of prompt: $0.60/$2.40 is the *list* rate, kept
         // rather than the promo'd effective rate so a promo withdrawal cannot silently
         // under-bill. Verified 2026-09-21.
         ("minimax", "MiniMax-M3") => with_long_context(model, 524_288, 0.60, 2.40),
         _ => model,
     }
+}
+
+/// A provider price change announced for a future date.
+///
+/// The pricing table holds one price per model and nothing applies a dated change on its
+/// own: a human has to commit the new price (the runbook's SQL) on the day. These are
+/// the announced changes on the 2026-10-25 price sheets, so the gateway can say loudly
+/// when one is overdue — [`overdue_price_changes`] — instead of quietly billing the old
+/// rate after the provider has moved (audit PQ-010).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScheduledPriceChange {
+    pub model_id: &'static str,
+    /// First UTC day the provider bills the new price.
+    pub effective_from: chrono::NaiveDate,
+    pub input_per_mtok_mc: i64,
+    pub output_per_mtok_mc: i64,
+}
+
+/// Announced provider price changes still ahead on 2026-10-25.
+pub fn scheduled_price_changes() -> Vec<ScheduledPriceChange> {
+    let day = |y, m, d| chrono::NaiveDate::from_ymd_opt(y, m, d).expect("valid date");
+    vec![
+        // Gemini 4 Argon: "$2.00 through November 30, 2026. $4.00 starting December 1".
+        ScheduledPriceChange {
+            model_id: "google/gemini-4-argon",
+            effective_from: day(2026, 12, 1),
+            input_per_mtok_mc: 4_000_000,
+            output_per_mtok_mc: 20_000_000,
+        },
+        // Gemini 3.8 and 3.6 Flash: "$0.75 through December 31, 2026. $1.50 starting
+        // January 1, 2027" (output $3.75 -> $7.50).
+        ScheduledPriceChange {
+            model_id: "google/gemini-3.8-flash",
+            effective_from: day(2027, 1, 1),
+            input_per_mtok_mc: 1_500_000,
+            output_per_mtok_mc: 7_500_000,
+        },
+        ScheduledPriceChange {
+            model_id: "google/gemini-3.6-flash",
+            effective_from: day(2027, 1, 1),
+            input_per_mtok_mc: 1_500_000,
+            output_per_mtok_mc: 7_500_000,
+        },
+    ]
+}
+
+/// One line per announced price change whose date has passed while `table` still bills
+/// something other than the announced price. Empty when nothing is overdue.
+pub fn overdue_price_changes(table: &PricingTable, today: chrono::NaiveDate) -> Vec<String> {
+    scheduled_price_changes()
+        .into_iter()
+        .filter(|change| today >= change.effective_from)
+        .filter_map(|change| {
+            let model = table.get_exact(change.model_id)?;
+            let current = (
+                model.input_per_mtok.as_i64(),
+                model.output_per_mtok.as_i64(),
+            );
+            let announced = (change.input_per_mtok_mc, change.output_per_mtok_mc);
+            (current != announced).then(|| {
+                format!(
+                    "{}: the provider bills {}/{} µ¢ per Mtok from {}, the table still bills \
+                     {}/{} — apply the scheduled change in docs/runbooks/pricing-update.md",
+                    change.model_id,
+                    announced.0,
+                    announced.1,
+                    change.effective_from,
+                    current.0,
+                    current.1,
+                )
+            })
+        })
+        .collect()
 }
 
 /// Strip a trailing `-YYYY-MM-DD` snapshot suffix, if present.
@@ -2500,21 +3225,109 @@ mod tests {
 
     #[test]
     fn lq004_retired_models_never_reach_the_live_table() {
+        // Changed by the 2026-10-25 pricing audit (PQ-003): a retired model used to be
+        // dropped from the merged table, which left it unpriced, and the router passes an
+        // unpriced model straight through and meters it at $0. It is now carried as
+        // inactive: still never routable (the router and the catalogue read `all()`,
+        // which holds active models only), but priced.
         let seed_only = merge_with_seed(Vec::new(), &Default::default());
-        let retired_row = table()
-            .get("google/gemini-2.5-flash")
+        let mut retired_row = table()
+            .get_exact("google/gemini-2.5-flash")
             .expect("seeded")
             .clone();
+        // A database row discovery re-activated: still retired.
+        retired_row.is_active = true;
         let with_db_row = merge_with_seed(vec![retired_row], &Default::default());
         for merged in [seed_only, with_db_row] {
             for retired in RETIRED_MODEL_IDS {
                 assert!(
-                    !merged.iter().any(|m| m.model_id == *retired),
+                    !merged.iter().any(|m| m.model_id == *retired && m.is_active),
                     "{retired} is retired at the provider and must not be routable"
                 );
             }
             assert!(merged.iter().any(|m| m.model_id == "openai/gpt-4o-mini"));
+
+            let live = PricingTable::from_models(merged);
+            assert!(!live.all().any(|m| is_retired(&m.model_id)));
+            let flash = live
+                .get_exact("google/gemini-2.5-flash")
+                .expect("a retired model stays in the table");
+            assert_eq!(
+                flash.cost(1_000_000, 0),
+                MicroCents(300_000),
+                "and stays priced at its last official rate"
+            );
         }
+    }
+
+    #[test]
+    fn pq003_merge_keeps_a_deactivated_database_row_priced() {
+        // Repro: a database row deactivated by an operator (or migration 0026/0027) used to
+        // be skipped by `load_pricing`, so the model vanished from the table, the router
+        // passed an explicit request for it straight through as "not in the pricing
+        // table", and the request was metered at $0 while the provider billed it.
+        let mut deactivated = table().get_exact("openai/gpt-4o").expect("seeded").clone();
+        deactivated.is_active = false;
+        let known: std::collections::HashSet<String> = ["openai/gpt-4o".to_string()].into();
+        let live = PricingTable::from_models(merge_with_seed(vec![deactivated], &known));
+
+        assert!(
+            !live.all().any(|m| m.model_id == "openai/gpt-4o"),
+            "a deactivated model is never routed to or listed"
+        );
+        let usage = crate::types::TokenUsage {
+            input_tokens: 1_000,
+            output_tokens: 500,
+            ..Default::default()
+        };
+        assert_eq!(
+            live.cost_of("openai/gpt-4o", &usage),
+            Some(MicroCents(7_500)),
+            "but an explicit request for it is still billed at its price"
+        );
+    }
+
+    #[test]
+    fn pq003_an_active_model_takes_a_bare_name_from_a_retired_one() {
+        // Retired rows now stay in the table. The bare `gemini-2.5-flash` must still reach
+        // an *active* model serving that name (Vertex) rather than the retired Gemini API
+        // row that happened to be inserted first.
+        let mut table = PricingTable::new();
+        let mut retired = table_row("google/gemini-2.5-flash");
+        retired.is_active = false;
+        table.insert(retired);
+        table.insert(table_row("vertex/gemini-2.5-flash"));
+        assert_eq!(
+            table.resolve("gemini-2.5-flash"),
+            Some("vertex/gemini-2.5-flash")
+        );
+
+        // And the reverse order keeps the active owner.
+        let mut table = PricingTable::new();
+        table.insert(table_row("vertex/gemini-2.5-flash"));
+        let mut retired = table_row("google/gemini-2.5-flash");
+        retired.is_active = false;
+        table.insert(retired);
+        assert_eq!(
+            table.resolve("gemini-2.5-flash"),
+            Some("vertex/gemini-2.5-flash")
+        );
+    }
+
+    fn table_row(id: &str) -> ModelPricing {
+        let provider = id.split_once('/').map(|(p, _)| p).unwrap_or("test");
+        m(
+            id,
+            provider,
+            id,
+            ModelTier::Mid,
+            1.0,
+            2.0,
+            128_000,
+            true,
+            true,
+            "test".into(),
+        )
     }
 
     // ---------------------------------------------------------------------------
@@ -2640,29 +3453,62 @@ mod tests {
         // The tier that did not exist. Gemini 2.5 Pro doubles its input rate past 200k
         // against a 1,048,576-token window, so a flat price under-bills exactly the
         // long-context requests the model is sold for.
+        //
+        // Changed by the 2026-10-25 pricing audit: Google bills "prompts <= 200k tokens"
+        // at the base rate, so exactly 200,000 is the last base-rate prompt and 200,001 the
+        // first long one. The tier used to switch at 200,000 itself.
         let t = table();
-        let model = t.get("google/gemini-2.5-pro").expect("seeded");
+        let model = t.get_exact("google/gemini-2.5-pro").expect("seeded");
 
         let per_token_below = model
-            .cost_of(&crate::types::TokenUsage {
-                input_tokens: 199_999,
-                ..Default::default()
-            })
-            .as_i64() as f64
-            / 199_999.0;
-        let per_token_above = model
             .cost_of(&crate::types::TokenUsage {
                 input_tokens: 200_000,
                 ..Default::default()
             })
             .as_i64() as f64
             / 200_000.0;
+        let per_token_above = model
+            .cost_of(&crate::types::TokenUsage {
+                input_tokens: 200_001,
+                ..Default::default()
+            })
+            .as_i64() as f64
+            / 200_001.0;
 
         assert!(
             per_token_above > per_token_below * 1.9,
             "past the threshold the input rate roughly doubles: {per_token_below} -> \
              {per_token_above}"
         );
+        // $1.25 x 0.2M exactly, and $2.50 x 200,001 tokens.
+        assert_eq!(model.cost(200_000, 0), MicroCents(250_000));
+        assert_eq!(model.cost(200_001, 0), MicroCents(500_003));
+    }
+
+    #[test]
+    fn pq009_a_prompt_exactly_at_a_long_context_threshold_bills_at_the_base_rate() {
+        // Every provider here words its threshold as "over N" / "<= N is short":
+        // Google 200k, OpenAI 272K, Anthropic 100,000 (Haiku 5.5). The table switched
+        // tiers at N itself, over-billing a prompt of exactly N by the whole difference.
+        let t = table();
+        for (id, threshold) in [
+            ("google/gemini-3.1-pro-preview", 200_000u64),
+            ("openai/gpt-6-astra", 272_000),
+            ("anthropic/claude-haiku-5-5", 100_000),
+        ] {
+            let model = t.get_exact(id).expect("seeded");
+            assert_eq!(
+                model.rates_for(threshold),
+                (model.input_per_mtok, model.output_per_mtok),
+                "{id}: a prompt of exactly {threshold} tokens is a base-rate prompt"
+            );
+            let tier = model.long_context.expect("has a long-context band");
+            assert_eq!(
+                model.rates_for(threshold + 1),
+                (tier.input_per_mtok, tier.output_per_mtok),
+                "{id}: one token more is a long-context prompt"
+            );
+        }
     }
 
     #[test]
@@ -3107,5 +3953,519 @@ mod tests {
         assert!(cost > MicroCents::ZERO);
         // $15 + $75 = $90.00 = 90_000_000 micro-cents
         assert_eq!(cost, MicroCents(90_000_000));
+    }
+}
+
+/// The seed checked against the providers' own price sheets.
+///
+/// `docs/pricing/official-prices-2026-10-25.json` is the machine-readable record of what
+/// OpenAI, Anthropic and Google publish (read 2026-10-25, every figure traced to a URL in
+/// `docs/pricing/official-prices-2026-10-25.md`). These tests fail the moment the seed
+/// disagrees with it in any number the gateway bills from, and price a request on every
+/// model twice — once through this table, once by hand from the sheet's own absolute
+/// cache and long-context prices — so a wrong basis-point derivation cannot hide.
+#[cfg(test)]
+mod official_prices {
+    use super::*;
+    use crate::types::TokenUsage;
+    use serde_json::Value;
+
+    const OFFICIAL: &str = include_str!("../../../../docs/pricing/official-prices-2026-10-25.json");
+
+    fn official_models() -> Vec<Value> {
+        let sheet: Value = serde_json::from_str(OFFICIAL).expect("the official sheet parses");
+        sheet["models"].as_array().expect("a models array").clone()
+    }
+
+    /// The table a deployment actually serves from when no database row overrides the
+    /// seed: retirements applied.
+    fn runtime_table() -> PricingTable {
+        PricingTable::from_models(merge_with_seed(Vec::new(), &Default::default()))
+    }
+
+    fn int(value: &Value, field: &str, id: &str) -> i64 {
+        value[field]
+            .as_i64()
+            .unwrap_or_else(|| panic!("{id}: `{field}` is not an integer"))
+    }
+
+    /// A cache price as basis points of its input price; `null` means none is published,
+    /// which bills at the full input rate.
+    fn bp(price: &Value, input: i64, id: &str) -> u32 {
+        match price.as_i64() {
+            None => 10_000,
+            Some(price) => {
+                assert_eq!(
+                    (price * 10_000) % input,
+                    0,
+                    "{id}: {price} is not a whole number of basis points of {input}"
+                );
+                (price * 10_000 / input) as u32
+            }
+        }
+    }
+
+    /// One line item, independently of `MicroCents`: price x tokens / 1M, rounded half up.
+    fn line(price_per_mtok: i64, tokens: u64) -> i64 {
+        ((price_per_mtok as i128 * tokens as i128 + 500_000) / 1_000_000) as i64
+    }
+
+    /// What the official sheet says this usage costs.
+    fn official_cost(model: &Value, usage: &TokenUsage) -> i64 {
+        let id = model["id"].as_str().unwrap();
+        let long = &model["long_context"];
+        let in_long = long.is_object() && usage.total_input() > int(long, "over_tokens", id) as u64;
+        let band = if in_long { long } else { model };
+        let input = int(band, "input", id);
+        let cached = band["cached_input"].as_i64().unwrap_or(input);
+        let write = band["cache_write"].as_i64().unwrap_or(input);
+        line(input, usage.input_tokens)
+            + line(cached, usage.cached_input_tokens)
+            + line(write, usage.cache_write_tokens)
+            + line(int(band, "output", id), usage.output_tokens)
+    }
+
+    fn usage(input_tokens: u64, output_tokens: u64) -> TokenUsage {
+        TokenUsage {
+            input_tokens,
+            output_tokens,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pq001_every_official_model_is_seeded_with_its_official_price() {
+        let table = runtime_table();
+        let models = official_models();
+        assert!(models.len() >= 40, "the sheet lists every priced model");
+        for model in &models {
+            let id = model["id"].as_str().unwrap();
+            let row = table
+                .get_exact(id)
+                .unwrap_or_else(|| panic!("{id} is on the official sheet but not seeded"));
+            let input = int(model, "input", id);
+
+            assert_eq!(row.input_per_mtok.as_i64(), input, "{id}: input price");
+            assert_eq!(
+                row.output_per_mtok.as_i64(),
+                int(model, "output", id),
+                "{id}: output price"
+            );
+            assert_eq!(
+                row.cache.read_bp,
+                bp(&model["cached_input"], input, id),
+                "{id}: cache-read price"
+            );
+            assert_eq!(
+                row.cache.write_bp,
+                bp(&model["cache_write"], input, id),
+                "{id}: cache-write price"
+            );
+            assert_eq!(
+                row.context_window as i64,
+                int(model, "context_window", id),
+                "{id}: context window"
+            );
+            assert_eq!(
+                row.tier.as_str(),
+                model["tier"].as_str().unwrap(),
+                "{id}: tier"
+            );
+            assert_eq!(
+                row.display_name,
+                model["display_name"].as_str().unwrap(),
+                "{id}: display name"
+            );
+            assert_eq!(
+                row.is_active,
+                model["in_catalogue"].as_bool().unwrap(),
+                "{id}: offered and routed exactly when the provider still serves it"
+            );
+            assert_eq!(
+                row.supports_vision,
+                model["vision"].as_bool().unwrap(),
+                "{id}"
+            );
+            assert_eq!(
+                row.supports_tools,
+                model["tools"].as_bool().unwrap(),
+                "{id}"
+            );
+            assert_eq!(
+                row.supports_chat,
+                model["chat"].as_bool().unwrap_or(true),
+                "{id}: chat capability"
+            );
+            assert!(
+                row.source.contains("2026-10-25") || !row.is_active,
+                "{id}: an active row carries the date it was verified: {}",
+                row.source
+            );
+
+            match (&row.long_context, model["long_context"].as_object()) {
+                (None, None) => {}
+                (Some(tier), Some(_)) => {
+                    let long = &model["long_context"];
+                    assert_eq!(
+                        tier.threshold_tokens as i64,
+                        int(long, "over_tokens", id),
+                        "{id}: long-context threshold"
+                    );
+                    assert_eq!(tier.input_per_mtok.as_i64(), int(long, "input", id), "{id}");
+                    assert_eq!(
+                        tier.output_per_mtok.as_i64(),
+                        int(long, "output", id),
+                        "{id}"
+                    );
+                    // The long band's cache prices are the same proportions of its input
+                    // price, which is what lets one pair of basis points serve both.
+                    let long_input = int(long, "input", id);
+                    assert_eq!(row.cache.read_bp, bp(&long["cached_input"], long_input, id));
+                    assert_eq!(row.cache.write_bp, bp(&long["cache_write"], long_input, id));
+                }
+                (ours, theirs) => {
+                    panic!("{id}: long-context band {ours:?} disagrees with the sheet {theirs:?}")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pq001_every_official_model_bills_the_official_price_times_tokens() {
+        // Two requests per model, both mixing every token class: one under the smallest
+        // long-context threshold on the sheet (Haiku 5.5's 100,000), one over the
+        // largest (OpenAI's 272,000). Odd counts so a rounding difference would show.
+        let table = runtime_table();
+        let short = TokenUsage {
+            input_tokens: 61_237,
+            cached_input_tokens: 23_457,
+            cache_write_tokens: 4_321,
+            output_tokens: 9_877,
+            estimated: false,
+        };
+        let long = TokenUsage {
+            input_tokens: 251_237,
+            ..short
+        };
+        for model in official_models() {
+            let id = model["id"].as_str().unwrap();
+            let row = table.get_exact(id).unwrap();
+            for usage in [short, long] {
+                assert_eq!(
+                    row.cost_of(&usage).as_i64(),
+                    official_cost(&model, &usage),
+                    "{id}: {usage:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pq001_the_demo_models_cost_what_the_providers_bill_to_the_micro_cent() {
+        // Hand-worked, so the founder can check them on paper (micro-dollars; $1 =
+        // 1,000,000).
+        let table = runtime_table();
+        let cost = |id: &str, usage: TokenUsage| table.cost_of(id, &usage).unwrap().as_i64();
+
+        // GPT-6 Astra, 2,000 prompt tokens of which 1,000 cache reads, 1,500 completion
+        // tokens (1,000 of them reasoning, which OpenAI counts inside completion_tokens):
+        // 1,000 x $10 + 1,000 x $1 + 1,500 x $50 per Mtok = $0.010 + $0.001 + $0.075.
+        assert_eq!(
+            cost(
+                "openai/gpt-6-astra",
+                TokenUsage {
+                    input_tokens: 1_000,
+                    cached_input_tokens: 1_000,
+                    output_tokens: 1_500,
+                    ..Default::default()
+                }
+            ),
+            86_000
+        );
+        // GPT-6 Luna, 1,000 in / 1,000 out: $0.0001 + $0.0005.
+        assert_eq!(cost("openai/gpt-6-luna", usage(1_000, 1_000)), 600);
+        // GPT-4o mini, 1,000 in / 1,000 out: $0.00015 + $0.0006.
+        assert_eq!(cost("openai/gpt-4o-mini", usage(1_000, 1_000)), 750);
+
+        // Claude Sonnet 5.5: 50 uncached + 8,000 cache reads + 1,200 cache writes (5 min),
+        // 500 output: 50 x $2 + 8,000 x $0.10 + 1,200 x $2.50 + 500 x $10 per Mtok.
+        assert_eq!(
+            cost(
+                "anthropic/claude-sonnet-5-5",
+                TokenUsage {
+                    input_tokens: 50,
+                    cached_input_tokens: 8_000,
+                    cache_write_tokens: 1_200,
+                    output_tokens: 500,
+                    estimated: false,
+                }
+            ),
+            100 + 800 + 3_000 + 5_000
+        );
+        // Claude Haiku 5.5 over 100,000 prompt tokens: the whole request at $0.50/$2.50.
+        assert_eq!(
+            cost("anthropic/claude-haiku-5-5", usage(150_000, 1_000)),
+            77_500
+        );
+        // ...and at 100,000 exactly, the $0.10/$0.50 price.
+        assert_eq!(
+            cost("anthropic/claude-haiku-5-5", usage(100_000, 1_000)),
+            10_500
+        );
+        // Claude Fable 5.1 cache reads at 2.5%: 40,000 x $0.25.
+        assert_eq!(
+            cost(
+                "anthropic/claude-fable-5-1",
+                TokenUsage {
+                    cached_input_tokens: 40_000,
+                    ..Default::default()
+                }
+            ),
+            10_000
+        );
+
+        // Gemini 3.8 Flash, 10,000-token prompt of which 4,000 cached, 300 answer + 700
+        // thinking tokens (both billed as output): 6,000 x $0.75 + 4,000 x $0.075 +
+        // 1,000 x $3.75 per Mtok.
+        assert_eq!(
+            cost(
+                "google/gemini-3.8-flash",
+                TokenUsage {
+                    input_tokens: 6_000,
+                    cached_input_tokens: 4_000,
+                    output_tokens: 1_000,
+                    ..Default::default()
+                }
+            ),
+            4_500 + 300 + 3_750
+        );
+        // Gemini 3.1 Pro Preview past 200k: $4.00/$18.00.
+        assert_eq!(
+            cost("google/gemini-3.1-pro-preview", usage(250_000, 2_000)),
+            1_036_000
+        );
+    }
+
+    #[test]
+    fn pq005_provider_usage_blocks_bill_every_token_class_they_report() {
+        // End to end through each adapter's own response parser, with usage blocks in the
+        // shape each provider documents. Reasoning is billed as output by all three:
+        // OpenAI counts it inside `completion_tokens`, Anthropic inside `output_tokens`,
+        // Gemini separately as `thoughtsTokenCount` (LQ-005).
+        let table = runtime_table();
+
+        let openai = crate::providers::openai::parse_response(&serde_json::json!({
+            "id": "chatcmpl-1", "model": "gpt-6-astra",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 2_000, "completion_tokens": 1_500,
+                      "total_tokens": 3_500,
+                      "prompt_tokens_details": {"cached_tokens": 1_000},
+                      "completion_tokens_details": {"reasoning_tokens": 1_000}}
+        }))
+        .unwrap()
+        .usage;
+        assert_eq!(
+            table.cost_of("openai/gpt-6-astra", &openai),
+            Some(MicroCents(86_000))
+        );
+
+        let anthropic = crate::providers::anthropic::parse_response(&serde_json::json!({
+            "id": "msg_1", "model": "claude-sonnet-5-5", "type": "message", "role": "assistant",
+            "content": [{"type": "thinking", "thinking": ""}, {"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 50, "cache_read_input_tokens": 8_000,
+                      "cache_creation_input_tokens": 1_200, "output_tokens": 500}
+        }))
+        .unwrap()
+        .usage;
+        assert_eq!(
+            table.cost_of("anthropic/claude-sonnet-5-5", &anthropic),
+            Some(MicroCents(8_900))
+        );
+
+        let google = crate::providers::google::parse_response(&serde_json::json!({
+            "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 10_000, "cachedContentTokenCount": 4_000,
+                              "candidatesTokenCount": 300, "thoughtsTokenCount": 700,
+                              "totalTokenCount": 11_000}
+        }))
+        .unwrap()
+        .usage;
+        assert_eq!(
+            table.cost_of("google/gemini-3.8-flash", &google),
+            Some(MicroCents(8_550))
+        );
+    }
+
+    #[test]
+    fn pq007_gpt_6_cache_writes_bill_at_one_and_a_quarter_times_input() {
+        // GPT-5.6 and later charge for writing the prompt cache. Once the OpenAI adapter
+        // reports `prompt_tokens_details.cache_write_tokens` (lead follow-up, PQ-011), each
+        // written token bills $12.50 per Mtok on GPT-6 Astra, not the $10 input rate.
+        let table = runtime_table();
+        let written = TokenUsage {
+            cache_write_tokens: 10_000,
+            ..Default::default()
+        };
+        assert_eq!(
+            table.cost_of("openai/gpt-6-astra", &written),
+            Some(MicroCents(125_000))
+        );
+        // Before GPT-5.6 there is no separate write charge.
+        assert_eq!(
+            table.cost_of("openai/gpt-5.5", &written),
+            Some(MicroCents(50_000))
+        );
+    }
+
+    #[test]
+    fn pq007_the_catalogue_publishes_the_prices_the_invoice_uses() {
+        let table = runtime_table();
+        let astra = table
+            .get_exact("openai/gpt-6-astra")
+            .unwrap()
+            .price_fields();
+        assert_eq!(astra["input_cost_per_mtok_micro_cents"], 10_000_000);
+        assert_eq!(astra["output_cost_per_mtok_micro_cents"], 50_000_000);
+        assert_eq!(astra["cached_input_cost_per_mtok_micro_cents"], 1_000_000);
+        assert_eq!(astra["cache_write_cost_per_mtok_micro_cents"], 12_500_000);
+        let long = &astra["long_context"];
+        assert_eq!(long["applies_above_input_tokens"], 272_000);
+        assert_eq!(long["input_cost_per_mtok_micro_cents"], 20_000_000);
+        assert_eq!(long["output_cost_per_mtok_micro_cents"], 75_000_000);
+        assert_eq!(long["cached_input_cost_per_mtok_micro_cents"], 2_000_000);
+        assert_eq!(long["cache_write_cost_per_mtok_micro_cents"], 25_000_000);
+
+        let sonnet = table
+            .get_exact("anthropic/claude-sonnet-5-5")
+            .unwrap()
+            .price_fields();
+        assert_eq!(sonnet["cached_input_cost_per_mtok_micro_cents"], 100_000);
+        assert_eq!(sonnet["cache_write_cost_per_mtok_micro_cents"], 2_500_000);
+        assert!(sonnet["long_context"].is_null());
+
+        // Every model on the official sheet publishes exactly its sheet's cache prices.
+        for model in official_models() {
+            let id = model["id"].as_str().unwrap();
+            let fields = table.get_exact(id).unwrap().price_fields();
+            let input = int(&model, "input", id);
+            assert_eq!(
+                fields["cached_input_cost_per_mtok_micro_cents"].as_i64(),
+                Some(model["cached_input"].as_i64().unwrap_or(input)),
+                "{id}"
+            );
+            assert_eq!(
+                fields["cache_write_cost_per_mtok_micro_cents"].as_i64(),
+                Some(model["cache_write"].as_i64().unwrap_or(input)),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn pq004_every_official_alias_resolves_to_the_model_the_provider_serves() {
+        let sheet: Value = serde_json::from_str(OFFICIAL).unwrap();
+        let table = runtime_table();
+        for alias in sheet["aliases"].as_array().unwrap() {
+            let name = alias["alias"].as_str().unwrap();
+            let target = alias["target"].as_str().unwrap();
+            assert_eq!(table.resolve(name), Some(target), "{name}");
+            assert!(
+                table.get(name).is_some_and(|m| m.is_active),
+                "{name} must land on a model the router can serve"
+            );
+        }
+        // The seed alias that pointed at a model Google no longer serves to new users.
+        assert_eq!(
+            table.resolve("gemini-flash"),
+            Some("google/gemini-3.8-flash")
+        );
+    }
+
+    #[test]
+    fn pq002_the_live_catalogue_offers_no_model_its_provider_has_retired() {
+        // The 2026-10-25 live catalogue offered gpt-4-turbo (shut down 2026-10-23), the
+        // three Gemini 2.5 models (404 for new users) and two floating Gemini aliases.
+        let table = runtime_table();
+        for retired in [
+            "openai/gpt-4-turbo",
+            "openai/gpt-4.1-nano",
+            "openai/o4-mini",
+            "google/gemini-2.5-flash",
+            "google/gemini-2.5-flash-lite",
+            "google/gemini-2.5-pro",
+            "google/gemini-3.7-flash",
+            "anthropic/claude-opus-4-1",
+        ] {
+            assert!(
+                !table.all().any(|m| m.model_id == retired),
+                "{retired} is offered"
+            );
+            assert!(
+                table.get_exact(retired).is_some(),
+                "{retired} must stay priced"
+            );
+        }
+        for current in [
+            "openai/gpt-6-astra",
+            "openai/gpt-6.1-sol",
+            "openai/gpt-6-luna",
+            "anthropic/claude-opus-5-5",
+            "anthropic/claude-sonnet-5-5",
+            "anthropic/claude-haiku-5-5",
+            "google/gemini-4-argon",
+            "google/gemini-3.5-flash-lite",
+        ] {
+            assert!(
+                table.all().any(|m| m.model_id == current),
+                "{current} is missing"
+            );
+        }
+    }
+
+    #[test]
+    fn pq010_an_overdue_scheduled_price_change_is_reported() {
+        let table = runtime_table();
+        let before = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        assert!(overdue_price_changes(&table, before).is_empty());
+
+        let after = chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let overdue = overdue_price_changes(&table, after);
+        assert_eq!(overdue.len(), 1, "{overdue:?}");
+        assert!(
+            overdue[0].starts_with("google/gemini-4-argon:"),
+            "{overdue:?}"
+        );
+
+        // Once the new price is in the table, nothing is reported.
+        let mut models: Vec<ModelPricing> = table.all_including_inactive().cloned().collect();
+        for model in &mut models {
+            if model.model_id == "google/gemini-4-argon" {
+                model.input_per_mtok = MicroCents(4_000_000);
+                model.output_per_mtok = MicroCents(20_000_000);
+            }
+        }
+        assert!(overdue_price_changes(&PricingTable::from_models(models), after).is_empty());
+
+        let new_year = chrono::NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        assert_eq!(overdue_price_changes(&table, new_year).len(), 3);
+    }
+
+    #[test]
+    fn pq006_an_unpriced_served_model_is_metered_at_zero_and_logged() {
+        // There is no honest price for a model the table does not know: `metered_cost`
+        // returns zero and logs an error naming the model, instead of the bare
+        // `unwrap_or(ZERO)` every call site used to write.
+        let table = runtime_table();
+        let usage = usage(1_000, 1_000);
+        assert_eq!(
+            table.metered_cost("nosuch/model-x", &usage),
+            MicroCents::ZERO
+        );
+        assert_eq!(
+            table.metered_cost("openai/gpt-6-luna", &usage),
+            MicroCents(600)
+        );
     }
 }

@@ -3076,7 +3076,13 @@ impl Default for PricingRow {
     }
 }
 
-/// Load the current pricing table.
+/// Load the current pricing table: every model's current row, **inactive ones included**.
+///
+/// Inactive rows used to be filtered out here. A deactivated model then had no price at
+/// all, and the router passes an unpriced model straight through, so an explicit request
+/// for one the provider still answers was served and metered at $0 (pricing audit
+/// PQ-003). The in-memory table keeps inactive models out of every routing candidate set
+/// and out of the catalogue; it only needs them to price.
 pub async fn load_pricing(pool: &PgPool) -> Result<Vec<PricingRow>> {
     sqlx::query_as::<_, PricingRow>(concat!(
         "SELECT model_id, provider, display_name, tier, input_cost_per_mtok_mc, ",
@@ -3085,7 +3091,7 @@ pub async fn load_pricing(pool: &PgPool) -> Result<Vec<PricingRow>> {
         "       long_context_threshold_tokens, long_context_input_per_mtok_mc, ",
         "       long_context_output_per_mtok_mc ",
         "FROM model_pricing ",
-        "WHERE effective_to IS NULL AND is_active ",
+        "WHERE effective_to IS NULL ",
         "ORDER BY model_id",
     ))
     .fetch_all(pool)

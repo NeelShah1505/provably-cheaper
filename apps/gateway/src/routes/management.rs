@@ -4514,12 +4514,19 @@ pub async fn model_catalogue(State(state): State<AppState>, headers: HeaderMap) 
                 // still above the plan. `None` means no ceiling at all (every paid plan).
                 let within_plan_tier = plan_ceiling.is_none_or(|ceiling| m.tier <= ceiling);
 
+                let prices = m.price_fields();
                 serde_json::json!({
                     "model_id": m.model_id,
+                    "display_name": m.display_name,
                     "provider": m.provider,
                     "tier": m.tier.as_str(),
                     "input_per_mtok_mc": m.input_per_mtok.as_i64(),
                     "output_per_mtok_mc": m.output_per_mtok.as_i64(),
+                    // What a cache read and a cache write actually bill at, and the
+                    // long-context band — all billed before, none shown (PQ-007).
+                    "cached_input_per_mtok_mc": m.cached_input_per_mtok().as_i64(),
+                    "cache_write_per_mtok_mc": m.cache_write_per_mtok().as_i64(),
+                    "long_context": prices["long_context"],
                     "blended_per_mtok_mc": blended,
                     "cheapest_in_tier_mc": floor,
                     "potential_saving_pct": potential_saving_pct,

@@ -948,9 +948,8 @@ pub async fn execute_with_headroom(
         }
     }
 
-    let actual_cost = pricing
-        .cost_of(&served_model, &tokens)
-        .unwrap_or(MicroCents::ZERO);
+    // Zero for a model the table cannot price, but logged rather than silent (PQ-006).
+    let actual_cost = pricing.metered_cost(&served_model, &tokens);
 
     // If compression reduced input tokens, baseline what the customer would have paid
     // without Aegis includes the tokens that were saved by compression.
@@ -2504,13 +2503,13 @@ async fn stream_chat(
                     output_chars += chunk.delta.chars().count() as u64;
                     accumulator.push_chunk(&chunk);
                     if let Some(usage) = chunk.usage {
-                        let merged = final_usage.get_or_insert(TokenUsage::default());
-                        if usage.input_tokens > 0 {
-                            merged.input_tokens = usage.input_tokens;
-                        }
-                        if usage.output_tokens > 0 {
-                            merged.output_tokens = usage.output_tokens;
-                        }
+                        // Every token class the provider reports, cache reads and writes
+                        // included — copying only input and output dropped them from
+                        // every streamed bill (pricing audit PQ-005).
+                        usage::merge_stream_usage(
+                            final_usage.get_or_insert(TokenUsage::default()),
+                            &usage,
+                        );
                     }
                     // `raw` is the literal bytes the *serving* provider sent, in that
                     // provider's own wire format — safe to forward verbatim only when the
@@ -2596,8 +2595,7 @@ async fn stream_chat(
 
         let actual_cost = state_for_stream
             .pricing()
-            .cost_of(&served_model, &tokens)
-            .unwrap_or(MicroCents::ZERO);
+            .metered_cost(&served_model, &tokens);
         let baseline_cost = state_for_stream
             .pricing()
             .anchor_model_for_scoped(
@@ -3029,9 +3027,9 @@ pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> R
     let now = chrono::Utc::now().timestamp();
     let mut seen_ids = std::collections::HashSet::new();
     let mut models: Vec<serde_json::Value> = Vec::new();
+    let pricing = state.pricing();
 
-    for m in state
-        .pricing()
+    for m in pricing
         .all()
         .filter(|m| ceiling.is_none_or(|ceiling| m.tier <= ceiling))
         .filter(|m| match &allowlist {
@@ -3047,42 +3045,42 @@ pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> R
             }),
         })
     {
+        // Every price the invoice uses — cached input, cache writes, the long-context band
+        // — not just the two headline rates (pricing audit PQ-007).
+        let mut aegis = serde_json::Map::new();
+        aegis.insert("tier".into(), m.tier.as_str().into());
+        aegis.insert("display_name".into(), m.display_name.clone().into());
+        aegis.insert("context_window".into(), m.context_window.into());
+        aegis.insert("supports_tools".into(), m.supports_tools.into());
+        aegis.insert("supports_vision".into(), m.supports_vision.into());
+        aegis.extend(m.price_fields());
+        let aegis = serde_json::Value::Object(aegis);
+
         if seen_ids.insert(m.model_id.clone()) {
             models.push(serde_json::json!({
                 "id": m.model_id,
                 "object": "model",
                 "owned_by": m.provider,
                 "created": now,
-                "aegis": {
-                    "tier": m.tier.as_str(),
-                    "display_name": m.display_name,
-                    "context_window": m.context_window,
-                    "supports_tools": m.supports_tools,
-                    "supports_vision": m.supports_vision,
-                    "input_cost_per_mtok_micro_cents": m.input_per_mtok.as_i64(),
-                    "output_cost_per_mtok_micro_cents": m.output_per_mtok.as_i64(),
-                }
+                "aegis": aegis,
             }));
         }
 
         // Also expose bare names (e.g. "gpt-4o", "claude-3-5-sonnet") so tools like Cline
-        // that query without provider prefixes see and autocomplete them directly.
+        // that query without provider prefixes see and autocomplete them directly. Only
+        // when the bare name actually resolves to this model: a bare name another row
+        // owns would list one model's price under a name that bills another's.
         let bare = m.bare_name().to_string();
-        if bare != m.model_id && seen_ids.insert(bare.clone()) {
+        if bare != m.model_id
+            && pricing.resolve(&bare) == Some(m.model_id.as_str())
+            && seen_ids.insert(bare.clone())
+        {
             models.push(serde_json::json!({
                 "id": bare,
                 "object": "model",
                 "owned_by": m.provider,
                 "created": now,
-                "aegis": {
-                    "tier": m.tier.as_str(),
-                    "display_name": m.display_name,
-                    "context_window": m.context_window,
-                    "supports_tools": m.supports_tools,
-                    "supports_vision": m.supports_vision,
-                    "input_cost_per_mtok_micro_cents": m.input_per_mtok.as_i64(),
-                    "output_cost_per_mtok_micro_cents": m.output_per_mtok.as_i64(),
-                }
+                "aegis": aegis,
             }));
         }
     }

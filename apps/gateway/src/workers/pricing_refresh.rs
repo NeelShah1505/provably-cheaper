@@ -30,6 +30,28 @@
 //! "whatever the table currently says" — so a request served one second before a price
 //! change and a request served one second after are each billed at the rate that was
 //! actually in force for them, and neither can retroactively change the other.
+//!
+//! # What this never reads: OpenRouter
+//!
+//! The 2026-10-25 pricing audit was asked whether this refresh pulls prices from
+//! OpenRouter and could overwrite a direct-provider price with a reseller's. It cannot.
+//! This worker reads only `model_pricing` (every [`REFRESH_INTERVAL`], on
+//! `POST /api/admin/pricing/reload`, and after a provider-credential test). OpenRouter's
+//! public price list is fetched only by the admin-triggered
+//! `POST /api/admin/pricing/openrouter/refresh`, and written only to
+//! `openrouter_pricing_reference`, a separate table nothing on the billing path reads
+//! (`metering::openrouter_reference`). There is deliberately no setting that lets it
+//! override `model_pricing`: a price reaches the invoice only after a human verifies it
+//! against the provider's own page (`docs/runbooks/pricing-update.md`). The
+//! `pq012_*` tests pin that property.
+//!
+//! # Announced price changes
+//!
+//! Providers announce some increases weeks ahead (Gemini 4 Argon doubles on 2026-12-01).
+//! Nothing here applies a dated change by itself — that stays a human-verified commit —
+//! but every refresh logs an error for each announced change whose date has passed while
+//! the loaded table still bills the old price, so an overdue change is loud the day it
+//! falls due instead of discovered in a reconciliation ([`crate::metering::pricing::overdue_price_changes`]).
 
 use crate::metering::pricing::{PricingSource, PricingTable};
 use crate::AppState;
@@ -97,8 +119,20 @@ pub async fn refresh_once(state: &AppState) -> crate::error::Result<Option<usize
         &known_ids,
     );
     let table = PricingTable::from_models(models);
+    report_overdue_price_changes(&table, chrono::Utc::now().date_naive());
     state.set_pricing(table, PricingSource::Database);
     Ok(Some(count))
+}
+
+/// Log an error for every announced provider price change that is due but not applied.
+///
+/// Returns the lines it logged, so a caller (and the tests) can see what was reported.
+pub fn report_overdue_price_changes(table: &PricingTable, today: chrono::NaiveDate) -> Vec<String> {
+    let overdue = crate::metering::pricing::overdue_price_changes(table, today);
+    for line in &overdue {
+        tracing::error!(target: "aegis::pricing_drift", "{line}");
+    }
+    overdue
 }
 
 #[cfg(test)]
@@ -118,6 +152,20 @@ mod tests {
             before,
             "no database means nothing to refresh from; the seed table must be untouched"
         );
+    }
+
+    #[test]
+    fn pq010_a_refresh_after_an_announced_price_change_reports_it_until_it_is_applied() {
+        // Gemini 4 Argon's introductory price ends 2026-11-30. A table that still bills it
+        // on 2026-12-01 is reported (as an error log) on every refresh until a human
+        // commits the new price.
+        let table = AppState::for_tests().pricing();
+        let on_time = chrono::NaiveDate::from_ymd_opt(2026, 10, 25).unwrap();
+        assert!(report_overdue_price_changes(&table, on_time).is_empty());
+        let overdue = chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let lines = report_overdue_price_changes(&table, overdue);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("google/gemini-4-argon"), "{lines:?}");
     }
 
     #[tokio::test]

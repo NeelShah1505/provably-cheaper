@@ -795,8 +795,9 @@ async fn stream_messages(
         .record_routing(routing_reason.as_str(), &served_model);
     let message_id = format!("msg_{}", request_id.simple());
 
-    let mut input_tokens: u64 = 0;
-    let mut output_tokens: u64 = 0;
+    // Every token class the provider reports across the stream, cache reads and writes
+    // included (pricing audit PQ-005).
+    let mut stream_usage = TokenUsage::default();
     let mut output_chars: u64 = 0;
     let mut stop_reason = "end_turn".to_string();
     // Set the moment the upstream stream reports a failure. Without it a provider that
@@ -841,12 +842,7 @@ async fn stream_messages(
                         yield Ok(axum::body::Bytes::from(sse_event(event, &data)));
                     }
                     if let Some(usage) = chunk.usage {
-                        if usage.input_tokens > 0 {
-                            input_tokens = usage.input_tokens;
-                        }
-                        if usage.output_tokens > 0 {
-                            output_tokens = usage.output_tokens;
-                        }
+                        usage::merge_stream_usage(&mut stream_usage, &usage);
                     }
                     if let Some(reason) = chunk.finish_reason {
                         stop_reason = normalize_stop_reason(Some(&reason)).to_string();
@@ -868,8 +864,8 @@ async fn stream_messages(
             }
         }
 
-        let final_output = if output_tokens > 0 {
-            output_tokens
+        let final_output = if stream_usage.output_tokens > 0 {
+            stream_usage.output_tokens
         } else {
             (output_chars / 4).max(1)
         };
@@ -903,11 +899,20 @@ async fn stream_messages(
 
         // Meter after the stream closes. This runs even if the client disconnected: the
         // provider produced those tokens and they are billable.
+        // A reported prompt is one with any input at all — uncached, cache reads or cache
+        // writes. A fully cached prompt can report `input_tokens: 0`, and estimating the
+        // whole prompt on top of its 8,000 reported cache reads would bill it twice.
+        let input_reported = stream_usage.total_input() > 0;
         let tokens = TokenUsage {
-            input_tokens: if input_tokens > 0 { input_tokens } else { estimated_input },
+            input_tokens: if input_reported {
+                stream_usage.input_tokens
+            } else {
+                estimated_input
+            },
             output_tokens: final_output,
-            estimated: input_tokens == 0 || output_tokens == 0,
-            ..Default::default()
+            cached_input_tokens: stream_usage.cached_input_tokens,
+            cache_write_tokens: stream_usage.cache_write_tokens,
+            estimated: !input_reported || stream_usage.output_tokens == 0,
         };
 
         // Cache the assembled streaming response if the stream completed cleanly
@@ -937,8 +942,7 @@ async fn stream_messages(
 
         let actual_cost = state_for_stream
             .pricing()
-            .cost_of(&served_model, &tokens)
-            .unwrap_or(MicroCents::ZERO);
+            .metered_cost(&served_model, &tokens);
         let baseline_cost = state_for_stream
             .pricing()
             .anchor_model_for(&requested_model, None)

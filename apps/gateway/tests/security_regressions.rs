@@ -2183,3 +2183,652 @@ async fn a016_a_stalled_byok_stream_is_cut_with_an_error_and_never_cached() {
 
     common::cleanup(&pool, &fixture).await;
 }
+
+// ---------------------------------------------------------------------------------------
+// PQ: the 2026-10-25 pricing audit (docs/pricing/2026-10-25-audit.md)
+//
+// What production bills must equal what OpenAI, Anthropic and Google bill. These pin the
+// corrective migration against the live catalogue's state, and the request path end to
+// end — an API key from the database, a BYOK credential whose base URL is a loopback
+// fake OpenAI, the real adapter and the full router — against the official sheet.
+// ---------------------------------------------------------------------------------------
+
+const PQ_OFFICIAL: &str = include_str!("../../../docs/pricing/official-prices-2026-10-25.json");
+const PQ_MIGRATION_0027: &str =
+    include_str!("../migrations/0027_correct_provider_prices_2026_10_25.sql");
+
+fn pq_official_models() -> Vec<serde_json::Value> {
+    let sheet: serde_json::Value = serde_json::from_str(PQ_OFFICIAL).expect("sheet parses");
+    sheet["models"].as_array().expect("models").clone()
+}
+
+/// Basis points of `input` a published cache price is; `None` bills at the input rate.
+fn pq_bp(price: &serde_json::Value, input: i64) -> i32 {
+    price
+        .as_i64()
+        .map(|p| (p * 10_000 / input) as i32)
+        .unwrap_or(10_000)
+}
+
+/// The current `model_pricing` row for `model_id`, as the loader reads it.
+async fn pq_current_row(
+    executor: impl sqlx::PgExecutor<'_>,
+    model_id: &str,
+) -> Option<repo::PricingRow> {
+    sqlx::query_as::<_, repo::PricingRow>(
+        "SELECT model_id, provider, display_name, tier, input_cost_per_mtok_mc,
+                output_cost_per_mtok_mc, context_window, supports_tools, supports_vision,
+                supports_chat, is_active, source, cache_read_bp, cache_write_bp,
+                long_context_threshold_tokens, long_context_input_per_mtok_mc,
+                long_context_output_per_mtok_mc
+         FROM model_pricing WHERE model_id = $1 AND effective_to IS NULL",
+    )
+    .bind(model_id)
+    .fetch_optional(executor)
+    .await
+    .expect("query")
+}
+
+fn pq_assert_row_is_official(row: &repo::PricingRow, model: &serde_json::Value) {
+    let id = model["id"].as_str().unwrap();
+    let input = model["input"].as_i64().unwrap();
+    assert_eq!(row.input_cost_per_mtok_mc, input, "{id}: input");
+    assert_eq!(
+        row.output_cost_per_mtok_mc,
+        model["output"].as_i64().unwrap(),
+        "{id}: output"
+    );
+    assert_eq!(
+        row.cache_read_bp,
+        pq_bp(&model["cached_input"], input),
+        "{id}: cache read"
+    );
+    assert_eq!(
+        row.cache_write_bp,
+        pq_bp(&model["cache_write"], input),
+        "{id}: cache write"
+    );
+    assert_eq!(
+        row.context_window as i64,
+        model["context_window"].as_i64().unwrap(),
+        "{id}: context"
+    );
+    assert_eq!(row.tier, model["tier"].as_str().unwrap(), "{id}: tier");
+    assert_eq!(
+        row.display_name,
+        model["display_name"].as_str().unwrap(),
+        "{id}: name"
+    );
+    let long = &model["long_context"];
+    assert_eq!(
+        row.long_context_threshold_tokens,
+        long["over_tokens"].as_i64(),
+        "{id}: long-context threshold"
+    );
+    assert_eq!(
+        row.long_context_input_per_mtok_mc,
+        long["input"].as_i64(),
+        "{id}"
+    );
+    assert_eq!(
+        row.long_context_output_per_mtok_mc,
+        long["output"].as_i64(),
+        "{id}"
+    );
+    assert!(row.source.contains("2026-10-25"), "{id}: {}", row.source);
+    if !model["in_catalogue"].as_bool().unwrap() {
+        assert!(!row.is_active, "{id} is retired at its provider");
+    }
+}
+
+#[tokio::test]
+async fn pq001_after_migration_0027_every_official_model_carries_its_official_price() {
+    let Some(pool) = common::test_pool().await else {
+        return skip("pq001_after_migration_0027_every_official_model_carries_its_official_price");
+    };
+    for model in pq_official_models() {
+        let id = model["id"].as_str().unwrap();
+        let row = pq_current_row(&pool, id)
+            .await
+            .unwrap_or_else(|| panic!("{id} has no current row after migration 0027"));
+        pq_assert_row_is_official(&row, &model);
+    }
+    // Every id retired at its provider is inactive.
+    for retired in aegis_gateway::metering::pricing::RETIRED_MODEL_IDS {
+        if let Some(row) = pq_current_row(&pool, retired).await {
+            assert!(!row.is_active, "{retired} is retired but active");
+        }
+    }
+}
+
+#[tokio::test]
+async fn pq001_migration_0027_corrects_the_live_catalogue_and_is_safe_to_rerun() {
+    let Some(pool) = common::test_pool().await else {
+        return skip("pq001_migration_0027_corrects_the_live_catalogue_and_is_safe_to_rerun");
+    };
+    // Everything below runs in one transaction that is rolled back: the shared test
+    // database ends exactly as it started.
+    let mut tx = pool.begin().await.expect("begin");
+
+    // The live catalogue's state on 2026-10-25 (docs/qa/2026-10-25-live): GPT-6 Astra
+    // discovered at a placeholder price and name, a bare-name duplicate row at a stale
+    // price, gpt-4-turbo and a floating Gemini alias still offered.
+    sqlx::query(
+        "UPDATE model_pricing
+         SET input_cost_per_mtok_mc = 1250000, output_cost_per_mtok_mc = 10000000,
+             context_window = 400000, display_name = 'OPENAI (gpt-6-astra)',
+             cache_read_bp = 10000, cache_write_bp = 10000,
+             long_context_threshold_tokens = NULL, long_context_input_per_mtok_mc = NULL,
+             long_context_output_per_mtok_mc = NULL,
+             source = 'Discovered via live openai /models endpoint 2026-10-24 — UNVERIFIED'
+         WHERE model_id = 'openai/gpt-6-astra' AND effective_to IS NULL",
+    )
+    .execute(&mut *tx)
+    .await
+    .expect("stale astra");
+    sqlx::query(
+        "UPDATE model_pricing SET is_active = true
+         WHERE model_id = 'openai/gpt-4-turbo' AND effective_to IS NULL",
+    )
+    .execute(&mut *tx)
+    .await
+    .expect("revive gpt-4-turbo");
+    for (model_id, provider, input, output) in [
+        ("gpt-4o-mini", "openai", 150_000_i64, 600_000_i64),
+        ("google/gemini-flash-latest", "google", 100_000, 400_000),
+    ] {
+        sqlx::query(
+            "INSERT INTO model_pricing
+                (model_id, provider, display_name, tier, input_cost_per_mtok_mc,
+                 output_cost_per_mtok_mc, context_window, is_active, source)
+             SELECT $1, $2, 'stale', 'cheap', $3, $4, 128000, true, 'stale'
+             WHERE NOT EXISTS (SELECT 1 FROM model_pricing
+                               WHERE model_id = $1 AND effective_to IS NULL)",
+        )
+        .bind(model_id)
+        .bind(provider)
+        .bind(input + 1)
+        .bind(output)
+        .execute(&mut *tx)
+        .await
+        .expect("stale row");
+    }
+    let rows_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM model_pricing")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+
+    sqlx::raw_sql(PQ_MIGRATION_0027)
+        .execute(&mut *tx)
+        .await
+        .expect("migration 0027 runs");
+
+    let models = pq_official_models();
+    let official = |id: &str| models.iter().find(|m| m["id"] == id).unwrap().clone();
+    let astra = pq_current_row(&mut *tx, "openai/gpt-6-astra")
+        .await
+        .unwrap();
+    pq_assert_row_is_official(&astra, &official("openai/gpt-6-astra"));
+    let superseded: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM model_pricing
+         WHERE model_id = 'openai/gpt-6-astra' AND effective_to IS NOT NULL
+           AND input_cost_per_mtok_mc = 1250000",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(
+        superseded, 1,
+        "the price production billed with is closed, not overwritten"
+    );
+    // The bare-name row is corrected too, under its own id.
+    let bare = pq_current_row(&mut *tx, "gpt-4o-mini").await.unwrap();
+    assert_eq!(
+        (bare.input_cost_per_mtok_mc, bare.output_cost_per_mtok_mc),
+        (150_000, 600_000)
+    );
+    assert_eq!(bare.display_name, "GPT-4o mini (deprecated)");
+    for retired in ["openai/gpt-4-turbo", "google/gemini-flash-latest"] {
+        assert!(
+            !pq_current_row(&mut *tx, retired).await.unwrap().is_active,
+            "{retired} must no longer be offered"
+        );
+    }
+    let rows_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM model_pricing")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert!(
+        rows_after > rows_before,
+        "the migration only ever adds rows"
+    );
+
+    // A second run changes nothing. (Its temp tables are dropped at commit; inside this
+    // one transaction they are dropped by hand first.)
+    sqlx::raw_sql("DROP TABLE official_prices_0027, price_targets_0027, superseded_0027")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let fingerprint = "SELECT COUNT(*)::TEXT || ':' || COALESCE(SUM(id), 0)::TEXT || ':' ||
+                              COALESCE(SUM(CASE WHEN is_active THEN 1 ELSE 0 END), 0)::TEXT
+                       FROM model_pricing WHERE effective_to IS NULL";
+    let before_rerun: String = sqlx::query_scalar(fingerprint)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::raw_sql(PQ_MIGRATION_0027)
+        .execute(&mut *tx)
+        .await
+        .expect("a second run succeeds");
+    let after_rerun: String = sqlx::query_scalar(fingerprint)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(before_rerun, after_rerun, "migration 0027 is idempotent");
+    let rows_after_rerun: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM model_pricing")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(rows_after_rerun, rows_after);
+
+    tx.rollback().await.expect("rollback");
+}
+
+#[tokio::test]
+async fn pq003_a_model_deactivated_in_the_database_still_prices_after_a_refresh() {
+    let Some((state, pool)) = setup().await else {
+        return skip("pq003_a_model_deactivated_in_the_database_still_prices_after_a_refresh");
+    };
+    // A model an operator deactivated. `load_pricing` used to skip it, so it vanished
+    // from the table and an explicit request for it was passed through unpriced and
+    // metered at $0 while the provider billed it.
+    let model_id = format!("openai/pq003-probe-{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO model_pricing
+            (model_id, provider, display_name, tier, input_cost_per_mtok_mc,
+             output_cost_per_mtok_mc, context_window, is_active, source)
+         VALUES ($1, 'openai', 'probe', 'mid', 2000000, 8000000, 128000, false,
+                 'pq003 probe — verified 2026-10-25')",
+    )
+    .bind(&model_id)
+    .execute(&pool)
+    .await
+    .expect("probe row");
+
+    aegis_gateway::workers::pricing_refresh::refresh_once(&state)
+        .await
+        .expect("refresh");
+    let pricing = state.pricing();
+    let usage = aegis_gateway::types::TokenUsage {
+        input_tokens: 1_000,
+        output_tokens: 500,
+        ..Default::default()
+    };
+    assert_eq!(
+        pricing.cost_of(&model_id, &usage).map(|c| c.as_i64()),
+        Some(6_000),
+        "a deactivated model is still priced: 1,000 x $2 + 500 x $8 per Mtok"
+    );
+    assert!(
+        !pricing.all().any(|m| m.model_id == model_id),
+        "but it is never routed to or listed"
+    );
+
+    let _ = sqlx::query("DELETE FROM model_pricing WHERE model_id = $1")
+        .bind(&model_id)
+        .execute(&pool)
+        .await;
+}
+
+#[tokio::test]
+async fn pq012_the_openrouter_reference_never_reaches_a_billed_price() {
+    let Some((state, pool)) = setup().await else {
+        return skip("pq012_the_openrouter_reference_never_reaches_a_billed_price");
+    };
+    // OpenRouter reports its own price for the same model id. Refreshing that reference
+    // and then the billing table must leave the direct-provider price alone.
+    let row = aegis_gateway::metering::openrouter_reference::OpenRouterPricingRow {
+        model_id: "openai/gpt-6-astra".into(),
+        display_name: "reseller".into(),
+        context_length: Some(1),
+        input_per_mtok_mc: Some(1),
+        output_per_mtok_mc: Some(1),
+        cache_read_per_mtok_mc: Some(0),
+        cache_write_per_mtok_mc: Some(0),
+        raw: serde_json::json!({}),
+    };
+    repo::replace_openrouter_pricing_reference(&pool, &[row])
+        .await
+        .expect("reference stored");
+    aegis_gateway::workers::pricing_refresh::refresh_once(&state)
+        .await
+        .expect("refresh");
+    let astra = state
+        .pricing()
+        .get("openai/gpt-6-astra")
+        .cloned()
+        .expect("priced");
+    assert_eq!(astra.input_per_mtok.as_i64(), 10_000_000);
+    assert_eq!(astra.output_per_mtok.as_i64(), 50_000_000);
+}
+
+/// A loopback OpenAI-compatible endpoint that answers every chat completion with "ok" and
+/// `usage` (omitted when `None`), as JSON or as a two-chunk SSE stream depending on the
+/// request's own `stream` flag.
+async fn pq_fake_openai(usage: Option<serde_json::Value>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback port");
+    let address = listener.local_addr().expect("bound address");
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |Json(body): Json<serde_json::Value>| {
+            let usage = usage.clone();
+            async move {
+                let model = body["model"].as_str().unwrap_or_default().to_string();
+                if body["stream"].as_bool() == Some(true) {
+                    let chunk = serde_json::json!({
+                        "object": "chat.completion.chunk", "model": model,
+                        "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": null}]
+                    });
+                    let mut last = serde_json::json!({
+                        "object": "chat.completion.chunk", "model": model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+                    });
+                    if let Some(usage) = usage {
+                        last["usage"] = usage;
+                    }
+                    axum::response::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from(format!(
+                            "data: {chunk}\n\ndata: {last}\n\ndata: [DONE]\n\n"
+                        )))
+                        .expect("valid response")
+                } else {
+                    let mut reply = serde_json::json!({
+                        "id": "chatcmpl-pq", "object": "chat.completion", "model": model,
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
+                                     "finish_reason": "stop"}]
+                    });
+                    if let Some(usage) = usage {
+                        reply["usage"] = usage;
+                    }
+                    axum::response::IntoResponse::into_response(Json(reply))
+                }
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{address}/v1")
+}
+
+/// The usage block of a GPT-6 Astra answer: 2,000 prompt tokens of which 1,000 were cache
+/// reads, 1,500 completion tokens of which 1,000 were reasoning. Officially
+/// 1,000 x $10 + 1,000 x $1 + 1,500 x $50 per Mtok = $0.086 = 86,000 micro-cents.
+fn pq_astra_usage() -> serde_json::Value {
+    serde_json::json!({
+        "prompt_tokens": 2_000, "completion_tokens": 1_500, "total_tokens": 3_500,
+        "prompt_tokens_details": {"cached_tokens": 1_000},
+        "completion_tokens_details": {"reasoning_tokens": 1_000}
+    })
+}
+
+/// Send one passthrough request through the full router; returns status, headers, body.
+async fn pq_send(
+    state: &AppState,
+    key: &str,
+    path: &str,
+    body: serde_json::Value,
+) -> (StatusCode, HeaderMap, String) {
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("authorization", format!("Bearer {key}"))
+        .header("content-type", "application/json")
+        .header("x-aegis-routing-hint", "passthrough")
+        .body(axum::body::Body::from(body.to_string()))
+        .expect("request builds");
+    let response = build_router(state.clone())
+        .oneshot(request)
+        .await
+        .expect("the router always answers");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+/// Every usage event this state's request path emitted.
+async fn pq_usage_events(state: &AppState) -> Vec<aegis_gateway::metering::usage::UsageEvent> {
+    state
+        .store
+        .stream_read(aegis_gateway::metering::usage::USAGE_STREAM, "0", 100)
+        .await
+        .expect("usage stream")
+        .into_iter()
+        .map(|entry| serde_json::from_str(&entry.payload).expect("a usage event"))
+        .collect()
+}
+
+fn pq_header<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_else(|| panic!("missing {name}"))
+}
+
+#[tokio::test]
+async fn pq001_the_cost_and_baseline_of_a_named_model_equal_the_official_price() {
+    let Some(pool) = common::test_pool().await else {
+        return skip("pq001_the_cost_and_baseline_of_a_named_model_equal_the_official_price");
+    };
+    let base_url = pq_fake_openai(Some(pq_astra_usage())).await;
+    let state = streaming_state(pool.clone(), |_| {});
+    let (fixture, key) = org_with_byok_endpoint(&pool, &state, "pq001-cost", &base_url).await;
+
+    let (status, headers, body) = pq_send(
+        &state,
+        &key,
+        "/v1/chat/completions",
+        serde_json::json!({
+            "model": "openai/gpt-6-astra",
+            "messages": [{"role": "user", "content": "Say ok."}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(pq_header(&headers, "x-aegis-model"), "openai/gpt-6-astra");
+    // $0.086 exactly, rendered by the same formatter for both headers: the baseline of a
+    // request for a named model is that model's own price, from the same table.
+    assert_eq!(pq_header(&headers, "x-aegis-cost"), "$0.0860");
+    assert_eq!(pq_header(&headers, "x-aegis-baseline-cost"), "$0.0860");
+    assert_eq!(pq_header(&headers, "x-aegis-tokens-cached"), "1000");
+
+    let events = pq_usage_events(&state).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert_eq!(event.actual_cost_mc, 86_000, "to the micro-cent");
+    assert_eq!(event.baseline_cost_mc, 86_000);
+    assert_eq!(
+        (
+            event.input_tokens,
+            event.cached_input_tokens,
+            event.output_tokens
+        ),
+        (1_000, 1_000, 1_500)
+    );
+    assert!(!event.tokens_estimated);
+
+    cleanup(&pool, &fixture).await;
+}
+
+#[tokio::test]
+async fn pq005_a_streamed_request_bills_its_cached_tokens() {
+    let Some(pool) = common::test_pool().await else {
+        return skip("pq005_a_streamed_request_bills_its_cached_tokens");
+    };
+    let base_url = pq_fake_openai(Some(pq_astra_usage())).await;
+    let state = streaming_state(pool.clone(), |_| {});
+    let (fixture, key) = org_with_byok_endpoint(&pool, &state, "pq005-stream", &base_url).await;
+
+    let (status, _, sse) = pq_send(
+        &state,
+        &key,
+        "/v1/chat/completions",
+        serde_json::json!({
+            "model": "openai/gpt-6-astra",
+            "messages": [{"role": "user", "content": "Say ok."}],
+            "stream": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(sse.contains("[DONE]"), "{sse}");
+
+    let events = pq_usage_events(&state).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    // The streaming merge used to keep only input and output: the 1,000 cache reads
+    // vanished from the bill ($0.085 instead of $0.086).
+    assert_eq!(events[0].cached_input_tokens, 1_000);
+    assert_eq!(events[0].actual_cost_mc, 86_000);
+
+    cleanup(&pool, &fixture).await;
+}
+
+#[tokio::test]
+async fn pq005_a_streamed_anthropic_surface_request_bills_its_cached_tokens() {
+    let Some(pool) = common::test_pool().await else {
+        return skip("pq005_a_streamed_anthropic_surface_request_bills_its_cached_tokens");
+    };
+    let base_url = pq_fake_openai(Some(pq_astra_usage())).await;
+    let state = streaming_state(pool.clone(), |_| {});
+    let (fixture, key) = org_with_byok_endpoint(&pool, &state, "pq005-messages", &base_url).await;
+
+    let (status, _, sse) = pq_send(
+        &state,
+        &key,
+        "/v1/messages",
+        serde_json::json!({
+            "model": "openai/gpt-6-astra",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "Say ok."}],
+            "stream": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sse}");
+    assert!(sse.contains("message_stop"), "{sse}");
+
+    let events = pq_usage_events(&state).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].cached_input_tokens, 1_000);
+    assert_eq!(events[0].actual_cost_mc, 86_000);
+    assert!(!events[0].tokens_estimated);
+
+    cleanup(&pool, &fixture).await;
+}
+
+#[tokio::test]
+async fn pq006_a_response_without_usage_is_billed_as_a_flagged_estimate_never_zero() {
+    let Some(pool) = common::test_pool().await else {
+        return skip("pq006_a_response_without_usage_is_billed_as_a_flagged_estimate_never_zero");
+    };
+    // The provider answered but reported no usage at all.
+    let base_url = pq_fake_openai(None).await;
+    let state = streaming_state(pool.clone(), |_| {});
+    let (fixture, key) = org_with_byok_endpoint(&pool, &state, "pq006-nousage", &base_url).await;
+
+    let (status, _, body) = pq_send(
+        &state,
+        &key,
+        "/v1/chat/completions",
+        serde_json::json!({
+            "model": "openai/gpt-6-astra",
+            "messages": [{"role": "user", "content": "Say ok."}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let events = pq_usage_events(&state).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert!(
+        event.tokens_estimated,
+        "an estimate is always flagged as one"
+    );
+    assert!(event.input_tokens > 0 && event.output_tokens > 0);
+    // Priced at the official rates, never $0.
+    let expected = event.input_tokens as i64 * 10 + event.output_tokens as i64 * 50;
+    assert_eq!(event.actual_cost_mc, expected);
+    assert!(event.actual_cost_mc > 0);
+
+    cleanup(&pool, &fixture).await;
+}
+
+#[tokio::test]
+async fn pq007_the_model_catalogue_publishes_every_billed_price_and_no_retired_model() {
+    // No database needed: the unauthenticated catalogue is the seed table. Before the
+    // 2026-10-25 audit it published two prices per model (no cache or long-context
+    // rates), offered models their providers had shut down, and named rows
+    // "OPENAI (gpt-5.1)".
+    let request = axum::http::Request::builder()
+        .method("GET")
+        .uri("/v1/models")
+        .body(axum::body::Body::empty())
+        .expect("request builds");
+    let response = build_router(AppState::for_tests())
+        .oneshot(request)
+        .await
+        .expect("the router always answers");
+    assert_eq!(response.status(), StatusCode::OK);
+    let catalogue = body_json(response).await;
+    let entries = catalogue["data"].as_array().expect("a model list");
+    let entry = |id: &str| entries.iter().find(|m| m["id"] == id).cloned();
+
+    let astra = entry("openai/gpt-6-astra").expect("GPT-6 Astra is offered");
+    let aegis = &astra["aegis"];
+    assert_eq!(aegis["display_name"], "GPT-6 Astra");
+    assert_eq!(aegis["input_cost_per_mtok_micro_cents"], 10_000_000);
+    assert_eq!(aegis["output_cost_per_mtok_micro_cents"], 50_000_000);
+    assert_eq!(aegis["cached_input_cost_per_mtok_micro_cents"], 1_000_000);
+    assert_eq!(aegis["cache_write_cost_per_mtok_micro_cents"], 12_500_000);
+    assert_eq!(aegis["long_context"]["applies_above_input_tokens"], 272_000);
+    assert_eq!(
+        aegis["long_context"]["input_cost_per_mtok_micro_cents"],
+        20_000_000
+    );
+    // The bare name is listed with the same prices it bills at.
+    assert_eq!(entry("gpt-6-astra").expect("bare name")["aegis"], *aegis);
+
+    for retired in [
+        "openai/gpt-4-turbo",
+        "gpt-4-turbo",
+        "google/gemini-2.5-flash-lite",
+        "google/gemini-2.5-pro",
+        "google/gemini-flash-latest",
+        "gemini-flash-latest",
+        "anthropic/claude-opus-4-1",
+    ] {
+        assert!(entry(retired).is_none(), "{retired} is retired but offered");
+    }
+    for model in entries {
+        let name = model["aegis"]["display_name"].as_str().unwrap_or_default();
+        if ["openai", "anthropic", "google"].contains(&model["owned_by"].as_str().unwrap_or("")) {
+            assert!(
+                !name.starts_with("OPENAI (")
+                    && !name.starts_with("ANTHROPIC (")
+                    && !name.starts_with("GOOGLE ("),
+                "{name} is a placeholder name"
+            );
+        }
+    }
+}
