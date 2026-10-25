@@ -123,6 +123,21 @@ export function formatRelative(iso: string | null | undefined): string {
   return date.toLocaleDateString("en-US", { month: "short", day: "numeric" });
 }
 
+/**
+ * The engine's complexity band for a 0-1 score, with the engine's own thresholds
+ * (`Complexity::from_score` in apps/gateway/src/types.rs): Simple below 0.35, Medium up
+ * to and including 0.70, Complex above. The dashboard had three copies of this with two
+ * different cut-offs (0.30 and 0.35), so a request the router treated as Simple at 0.32
+ * was labelled Moderate on the Requests page.
+ */
+export type ComplexityBand = "Simple" | "Medium" | "Complex";
+
+export function complexityBand(score: number): ComplexityBand {
+  if (score < 0.35) return "Simple";
+  if (score <= 0.7) return "Medium";
+  return "Complex";
+}
+
 /** Truncate a model id to its bare name: `openai/gpt-4o` becomes `gpt-4o`. */
 export function bareModelName(modelId: string): string {
   const slash = modelId.indexOf("/");

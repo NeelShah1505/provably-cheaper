@@ -26,13 +26,7 @@ export default function ExperiencePage() {
     <div className="-mt-4 space-y-20 pb-10 text-[var(--color-paper-on-desk)]">
       {/* Page Hero */}
       <section className="relative overflow-hidden rounded-3xl border border-[var(--color-ink)] bg-[var(--color-surface)] px-6 py-12 text-[var(--color-ink)] sm:px-10 shadow-[3px_3px_0_var(--shadow-color)]">
-        <div
-          className="pointer-events-none absolute inset-0"
-          style={{
-            background:
-              "radial-gradient(680px 300px at 82% -10%, rgba(168,52,30,.22), transparent 60%), radial-gradient(520px 280px at -8% 120%, rgba(60,51,36,.35), transparent 60%)",
-          }}
-        />
+        <div className="wash-hero pointer-events-none absolute inset-0" />
         <div className="relative mx-auto max-w-3xl text-center">
           <div className="font-mono text-[11px] font-bold uppercase tracking-[0.2em] text-[var(--color-muted-light)]">
             Live Interactive Experience

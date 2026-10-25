@@ -1,6 +1,17 @@
 @import "tailwindcss";
 
 /*
+ * Light only. Deskwork is one light palette (docs/design.md); the operating system's
+ * colour-scheme preference does not change it. Tailwind's default `dark:` variant follows
+ * `prefers-color-scheme`, which flipped a handful of classes to pale tints while every
+ * surface around them stayed light (amber-400 text on cream paper, about 2:1). Scoping the
+ * variant to an attribute the app never sets turns any stray `dark:` class into a no-op;
+ * `scripts/check-design-tokens.mjs` also refuses new ones. A real dark theme, if it is
+ * ever designed, redefines the token values below instead.
+ */
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+/*
  * Aegis Design System — "Deskwork"
  * ---------------------------------------------------------------------------
  * A warm, light canvas (the desk) carries paper content surfaces — cards a
@@ -40,10 +51,12 @@
   --color-line-light: #E9DCBB;
   --color-line-dark: #211C14;
 
-  /* Typography Colors */
+  /* Typography Colors. Every text token meets WCAG AA (4.5:1) on the surfaces it is
+     used on - lib/contrast.mjs lists the pairs and `npm test` measures them.
+     muted-light was #8A7C5C, which read fine and measured 3.2:1 on the desk. */
   --color-ink: #211C14;
   --color-muted: #55492F;
-  --color-muted-light: #8A7C5C;
+  --color-muted-light: #6E6142;
 
   /* Same three text roles, for anything that sits bare on the desk with no
      paper card behind it (nav, footer, section heads with no wrapper) — on
@@ -51,7 +64,7 @@
      names means a future dark-desk variant is still a one-place change. */
   --color-paper-on-desk: #211C14;
   --color-muted-on-desk: #55492F;
-  --color-faint-on-desk: #8A7C5C;
+  --color-faint-on-desk: #6E6142;
 
   /* Palette Accents — red is the agent's color: primary action, danger, event */
   --color-accent: #A8341E;
@@ -59,14 +72,47 @@
   --color-accent-bg: rgba(168, 52, 30, 0.14);
   --color-accent-border: #822712;
 
-  /* Semantic Alerts */
-  --color-amber: #93630F;
+  /* Semantic Alerts. amber was #93630F (4.0:1 on its own tint, so every "warn" badge
+     failed AA); same hue, one step darker. */
+  --color-amber: #8C5604;
   --color-amber-bg: #F1E0B4;
   --color-red: #A8341E;
   --color-positive: #3F6B34;
   --color-positive-bg: #DCE6CC;
+  /* ochre is a fill and a mark (the logo's core, a chart segment, the third-party rail);
+     at 3.7:1 it is too light to be read as words, so ochre *text* uses ochre-dark,
+     the same split as accent / accent-dark. Its hue sits a little yellower than amber's
+     so "third party" and "pending" stay distinguishable at text weight. */
   --color-ochre: #A07A1E;
+  --color-ochre-dark: #746000;
   --color-ochre-bg: #EEDFB6;
+
+  /* Categorical series - identity, never meaning: which kind of model (modality badges),
+     which series in a chart. Fixed order, three slots at most, so any two can sit side
+     by side and still be told apart (validated all-pairs: OKLab dE >= 16 normal vision,
+     >= 9.5 under protan/deutan simulation). Deliberately clear of red/amber/positive/ochre,
+     which carry meaning. Labels always wear ink; the series colour marks the icon/border.
+     Each -bg tint is its colour at 14% over paper, the same recipe as accent-bg. */
+  --color-series-1: #1785AF;
+  --color-series-1-bg: #DBE8E8;
+  --color-series-2: #62488C;
+  --color-series-2-bg: #E6DFE3;
+  --color-series-3: #AE5D78;
+  --color-series-3-bg: #F0E2E0;
+
+  /* Terminal - the one deliberately dark voice on a light page: code blocks, the
+     audit-header receipt, the fee arithmetic, a key on display. Text on it uses the
+     *-on-terminal roles, the same "what is it sitting on" grammar as *-on-desk. */
+  --color-terminal: #201B14;
+  --color-terminal-bar: #160F09;
+  --color-terminal-raised: #3C3324;
+  --color-terminal-line: #3C3324;
+  --color-terminal-line-strong: #4A3F2C;
+  --color-ink-on-terminal: #F7F1E4;
+  --color-muted-on-terminal: #B8AC8E;
+  --color-accent-on-terminal: #DD8962;
+  --color-amber-on-terminal: #C09837;
+  --color-positive-on-terminal: #79AA6C;
 
   /* Document / UI / Machine / Human — see next/font wiring in layout.tsx */
   --font-sans: "Space Grotesk", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -337,6 +383,26 @@
 
   @media (prefers-reduced-motion: reduce) {
     .scan-bar::after { animation: none; display: none; }
+  }
+
+  /* -------------------------------------------------------------------
+   * Washes - the soft pools of colour behind the landing-page hero and the
+   * experience teaser, and the glow under the hero emblem. Mixed from tokens
+   * (color-mix with transparent is the token at that alpha) so they follow
+   * the palette instead of carrying their own rgba copies of it.
+   * ----------------------------------------------------------------- */
+  .wash-hero {
+    background:
+      radial-gradient(680px 300px at 82% -10%, color-mix(in srgb, var(--color-accent) 22%, transparent), transparent 60%),
+      radial-gradient(520px 280px at -8% 120%, color-mix(in srgb, var(--color-ink) 30%, transparent), transparent 60%);
+  }
+
+  .wash-accent {
+    background: radial-gradient(500px 250px at 90% 0%, color-mix(in srgb, var(--color-accent) 15%, transparent), transparent 60%);
+  }
+
+  .glow-accent {
+    filter: drop-shadow(0 10px 25px color-mix(in srgb, var(--color-accent) 35%, transparent));
   }
 }
 

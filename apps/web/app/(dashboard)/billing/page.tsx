@@ -15,14 +15,25 @@ import {
   Card,
   EmptyState,
   ErrorState,
+  LoadFailureState,
+  LoadingState,
   SectionHeader,
   Stat,
   TableShell,
   Td,
   Th,
+  LinkButton,
 } from "@/components/ui";
 import { formatCount, formatPercent, formatUsd } from "@/lib/format";
 import { useAuth } from "@/lib/auth-context";
+import { describeLoadFailure, type LoadFailure } from "@/lib/load-failure";
+import { copyToClipboard } from "@/lib/clipboard";
+
+// The old line - "a share of the savings it produced, and nothing when it produced none"
+// - left out the plan fee shown in the card right below it, and "they never pass through
+// us" is untrue for an organisation running on the shared keys.
+const DESCRIPTION =
+  "Your plan fee, plus a share of measured savings. With your own provider keys (BYOK), each provider bills you directly for its usage.";
 
 /**
  * Billing, credits and chargeback.
@@ -38,8 +49,11 @@ export default function BillingPage() {
   const [usage, setUsage] = useState<UsageSummaryResponse | null>(null);
   const [credits, setCredits] = useState<CreditsResponse | null>(null);
   const [chargeback, setChargeback] = useState<ChargebackReport | null>(null);
+  // "Nothing to attribute yet" is false when the report failed to load; the section shows
+  // the failure with a retry instead, and the plan and usage figures above stay.
+  const [chargebackFailed, setChargebackFailed] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [failure, setFailure] = useState<LoadFailure | null>(null);
 
   const [referralCode, setReferralCode] = useState("");
   const [claiming, setClaiming] = useState(false);
@@ -47,6 +61,7 @@ export default function BillingPage() {
   const [copied, setCopied] = useState(false);
 
   async function load() {
+    setFailure(null);
     try {
       const [planResponse, usageResponse] = await Promise.all([
         api.billingPlan(),
@@ -54,7 +69,6 @@ export default function BillingPage() {
       ]);
       setPlan(planResponse);
       setUsage(usageResponse);
-      setError(null);
 
       // Credits and chargeback are supplementary. A failure in either should not blank
       // out the plan and usage figures, which are the reason someone opened this page.
@@ -63,12 +77,14 @@ export default function BillingPage() {
         api.chargeback(),
       ]);
       if (creditResult.status === "fulfilled") setCredits(creditResult.value);
-      if (chargebackResult.status === "fulfilled")
+      if (chargebackResult.status === "fulfilled") {
         setChargeback(chargebackResult.value);
+        setChargebackFailed(false);
+      } else {
+        setChargebackFailed(true);
+      }
     } catch (caught) {
-      setError(
-        caught instanceof ApiError ? caught.message : "Could not load billing.",
-      );
+      setFailure(describeLoadFailure(caught, "Could not load billing."));
     } finally {
       setLoading(false);
     }
@@ -111,23 +127,34 @@ export default function BillingPage() {
 
   async function copyReferral() {
     if (!credits) return;
-    try {
-      await navigator.clipboard.writeText(credits.referral_url);
+    // lib/clipboard falls back when the Clipboard API is unavailable or denied; if both
+    // fail, say nothing - the URL is on screen and can be selected by hand.
+    if (await copyToClipboard(credits.referral_url)) {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 2000);
-    } catch {
-      // Clipboard access can be denied outright. Say nothing rather than throwing - the
-      // URL is visible on screen and can be selected by hand.
     }
   }
 
   if (loading) {
     return (
       <>
-        <SectionHeader eyebrow="Account" title="Billing" />
-        <Card className="p-10 text-center text-xs font-bold text-[var(--color-muted-light)]">
-          Loading billing…
-        </Card>
+        <SectionHeader eyebrow="Account" title="Billing and credits" />
+        <LoadingState label="Loading billing…" rows={4} />
+      </>
+    );
+  }
+
+  if (failure) {
+    return (
+      <>
+        <SectionHeader eyebrow="Account" title="Billing and credits" />
+        <LoadFailureState
+          failure={failure}
+          onRetry={() => {
+            setLoading(true);
+            void load();
+          }}
+        />
       </>
     );
   }
@@ -140,14 +167,8 @@ export default function BillingPage() {
       <SectionHeader
         eyebrow="Account"
         title="Billing and credits"
-        description="Aegis charges a share of the savings it produced, and nothing when it produced none. Provider costs are billed to you directly by each provider under BYOK - they never pass through us."
+        description={DESCRIPTION}
       />
-
-      {error && (
-        <div className="mb-6">
-          <ErrorState message={error} />
-        </div>
-      )}
 
       {checkoutResult === "success" && (
         <Card className="mb-6 p-4 text-xs font-bold text-[var(--color-ink)]">
@@ -170,20 +191,20 @@ export default function BillingPage() {
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div>
               <div className="flex items-center gap-2">
-                <h3 className="text-lg font-bold capitalize text-[var(--color-ink)]">
+                <h2 className="text-lg font-bold capitalize text-[var(--color-ink)]">
                   {plan.plan} plan
-                </h3>
+                </h2>
                 <Badge tone="accent" size="sm">
                   {plan.savings_share_percent}% of savings
                 </Badge>
               </div>
               <p className="mt-1 text-xs font-medium leading-relaxed text-[var(--color-muted)]">
                 {plan.subscription_mc > 0
-                  ? `${formatUsd(plan.subscription_mc)} per month, plus ${plan.savings_share_percent}% of verified savings.`
-                  : `No subscription fee. You pay ${plan.savings_share_percent}% of verified savings and nothing else.`}
+                  ? `${formatUsd(plan.subscription_mc)} per month, plus ${plan.savings_share_percent}% of measured savings.`
+                  : `No subscription fee. You pay ${plan.savings_share_percent}% of measured savings.`}
               </p>
             </div>
-            <dl className="flex gap-8">
+            <dl className="flex flex-wrap gap-x-8 gap-y-3">
               <div>
                 <dt className="text-[10px] font-bold uppercase tracking-wider text-[var(--color-muted-light)]">
                   Rate limit
@@ -225,7 +246,7 @@ export default function BillingPage() {
           <Stat
             label="Actually cost"
             value={formatUsd(summary.actual_cost_mc)}
-            sublabel="Billed by providers"
+            sublabel="On the models that served"
           />
           <Stat
             label="Aegis fee"
@@ -235,7 +256,7 @@ export default function BillingPage() {
           <Stat
             label="You kept"
             value={formatUsd(netKept)}
-            sublabel={`${formatPercent(usage.derived.savings_percent)} saved after our fee`}
+            sublabel={`${formatPercent(usage.derived.savings_percent)} gross saving, before the fee`}
             accent
           />
         </div>
@@ -245,14 +266,14 @@ export default function BillingPage() {
         <Card className="mb-8 p-5">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="min-w-0">
-              <h3 className="text-sm font-bold text-[var(--color-ink)]">Referral credit</h3>
+              <h2 className="text-sm font-bold text-[var(--color-ink)]">Referral credit</h2>
               <p className="mt-1 max-w-xl text-xs font-medium leading-relaxed text-[var(--color-muted)]">
                 {credits.terms} Each side receives{" "}
                 {formatUsd(credits.credit_per_referral_mc)}, applied against future Aegis
                 fees.
               </p>
             </div>
-            <div className="text-right">
+            <div className="sm:text-right">
               <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--color-muted-light)]">
                 Available credit
               </div>
@@ -262,8 +283,12 @@ export default function BillingPage() {
             </div>
           </div>
 
-          <div className="mt-4 grid gap-4 sm:grid-cols-2">
-            <div>
+          {/* `min-w-0` on each column: a grid item's automatic minimum is its min-content
+              width, which for the one-line referral URL is the whole URL - the column grew
+              to fit it and the page scrolled 209px sideways at 390px (live QA,
+              2026-10-25), truncate or not. */}
+          <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div className="min-w-0">
               <div className="mb-1.5 text-xs font-bold text-[var(--color-muted)]">
                 Your referral link
               </div>
@@ -278,7 +303,7 @@ export default function BillingPage() {
             </div>
 
             {canWrite ? (
-              <form onSubmit={handleClaim}>
+              <form onSubmit={handleClaim} className="min-w-0">
                 <label
                   htmlFor="referral-code"
                   className="mb-1.5 block text-xs font-bold text-[var(--color-muted)]"
@@ -291,7 +316,7 @@ export default function BillingPage() {
                     value={referralCode}
                     onChange={(event) => setReferralCode(event.target.value)}
                     placeholder="their-org-slug"
-                    className="min-w-0 flex-1 rounded-xl border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 font-mono text-[11px] text-[var(--color-ink)]"
+                    className="min-w-0 flex-1 rounded-xl border border-[var(--color-ink)] bg-[var(--color-surface2)] px-3 py-2 font-mono text-[11px] text-[var(--color-ink)] focus:border-[var(--color-accent)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
                   />
                   <Button
                     type="submit"
@@ -318,10 +343,10 @@ export default function BillingPage() {
 
       <div className="mb-3 flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h3 className="text-sm font-bold text-[var(--color-ink)]">Chargeback by cost center</h3>
+          <h2 className="text-sm font-bold text-[var(--color-ink)]">Chargeback by cost center</h2>
           <p className="mt-0.5 text-xs font-medium text-[var(--color-muted-light)]">
-            Spend attributed to teams, for internal recharge. Export as CSV for a finance
-            system.
+            Spend attributed to projects, for internal recharge. Export as CSV for a
+            finance system.
           </p>
         </div>
         <a
@@ -332,10 +357,28 @@ export default function BillingPage() {
         </a>
       </div>
 
-      {!chargeback || chargeback.lines.length === 0 ? (
+      {chargebackFailed ? (
+        <ErrorState
+          message="Could not load the chargeback report. The figures above are unaffected."
+          onRetry={() => void load()}
+        />
+      ) : !chargeback || chargeback.lines.length === 0 ? (
         <EmptyState
           title="Nothing to attribute yet"
-          description="Spend is attributed through the team an API key belongs to. Create teams and assign keys to them to get a breakdown here."
+          // Members and viewers cannot create projects or assign keys, so they get who can
+          // instead of a create-style action (as the budgets and providers empty states do).
+          description={
+            canWrite
+              ? "Spend is attributed through the project an API key belongs to. Create projects and assign keys to them to get a breakdown here."
+              : "Spend is attributed through the project an API key belongs to. An owner or admin can create projects and assign keys to them to get a breakdown here."
+          }
+          action={
+            canWrite ? (
+              <LinkButton href="/team">Go to Projects &amp; People</LinkButton>
+            ) : (
+              <LinkButton href="/team" variant="secondary">See who can</LinkButton>
+            )
+          }
         />
       ) : (
         <>
@@ -377,8 +420,8 @@ export default function BillingPage() {
           {chargeback.unattributed_mc > 0 && (
             <p className="mt-3 text-[11px] font-medium leading-relaxed text-[var(--color-muted-light)]">
               {formatUsd(chargeback.unattributed_mc)} of spend could not be attributed to
-              a cost center, because the API keys behind it are not assigned to a team. It
-              is reported separately rather than spread across the lines above.
+              a cost center, because the API keys behind it are not assigned to a project.
+              It is reported separately rather than spread across the lines above.
             </p>
           )}
         </>
@@ -419,7 +462,7 @@ function UpgradeCard({ target, canWrite }: { target: string; canWrite: boolean }
 
   return (
     <Card className="mb-6 p-5">
-      <h3 className="text-sm font-bold text-[var(--color-ink)]">Activate {label}</h3>
+      <h2 className="text-sm font-bold text-[var(--color-ink)]">Activate {label}</h2>
       <p className="mt-1 text-xs font-medium leading-relaxed text-[var(--color-muted)]">
         {selfServe
           ? `Your organisation is ready on the Free plan. Check out to switch it to ${label}; you can cancel any time.`

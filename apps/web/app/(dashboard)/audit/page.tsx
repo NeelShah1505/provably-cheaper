@@ -1,11 +1,14 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { api, ApiError, type AuditEntry } from "@/lib/api";
+import { api, type AuditEntry } from "@/lib/api";
 import {
-  Card,
+  AccessNotice,
+  Button,
   EmptyState,
-  ErrorState,
+  LoadFailureState,
+  LinkButton,
+  LoadingState,
   SectionHeader,
   TableShell,
   Td,
@@ -14,6 +17,10 @@ import {
 } from "@/components/ui";
 import { formatTimestamp } from "@/lib/format";
 import { useAuth } from "@/lib/auth-context";
+import { describeLoadFailure, type LoadFailure } from "@/lib/load-failure";
+
+const DESCRIPTION =
+  "Administrative changes in this organisation - what changed, who changed it and when. Times are in Indian Standard Time (IST).";
 
 function renderAuditDetails(entry: AuditEntry) {
   if (!entry.metadata || Object.keys(entry.metadata).length === 0) {
@@ -35,16 +42,24 @@ function renderAuditDetails(entry: AuditEntry) {
       </span>
     );
   }
-  if (entry.action === "member.invited" && m.email) {
+  // The gateway records an invite as `{role, name}` (name may be null; no email), which
+  // fell through to raw JSON - `{"name":"Neel Shah","role":"member"}` on the live log.
+  if (entry.action === "member.invited") {
+    const who = m.name || m.email;
     return (
       <span>
-        Invited: <strong className="font-semibold text-[var(--color-ink)]">{String(m.email)}</strong>{" "}
-        ({String(m.role || "member")})
+        Invited{" "}
+        {who ? (
+          <strong className="font-semibold text-[var(--color-ink)]">{String(who)}</strong>
+        ) : (
+          "a colleague"
+        )}{" "}
+        as {String(m.role || "member")}
       </span>
     );
   }
   if (entry.action === "member.removed") {
-    return <span className="text-[var(--color-ink)]">Member removed from organization</span>;
+    return <span className="text-[var(--color-ink)]">Member removed from the organisation</span>;
   }
   if (entry.action === "member.role_updated" && m.role) {
     return (
@@ -100,7 +115,7 @@ function renderAuditDetails(entry: AuditEntry) {
     );
   }
   if (entry.action === "org.settings_updated") {
-    return <span>Updated organization settings</span>;
+    return <span>Updated organisation settings</span>;
   }
   if (entry.action === "org.key_reveal_enabled") {
     return <span>Allowed API key reveal</span>;
@@ -120,7 +135,17 @@ function renderAuditDetails(entry: AuditEntry) {
   if (entry.action.startsWith("policy.") && m.name) {
     return <span>Policy: {String(m.name)}</span>;
   }
-  if (entry.action.startsWith("byok.") && m.provider) {
+  if (entry.action === "team.allocation_set") {
+    const tokens = typeof m.limit_tokens === "number" ? m.limit_tokens : null;
+    return (
+      <span>
+        Set a member&rsquo;s project allocation
+        {tokens !== null ? ` to ${tokens.toLocaleString("en-US")} tokens` : ""}
+        {m.hard_limit === true ? " (hard limit)" : m.hard_limit === false ? " (soft limit)" : ""}
+      </span>
+    );
+  }
+  if ((entry.action.startsWith("byok.") || entry.action.startsWith("credential.")) && m.provider) {
     return (
       <span>
         Provider: <strong className="font-semibold text-[var(--color-ink)]">{String(m.provider)}</strong>
@@ -140,7 +165,9 @@ export default function OrganizationAuditPage() {
 
   const [entries, setEntries] = useState<AuditEntry[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [failure, setFailure] = useState<LoadFailure | null>(null);
+  // Bumped by "Try again": re-runs the load without a full page reload.
+  const [attempt, setAttempt] = useState(0);
   const [filter, setFilter] = useState("");
 
   useEffect(() => {
@@ -150,6 +177,7 @@ export default function OrganizationAuditPage() {
     }
     let cancelled = false;
     setLoading(true);
+    setFailure(null);
     api
       .auditLog(200, 0)
       .then((response) => {
@@ -159,15 +187,13 @@ export default function OrganizationAuditPage() {
       })
       .catch((caught: unknown) => {
         if (cancelled) return;
-        setError(
-          caught instanceof ApiError ? caught.message : "Could not load the audit logs.",
-        );
+        setFailure(describeLoadFailure(caught, "Could not load the audit log."));
         setLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [hasEnterprise, canWrite]);
+  }, [hasEnterprise, canWrite, attempt]);
 
   const filteredEntries = filter
     ? entries.filter(
@@ -183,22 +209,11 @@ export default function OrganizationAuditPage() {
   if (!canWrite) {
     return (
       <>
-        <SectionHeader
-          eyebrow="Governance"
-          title="Audit Logs"
-          description="Immutable record of every server-side administrative action performed in this organization."
+        <SectionHeader eyebrow="Governance" title="Audit Logs" description={DESCRIPTION} />
+        <AccessNotice
+          title="Owners and admins only"
+          message="The audit log records every administrative change, so only an organisation owner or admin can read or export it."
         />
-        <Card className="p-8 text-center">
-          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-[var(--color-surface2)] text-[var(--color-muted)] mb-3">
-            <svg className="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v2h8z" />
-            </svg>
-          </div>
-          <h3 className="text-base font-semibold text-[var(--color-ink)]">Access Restricted</h3>
-          <p className="mt-1 text-xs text-[var(--color-muted-light)] max-w-md mx-auto">
-            Audit logs contain security-sensitive governance trails and are strictly restricted to Organisation Owners and Admins.
-          </p>
-        </Card>
       </>
     );
   }
@@ -206,11 +221,7 @@ export default function OrganizationAuditPage() {
   if (!hasEnterprise) {
     return (
       <>
-        <SectionHeader
-          eyebrow="Governance"
-          title="Audit Logs"
-          description="Immutable record of every server-side administrative action performed in this organization with timestamps in Indian Standard Time (IST)."
-        />
+        <SectionHeader eyebrow="Governance" title="Audit Logs" description={DESCRIPTION} />
         <UpgradeRequired feature="Audit Logs" requiredPlan="Enterprise" />
       </>
     );
@@ -221,15 +232,18 @@ export default function OrganizationAuditPage() {
       <SectionHeader
         eyebrow="Governance"
         title="Audit Logs"
-        description="Immutable record of every server-side administrative action performed in this organization with timestamps in Indian Standard Time (IST)."
+        description={DESCRIPTION}
         action={
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            {/* A width that fits its placeholder: at the default size the live page cut it
+                to "Filter actions, resources, c". */}
             <input
-              type="text"
-              placeholder="Filter actions, resources, or actors…"
+              type="search"
+              aria-label="Filter the audit log"
+              placeholder="Filter by action, resource or person…"
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
-              className="rounded-[12px] border border-[var(--color-line-dark)] bg-[var(--color-surface2)] px-3 py-1.5 text-xs text-[var(--color-ink)] placeholder-[var(--color-muted-light)] focus:border-[var(--color-accent)] focus:outline-none"
+              className="w-full min-w-0 rounded-[12px] border border-[var(--color-line-dark)] bg-[var(--color-surface2)] px-3 py-1.5 text-xs text-[var(--color-ink)] placeholder-[var(--color-muted-light)] focus:border-[var(--color-accent)] focus:outline-none sm:w-64"
             />
             <a
               href={api.auditLogExportUrl()}
@@ -241,90 +255,100 @@ export default function OrganizationAuditPage() {
         }
       />
 
-      {error ? (
-        <ErrorState message={error} />
+      {failure ? (
+        <LoadFailureState
+          failure={failure}
+          onRetry={() => setAttempt((n) => n + 1)}
+          feature="Audit Logs"
+          requiredPlan="Enterprise"
+        />
+      ) : loading ? (
+        <LoadingState label="Loading the audit log…" rows={6} />
+      ) : filteredEntries.length === 0 ? (
+        <EmptyState
+          title={filter ? "No entries match this filter" : "Nothing recorded yet"}
+          description={
+            filter
+              ? "Try a different word - the filter matches the action, resource, actor and details."
+              : "Administrative changes - a member added, a project created, a key issued - are listed here as they happen."
+          }
+          action={
+            filter ? (
+              <Button variant="secondary" onClick={() => setFilter("")}>
+                Clear the filter
+              </Button>
+            ) : (
+              <LinkButton href="/team" variant="secondary">
+                Go to Projects &amp; People
+              </LinkButton>
+            )
+          }
+        />
       ) : (
-        <Card>
-          {loading ? (
-            <p className="px-6 py-10 text-center text-sm text-[var(--color-muted-light)]">
-              Loading audit logs…
-            </p>
-          ) : filteredEntries.length === 0 ? (
-            <EmptyState
-              title="No audit entries found"
-              description={
-                filter
-                  ? "No audit events match your filter criteria."
-                  : "Every administrative change (members added, projects created, keys issued) will appear here."
-              }
-            />
-          ) : (
-            <TableShell>
-              <thead>
-                <tr>
-                  <Th className="w-28 sm:w-32">When (IST)</Th>
-                  <Th className="w-28 sm:w-36">Action</Th>
-                  <Th className="w-24 sm:w-32">Resource</Th>
-                  <Th>Details</Th>
-                  <Th className="w-32 sm:w-44">Actor</Th>
-                </tr>
-              </thead>
-              <tbody>
-                {filteredEntries.map((entry) => {
-                  const tsFormatted = formatTimestamp(entry.created_at);
-                  const parts = tsFormatted.split(", ");
-                  const datePart = parts[0] ?? "";
-                  const timePart = parts[1] ?? "";
+        <TableShell>
+          <thead>
+            <tr>
+              <Th className="w-28 sm:w-32">When (IST)</Th>
+              <Th className="w-28 sm:w-36">Action</Th>
+              <Th className="w-24 sm:w-32">Resource</Th>
+              <Th>Details</Th>
+              <Th className="w-32 sm:w-44">Actor</Th>
+            </tr>
+          </thead>
+          <tbody>
+            {filteredEntries.map((entry) => {
+              const tsFormatted = formatTimestamp(entry.created_at);
+              const parts = tsFormatted.split(", ");
+              const datePart = parts[0] ?? "";
+              const timePart = parts[1] ?? "";
 
-                  return (
-                    <tr key={entry.id}>
-                      <Td muted mono>
-                        <div className="leading-tight">
-                          <span className="font-semibold text-[var(--color-ink)]">{timePart || tsFormatted}</span>
-                          {datePart && (
-                            <span className="block text-[10px] text-[var(--color-muted-light)]">
-                              {datePart}
-                            </span>
-                          )}
-                        </div>
-                      </Td>
-                      <Td mono className="text-xs">
-                        {entry.action}
-                      </Td>
-                      <Td muted mono className="text-xs">
-                        {entry.resource_type}
-                        {entry.resource_id ? ` #${entry.resource_id.slice(0, 8)}` : ""}
-                      </Td>
-                      <Td className="text-xs">{renderAuditDetails(entry)}</Td>
-                      <Td>
-                        {entry.actor_name || entry.actor_email ? (
-                          <div className="flex flex-col max-w-[160px]">
-                            <span className="truncate text-xs font-semibold text-[var(--color-ink)]" title={(entry.actor_name ?? entry.actor_email) || undefined}>
-                              {entry.actor_name ?? entry.actor_email}
-                            </span>
-                            {entry.actor_name && entry.actor_email && (
-                              <span className="truncate text-[10px] font-mono text-[var(--color-muted-light)]" title={entry.actor_email || undefined}>
-                                {entry.actor_email}
-                              </span>
-                            )}
-                          </div>
-                        ) : entry.user_id ? (
-                          <span className="text-xs font-mono text-[var(--color-muted)]">
-                            User #{entry.user_id.slice(0, 8)}
-                          </span>
-                        ) : (
-                          <span className="text-xs font-medium text-[var(--color-muted-light)]">
-                            System
+              return (
+                <tr key={entry.id}>
+                  <Td muted mono>
+                    <div className="leading-tight">
+                      <span className="font-semibold text-[var(--color-ink)]">{timePart || tsFormatted}</span>
+                      {datePart && (
+                        <span className="block text-[10px] text-[var(--color-muted-light)]">
+                          {datePart}
+                        </span>
+                      )}
+                    </div>
+                  </Td>
+                  <Td mono className="text-xs">
+                    {entry.action}
+                  </Td>
+                  <Td muted mono className="text-xs">
+                    {entry.resource_type}
+                    {entry.resource_id ? ` #${entry.resource_id.slice(0, 8)}` : ""}
+                  </Td>
+                  <Td className="text-xs">{renderAuditDetails(entry)}</Td>
+                  <Td>
+                    {entry.actor_name || entry.actor_email ? (
+                      <div className="flex flex-col max-w-[160px]">
+                        <span className="truncate text-xs font-semibold text-[var(--color-ink)]" title={(entry.actor_name ?? entry.actor_email) || undefined}>
+                          {entry.actor_name ?? entry.actor_email}
+                        </span>
+                        {entry.actor_name && entry.actor_email && (
+                          <span className="truncate text-[10px] font-mono text-[var(--color-muted-light)]" title={entry.actor_email || undefined}>
+                            {entry.actor_email}
                           </span>
                         )}
-                      </Td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </TableShell>
-          )}
-        </Card>
+                      </div>
+                    ) : entry.user_id ? (
+                      <span className="text-xs font-mono text-[var(--color-muted)]">
+                        User #{entry.user_id.slice(0, 8)}
+                      </span>
+                    ) : (
+                      <span className="text-xs font-medium text-[var(--color-muted-light)]">
+                        System
+                      </span>
+                    )}
+                  </Td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </TableShell>
       )}
     </>
   );

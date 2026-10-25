@@ -1,8 +1,10 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, type ReactNode } from "react";
 import { copyToClipboard } from "@/lib/clipboard";
+import type { LoadFailure } from "@/lib/load-failure";
 
 // ---------------------------------------------------------------------------
 // Aegis Bespoke Sentinel Prism Logo
@@ -33,8 +35,8 @@ export function AegisLogo({
           y2="28"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset="0%" stopColor="var(--color-accent, #A8341E)" />
-          <stop offset="100%" stopColor="var(--color-accent-dark, #822712)" />
+          <stop offset="0%" stopColor="var(--color-accent)" />
+          <stop offset="100%" stopColor="var(--color-accent-dark)" />
         </linearGradient>
         <linearGradient
           id="aegis-facet-right"
@@ -44,8 +46,8 @@ export function AegisLogo({
           y2="28"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset="0%" stopColor="var(--color-ink, #211C14)" />
-          <stop offset="100%" stopColor="var(--color-muted, #55492F)" />
+          <stop offset="0%" stopColor="var(--color-ink)" />
+          <stop offset="100%" stopColor="var(--color-muted)" />
         </linearGradient>
         <linearGradient
           id="aegis-core-glow"
@@ -55,8 +57,8 @@ export function AegisLogo({
           y2="24"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset="0%" stopColor="var(--color-ochre, #A07A1E)" />
-          <stop offset="100%" stopColor="var(--color-accent, #A8341E)" />
+          <stop offset="0%" stopColor="var(--color-ochre)" />
+          <stop offset="100%" stopColor="var(--color-accent)" />
         </linearGradient>
       </defs>
 
@@ -86,7 +88,7 @@ export function AegisLogo({
       {/* The Central Geometric Nexus Prism (The Routing Diamond) */}
       <path
         d="M16 8.5L20.8 14.8L16 23.2L11.2 14.8L16 8.5Z"
-        fill="var(--color-surface, #FBF8F1)"
+        fill="var(--color-surface)"
         stroke="currentColor"
         strokeWidth="1.5"
         strokeLinejoin="round"
@@ -99,7 +101,7 @@ export function AegisLogo({
       />
 
       {/* Center Keystone Focus */}
-      <circle cx="16" cy="15" r="1.25" fill="var(--color-surface, #FBF8F1)" />
+      <circle cx="16" cy="15" r="1.25" fill="var(--color-surface)" />
     </svg>
   );
 }
@@ -134,9 +136,17 @@ export function Card({
 }
 
 /**
- * Always used bare, directly on the dashboard's dark desk main area - never inside a
- * paper card. Its text colors are therefore the `*-on-desk` trio, not `--color-ink`.
- * If this ever gets used inside a `Card`, it will need a `variant` prop instead.
+ * The page title, and the page's only `<h1>`: screen-reader users jump between pages by
+ * heading, and the live dashboard (2026-10-25) had no `<h1>` on any page because this was
+ * an `<h2>`. Render it exactly once per page, in every state (loading, failed, gated) -
+ * a page that is still loading is still that page. Sections inside a page use `h2` (and
+ * a card's own sub-sections `h3`), with the visual size set by class: jumping straight
+ * from `h1` to `h3` skips a level (axe heading-order), and screen-reader users who move
+ * by level miss every section.
+ *
+ * Always used bare, directly on the dashboard's desk - never inside a paper card. Its
+ * text colors are therefore the `*-on-desk` trio, not `--color-ink`. If this ever gets
+ * used inside a `Card`, it will need a `variant` prop instead.
  */
 export function SectionHeader({
   title,
@@ -157,9 +167,9 @@ export function SectionHeader({
             {eyebrow}
           </div>
         )}
-        <h2 className="font-serif text-2xl sm:text-3xl font-semibold tracking-tight text-[var(--color-paper-on-desk)]">
+        <h1 className="font-serif text-2xl sm:text-3xl font-semibold tracking-tight text-[var(--color-paper-on-desk)]">
           {title}
-        </h2>
+        </h1>
         {description && (
           <p className="mt-1 text-sm text-[var(--color-muted-on-desk)] max-w-2xl font-medium leading-relaxed font-sans">
             {description}
@@ -333,7 +343,8 @@ const BADGE_TONES: Record<BadgeTone, string> = {
   warn: "bg-[var(--color-amber-bg)] text-[var(--color-amber)] border-[var(--color-amber)] font-bold",
   danger: "bg-[var(--color-accent-bg)] text-[var(--color-accent)] border-[var(--color-accent)] font-bold",
   success: "bg-[var(--color-positive-bg)] text-[var(--color-positive)] border-[var(--color-positive)] font-bold",
-  info: "bg-[var(--color-ochre-bg)] text-[var(--color-ochre)] border-[var(--color-ochre)] font-bold",
+  // ochre-dark, not ochre: the fill colour reads at 3.7:1 as text (lib/contrast.mjs).
+  info: "bg-[var(--color-ochre-bg)] text-[var(--color-ochre-dark)] border-[var(--color-ochre-dark)] font-bold",
 };
 
 export function Badge({
@@ -369,7 +380,7 @@ const STAMP_TONES: Record<StampTone, string> = {
   pending: "text-[var(--color-amber)]",
   verdict: "text-[var(--color-positive)]",
   muted: "text-[var(--color-muted-light)]",
-  other: "text-[var(--color-ochre)]",
+  other: "text-[var(--color-ochre-dark)]",
 };
 
 export function Stamp({
@@ -381,7 +392,11 @@ export function Stamp({
   tone?: StampTone;
   className?: string;
 }) {
-  return <span className={`stamp ${STAMP_TONES[tone]} ${className}`}>{children}</span>;
+  // nowrap: a two-word stamp ("cache · exact") broke onto two lines inside its own border
+  // in the narrow Routing column of Request Logs.
+  return (
+    <span className={`stamp whitespace-nowrap ${STAMP_TONES[tone]} ${className}`}>{children}</span>
+  );
 }
 
 /**
@@ -394,7 +409,9 @@ export type AttributionActor = "you" | "agent" | "other";
 const ATTRIBUTION_STYLES: Record<AttributionActor, string> = {
   you: "bg-[var(--color-ink)] text-[var(--color-surface)]",
   agent: "bg-[var(--color-accent)] text-[var(--color-surface)]",
-  other: "bg-[var(--color-ochre)] text-[var(--color-ink)]",
+  // Ink on the ochre fill measured 4.3:1 - under AA for 10px text. Paper on ochre-dark
+  // matches the other two chips (paper on a solid fill) and measures 5.8:1.
+  other: "bg-[var(--color-ochre-dark)] text-[var(--color-surface)]",
 };
 
 export function AttributionChip({
@@ -406,9 +423,12 @@ export function AttributionChip({
   label: string;
   className?: string;
 }) {
+  // A block-level box, not inline-flex: `truncate` only draws its ellipsis on a block
+  // container. As a centred flex row a long id overflowed both edges and was clipped to
+  // "EMINI-FLASH-LATES" with no ellipsis (Request Logs, live QA 2026-10-25).
   return (
     <span
-      className={`inline-flex max-w-[120px] truncate items-center justify-center gap-1 rounded-full px-2.5 py-0.5 text-center text-[10px] font-mono font-bold uppercase tracking-wider ${ATTRIBUTION_STYLES[actor]} ${className}`}
+      className={`inline-block max-w-[120px] truncate rounded-full px-2.5 py-0.5 align-middle text-left text-[10px] font-mono font-bold uppercase tracking-wider ${ATTRIBUTION_STYLES[actor]} ${className}`}
       title={label}
     >
       {label}
@@ -517,14 +537,26 @@ export function DisclosureMeter({
   );
 }
 
+const STATE_ICONS = {
+  search: "M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z",
+  lock: "M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v2h8z",
+} as const;
+
+/**
+ * Nothing to show yet - and, via `action`, what to do about it. Every data page passes an
+ * action (a link, or a button that focuses the form that creates the first item): an
+ * empty state with no next step leaves someone staring at a blank table.
+ */
 export function EmptyState({
   title,
   description,
   action,
+  icon = "search",
 }: {
   title: string;
   description: string;
   action?: ReactNode;
+  icon?: keyof typeof STATE_ICONS;
 }) {
   return (
     <div
@@ -533,7 +565,7 @@ export function EmptyState({
     >
       <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-full border border-[var(--color-ink)] bg-[var(--color-surface2)] text-[var(--color-muted-light)]">
         <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
-          <path d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+          <path strokeLinecap="round" strokeLinejoin="round" d={STATE_ICONS[icon]} />
         </svg>
       </div>
       <p className="font-serif text-sm font-semibold text-[var(--color-ink)]">{title}</p>
@@ -546,19 +578,33 @@ export function EmptyState({
 }
 
 /**
+ * The next step from an empty state when the thing that creates the first item is a form
+ * on the same page: put the person in its first field rather than making them find it.
+ * `focus()` scrolls the field into view on its own.
+ */
+export function focusField(id: string) {
+  document.getElementById(id)?.focus();
+}
+
+/**
  * Shown in place of a page's real content when the org's plan doesn't include the
  * feature - defense in depth for a direct URL visit, since the sidebar already hides the
  * nav entry that would normally lead here. `feature`/`requiredPlan` should read as plain
- * English ("Budgets" / "Team"), not the machine-readable `PlanFeature` key.
+ * English ("Budgets" / "Team"), not the machine-readable `PlanFeature` key. Without them
+ * (a 403 `plan_restricted` the page did not anticipate) the gateway's own sentence is
+ * shown instead.
  */
 export function UpgradeRequired({
   feature,
   requiredPlan,
+  message,
 }: {
-  feature: string;
-  requiredPlan: string;
+  feature?: string;
+  requiredPlan?: string;
+  message?: string;
 }) {
   const router = useRouter();
+  const named = Boolean(feature && requiredPlan);
   return (
     <div
       role="status"
@@ -566,15 +612,16 @@ export function UpgradeRequired({
     >
       <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-full border border-[var(--color-ink)] bg-[var(--color-surface2)] text-[var(--color-muted-light)]">
         <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
-          <path strokeLinecap="round" strokeLinejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v2h8z" />
+          <path strokeLinecap="round" strokeLinejoin="round" d={STATE_ICONS.lock} />
         </svg>
       </div>
       <p className="font-serif text-sm font-semibold text-[var(--color-ink)]">
-        {feature} needs the {requiredPlan} plan
+        {named ? `${feature} needs the ${requiredPlan} plan` : "This needs a higher plan"}
       </p>
       <p className="mx-auto mt-1 max-w-md text-xs text-[var(--color-muted)] font-medium">
-        Nothing about your current usage or data changes until you upgrade - this is the
-        only thing that does.
+        {!named && message
+          ? message
+          : "Nothing about your current usage or data changes until you upgrade - this is the only thing that does."}
       </p>
       <div className="mt-5">
         <Button variant="accent" onClick={() => router.push("/billing")}>
@@ -586,10 +633,39 @@ export function UpgradeRequired({
 }
 
 /**
- * An error the user needs to act on. `role="alert"` makes screen readers announce it the
- * moment it appears — a silent error is only visible to the people who can see it.
+ * The person's role doesn't include this page or section (the API answered 403, or the
+ * page already knows from the role). Nothing broke, so it is a status rather than an
+ * alert, and it names the only next step there is: asking someone who can grant it.
  */
-export function ErrorState({ message }: { message: string }) {
+export function AccessNotice({
+  title = "You don't have access to this",
+  message = "Your role in this organisation doesn't include it. An owner or admin can change your role on Projects & People.",
+  action,
+}: {
+  title?: string;
+  message?: string;
+  action?: ReactNode;
+}) {
+  return <EmptyState icon="lock" title={title} description={message} action={action} />;
+}
+
+/**
+ * An error the user needs to act on. `role="alert"` makes screen readers announce it the
+ * moment it appears — a silent error is only visible to the people who can see it. A
+ * failed *load* passes `onRetry`: the page re-requests instead of making someone reload
+ * the whole dashboard. Form errors leave it out (resubmitting is the retry).
+ */
+export function ErrorState({
+  message,
+  onRetry,
+  retryLabel = "Try again",
+  action,
+}: {
+  message: string;
+  onRetry?: () => void;
+  retryLabel?: string;
+  action?: ReactNode;
+}) {
   return (
     <div
       role="alert"
@@ -598,9 +674,103 @@ export function ErrorState({ message }: { message: string }) {
       <svg aria-hidden="true" className="w-4 h-4 text-[var(--color-accent)] shrink-0 mt-0.5" viewBox="0 0 20 20" fill="currentColor">
         <path fillRule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7 4a1 1 0 11-2 0 1 1 0 012 0zm-1-9a1 1 0 00-1 1v4a1 1 0 102 0V6a1 1 0 00-1-1z" clipRule="evenodd" />
       </svg>
-      <p className="text-xs font-bold text-[var(--color-accent)]">{message}</p>
+      <div className="min-w-0 flex-1">
+        <p className="text-xs font-bold text-[var(--color-accent)]">{message}</p>
+        {(onRetry || action) && (
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            {onRetry && (
+              <Button variant="secondary" onClick={onRetry}>
+                {retryLabel}
+              </Button>
+            )}
+            {action}
+          </div>
+        )}
+      </div>
     </div>
   );
+}
+
+const SKELETON_WIDTHS = ["w-11/12", "w-3/4", "w-7/12", "w-5/6", "w-2/3"];
+
+/**
+ * A page or section that is still loading. `role="status"` with an accessible name, so a
+ * screen reader hears what is loading instead of silence; the skeleton bars are
+ * decoration. Motion only under `motion-safe` - a pulsing page is the last thing someone
+ * with a vestibular disorder needs while they wait.
+ */
+export function LoadingState({
+  label = "Loading…",
+  rows = 3,
+  bare = false,
+}: {
+  label?: string;
+  rows?: number;
+  /** Inside a Card or table that already draws its own border. */
+  bare?: boolean;
+}) {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      aria-busy="true"
+      aria-label={label}
+      className={
+        bare
+          ? "px-6 py-8"
+          : "rounded-2xl border-[1.5px] border-[var(--color-line)] bg-[var(--color-surface)] px-6 py-8"
+      }
+    >
+      <div className="flex items-center gap-2 text-xs font-bold text-[var(--color-muted)]">
+        <span
+          aria-hidden="true"
+          className="h-3.5 w-3.5 shrink-0 rounded-full border-2 border-[var(--color-line)] border-t-[var(--color-accent)] motion-safe:animate-spin"
+        />
+        {label}
+      </div>
+      <div aria-hidden="true" className="mt-4 space-y-2.5">
+        {Array.from({ length: rows }, (_, index) => (
+          <div
+            key={index}
+            className={`h-3 rounded-full bg-[var(--color-surface2)] motion-safe:animate-pulse ${SKELETON_WIDTHS[index % SKELETON_WIDTHS.length]}`}
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * The right state for a failed load (see `lib/load-failure.ts`): an upgrade card for a
+ * plan gate, an access notice for a role gate, a sign-in link for an ended session, and
+ * otherwise the error with a retry.
+ */
+export function LoadFailureState({
+  failure,
+  onRetry,
+  feature,
+  requiredPlan,
+}: {
+  failure: LoadFailure;
+  onRetry?: () => void;
+  feature?: string;
+  requiredPlan?: string;
+}) {
+  switch (failure.kind) {
+    case "plan":
+      return <UpgradeRequired feature={feature} requiredPlan={requiredPlan} message={failure.message} />;
+    case "forbidden":
+      return <AccessNotice message={failure.message} />;
+    case "signed_out":
+      return (
+        <ErrorState
+          message={failure.message}
+          action={<LinkButton href="/login">Sign in again</LinkButton>}
+        />
+      );
+    default:
+      return <ErrorState message={failure.message} onRetry={onRetry} />;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -617,10 +787,15 @@ export function TableShell({
   tableClassName?: string;
 }) {
   return (
+    // `relative` on both boxes: a `sr-only` header cell ("Actions") is absolutely
+    // positioned, and without a positioned ancestor its containing block is the page, so
+    // `overflow` here never clipped it - it sat at the table's far right edge and made the
+    // whole page scroll sideways at phone width (/budgets 70px, /team 7px in the live QA).
+    // The scrollbar stays visible: hiding it left no sign that a wide table scrolls.
     <div
-      className={`w-full overflow-hidden rounded-2xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] shadow-[3px_3px_0_var(--shadow-color)] ${className}`}
+      className={`relative w-full overflow-hidden rounded-2xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] shadow-[3px_3px_0_var(--shadow-color)] ${className}`}
     >
-      <div className="w-full overflow-x-auto scrollbar-none">
+      <div className="relative w-full overflow-x-auto">
         <table className={`w-full border-collapse text-xs sm:text-sm ${tableClassName}`}>
           {children}
         </table>
@@ -730,6 +905,32 @@ export function Button({
   );
 }
 
+/**
+ * A navigation that looks like a `Button` - the next action from an empty state ("Create
+ * an API key") is a link to another page, and should be a real link (middle-click, open
+ * in new tab, announced as a link) rather than a button that calls `router.push`.
+ */
+export function LinkButton({
+  href,
+  children,
+  variant = "primary",
+  className = "",
+}: {
+  href: string;
+  children: ReactNode;
+  variant?: ButtonVariant;
+  className?: string;
+}) {
+  return (
+    <Link
+      href={href}
+      className={`inline-flex items-center justify-center gap-2 rounded-xl px-5 py-2.5 text-xs transition-all duration-150 ${BUTTON_VARIANTS[variant]} ${className}`}
+    >
+      {children}
+    </Link>
+  );
+}
+
 export function Field({
   label,
   id,
@@ -780,7 +981,23 @@ export function Field({
 }
 
 /**
- * Terminal CodeBlock with authentic window traffic light controls and crisp syntax colors.
+ * The three window dots on a terminal panel (CodeBlock, the routing simulator's receipt,
+ * the X-Ray audit). Decoration - they close nothing - so they are hidden from assistive
+ * tech rather than titled like buttons.
+ */
+export function TerminalDots({ size = "sm" }: { size?: "sm" | "md" }) {
+  const dot = `${size === "md" ? "h-3 w-3" : "h-2.5 w-2.5"} rounded-full border`;
+  return (
+    <span aria-hidden="true" className="flex items-center gap-1.5">
+      <span className={`${dot} border-[var(--color-accent-dark)] bg-[var(--color-accent)]`} />
+      <span className={`${dot} border-[var(--color-amber)] bg-[var(--color-amber-on-terminal)]`} />
+      <span className={`${dot} border-[var(--color-positive)] bg-[var(--color-positive-on-terminal)]`} />
+    </span>
+  );
+}
+
+/**
+ * Terminal CodeBlock with window dots and syntax colours from the `*-on-terminal` tokens.
  */
 export function CodeBlock({
   code,
@@ -805,7 +1022,7 @@ export function CodeBlock({
       // Comments
       if (line.trim().startsWith("#")) {
         return (
-          <span key={idx} className="block text-[#B8912E] font-medium">
+          <span key={idx} className="block text-[var(--color-amber-on-terminal)] font-medium">
             {line}
           </span>
         );
@@ -817,14 +1034,14 @@ export function CodeBlock({
         const commentPart = line.slice(commentIndex);
         return (
           <span key={idx} className="block">
-            <span className="text-[#F7F1E4]">{codePart}</span>
-            <span className="text-[#B8912E] font-bold">{commentPart}</span>
+            <span className="text-[var(--color-ink-on-terminal)]">{codePart}</span>
+            <span className="text-[var(--color-amber-on-terminal)] font-bold">{commentPart}</span>
           </span>
         );
       }
 
       return (
-        <span key={idx} className="block text-[#F7F1E4]">
+        <span key={idx} className="block text-[var(--color-ink-on-terminal)]">
           {line}
         </span>
       );
@@ -832,41 +1049,26 @@ export function CodeBlock({
   }
 
   return (
-    <div className="relative group rounded-2xl border-[1.5px] border-[#3C3324] bg-[#201B14] text-[#F7F1E4] overflow-hidden shadow-[4px_4px_0_var(--shadow-color)]">
+    <div className="relative group rounded-2xl border-[1.5px] border-[var(--color-terminal-line)] bg-[var(--color-terminal)] text-[var(--color-ink-on-terminal)] overflow-hidden shadow-[4px_4px_0_var(--shadow-color)]">
       {/* Terminal Window Header */}
-      <div className="flex items-center justify-between px-4 py-2.5 bg-[#160F09] border-b border-[#3C3324] text-xs">
+      <div className="flex items-center justify-between px-4 py-2.5 bg-[var(--color-terminal-bar)] border-b border-[var(--color-terminal-line)] text-xs">
         <div className="flex items-center gap-3">
-          <div className="flex items-center gap-1.5">
-            <span
-              className="w-3 h-3 rounded-full bg-[#A8341E] border border-[#822712]"
-              title="Close"
-            />
-            <span
-              className="w-3 h-3 rounded-full bg-[#B8912E] border border-[#93630F]"
-              title="Minimize"
-            />
-            <span
-              className="w-3 h-3 rounded-full bg-[#5B8A4E] border border-[#3F6B34]"
-              title="Expand"
-            />
-          </div>
-          {caption && <span className="ml-1 font-bold text-[#F7F1E4]">{caption}</span>}
+          <TerminalDots size="md" />
+          {caption && <span className="ml-1 font-bold text-[var(--color-ink-on-terminal)]">{caption}</span>}
         </div>
         <div className="flex items-center gap-2">
-          <span className="text-[10px] font-mono uppercase tracking-wider text-[#B8AC8E] font-bold">
+          <span className="text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted-on-terminal)] font-bold">
             {language}
           </span>
           <button
             type="button"
             onClick={handleCopy}
-            className="flex items-center gap-1 rounded bg-[#3C3324] px-2 py-1 text-[10px] font-bold text-[#F7F1E4] hover:bg-[#4A3F2C] transition-colors"
-            aria-label="Copy code"
+            className="flex items-center gap-1 rounded bg-[var(--color-terminal-raised)] px-2 py-1 text-[10px] font-bold text-[var(--color-ink-on-terminal)] hover:bg-[var(--color-terminal-line-strong)] transition-colors"
+            aria-label={copied ? "Copied" : "Copy code"}
           >
-            {copied ? (
-              <span className="text-[#B8912E]">Copied</span>
-            ) : (
-              <span>Copy</span>
-            )}
+            {/* Ink, not amber, once copied: amber-on-terminal drops under AA on the
+                hover fill. The word itself carries the change. */}
+            <span aria-live="polite">{copied ? "Copied" : "Copy"}</span>
           </button>
         </div>
       </div>

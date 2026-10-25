@@ -154,7 +154,7 @@ export default function AdminOrgsPage() {
       )}
 
       <Card className="mb-8 p-5">
-        <h3 className="mb-4 text-sm font-bold text-[var(--color-ink)]">Create a tenant</h3>
+        <h2 className="mb-4 text-sm font-bold text-[var(--color-ink)]">Create a tenant</h2>
         <form
           onSubmit={handleCreate}
           className="grid gap-4 sm:grid-cols-[1fr_1fr_1fr_auto] sm:items-end"
@@ -178,7 +178,7 @@ export default function AdminOrgsPage() {
               id="org-plan"
               value={plan}
               onChange={(event) => setPlan(event.target.value)}
-              className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm capitalize text-[var(--color-ink)]"
+              className="mt-1.5 w-full rounded-[12px] border border-[var(--color-ink)] bg-[var(--color-surface2)] px-3 py-2 text-sm capitalize text-[var(--color-ink)] focus:border-[var(--color-accent)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
             >
               {PLANS.map((p) => (
                 <option key={p} value={p} className="capitalize">

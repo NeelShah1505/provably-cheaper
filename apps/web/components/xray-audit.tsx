@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef, useCallback } from "react";
+import { TerminalDots } from "@/components/ui";
 
 // ---------------------------------------------------------------------------
 // Station 3: "X-Ray Mode" - The Audit Trail
@@ -232,25 +233,21 @@ export function XrayAudit() {
       </div>
 
       {/* Terminal Window */}
-      <div className="rounded-2xl border-[1.5px] border-[#3C3324] bg-[#201B14] text-[#F7F1E4] shadow-[4px_4px_0_var(--shadow-color)] overflow-hidden">
+      <div className="rounded-2xl border-[1.5px] border-[var(--color-terminal-line)] bg-[var(--color-terminal)] text-[var(--color-ink-on-terminal)] shadow-[4px_4px_0_var(--shadow-color)] overflow-hidden">
         {/* Title bar */}
-        <div className="flex items-center justify-between px-4 py-2.5 border-b border-[#3C3324]">
+        <div className="flex items-center justify-between px-4 py-2.5 border-b border-[var(--color-terminal-line)]">
           <div className="flex items-center gap-2">
-            <div className="flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-full bg-[#A8341E] border border-[#822712]" />
-              <span className="w-2.5 h-2.5 rounded-full bg-[#B8912E] border border-[#93630F]" />
-              <span className="w-2.5 h-2.5 rounded-full bg-[#5B8A4E] border border-[#3F6B34]" />
-            </div>
-            <span className="ml-2 text-[11px] font-mono uppercase tracking-wider text-[#F7F1E4] font-bold">
+            <TerminalDots />
+            <span className="ml-2 text-[11px] font-mono uppercase tracking-wider text-[var(--color-ink-on-terminal)] font-bold">
               X-Ray Audit Headers
             </span>
           </div>
           <div className="flex items-center gap-2">
-            <span className="text-[10px] font-mono bg-[#3C3324] text-[#D9855E] px-2 py-0.5 rounded border border-[#4A3F2C] font-bold">
+            <span className="text-[10px] font-mono bg-[var(--color-terminal-raised)] text-[var(--color-accent-on-terminal)] px-2 py-0.5 rounded border border-[var(--color-terminal-line-strong)] font-bold">
               RFC-9110
             </span>
             {isTyping && (
-              <span className="text-[10px] font-mono text-[#5B8A4E] animate-pulse">● LIVE</span>
+              <span className="text-[10px] font-mono text-[var(--color-positive-on-terminal)] animate-pulse">● LIVE</span>
             )}
           </div>
         </div>
@@ -259,13 +256,13 @@ export function XrayAudit() {
         <div className="p-5 space-y-1 font-mono text-xs min-h-[280px]">
           {headers.slice(0, visibleHeaders).map((h, i) => (
             <div key={`${scenarioId}-${i}`} className="flex gap-1 leading-relaxed header-line-appear">
-              <span className="text-[#B8AC8E] shrink-0">{h.key}:</span>
-              <span className={h.highlight ? "text-[#D9855E] font-bold" : "text-[#F7F1E4]"}>{h.value}</span>
+              <span className="text-[var(--color-muted-on-terminal)] shrink-0">{h.key}:</span>
+              <span className={h.highlight ? "text-[var(--color-accent-on-terminal)] font-bold" : "text-[var(--color-ink-on-terminal)]"}>{h.value}</span>
             </div>
           ))}
           {/* Blinking cursor */}
           {isTyping && (
-            <span className="inline-block w-2 h-4 bg-[#D9855E] animate-pulse" />
+            <span className="inline-block w-2 h-4 bg-[var(--color-accent-on-terminal)] animate-pulse" />
           )}
         </div>
       </div>
