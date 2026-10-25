@@ -17,11 +17,13 @@ Resume protocol: read `CLAUDE.md`, this file, and `docs/roadmap.md`, then contin
   (branch `integration-r2`) holds merged and checked tracks **C** (org secrets sealed), **D** (CSP
   follow-ups), **G** (legacy scripts), **P** (dashboard); web lint/typecheck/72 unit/build/98 smoke pass.
   Approved, waiting to merge after Q: **S** (`track-s`: migration 0030 revokes keys published in git
-  history, disables the seed admin; D-022, FA-021). Still in review: **Q** (pricing at official prices +
+  history, disables the seed admin; D-022, FA-021). Approved: **Q** (pricing at official prices +
   model reachability, migrations 0028/0029; final isolation fix in workflow run `wf_3f76232d-197`,
   script `scratchpad/wave7q.js`) and **H** (PII hardening; final fix run `wf_ccac255d-ec0`, script `scratchpad/wave7h.js`; earlier run `wf_13f729af-7d6`, script
   `scratchpad/wave7.js`). Release 2b: **X** (tools, worktree `wf_ec75c059-18b-1`) and **R** (pillars v2,
   worktree `wf_5f297119-5b2-1`) are paused at WIP commits until 2a ships.
+- Integration of Q and S, then evals, E2E and a three-lens review of the merged branch: workflow run
+  `wf_eb2e3c49-4ab`, script `scratchpad/wave6_integrate.js`.
 - A recurring watchdog (every 30 min) resumes workflows the session limit stops; `caffeinate` keeps
   the Mac awake while plugged in.
 - **Next:** merge Q → C → X → R → P → D → G in an integration worktree with the full real-DB
