@@ -90,13 +90,22 @@ fn parse_usage(u: &serde_json::Value) -> TokenUsage {
         .and_then(|v| v.as_u64())
         .unwrap_or(0)
         .min(prompt_tokens);
+    // GPT-5.6 and later write eligible prompts to the cache by default and bill those
+    // tokens at 1.25x input, reported as `prompt_tokens_details.cache_write_tokens` inside
+    // `prompt_tokens` (pricing audit PQ-011). Older models omit the field: zero.
+    let cache_write = u
+        .pointer("/prompt_tokens_details/cache_write_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(prompt_tokens.saturating_sub(cached));
 
     TokenUsage {
-        input_tokens: prompt_tokens.saturating_sub(cached),
+        input_tokens: prompt_tokens
+            .saturating_sub(cached)
+            .saturating_sub(cache_write),
         output_tokens: field("completion_tokens"),
         cached_input_tokens: cached,
-        // OpenAI populates its cache automatically and does not charge separately for it.
-        cache_write_tokens: 0,
+        cache_write_tokens: cache_write,
         estimated: false,
     }
 }
@@ -514,6 +523,25 @@ impl Provider for OpenAiProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_write_tokens_are_split_out_of_the_prompt_total() {
+        // PQ-011: GPT-5.6 and later bill cache writes at 1.25x input and report them inside
+        // prompt_tokens.
+        let usage = parse_usage(&serde_json::json!({
+            "prompt_tokens": 5_000,
+            "completion_tokens": 10,
+            "prompt_tokens_details": {"cached_tokens": 1_000, "cache_write_tokens": 3_000}
+        }));
+        assert_eq!(usage.cached_input_tokens, 1_000);
+        assert_eq!(usage.cache_write_tokens, 3_000);
+        assert_eq!(usage.input_tokens, 1_000);
+        assert_eq!(
+            usage.total_input(),
+            5_000,
+            "every prompt token is billed exactly once"
+        );
+    }
 
     #[test]
     fn cached_tokens_are_subtracted_from_the_prompt_total() {
