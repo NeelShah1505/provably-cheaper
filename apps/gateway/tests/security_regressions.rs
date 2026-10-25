@@ -5808,8 +5808,10 @@ impl aegis_gateway::providers::Provider for ReachPooledOpenAi {
         timeouts: aegis_gateway::providers::StreamTimeouts,
         idempotency_key: Option<&str>,
     ) -> aegis_gateway::error::Result<aegis_gateway::providers::ChunkStream> {
-        let at_fake =
-            aegis_gateway::providers::Credential::with_base_url(credential.api_key.clone(), self.base_url);
+        let at_fake = aegis_gateway::providers::Credential::with_base_url(
+            credential.api_key.clone(),
+            self.base_url,
+        );
         aegis_gateway::providers::openai::OpenAiProvider
             .chat_stream(http, request, model, &at_fake, timeouts, idempotency_key)
             .await
@@ -5904,7 +5906,11 @@ async fn lq004_a_400_echoing_model_not_found_from_one_pooled_tenant_marks_nothin
         assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
     }
     let sent = bodies.lock().unwrap().clone();
-    assert_eq!(sent.len(), 2, "both requests reached the provider: {sent:?}");
+    assert_eq!(
+        sent.len(),
+        2,
+        "both requests reached the provider: {sent:?}"
+    );
     assert!(
         !sent.iter().any(reach_is_probe),
         "a 400 is not even a reason to probe"
@@ -5914,10 +5920,12 @@ async fn lq004_a_400_echoing_model_not_found_from_one_pooled_tenant_marks_nothin
     let marks =
         aegis_gateway::engine::reachability::load_unavailable(state.store.as_ref(), "pool").await;
     assert!(marks.is_empty(), "{marks:?}");
-    assert!(!marks.contains(&aegis_gateway::engine::reachability::mark_entry(
-        "openai/gpt-4o-mini",
-        Some(&fingerprint)
-    )));
+    assert!(
+        !marks.contains(&aegis_gateway::engine::reachability::mark_entry(
+            "openai/gpt-4o-mini",
+            Some(&fingerprint)
+        ))
+    );
     // ...so another pooled organisation still sees, lists and is served gpt-4o-mini.
     let headers = owner_session(&pool, &victim).await;
     let entry = reach_catalogue_entry(&state, &headers, "openai/gpt-4o-mini").await;
@@ -5963,9 +5971,8 @@ async fn lq004_on_the_pooled_keys_only_the_gateways_own_probe_confirms_a_model_n
             aegis_gateway::engine::reachability::load_unavailable(store.as_ref(), "pool").await
         }
     };
-    let entry = |model: &str| {
-        aegis_gateway::engine::reachability::mark_entry(model, Some(&fingerprint))
-    };
+    let entry =
+        |model: &str| aegis_gateway::engine::reachability::mark_entry(model, Some(&fingerprint));
     let ask = |key: String, model: &'static str, prompt: &'static str| {
         let state = state.clone();
         async move {
@@ -5992,7 +5999,8 @@ async fn lq004_on_the_pooled_keys_only_the_gateways_own_probe_confirms_a_model_n
             )
         })
     });
-    let (status, _, response) = ask(first_key.clone(), "openai/gpt-4o-mini", "Name a colour.").await;
+    let (status, _, response) =
+        ask(first_key.clone(), "openai/gpt-4o-mini", "Name a colour.").await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
     let sent = bodies.lock().unwrap().clone();
     assert_eq!(sent.len(), 2, "the request and one probe: {sent:?}");
@@ -6162,8 +6170,7 @@ async fn lq004_a_listing_longer_than_any_real_one_is_neither_recorded_nor_refres
     let headers = owner_session(&pool, &fixture).await;
 
     let body = body_json(
-        management::test_provider(State(state.clone()), headers.clone(), Path(credential.id))
-            .await,
+        management::test_provider(State(state.clone()), headers.clone(), Path(credential.id)).await,
     )
     .await;
     assert_eq!(body["ok"], true, "{body}");
@@ -6189,8 +6196,7 @@ async fn lq004_a_listing_longer_than_any_real_one_is_neither_recorded_nor_refres
     .await
     .unwrap();
     assert_eq!(
-        aegis_gateway::workers::provider_health::sweep_credential(&state, &credential, true)
-            .await,
+        aegis_gateway::workers::provider_health::sweep_credential(&state, &credential, true).await,
         Some(true)
     );
     let now = repo::list_provider_model_discovery(&pool, fixture.org_id)

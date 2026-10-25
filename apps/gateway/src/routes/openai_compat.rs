@@ -1498,8 +1498,15 @@ async fn learn_availability(
         }
         Err(e) if crate::engine::reachability::is_model_unavailable(e, sent) => {
             if reach.is_pool_scope() {
-                confirm_on_pooled_key(state, &reach.scope, &entry, model_id, provider_id, credential)
-                    .await;
+                confirm_on_pooled_key(
+                    state,
+                    &reach.scope,
+                    &entry,
+                    model_id,
+                    provider_id,
+                    credential,
+                )
+                .await;
             } else {
                 crate::engine::reachability::mark_unavailable(
                     state.store.as_ref(),
@@ -4209,7 +4216,15 @@ mod tests {
         assert!(reach.evidence.unavailable.contains("mock/mock-premium"));
 
         // Access granted to the first key's project: its success clears its own mark.
-        learn_availability(&state, &reach, "mock/mock-premium", "mock", &key_one, Ok(())).await;
+        learn_availability(
+            &state,
+            &reach,
+            "mock/mock-premium",
+            "mock",
+            &key_one,
+            Ok(()),
+        )
+        .await;
         let reach = unavailable().await;
         assert!(!reach.evidence.unavailable.contains("mock/mock-premium"));
         assert_eq!(
@@ -4242,7 +4257,11 @@ mod tests {
             )
             .await;
         }
-        assert_eq!(mock.call_count(), 1, "one probe per model and key per interval");
+        assert_eq!(
+            mock.call_count(),
+            1,
+            "one probe per model and key per interval"
+        );
         let reach = load_org_reach(&state, org, "free").await;
         assert!(reach.marks.is_empty(), "{:?}", reach.marks);
 
@@ -4287,8 +4306,7 @@ mod tests {
         .await;
         assert_eq!(mock.call_count(), 0);
         let marks =
-            crate::engine::reachability::load_unavailable(state.store.as_ref(), &reach.scope)
-                .await;
+            crate::engine::reachability::load_unavailable(state.store.as_ref(), &reach.scope).await;
         assert_eq!(
             marks,
             ["mock/mock-premium".to_string()].into_iter().collect()
