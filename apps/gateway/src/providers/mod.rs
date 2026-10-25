@@ -257,6 +257,24 @@ pub fn with_idempotency_key(
     headers
 }
 
+/// The id a provider's own API knows a model by.
+///
+/// Inside the gateway a model is named canonically, `provider/model` (`openai/gpt-5`),
+/// because two providers can offer models with the same bare name. The provider's API only
+/// knows the bare name: OpenAI answers `400 invalid model ID` for `openai/gpt-5` and
+/// Anthropic `404 model: anthropic/claude-…`. Live QA on 2026-10-25 found exactly that on
+/// every direct OpenAI and Anthropic call (LQ-001), because those two adapters sent the
+/// canonical id verbatim while the others stripped it themselves.
+///
+/// Only the adapter's *own* prefix is removed: OpenRouter's native ids are themselves
+/// `vendor/model`, so `openai/gpt-5` sent to the OpenRouter adapter must stay as it is.
+pub fn native_model_id<'a>(provider_id: &str, model: &'a str) -> &'a str {
+    model
+        .strip_prefix(provider_id)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .unwrap_or(model)
+}
+
 /// Translate common non-English (notably Chinese from Zhipu/BigModel/Qwen) error messages
 /// into actionable English explanations with the original message attached.
 pub fn translate_provider_message(msg: &str) -> String {
@@ -393,6 +411,97 @@ impl ProviderRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_model_id_strips_only_the_adapters_own_prefix() {
+        assert_eq!(native_model_id("openai", "openai/gpt-5"), "gpt-5");
+        assert_eq!(native_model_id("openai", "gpt-5"), "gpt-5");
+        assert_eq!(
+            native_model_id("anthropic", "anthropic/claude-sonnet-4-6"),
+            "claude-sonnet-4-6"
+        );
+        // OpenRouter's own ids are vendor/model and must survive.
+        assert_eq!(
+            native_model_id("openrouter", "openai/gpt-5"),
+            "openai/gpt-5"
+        );
+        assert_eq!(
+            native_model_id("openrouter", "openrouter/openai/gpt-5"),
+            "openai/gpt-5"
+        );
+        // A prefix that merely starts with the provider id is not the provider's prefix.
+        assert_eq!(
+            native_model_id("openai", "openai-compat/x"),
+            "openai-compat/x"
+        );
+    }
+
+    /// Run `provider.chat` against a local stand-in for its API and return the JSON body
+    /// the provider would have received.
+    async fn body_sent_upstream(
+        provider: &dyn Provider,
+        canonical_model: &str,
+    ) -> serde_json::Value {
+        use axum::{routing::post, Json, Router};
+        let seen = Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
+        let record = {
+            let seen = Arc::clone(&seen);
+            move |Json(body): Json<serde_json::Value>| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    *seen.lock().unwrap() = Some(body);
+                    // Valid for both shapes: OpenAI reads `choices`, Anthropic `content`.
+                    Json(serde_json::json!({
+                        "id": "x", "model": "m", "role": "assistant", "type": "message",
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "pong"}, "finish_reason": "stop"}],
+                        "content": [{"type": "text", "text": "pong"}],
+                        "stop_reason": "end_turn",
+                        "usage": {"prompt_tokens": 3, "completion_tokens": 1, "input_tokens": 3, "output_tokens": 1}
+                    }))
+                }
+            }
+        };
+        let app = Router::new()
+            .route("/chat/completions", post(record.clone()))
+            .route("/messages", post(record));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let request = NormalizedRequest::simple(canonical_model, "Reply with: pong");
+        let credential = Credential::with_base_url("test-key", format!("http://{address}"));
+        provider
+            .chat(
+                &reqwest::Client::new(),
+                &request,
+                canonical_model,
+                &credential,
+                Duration::from_secs(5),
+                None,
+            )
+            .await
+            .expect("the stand-in answers 200");
+        let body = seen.lock().unwrap().take();
+        body.expect("the adapter called its API")
+    }
+
+    #[tokio::test]
+    async fn lq001_openai_and_anthropic_receive_their_native_model_ids() {
+        // Live QA: OpenAI answered `400 invalid model ID` and Anthropic `404 model:
+        // anthropic/claude-…` because the canonical id went upstream verbatim.
+        let body = body_sent_upstream(&openai::OpenAiProvider, "openai/gpt-4o-mini").await;
+        assert_eq!(body["model"], "gpt-4o-mini");
+
+        let body =
+            body_sent_upstream(&anthropic::AnthropicProvider, "anthropic/claude-sonnet-4-6").await;
+        assert_eq!(body["model"], "claude-sonnet-4-6");
+
+        // OpenRouter shares OpenAI's body builder but its ids keep the vendor prefix.
+        let body = body_sent_upstream(&openrouter::OpenRouterProvider, "openai/gpt-4o-mini").await;
+        assert_eq!(body["model"], "openai/gpt-4o-mini");
+    }
 
     #[test]
     fn builtin_registry_has_every_shipped_provider() {

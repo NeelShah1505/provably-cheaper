@@ -1251,15 +1251,7 @@ async fn execute_with_fallback(
                 ));
             }
             Err(e) => {
-                let state_after = state.health.record_failure(actual_provider.id());
-                state
-                    .metrics
-                    .record_provider_error(actual_provider.id(), e.error_type());
-                if state_after == fallback::CircuitState::Open {
-                    state
-                        .metrics
-                        .record_circuit_change(actual_provider.id(), state_after.as_str());
-                }
+                record_provider_failure(state, actual_provider.id(), &e);
 
                 // Client-level 400 Bad Request will fail identically everywhere; other errors
                 // (e.g. 404 model not found, 401 unauthorized, 429 rate limited, 5xx) should
@@ -1611,10 +1603,15 @@ async fn open_stream_with_fallback(
 /// Extracted so the streaming and non-streaming paths cannot drift: they previously did,
 /// with streaming recording nothing at all.
 fn record_provider_failure(state: &AppState, provider_id: &str, error: &AegisError) {
-    let state_after = state.health.record_failure(provider_id);
     state
         .metrics
         .record_provider_error(provider_id, error.error_type());
+    // Only provider-side failures move the shared circuit (LQ-003); a 4xx is the
+    // request's or the credential's problem and says nothing about the provider.
+    if !fallback::counts_toward_circuit(error) {
+        return;
+    }
+    let state_after = state.health.record_failure(provider_id);
     if state_after == fallback::CircuitState::Open {
         state
             .metrics
@@ -1644,6 +1641,15 @@ fn alternates_for(
     configured_providers: Option<&std::collections::HashSet<String>>,
     allowed_models: Option<&Vec<String>>,
 ) -> Vec<(String, String)> {
+    // `X-Aegis-Routing-Hint: passthrough` is the caller saying "this model and no other".
+    // Answering it from another provider's model turned a provider error into a different
+    // model's answer behind the caller's back — live QA saw a passthrough request for
+    // `openai/gpt-4.1-mini` served by `google/gemini-pro-latest` (LQ-002). The caller gets
+    // the provider's error instead and decides for itself. Complex requests the router
+    // keeps on the requested model (`Passthrough`) still get same-tier redundancy.
+    if decision.reason == RoutingReason::UserOverride {
+        return Vec::new();
+    }
     let pricing = state.pricing();
     let Some(selected) = pricing.get(&decision.served_model) else {
         return Vec::new();
@@ -3448,6 +3454,58 @@ mod tests {
 
         assert_eq!(outcome.served_model, "mock/mock-premium");
         assert_eq!(outcome.routing_reason, RoutingReason::UserOverride);
+    }
+
+    #[test]
+    fn lq002_a_passthrough_request_gets_no_cross_provider_alternates() {
+        // A table where another provider offers a same-tier substitute, so the only thing
+        // standing between a passthrough request and that substitute is the hint.
+        let state = test_state(Arc::new(MockProvider::returning("answer")));
+        let mut pricing = (*state.pricing()).clone();
+        let mut substitute = pricing.get("mock/mock-premium").unwrap().clone();
+        substitute.model_id = "openai/gpt-4o".into();
+        substitute.provider = "openai".into();
+        pricing.insert(substitute);
+        let state = AppState {
+            pricing: Arc::new(std::sync::RwLock::new(
+                crate::metering::pricing::PricingSnapshot::from_table(pricing),
+            )),
+            ..state
+        };
+        let request = NormalizedRequest::simple("mock/mock-premium", "What is 2+2?");
+        let decision = |reason| crate::engine::router::RoutingDecision {
+            served_model: "mock/mock-premium".into(),
+            provider: "mock".into(),
+            reason,
+            complexity_score: None,
+            candidates_considered: 0,
+            explanation: Vec::new(),
+        };
+
+        let kept = alternates_for(
+            &state,
+            &request,
+            &decision(RoutingReason::Passthrough),
+            None,
+            None,
+        );
+        assert_eq!(
+            kept,
+            vec![("openai/gpt-4o".to_string(), "openai".to_string())],
+            "a request the router keeps on its model still gets same-tier redundancy"
+        );
+
+        let forced = alternates_for(
+            &state,
+            &request,
+            &decision(RoutingReason::UserOverride),
+            None,
+            None,
+        );
+        assert!(
+            forced.is_empty(),
+            "an explicit passthrough must never be answered by a different model"
+        );
     }
 
     #[tokio::test]

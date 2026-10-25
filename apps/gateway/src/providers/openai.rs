@@ -394,7 +394,9 @@ impl Provider for OpenAiProvider {
     }
 
     fn build_body(&self, request: &NormalizedRequest, model: &str) -> serde_json::Value {
-        build_body(request, model)
+        // The free `build_body` is shared with OpenRouter, whose ids keep their vendor
+        // prefix, so the canonical id is narrowed here, in OpenAI's own adapter (LQ-001).
+        build_body(request, super::native_model_id(self.id(), model))
     }
 
     fn parse_response(&self, body: &serde_json::Value) -> Result<NormalizedResponse> {

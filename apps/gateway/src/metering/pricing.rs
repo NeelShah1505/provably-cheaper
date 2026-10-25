@@ -2068,6 +2068,46 @@ impl PricingSource {
     }
 }
 
+/// Models the provider no longer serves, which the code seed still lists.
+///
+/// Google answers `404 This model models/gemini-2.5-… is no longer available to new users`
+/// for all three 2.5 models (live QA 2026-10-25, LQ-004). Routing to them failed every
+/// time and, before LQ-003 was fixed, tripped Google's circuit for every customer.
+/// Migration 0026 deactivates their database rows; this list keeps the seed from adding
+/// them straight back.
+pub const RETIRED_MODEL_IDS: &[&str] = &[
+    "google/gemini-2.5-flash",
+    "gemini-2.5-flash",
+    "google/gemini-2.5-flash-lite",
+    "gemini-2.5-flash-lite",
+    "google/gemini-2.5-pro",
+    "gemini-2.5-pro",
+];
+
+/// The live table's models: the database's, plus seed models the database has never
+/// heard of.
+///
+/// `known_ids` is every model the database has a current row for, **active or not**.
+/// Using only the active ids — as both loaders did — meant a model deactivated in the
+/// database was missing from the set and came straight back from the seed as active, so
+/// deactivation never worked (audit A-029).
+pub fn merge_with_seed(
+    mut models: Vec<ModelPricing>,
+    known_ids: &std::collections::HashSet<String>,
+) -> Vec<ModelPricing> {
+    let present: std::collections::HashSet<String> =
+        models.iter().map(|m| m.model_id.clone()).collect();
+    for seed_model in PricingTable::with_seed_data().all() {
+        let id = seed_model.model_id.as_str();
+        if known_ids.contains(id) || present.contains(id) || RETIRED_MODEL_IDS.contains(&id) {
+            continue;
+        }
+        models.push(seed_model.clone());
+    }
+    models.retain(|m| !RETIRED_MODEL_IDS.contains(&m.model_id.as_str()));
+    models
+}
+
 /// A pricing table plus when and where it was loaded from.
 ///
 /// [`AppState::pricing`](crate::AppState::pricing) hands out the `table` alone for the
@@ -2426,6 +2466,55 @@ mod tests {
 
     fn table() -> PricingTable {
         PricingTable::with_seed_data()
+    }
+
+    #[test]
+    fn a029_a_model_deactivated_in_the_database_is_not_revived_by_the_seed() {
+        // The database knows gpt-4o-mini (its row is inactive, so load_pricing returned
+        // nothing for it) and has an active gpt-4o row.
+        let gpt_4o = table().get("openai/gpt-4o").expect("seeded").clone();
+        let known: std::collections::HashSet<String> = [
+            "openai/gpt-4o-mini".to_string(),
+            "openai/gpt-4o".to_string(),
+        ]
+        .into();
+
+        let merged = merge_with_seed(vec![gpt_4o], &known);
+
+        assert!(
+            !merged.iter().any(|m| m.model_id == "openai/gpt-4o-mini"),
+            "a model the database deactivated must stay deactivated"
+        );
+        assert_eq!(
+            merged
+                .iter()
+                .filter(|m| m.model_id == "openai/gpt-4o")
+                .count(),
+            1
+        );
+        // A seed model the database has never heard of is still added.
+        assert!(merged
+            .iter()
+            .any(|m| m.model_id == "anthropic/claude-sonnet-4-5"));
+    }
+
+    #[test]
+    fn lq004_retired_models_never_reach_the_live_table() {
+        let seed_only = merge_with_seed(Vec::new(), &Default::default());
+        let retired_row = table()
+            .get("google/gemini-2.5-flash")
+            .expect("seeded")
+            .clone();
+        let with_db_row = merge_with_seed(vec![retired_row], &Default::default());
+        for merged in [seed_only, with_db_row] {
+            for retired in RETIRED_MODEL_IDS {
+                assert!(
+                    !merged.iter().any(|m| m.model_id == *retired),
+                    "{retired} is retired at the provider and must not be routable"
+                );
+            }
+            assert!(merged.iter().any(|m| m.model_id == "openai/gpt-4o-mini"));
+        }
     }
 
     // ---------------------------------------------------------------------------

@@ -138,17 +138,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 PricingSnapshot::seed()
             } else {
-                let seed_table = PricingTable::with_seed_data();
-                let mut models: Vec<ModelPricing> = rows.into_iter().map(Into::into).collect();
-                let existing_ids: std::collections::HashSet<String> =
-                    models.iter().map(|m| m.model_id.clone()).collect();
-                for seed_model in seed_table.all() {
-                    if !existing_ids.contains(&seed_model.model_id) {
-                        models.push(seed_model.clone());
-                    }
-                }
+                let db_models = rows.len();
+                let known_ids = db::repo::current_model_ids(&pool).await?;
+                let models: Vec<ModelPricing> = aegis_gateway::metering::pricing::merge_with_seed(
+                    rows.into_iter().map(Into::into).collect(),
+                    &known_ids,
+                );
                 tracing::info!(
-                    db_models = existing_ids.len(),
+                    db_models,
                     total_models = models.len(),
                     "loaded pricing from database (with seed model union)"
                 );

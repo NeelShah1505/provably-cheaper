@@ -91,16 +91,11 @@ pub async fn refresh_once(state: &AppState) -> crate::error::Result<Option<usize
     }
 
     let count = rows.len();
-    let seed_table = PricingTable::with_seed_data();
-    let mut models: Vec<crate::metering::pricing::ModelPricing> =
-        rows.into_iter().map(Into::into).collect();
-    let existing_ids: std::collections::HashSet<String> =
-        models.iter().map(|m| m.model_id.clone()).collect();
-    for seed_model in seed_table.all() {
-        if !existing_ids.contains(&seed_model.model_id) {
-            models.push(seed_model.clone());
-        }
-    }
+    let known_ids = crate::db::repo::current_model_ids(pool).await?;
+    let models = crate::metering::pricing::merge_with_seed(
+        rows.into_iter().map(Into::into).collect(),
+        &known_ids,
+    );
     let table = PricingTable::from_models(models);
     state.set_pricing(table, PricingSource::Database);
     Ok(Some(count))

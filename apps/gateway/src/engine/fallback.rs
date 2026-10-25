@@ -325,6 +325,24 @@ pub fn is_retryable(error: &AegisError) -> bool {
     }
 }
 
+/// Whether a failed call says something about the *provider's* health.
+///
+/// The circuit breaker is shared by every tenant, so it may only trip on evidence that
+/// the provider itself is in trouble: a timeout, a dropped connection, a 5xx, a rate
+/// limit. A 4xx is about the request or the caller's credential — a retired model, a
+/// malformed body, one organisation's revoked key — and is just as true on the next
+/// attempt as on this one. Counting those let six requests for a retired model open the
+/// circuit for every provider and every customer for 30 seconds (live QA, LQ-003).
+pub fn counts_toward_circuit(error: &AegisError) -> bool {
+    match error {
+        AegisError::ProviderTimeout(_) => true,
+        AegisError::Provider { status, .. } => {
+            *status == 429 || *status == 408 || (500..600).contains(status)
+        }
+        _ => false,
+    }
+}
+
 /// Backoff before attempt number `attempt` (1-based).
 ///
 /// 100ms, then 400ms. Exponential rather than linear so a provider in trouble gets
@@ -626,6 +644,53 @@ mod tests {
             limit_micro_cents: 0,
             also_exceeded: Vec::new()
         }));
+    }
+
+    #[test]
+    fn lq003_only_provider_side_failures_move_the_shared_circuit() {
+        let provider_error = |status| AegisError::Provider {
+            provider: "google".into(),
+            status,
+            message: "x".into(),
+        };
+        for status in [500, 502, 503, 504, 429, 408] {
+            assert!(counts_toward_circuit(&provider_error(status)), "{status}");
+        }
+        assert!(counts_toward_circuit(&AegisError::ProviderTimeout(30)));
+        // A retired model, a bad body, one org's revoked key: the request's problem.
+        for status in [400, 401, 403, 404, 409, 413, 422] {
+            assert!(!counts_toward_circuit(&provider_error(status)), "{status}");
+        }
+        assert!(!counts_toward_circuit(&AegisError::BadRequest("x".into())));
+    }
+
+    #[test]
+    fn lq003_five_retired_model_404s_leave_the_circuit_closed() {
+        // What the route handlers now do with each failure (record_provider_failure).
+        let health = ProviderHealth::new();
+        let not_found = AegisError::Provider {
+            provider: "google".into(),
+            status: 404,
+            message: "This model models/gemini-2.5-flash is no longer available".into(),
+        };
+        for _ in 0..(FAILURE_THRESHOLD * 2) {
+            if counts_toward_circuit(&not_found) {
+                health.record_failure("google");
+            }
+        }
+        assert_eq!(health.state("google"), CircuitState::Closed);
+
+        let unavailable = AegisError::Provider {
+            provider: "google".into(),
+            status: 503,
+            message: "overloaded".into(),
+        };
+        for _ in 0..FAILURE_THRESHOLD {
+            if counts_toward_circuit(&unavailable) {
+                health.record_failure("google");
+            }
+        }
+        assert_eq!(health.state("google"), CircuitState::Open);
     }
 
     #[test]

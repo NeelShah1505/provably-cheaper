@@ -378,7 +378,8 @@ impl Provider for AnthropicProvider {
     }
 
     fn build_body(&self, request: &NormalizedRequest, model: &str) -> serde_json::Value {
-        build_body(request, model)
+        // Anthropic's API knows `claude-…`, never `anthropic/claude-…` (LQ-001).
+        build_body(request, super::native_model_id(self.id(), model))
     }
 
     fn parse_response(&self, body: &serde_json::Value) -> Result<NormalizedResponse> {

@@ -138,7 +138,12 @@ fn parse_usage(u: &serde_json::Value) -> TokenUsage {
 
     TokenUsage {
         input_tokens: prompt_tokens.saturating_sub(cached),
-        output_tokens: field("candidatesTokenCount"),
+        // Gemini 2.5+ thinking models report the reasoning they did separately, as
+        // `thoughtsTokenCount`, and Google bills it at the output rate. Counting only
+        // `candidatesTokenCount` under-billed every thinking answer; live QA saw
+        // `completion_tokens: 0` on a request Google charged for (LQ-005). OpenAI and
+        // Anthropic already fold reasoning into their output figure.
+        output_tokens: field("candidatesTokenCount").saturating_add(field("thoughtsTokenCount")),
         cached_input_tokens: cached,
         // Context caching on Gemini is billed by storage duration, not per write.
         cache_write_tokens: 0,
@@ -394,6 +399,29 @@ mod tests {
         assert_eq!(usage.input_tokens, 500);
         assert_eq!(usage.cached_input_tokens, 4_500);
         assert_eq!(usage.total_input(), 5_000);
+    }
+
+    #[test]
+    fn thinking_tokens_are_billed_as_output() {
+        // LQ-005: a thinking model that spends its whole budget reasoning returns no text,
+        // `candidatesTokenCount` 0 and a non-zero `thoughtsTokenCount`, and Google bills
+        // those thoughts at the output rate.
+        let body = serde_json::json!({
+            "candidates": [{"content": {"parts": []}, "finishReason": "MAX_TOKENS"}],
+            "usageMetadata": {
+                "promptTokenCount": 8,
+                "candidatesTokenCount": 0,
+                "thoughtsTokenCount": 37,
+                "totalTokenCount": 45
+            }
+        });
+        assert_eq!(parse_response(&body).unwrap().usage.output_tokens, 37);
+
+        let with_text = serde_json::json!({
+            "candidates": [{"content": {"parts": [{"text": "pong"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 8, "candidatesTokenCount": 2, "thoughtsTokenCount": 120}
+        });
+        assert_eq!(parse_response(&with_text).unwrap().usage.output_tokens, 122);
     }
     use crate::types::{Message, Role};
 

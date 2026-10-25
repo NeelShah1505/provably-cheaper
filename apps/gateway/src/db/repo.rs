@@ -3093,6 +3093,19 @@ pub async fn load_pricing(pool: &PgPool) -> Result<Vec<PricingRow>> {
     .map_err(AegisError::Database)
 }
 
+/// Every model with a current pricing row, active or not.
+///
+/// The seed must not re-add a model the database has deliberately deactivated (audit
+/// A-029), so the loaders need the inactive ids too, which [`load_pricing`] filters out.
+pub async fn current_model_ids(pool: &PgPool) -> Result<std::collections::HashSet<String>> {
+    let ids: Vec<String> =
+        sqlx::query_scalar("SELECT model_id FROM model_pricing WHERE effective_to IS NULL")
+            .fetch_all(pool)
+            .await
+            .map_err(AegisError::Database)?;
+    Ok(ids.into_iter().collect())
+}
+
 /// Supersede a model's price with a new one, closing the previous row.
 ///
 /// Two statements in one transaction so there is never a moment with two current prices
