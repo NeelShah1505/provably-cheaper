@@ -2068,6 +2068,58 @@ impl PricingSource {
     }
 }
 
+/// Models the router must not choose, which the code seed still lists as active.
+///
+/// * Vertex AI lists `gemini-2.5-pro`, `-flash` and `-flash-lite` as retired on 2026-10-20.
+/// * Google AI Studio still serves them, but only to projects that used them before: a new
+///   project gets `404 This model … is no longer available to new users` (live QA on the
+///   deployment, 2026-10-25, LQ-004). The router picked them for cheap traffic and failed
+///   every time.
+///
+/// They stay in the live table **inactive**: still priced, so a historical record or an
+/// explicit request from an account that can reach them is billed correctly, but never
+/// selected by routing. Migration 0026 deactivates their database rows.
+pub const RETIRED_MODEL_IDS: &[&str] = &[
+    "google/gemini-2.5-flash",
+    "gemini-2.5-flash",
+    "google/gemini-2.5-flash-lite",
+    "gemini-2.5-flash-lite",
+    "google/gemini-2.5-pro",
+    "gemini-2.5-pro",
+    "vertex/gemini-2.5-flash",
+    "vertex/gemini-2.5-flash-lite",
+    "vertex/gemini-2.5-pro",
+];
+
+/// The live table's models: every current database row (active or not), plus the seed
+/// models the database has never heard of.
+///
+/// `models` must include the database's **inactive** rows ([`crate::db::repo::load_pricing`]
+/// returns them). The loaders used to pass only active rows, so a model deactivated in the
+/// database looked unknown and came straight back from the seed as active (audit A-029).
+/// Retired models are kept but forced inactive, never dropped: dropping one made it an
+/// unpriced passthrough metered at $0.
+pub fn merge_with_seed(mut models: Vec<ModelPricing>) -> Vec<ModelPricing> {
+    let known: std::collections::HashSet<String> =
+        models.iter().map(|m| m.model_id.clone()).collect();
+    let seed = PricingTable::with_seed_data();
+    let mut seed_models: Vec<&ModelPricing> = seed.by_canonical.values().collect();
+    // Deterministic order, so the first-claim rule for bare aliases always gives
+    // `gemini-2.5-flash` to google/ rather than vertex/.
+    seed_models.sort_by(|a, b| a.model_id.cmp(&b.model_id));
+    for seed_model in seed_models {
+        if !known.contains(&seed_model.model_id) {
+            models.push(seed_model.clone());
+        }
+    }
+    for model in models.iter_mut() {
+        if RETIRED_MODEL_IDS.contains(&model.model_id.as_str()) {
+            model.is_active = false;
+        }
+    }
+    models
+}
+
 /// A pricing table plus when and where it was loaded from.
 ///
 /// [`AppState::pricing`](crate::AppState::pricing) hands out the `table` alone for the
@@ -2426,6 +2478,62 @@ mod tests {
 
     fn table() -> PricingTable {
         PricingTable::with_seed_data()
+    }
+
+    #[test]
+    fn a029_a_model_deactivated_in_the_database_stays_inactive_and_priced() {
+        // The database holds gpt-4o-mini as an inactive row and gpt-4o as an active one.
+        let mut mini = table().get("openai/gpt-4o-mini").expect("seeded").clone();
+        mini.is_active = false;
+        let gpt_4o = table().get("openai/gpt-4o").expect("seeded").clone();
+
+        let merged = PricingTable::from_models(merge_with_seed(vec![mini, gpt_4o]));
+
+        let mini = merged.get("openai/gpt-4o-mini").expect("still priced");
+        assert!(
+            !mini.is_active,
+            "the seed must not revive a deactivated model"
+        );
+        assert!(
+            !merged.all().any(|m| m.model_id == "openai/gpt-4o-mini"),
+            "never routable"
+        );
+        assert!(merged.all().any(|m| m.model_id == "openai/gpt-4o"));
+        // A seed model the database has never heard of is still added.
+        assert!(merged
+            .all()
+            .any(|m| m.model_id == "anthropic/claude-sonnet-4-5"));
+    }
+
+    #[test]
+    fn lq004_retired_models_stay_priced_but_are_never_routed() {
+        let retired_db_row = table()
+            .get("google/gemini-2.5-flash")
+            .expect("seeded")
+            .clone();
+        for merged in [
+            merge_with_seed(Vec::new()),
+            merge_with_seed(vec![retired_db_row]),
+        ] {
+            let merged = PricingTable::from_models(merged);
+            for retired in RETIRED_MODEL_IDS.iter().filter(|id| id.contains('/')) {
+                let model = merged
+                    .get(retired)
+                    .unwrap_or_else(|| panic!("{retired} must stay priced"));
+                assert!(!model.is_active, "{retired} must not be routable");
+                assert!(
+                    model.input_per_mtok.as_i64() > 0,
+                    "{retired} keeps its price"
+                );
+                assert!(!merged.all().any(|m| m.model_id == *retired));
+            }
+            // The bare name keeps pointing at Google's row, not Vertex's.
+            assert_eq!(
+                merged.get("gemini-2.5-flash").map(|m| m.model_id.as_str()),
+                Some("google/gemini-2.5-flash")
+            );
+            assert!(merged.all().any(|m| m.model_id == "openai/gpt-4o-mini"));
+        }
     }
 
     // ---------------------------------------------------------------------------

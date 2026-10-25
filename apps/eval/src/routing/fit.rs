@@ -114,6 +114,7 @@ struct Fit {
 }
 
 /// Ridge regression of `y` (centred on its mean) on the train rows, with LOO-CV over λ.
+#[allow(clippy::needless_range_loop)]
 fn ridge(train: &[&Row], y: impl Fn(&Row) -> f64) -> Fit {
     let ys: Vec<f64> = train.iter().map(|r| y(r)).collect();
     let y_mean = mean(&ys);

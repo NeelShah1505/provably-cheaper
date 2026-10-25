@@ -360,6 +360,26 @@ fn malformed(message: &str) -> AegisError {
     }
 }
 
+/// Whether a Claude model rejects `temperature` and `top_p`.
+///
+/// Anthropic's deprecations page ("API parameter deprecations") says Claude 4.7 and later —
+/// Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.1 — answer 400 to a non-default value. Clients
+/// written for older models send them routinely, and a 400 ends the fallback chain, so they
+/// are dropped for those models (pricing audit PQ-017). Versions are read from the id:
+/// `claude-haiku-5-5` is 5.5, `claude-3-5-sonnet-20241022` is 3.5.
+pub fn rejects_sampling_parameters(native: &str) -> bool {
+    let numbers: Vec<u32> = native
+        .split('-')
+        .filter(|part| !part.is_empty() && part.len() <= 2)
+        .filter_map(|part| part.parse().ok())
+        .collect();
+    match numbers.as_slice() {
+        [major, minor, ..] => (*major, *minor) >= (4, 7),
+        [major] => *major >= 5,
+        [] => false,
+    }
+}
+
 /// The Anthropic adapter.
 pub struct AnthropicProvider;
 
@@ -378,7 +398,16 @@ impl Provider for AnthropicProvider {
     }
 
     fn build_body(&self, request: &NormalizedRequest, model: &str) -> serde_json::Value {
-        build_body(request, model)
+        // Anthropic's API knows `claude-…`, never `anthropic/claude-…` (LQ-001).
+        let native = super::native_model_id(self.id(), model);
+        let mut body = build_body(request, native);
+        if rejects_sampling_parameters(native) {
+            if let Some(map) = body.as_object_mut() {
+                map.remove("temperature");
+                map.remove("top_p");
+            }
+        }
+        body
     }
 
     fn parse_response(&self, body: &serde_json::Value) -> Result<NormalizedResponse> {
@@ -437,6 +466,34 @@ impl Provider for AnthropicProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_4_7_and_later_never_receive_temperature_or_top_p() {
+        let request = NormalizedRequest {
+            temperature: Some(0.0),
+            top_p: Some(0.9),
+            ..NormalizedRequest::simple("anthropic/claude-haiku-5-5", "hi")
+        };
+        for model in [
+            "anthropic/claude-haiku-5-5",
+            "anthropic/claude-fable-5-1",
+            "claude-opus-4-7",
+            "claude-sonnet-5-5",
+        ] {
+            let body = AnthropicProvider.build_body(&request, model);
+            assert!(body.get("temperature").is_none(), "{model}");
+            assert!(body.get("top_p").is_none(), "{model}");
+        }
+        for model in [
+            "anthropic/claude-sonnet-4-6",
+            "claude-opus-4-5",
+            "claude-3-5-sonnet-20241022",
+            "claude-opus-4-5-20251101",
+        ] {
+            let body = AnthropicProvider.build_body(&request, model);
+            assert_eq!(body["temperature"], 0.0, "{model}");
+        }
+    }
 
     #[test]
     fn cache_tokens_are_additive_and_all_captured() {

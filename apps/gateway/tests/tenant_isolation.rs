@@ -339,9 +339,17 @@ async fn a_project_lead_is_only_a_lead_of_the_team_they_were_added_to() {
     };
 
     let org = create_org(&pool, "project-lead").await;
-    let lead = repo::create_user(&pool, "lead@test.invalid", Some("$argon2id$fake"), None)
-        .await
-        .expect("user creation");
+    // Unique per run, like every address `common::create_org` makes: a fixed one outlived
+    // any run that failed before its cleanup, and every later run then failed on the
+    // unique email.
+    let lead = repo::create_user(
+        &pool,
+        &format!("lead-{}@test.invalid", Uuid::new_v4().simple()),
+        Some("$argon2id$fake"),
+        None,
+    )
+    .await
+    .expect("user creation");
     repo::add_member(&pool, org.org_id, lead.id, "member", None)
         .await
         .expect("org membership");
@@ -461,9 +469,14 @@ async fn a_user_scoped_budget_only_names_one_person() {
     };
 
     let org = create_org(&pool, "user-budget").await;
-    let other = repo::create_user(&pool, "other@test.invalid", Some("$argon2id$fake"), None)
-        .await
-        .expect("user creation");
+    let other = repo::create_user(
+        &pool,
+        &format!("other-{}@test.invalid", Uuid::new_v4().simple()),
+        Some("$argon2id$fake"),
+        None,
+    )
+    .await
+    .expect("user creation");
     repo::add_member(&pool, org.org_id, other.id, "member", None)
         .await
         .expect("org membership");
@@ -544,7 +557,7 @@ async fn per_person_usage_summaries_only_include_that_persons_own_keys() {
     let org = create_org(&pool, "per-person-usage").await;
     let colleague = repo::create_user(
         &pool,
-        "colleague@test.invalid",
+        &format!("colleague-{}@test.invalid", Uuid::new_v4().simple()),
         Some("$argon2id$fake"),
         None,
     )
