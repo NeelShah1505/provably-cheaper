@@ -238,8 +238,10 @@ curl -N -X POST http://localhost:8080/v1/chat/completions -H "x-api-key: $AEGIS_
   -d '{"model":"openai/gpt-4o","stream":true,"messages":[{"role":"user","content":"Count to 5."}]}'
 ```
 Expect `data: {...}\n\n` chunks, ending `data: [DONE]`. Usage/cost is metered *after* the
-stream closes — even if the client disconnects mid-stream, the already-produced tokens are
-still billed (they were produced, so they're billable — check the audit log after).
+stream closes. If the client disconnects mid-stream (Ctrl-C the `curl`), the request is still
+metered — its prompt and the output delivered until then, flagged as an estimate, with
+`error_type` `client_disconnected` in the request log (`routes::stream_meter`; before
+release 2 such a request produced no usage record at all).
 
 **Streaming + tool calling together, specifically:**
 ```bash

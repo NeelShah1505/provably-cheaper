@@ -2554,9 +2554,11 @@ async fn handle_chat(
 /// Streaming variant.
 ///
 /// Chunks are forwarded to the client as they arrive; usage is captured from the final
-/// chunk and metered after the stream completes. Principle 2 holds for streams too — the
-/// usage event is emitted from inside the stream, so a client that disconnects mid-stream
-/// is still billed for the tokens the provider produced.
+/// chunk and metered after the stream completes. Principle 2 holds for streams too: the
+/// usage event is owned by a `routes::stream_meter::StreamMeter`, not by code after the
+/// stream's loop, so a client that disconnects mid-stream — which drops the body before
+/// that code runs — is still billed for its prompt and for the output delivered, flagged
+/// as an estimate with `error_type: client_disconnected`.
 ///
 /// # Where failover is and is not possible
 ///
@@ -2950,116 +2952,31 @@ async fn stream_chat(
         .metrics
         .record_routing(routing_reason.as_str(), &served_model);
 
-    // Accumulated as the stream runs, then metered when it ends.
-    let mut final_usage: Option<TokenUsage> = None;
-    let mut output_chars: u64 = 0;
-    // Set the moment the upstream stream itself reports an error. Without this, a
-    // provider that dies mid-stream was metered and counted in `/metrics` as a clean
-    // 200 — the response the client actually saw *was* an SSE error event, but nothing
-    // downstream of this function could tell the two apart. Found in the enterprise
-    // readiness audit: a support engineer given a customer's request_id could not
-    // distinguish "this failed" from "this succeeded" in the usage record it produced.
-    let mut stream_error: Option<String> = None;
     let requested_model_header = requested_model.clone();
 
-    let sse = async_stream::stream! {
-        let mut upstream = upstream;
-        let mut accumulator = crate::cache::streaming::StreamAccumulator::new();
-        while let Some(chunk) = upstream.next().await {
-            match chunk {
-                Ok(chunk) => {
-                    output_chars += chunk.delta.chars().count() as u64;
-                    accumulator.push_chunk(&chunk);
-                    if let Some(usage) = chunk.usage {
-                        // Every token class the provider reports, cache reads and writes
-                        // included — copying only input and output dropped them from
-                        // every streamed bill (pricing audit PQ-005).
-                        usage::merge_stream_usage(
-                            final_usage.get_or_insert(TokenUsage::default()),
-                            &usage,
-                        );
-                    }
-                    // `raw` is the literal bytes the *serving* provider sent, in that
-                    // provider's own wire format — safe to forward verbatim only when the
-                    // router happened to pick a provider that already speaks the shape
-                    // this caller connected with (OpenAI-
-                    //
-                    // compatible). The router chooses a
-                    // model independently of which endpoint the caller used, so a request
-                    // to this OpenAI-shaped endpoint can just as easily be served by the
-                    // Anthropic adapter or Gemini — forwarding *their* raw SSE bytes here
-                    // would hand an OpenAI-SDK client JSON it cannot parse. Reconstruct
-                    // from the normalised fields instead whenever the shapes don't match.
-                    let payload = match chunk.source_shape {
-                        Some(crate::types::WireShape::OpenAiCompatible) => chunk
-                            .raw
-                            .clone()
-                            .unwrap_or_else(|| {
-                                to_openai_stream_chunk(&request_id, &served_model, &chunk)
-                                    .to_string()
-                            }),
-                        _ => to_openai_stream_chunk(&request_id, &served_model, &chunk)
-                            .to_string(),
-                    };
-                    yield Ok::<_, std::convert::Infallible>(
-                        axum::body::Bytes::from(format!("data: {payload}\n\n"))
-                    );
-                }
-                Err(e) => {
-                    stream_error = Some(e.error_type().to_string());
-                    let payload = serde_json::json!({
-                        "error": {"type": e.error_type(), "message": e.to_string()}
-                    });
-                    yield Ok(axum::body::Bytes::from(format!("data: {payload}\n\n")));
-                    break;
-                }
-            }
-        }
-
-        // Store the completed response in the hot tiers (L1 + Redis) BEFORE yielding [DONE]
-        // so that even if the client disconnects immediately on [DONE], the cache entry
-        // is guaranteed to be saved.
-        let cache_outcome = if stream_error.is_none() {
-            if fingerprint::cacheability(&request_for_stream, auth_for_stream.zero_retention)
-                .is_cacheable()
-            {
-                let assembled = accumulator.finish(
-                    format!("chatcmpl-{request_id}"),
-                    served_model.clone(),
-                    estimated_input,
-                );
-                tiered_exact_store(
-                    &state_for_stream,
-                    &auth_for_stream,
-                    &request_for_stream,
-                    &request_fingerprint_for_stream,
-                    &assembled,
-                    &served_model,
-                )
-                .await;
-            }
-            CacheOutcome::Miss
-        } else {
-            CacheOutcome::Skipped
-        };
-
-        // `[DONE]` tells the client the answer is complete, so a stream that failed partway
-        // ends on its error event without one. That covers an upstream error and a stream
-        // cut off by the idle or maximum-duration limit (A-016). Sending it anyway made a
-        // truncated answer look finished to any client that does not inspect the error
-        // payload.
-        if stream_error.is_none() {
-            yield Ok(axum::body::Bytes::from_static(b"data: [DONE]\n\n"));
-        }
-
-        // Meter after the stream closes. This runs even when the client has already
-        // disconnected, because the provider tokens were produced and are billable.
+    // Metered however the body ends (`routes::stream_meter`): when the stream finishes, or
+    // when the client disconnects and hyper drops the body mid-stream — which used to skip
+    // the metering below entirely, so the provider billed tokens Aegis never recorded and
+    // the reservation leaked (integration review, release 2). A provider that dies
+    // mid-stream is told apart from both: `stream_error` is set the moment the upstream
+    // stream itself reports an error, so a support engineer given a request_id can tell
+    // "this failed" from "this succeeded" (enterprise readiness audit).
+    let state_for_cache = state_for_stream.clone();
+    let auth_for_cache = auth_for_stream.clone();
+    let served_model_for_meter = served_model.clone();
+    let last_user_message = request_for_stream.last_user_message();
+    let meter = crate::routes::stream_meter::StreamMeter::new(move |progress| async move {
+        let served_model = served_model_for_meter;
+        let disconnected = progress.disconnected();
+        let cache_outcome = progress.cache_outcome.unwrap_or(CacheOutcome::Skipped);
         // Whatever the provider did not report is estimated and flagged — a stream whose
-        // usage was all zeros used to be metered at $0 as exact (pricing audit PQ-006).
+        // usage was all zeros used to be metered at $0 as exact (pricing audit PQ-006), and
+        // a stream the client left partway usually has no usage chunk yet: it is billed
+        // for its prompt and for what was delivered.
         let tokens = usage::stream_usage_or_estimate(
-            &final_usage.unwrap_or_default(),
+            &progress.usage.clone().unwrap_or_default(),
             estimated_input,
-            output_chars,
+            progress.output_chars,
         );
 
         let actual_cost = state_for_stream
@@ -3086,29 +3003,29 @@ async fn stream_chat(
                 );
                 MicroCents::ZERO
             });
-        let savings = SavingsBreakdown::compute(
-            baseline_cost,
-            actual_cost,
-            auth_for_stream.savings_share_bp,
-        );
+        let savings =
+            SavingsBreakdown::compute(baseline_cost, actual_cost, auth_for_stream.savings_share_bp);
 
         // Record downgrade in regret detector
         if served_model != requested_model {
-            if let Some(user_msg) = request_for_stream.last_user_message() {
-                state_for_stream.regret_detector.record_downgrade_distributed(
-                    Some(state_for_stream.store.as_ref()),
-                    &crate::engine::regret::RegretSubject::of(
-                        auth_for_stream.org_id,
-                        auth_for_stream.user_id,
-                        auth_for_stream.api_key_id,
-                    ),
-                    auth_for_stream.zero_retention,
-                    &user_msg,
-                    &requested_model,
-                    &served_model,
-                    decision_complexity_band,
-                    actual_cost,
-                ).await;
+            if let Some(user_msg) = last_user_message {
+                state_for_stream
+                    .regret_detector
+                    .record_downgrade_distributed(
+                        Some(state_for_stream.store.as_ref()),
+                        &crate::engine::regret::RegretSubject::of(
+                            auth_for_stream.org_id,
+                            auth_for_stream.user_id,
+                            auth_for_stream.api_key_id,
+                        ),
+                        auth_for_stream.zero_retention,
+                        &user_msg,
+                        &requested_model,
+                        &served_model,
+                        decision_complexity_band,
+                        actual_cost,
+                    )
+                    .await;
             }
         }
 
@@ -3148,12 +3065,19 @@ async fn stream_chat(
             // cannot express.
             200,
         );
+        if disconnected {
+            full_explanation.push(
+                "the client disconnected before the stream finished; billed for the prompt \
+                 and the output delivered until then"
+                    .to_string(),
+            );
+        }
         event.explanation = full_explanation;
         // A stream that died partway still failed, and the circuit breaker has to hear
         // about it or the next request routes straight back into the same provider. This
         // is the only place a mid-stream failure can be observed — by the time the error
         // chunk arrives, `open_stream_with_fallback` has long since returned success.
-        if let Some(error_type) = stream_error.as_deref() {
+        if let Some(error_type) = progress.stream_error.as_deref() {
             let after = state_for_stream.health.record_failure(&provider_id);
             state_for_stream
                 .metrics
@@ -3172,7 +3096,8 @@ async fn stream_chat(
                 "stream failed after content was already sent; cannot fail over, \
                  recorded against the provider's circuit"
             );
-        } else {
+        } else if !disconnected {
+            // A client leaving says nothing about the provider's health.
             state_for_stream.health.record_success(&provider_id);
         }
 
@@ -3184,7 +3109,7 @@ async fn stream_chat(
         }
         event.user_id = auth_for_stream.user_id;
 
-        event.error_type = stream_error;
+        event.error_type = progress.error_type();
         // Convert the held projection into the real cost, exactly as the non-streaming
         // path does. Without this the reservation would sit on the counter until it
         // expired, and every subsequent request would see inflated spend.
@@ -3209,13 +3134,125 @@ async fn stream_chat(
                  could not be persisted"
             ),
         }
-        let status = if event.error_type.is_some() { 502 } else { 200 };
-        state_for_stream.metrics.record_request("/v1/chat/completions", status);
-        state_for_stream.metrics.record_savings(savings.gross_savings.as_i64());
-        state_for_stream.metrics.record_latency_ms(
-            effective_latency_ms as f64,
-        );
+        // 499, nginx's "client closed request", for a client that left mid-stream.
+        let status = if disconnected {
+            499
+        } else if event.error_type.is_some() {
+            502
+        } else {
+            200
+        };
+        state_for_stream
+            .metrics
+            .record_request("/v1/chat/completions", status);
+        state_for_stream
+            .metrics
+            .record_savings(savings.gross_savings.as_i64());
+        state_for_stream
+            .metrics
+            .record_latency_ms(effective_latency_ms as f64);
         state_for_stream.metrics.record_overhead_ms(overhead_ms);
+    });
+
+    let sse = async_stream::stream! {
+        let mut upstream = upstream;
+        let mut meter = meter;
+        let mut accumulator = crate::cache::streaming::StreamAccumulator::new();
+        while let Some(chunk) = upstream.next().await {
+            match chunk {
+                Ok(chunk) => {
+                    meter.progress().output_chars += chunk.delta.chars().count() as u64;
+                    accumulator.push_chunk(&chunk);
+                    if let Some(usage) = chunk.usage {
+                        // Every token class the provider reports, cache reads and writes
+                        // included — copying only input and output dropped them from
+                        // every streamed bill (pricing audit PQ-005).
+                        usage::merge_stream_usage(
+                            meter.progress().usage.get_or_insert(TokenUsage::default()),
+                            &usage,
+                        );
+                    }
+                    // `raw` is the literal bytes the *serving* provider sent, in that
+                    // provider's own wire format — safe to forward verbatim only when the
+                    // router happened to pick a provider that already speaks the shape
+                    // this caller connected with (OpenAI-
+                    //
+                    // compatible). The router chooses a
+                    // model independently of which endpoint the caller used, so a request
+                    // to this OpenAI-shaped endpoint can just as easily be served by the
+                    // Anthropic adapter or Gemini — forwarding *their* raw SSE bytes here
+                    // would hand an OpenAI-SDK client JSON it cannot parse. Reconstruct
+                    // from the normalised fields instead whenever the shapes don't match.
+                    let payload = match chunk.source_shape {
+                        Some(crate::types::WireShape::OpenAiCompatible) => chunk
+                            .raw
+                            .clone()
+                            .unwrap_or_else(|| {
+                                to_openai_stream_chunk(&request_id, &served_model, &chunk)
+                                    .to_string()
+                            }),
+                        _ => to_openai_stream_chunk(&request_id, &served_model, &chunk)
+                            .to_string(),
+                    };
+                    yield Ok::<_, std::convert::Infallible>(
+                        axum::body::Bytes::from(format!("data: {payload}\n\n"))
+                    );
+                }
+                Err(e) => {
+                    meter.progress().stream_error = Some(e.error_type().to_string());
+                    let payload = serde_json::json!({
+                        "error": {"type": e.error_type(), "message": e.to_string()}
+                    });
+                    yield Ok(axum::body::Bytes::from(format!("data: {payload}\n\n")));
+                    break;
+                }
+            }
+        }
+
+        // Everything the provider sent has been forwarded; only `[DONE]` is left. A client
+        // that leaves from here on is not a disconnect mid-answer.
+        meter.progress().finished = true;
+        let stream_failed = meter.progress().stream_error.is_some();
+
+        // Store the completed response in the hot tiers (L1 + Redis) BEFORE yielding [DONE]
+        // so that even if the client disconnects immediately on [DONE], the cache entry
+        // is guaranteed to be saved.
+        let cache_outcome = if !stream_failed {
+            if fingerprint::cacheability(&request_for_stream, auth_for_cache.zero_retention)
+                .is_cacheable()
+            {
+                let assembled = accumulator.finish(
+                    format!("chatcmpl-{request_id}"),
+                    served_model.clone(),
+                    estimated_input,
+                );
+                tiered_exact_store(
+                    &state_for_cache,
+                    &auth_for_cache,
+                    &request_for_stream,
+                    &request_fingerprint_for_stream,
+                    &assembled,
+                    &served_model,
+                )
+                .await;
+            }
+            CacheOutcome::Miss
+        } else {
+            CacheOutcome::Skipped
+        };
+
+        // `[DONE]` tells the client the answer is complete, so a stream that failed partway
+        // ends on its error event without one. That covers an upstream error and a stream
+        // cut off by the idle or maximum-duration limit (A-016). Sending it anyway made a
+        // truncated answer look finished to any client that does not inspect the error
+        // payload.
+        meter.progress().cache_outcome = Some(cache_outcome);
+        if !stream_failed {
+            yield Ok(axum::body::Bytes::from_static(b"data: [DONE]\n\n"));
+        }
+
+        // Metered in a task of its own, which a client leaving now cannot cancel.
+        meter.finish().await;
     };
 
     let mut response = Response::new(Body::from_stream(sse));

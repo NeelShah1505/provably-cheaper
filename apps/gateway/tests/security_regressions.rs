@@ -3319,6 +3319,120 @@ async fn stream_through_router(state: &AppState, key: &str) -> (StatusCode, Stri
     (status, String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Send one streaming request to `path`, read its first body frame, then drop the body —
+/// what an IDE or agent client cancelling an answer partway does. GPT-6 Astra, so that even
+/// this short prompt projects a reservation above zero.
+async fn stream_and_disconnect(state: &AppState, key: &str, path: &str) -> StatusCode {
+    use futures::StreamExt;
+    let body = if path == "/v1/messages" {
+        serde_json::json!({
+            "model": "openai/gpt-6-astra",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "Write a long story about a lighthouse."}],
+            "stream": true
+        })
+    } else {
+        serde_json::json!({
+            "model": "openai/gpt-6-astra",
+            "messages": [{"role": "user", "content": "Write a long story about a lighthouse."}],
+            "stream": true
+        })
+    };
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("authorization", format!("Bearer {key}"))
+        .header("content-type", "application/json")
+        .header("x-aegis-routing-hint", "passthrough")
+        .body(axum::body::Body::from(body.to_string()))
+        .expect("request builds");
+    let response = build_router(state.clone())
+        .oneshot(request)
+        .await
+        .expect("the router always answers");
+    let status = response.status();
+    let mut frames = response.into_body().into_data_stream();
+    let first = frames.next().await.expect("a first frame").expect("frame");
+    assert!(!first.is_empty());
+    drop(frames);
+    status
+}
+
+/// Integration review (release 2): usage was recorded by code after the upstream loop
+/// inside the response body's generator, so a client that disconnected mid-stream — hyper
+/// drops the body — produced no usage event at all. The provider billed the tokens, Aegis
+/// recorded $0, and the budget reservation leaked. The request is now metered when the body
+/// is dropped: its prompt and the output delivered, flagged as an estimate.
+#[tokio::test]
+async fn a_stream_the_client_abandons_midway_is_still_metered() {
+    let Some(pool) = common::test_pool().await else {
+        return skip("a_stream_the_client_abandons_midway_is_still_metered");
+    };
+    for path in ["/v1/chat/completions", "/v1/messages"] {
+        // One word at once, the next after 400 ms, then the usage chunk: the client leaves
+        // in between.
+        let (base_url, _) = fake_upstream(vec![Reply {
+            words: vec!["Once ", "upon ", "a ", "time"],
+            gap: Duration::from_millis(400),
+            stall: false,
+        }])
+        .await;
+        let state = streaming_state(pool.clone(), |_| {});
+        let (fixture, key) =
+            org_with_byok_endpoint(&pool, &state, "abandoned-stream", &base_url).await;
+
+        let status = stream_and_disconnect(&state, &key, path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+
+        let mut events = Vec::new();
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            events = pq_usage_events(&state).await;
+            if !events.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(
+            events.len(),
+            1,
+            "{path}: the abandoned stream is metered once"
+        );
+        let event = &events[0];
+        assert_eq!(
+            event.error_type.as_deref(),
+            Some(aegis_gateway::routes::stream_meter::CLIENT_DISCONNECTED),
+            "{path}"
+        );
+        assert!(
+            event.tokens_estimated,
+            "{path}: no usage chunk arrived, so it is an estimate"
+        );
+        assert!(event.input_tokens > 0, "{path}: the prompt is billed");
+        assert!(event.actual_cost_mc > 0, "{path}: billed, not $0");
+        // The reservation was committed into the event: the key's spend counter holds the
+        // metered cost. Leaked, it would hold the projection (16,384 output tokens of
+        // GPT-6 Astra, about $0.82), and reconciliation would never correct it.
+        let spend: i64 = state
+            .store
+            .get(&aegis_gateway::metering::usage::key_spend_key(
+                event.api_key_id.expect("an API key request"),
+                chrono::Utc::now(),
+            ))
+            .await
+            .unwrap()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        assert_eq!(
+            spend, event.actual_cost_mc,
+            "{path}: the reservation is committed into the event, not leaked"
+        );
+        // Nothing more arrives later: metered exactly once.
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        assert_eq!(pq_usage_events(&state).await.len(), 1, "{path}");
+        cleanup(&pool, &fixture).await;
+    }
+}
+
 #[tokio::test]
 async fn a016_a_byok_stream_longer_than_the_provider_timeout_is_delivered_whole() {
     let Some(pool) = common::test_pool().await else {
