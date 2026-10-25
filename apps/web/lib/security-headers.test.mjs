@@ -257,16 +257,20 @@ test("a035 next.config.ts refuses to load with a gateway URL the policy cannot e
   assert.match(run("https://api.aegis.example.com"), /LOADED/);
 });
 
-test("a035 the compress demo's gateway is allowed, and its localhost fallback only in dev", () => {
-  const configured = productionPolicy({ compressDemoUrl: "https://demo-gw.example.com" });
-  assert.deepEqual(configured["connect-src"], [
-    "'self'",
-    "https://api.aegis.example.com",
-    "https://demo-gw.example.com",
-  ]);
-  assert.ok(!productionPolicy()["connect-src"].includes("http://localhost:8080"));
+test("a058 the /compress demo has no gateway of its own in the policy, in dev or production", () => {
+  // It calls getApiUrl() like every other page, so the only gateway source is the one
+  // NEXT_PUBLIC_AEGIS_API_URL or the same-host fallback gives.
   const dev = parse(buildContentSecurityPolicy({ nonce: NONCE, isDev: true }));
-  assert.ok(dev["connect-src"].includes("http://localhost:8080"));
+  assert.deepEqual(dev["connect-src"], ["'self'"]);
+  const devOnLocalhost = parse(
+    buildContentSecurityPolicy({ nonce: NONCE, isDev: true, requestHost: "localhost:3000" }),
+  );
+  assert.deepEqual(devOnLocalhost["connect-src"], ["'self'", "localhost:8080"]);
+  assert.deepEqual(productionPolicy()["connect-src"], ["'self'", "https://api.aegis.example.com"]);
+  // The page reads no environment of its own: its one fetch is built on getApiUrl().
+  const page = readFileSync(new URL("../app/(marketing)/compress/page.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(page, /process\.env\./, "the demo reads its own gateway variable");
+  assert.match(page, /fetch\(`\$\{getApiUrl\(\)\}\/api\/compression\/preview`/);
 });
 
 test("a035 the middleware runs for a page whatever its request headers say", () => {

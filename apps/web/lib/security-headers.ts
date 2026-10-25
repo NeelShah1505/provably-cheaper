@@ -144,13 +144,11 @@ export interface ContentSecurityPolicyOptions {
   isDev: boolean;
   /** `NEXT_PUBLIC_SITE_URL`. An https site also gets `upgrade-insecure-requests`. */
   siteUrl?: string;
-  /** `NEXT_PUBLIC_AEGIS_API_URL`: the gateway origin every `lib/api.ts` call goes to. */
-  apiUrl?: string;
   /**
-   * `NEXT_PUBLIC_AEGIS_GATEWAY_URL`. Only the `/compress` demo reads it, and it falls back
-   * to `http://localhost:8080` when unset.
+   * `NEXT_PUBLIC_AEGIS_API_URL`: the gateway origin every call the dashboard makes goes
+   * to, through `getApiUrl()` in `lib/api.ts` (the `/compress` demo included, audit A-058).
    */
-  compressDemoUrl?: string;
+  apiUrl?: string;
   /**
    * The request's `Host` header: the host the browser asked for, unless a reverse proxy
    * rewrote it. Used only when `apiUrl` is unset, to allow the same-host fallback
@@ -203,38 +201,22 @@ function browserHostname(options: ContentSecurityPolicyOptions): string | null {
 /**
  * Every origin the browser is allowed to `fetch`, beyond the dashboard's own.
  *
- * The app talks to exactly one server: the gateway (see `lib/api.ts`). Nothing else is
- * fetched. Stripe Checkout and SSO are top-level navigations, which `connect-src` does
- * not govern.
+ * The app talks to exactly one server: the gateway, always through `getApiUrl()` in
+ * `lib/api.ts`. Nothing else is fetched. Stripe Checkout and SSO are top-level
+ * navigations, which `connect-src` does not govern.
  */
 function connectSources(options: ContentSecurityPolicyOptions): string[] {
-  const sources: string[] = [];
-
   const gateway = originSource(options.apiUrl);
-  if (gateway) {
-    sources.push(gateway);
-  } else if (!options.apiUrl) {
-    // getApiUrl() falls back to `${protocol}//${hostname}:8080` on the dashboard's own
-    // host. A host-source without a scheme matches the page's own scheme, which is the
-    // protocol that fallback uses.
-    const hostname = browserHostname(options);
-    if (hostname) {
-      sources.push(`${hostname}:${FALLBACK_GATEWAY_PORT}`);
-    }
-  }
-  // A configured URL the policy cannot express adds no source at all: `next.config.ts`
+  if (gateway) return [gateway];
+  // A configured URL the policy cannot express gets no source at all: `next.config.ts`
   // refuses to build with one (see gatewayUrlProblem), so this only guards the header.
+  if (options.apiUrl) return [];
 
-  // The /compress demo reads its own variable and otherwise calls localhost:8080. That
-  // fallback can only work on a developer's machine, so it is allowed only in `next dev`.
-  const demo = originSource(options.compressDemoUrl);
-  if (demo) {
-    sources.push(demo);
-  } else if (options.isDev) {
-    sources.push(`http://localhost:${FALLBACK_GATEWAY_PORT}`);
-  }
-
-  return [...new Set(sources)];
+  // getApiUrl() falls back to `${protocol}//${hostname}:8080` on the dashboard's own
+  // host. A host-source without a scheme matches the page's own scheme, which is the
+  // protocol that fallback uses.
+  const hostname = browserHostname(options);
+  return hostname ? [`${hostname}:${FALLBACK_GATEWAY_PORT}`] : [];
 }
 
 /**

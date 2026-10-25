@@ -23,7 +23,6 @@ export function middleware(request: NextRequest) {
     isDev: process.env.NODE_ENV === "development",
     siteUrl: process.env.NEXT_PUBLIC_SITE_URL,
     apiUrl: process.env.NEXT_PUBLIC_AEGIS_API_URL,
-    compressDemoUrl: process.env.NEXT_PUBLIC_AEGIS_GATEWAY_URL,
     requestHost: request.headers.get("host") ?? undefined,
     forwardedHost: request.headers.get("x-forwarded-host") ?? undefined,
   });

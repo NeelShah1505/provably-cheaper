@@ -1,6 +1,24 @@
 "use client";
 
+import Link from "next/link";
 import { useState } from "react";
+import { ErrorState, Stamp } from "@/components/ui";
+import { getApiUrl } from "@/lib/api";
+
+/**
+ * Public compression preview: paste a conversation, see what the real compressor saves.
+ *
+ * The preview is fetched from the same gateway as every other page, through `getApiUrl()`
+ * (audit A-058). The page used to read a variable of its own, `NEXT_PUBLIC_AEGIS_GATEWAY_URL`,
+ * that nothing set, and so called `http://localhost:8080` wherever it was deployed; the
+ * Content-Security-Policy refuses that origin everywhere but a developer's machine, so the
+ * demo could not work in production at all.
+ *
+ * Colours are the design tokens of `app/globals.css` only (docs/design.md): the hero sits
+ * bare on the desk, the tool is one sheet of paper, red is kept for the one action, amber
+ * for the cache-busting warning (something to attend to), positive for the saving (a
+ * settled outcome) and ochre for the provider's model (a third party).
+ */
 
 const EXAMPLE_MESSAGES = [
   {
@@ -24,34 +42,41 @@ const EXAMPLE_MESSAGES = [
   },
 ];
 
+const MODELS = [
+  ["openai/gpt-4o", "GPT-4o"],
+  ["openai/gpt-4o-mini", "GPT-4o mini"],
+  ["anthropic/claude-3-5-sonnet", "Claude 3.5 Sonnet"],
+  ["google/gemini-1.5-pro", "Gemini 1.5 Pro"],
+] as const;
+
+/** What the gateway's `POST /api/compression/preview` answers. */
+interface CompressionPreview {
+  tokens_before: number;
+  tokens_after: number;
+  tokens_saved: number;
+  savings_percent: number;
+  cost_saved_mc: number;
+  cost_saved_usd: string;
+  model: string;
+  prompt_before: string;
+  prompt_after: string;
+  techniques: Record<string, number>;
+  cache_bust: { detected: boolean; occurrences: number };
+}
 
 export default function CompressPage() {
-  const [input, setInput] = useState(
-    JSON.stringify(EXAMPLE_MESSAGES, null, 2)
-  );
-  const [result, setResult] = useState<null | {
-    tokens_before: number;
-    tokens_after: number;
-    tokens_saved: number;
-    savings_percent: number;
-    cost_saved_mc: number;
-    cost_saved_usd: string;
-    model: string;
-    prompt_before: string;
-    prompt_after: string;
-    techniques: Record<string, number>;
-    cache_bust: { detected: boolean; occurrences: number };
-  }>(null);
+  const [input, setInput] = useState(JSON.stringify(EXAMPLE_MESSAGES, null, 2));
+  const [result, setResult] = useState<CompressionPreview | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [model, setModel] = useState("openai/gpt-4o");
+  const [model, setModel] = useState<string>(MODELS[0][0]);
 
   async function runPreview() {
     setLoading(true);
     setError(null);
     setResult(null);
 
-    let messages;
+    let messages: unknown;
     try {
       messages = JSON.parse(input);
       if (!Array.isArray(messages)) throw new Error("Must be an array");
@@ -62,9 +87,7 @@ export default function CompressPage() {
     }
 
     try {
-      const baseUrl =
-        process.env.NEXT_PUBLIC_AEGIS_GATEWAY_URL ?? "http://localhost:8080";
-      const res = await fetch(`${baseUrl}/api/compression/preview`, {
+      const res = await fetch(`${getApiUrl()}/api/compression/preview`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ messages, model }),
@@ -73,187 +96,213 @@ export default function CompressPage() {
         const text = await res.text();
         throw new Error(text || `HTTP ${res.status}`);
       }
-      const data = await res.json();
-      setResult(data);
-    } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : "Request failed");
+      setResult((await res.json()) as CompressionPreview);
+    } catch (caught: unknown) {
+      setError(caught instanceof Error ? caught.message : "Request failed");
     } finally {
       setLoading(false);
     }
   }
 
+  const techniquesApplied = result
+    ? Object.values(result.techniques).filter((count) => count > 0).length
+    : 0;
+
   return (
-    <main className="min-h-screen bg-[#0a0a0f] text-white font-sans">
-      {/* Hero */}
-      <section className="max-w-4xl mx-auto px-6 pt-20 pb-10 text-center">
-        <div className="inline-flex items-center gap-2 rounded-full border border-violet-500/30 bg-violet-500/10 px-4 py-1.5 text-sm text-violet-300 mb-6">
-          <span className="h-1.5 w-1.5 rounded-full bg-violet-400 animate-pulse" />
+    <div className="space-y-10 pb-10 text-[var(--color-paper-on-desk)]">
+      {/* Hero: bare on the desk, so the -on-desk text trio (docs/design.md) */}
+      <section className="mx-auto max-w-3xl pt-4 text-center sm:pt-8">
+        <span className="inline-flex items-center rounded-full border border-[var(--color-desk-line)] bg-[var(--color-desk-raised)] px-3.5 py-1 font-mono text-[11px] font-bold uppercase tracking-[0.16em] text-[var(--color-muted-on-desk)]">
           No account required
-        </div>
-        <h1 className="text-4xl sm:text-5xl font-bold tracking-tight mb-4 bg-gradient-to-br from-white via-violet-100 to-violet-400 bg-clip-text text-transparent">
+        </span>
+        <h1 className="mt-5 text-balance text-3xl font-bold tracking-tight text-[var(--color-paper-on-desk)] sm:text-5xl">
           See your real token savings
         </h1>
-        <p className="text-lg text-gray-400 max-w-2xl mx-auto">
-          Paste any OpenAI-format conversation. Aegis runs its actual compression
-          pipeline and shows you exactly how many tokens - and dollars - it
-          would save, live.
+        <p className="mx-auto mt-4 max-w-2xl text-base font-semibold leading-relaxed text-[var(--color-muted-on-desk)] sm:text-lg">
+          Paste any OpenAI-format conversation. Aegis runs its actual compression pipeline
+          and shows you exactly how many tokens, and dollars, it would save.
         </p>
       </section>
 
-      {/* Tool */}
-      <section className="max-w-4xl mx-auto px-6 pb-20">
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          {/* Input */}
-          <div className="flex flex-col gap-4">
-            <div className="flex items-center justify-between">
-              <label className="text-sm font-medium text-gray-300">
-                Messages (JSON array)
-              </label>
-              <select
-                value={model}
-                onChange={(e) => setModel(e.target.value)}
-                className="text-xs bg-white/5 border border-white/10 rounded-lg px-3 py-1.5 text-gray-300 focus:outline-none focus:ring-2 focus:ring-violet-500"
-              >
-                <option value="openai/gpt-4o">GPT-4o</option>
-                <option value="openai/gpt-4o-mini">GPT-4o mini</option>
-                <option value="anthropic/claude-3-5-sonnet">Claude 3.5 Sonnet</option>
-                <option value="google/gemini-1.5-pro">Gemini 1.5 Pro</option>
-              </select>
-            </div>
-            <textarea
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              rows={18}
-              spellCheck={false}
-              className="w-full rounded-xl border border-white/10 bg-white/5 px-4 py-3 text-sm font-mono text-gray-200 placeholder-gray-600 focus:outline-none focus:ring-2 focus:ring-violet-500 resize-none"
-              placeholder='[{"role": "user", "content": "..."}]'
-            />
-            <button
-              onClick={runPreview}
-              disabled={loading}
-              className="w-full rounded-xl bg-violet-600 hover:bg-violet-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold py-3 text-sm transition-all duration-200 shadow-lg shadow-violet-500/20"
-            >
-              {loading ? "Running compressor…" : "Preview compression →"}
-            </button>
-            {error && (
-              <p className="text-sm text-red-400 bg-red-500/10 border border-red-500/20 rounded-lg px-4 py-3">
-                {error}
-              </p>
-            )}
-          </div>
-
-          {/* Results */}
-          <div className="flex flex-col gap-4">
-            {!result && (
-              <div className="flex-1 rounded-xl border border-white/10 bg-white/5 flex items-center justify-center min-h-[400px]">
-                <p className="text-sm text-gray-500 text-center px-8">
-                  Results will appear here after you run the compressor
-                </p>
+      {/* The tool: one sheet of paper on the desk */}
+      <section className="mx-auto max-w-5xl">
+        <div className="rounded-3xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] p-5 text-[var(--color-ink)] shadow-[4px_4px_0_var(--shadow-color)] sm:p-8">
+          <div className="grid gap-6 lg:grid-cols-2">
+            {/* Input */}
+            <div className="flex flex-col gap-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <label
+                  htmlFor="compress-messages"
+                  className="text-xs font-bold uppercase tracking-wider text-[var(--color-ink)]"
+                >
+                  Messages (JSON array)
+                </label>
+                <label className="flex items-center gap-2 text-[11px] font-bold text-[var(--color-muted)]">
+                  <span>Priced as</span>
+                  <select
+                    value={model}
+                    onChange={(event) => setModel(event.target.value)}
+                    className="rounded-md border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] px-2.5 py-1.5 text-xs font-bold text-[var(--color-ink)] focus:border-[var(--color-accent)] focus:outline-none"
+                  >
+                    {MODELS.map(([id, label]) => (
+                      <option key={id} value={id}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
               </div>
-            )}
-            {result && (
-              <>
-                {/* Stats bar */}
-                <div className="grid grid-cols-3 gap-3">
-                  {[
-                    {
-                      label: "Tokens saved",
-                      value: result.tokens_saved.toLocaleString(),
-                      sub: `${result.savings_percent.toFixed(1)}%`,
-                      accent: "violet",
-                    },
-                    {
-                      label: "Before",
-                      value: result.tokens_before.toLocaleString(),
-                      sub: "tokens",
-                      accent: "gray",
-                    },
-                    {
-                      label: "After",
-                      value: result.tokens_after.toLocaleString(),
-                      sub: "tokens",
-                      accent: "emerald",
-                    },
-                  ].map(({ label, value, sub, accent }) => (
-                    <div
-                      key={label}
-                      className={`rounded-xl border p-4 text-center ${
-                        accent === "violet"
-                          ? "border-violet-500/30 bg-violet-500/10"
-                          : accent === "emerald"
-                          ? "border-emerald-500/30 bg-emerald-500/10"
-                          : "border-white/10 bg-white/5"
-                      }`}
-                    >
-                      <p className="text-xs text-gray-400 mb-1">{label}</p>
-                      <p className="text-xl font-bold">{value}</p>
-                      <p className="text-xs text-gray-500">{sub}</p>
-                    </div>
-                  ))}
-                </div>
+              <textarea
+                id="compress-messages"
+                value={input}
+                onChange={(event) => setInput(event.target.value)}
+                rows={18}
+                spellCheck={false}
+                className="w-full resize-none rounded-xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface2)] px-4 py-3 font-mono text-xs leading-relaxed text-[var(--color-ink)] placeholder:text-[var(--color-muted-light)] focus:border-[var(--color-accent)] focus:outline-none"
+                placeholder='[{"role": "user", "content": "..."}]'
+              />
+              <button
+                type="button"
+                onClick={runPreview}
+                disabled={loading}
+                className="btn-accent w-full text-sm disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {loading ? "Running compressor…" : "Preview compression →"}
+              </button>
+              {error && <ErrorState message={error} />}
+            </div>
 
-                {/* Cost saved */}
-                <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4 text-center">
-                  <p className="text-xs text-gray-400 mb-1">
-                    Cost saved at {result.model} rates
-                  </p>
-                  <p className="text-3xl font-bold text-emerald-400">
-                    ${result.cost_saved_usd}
-                  </p>
-                  <p className="text-xs text-gray-500 mt-1">
-                    per request ·{" "}
-                    {Object.values(result.techniques).filter((v) => v > 0).length} compression
-                    technique{Object.values(result.techniques).filter((v) => v > 0).length !== 1 ? "s" : ""} applied
-                  </p>
+            {/* Results */}
+            <div className="flex flex-col gap-4">
+              {!result && (
+                <div className="flex min-h-[400px] flex-1 items-center justify-center rounded-xl border-[1.5px] border-dashed border-[var(--color-muted-light)] bg-[var(--color-surface2)] p-8 text-center text-sm font-semibold text-[var(--color-muted)]">
+                  Results will appear here after you run the compressor
                 </div>
+              )}
+              {result && (
+                <>
+                  {/* The saving is the verdict; before and after are plain figures */}
+                  <div className="grid grid-cols-3 gap-3">
+                    <Figure
+                      label="Tokens saved"
+                      value={result.tokens_saved.toLocaleString()}
+                      sub={`${result.savings_percent.toFixed(1)}%`}
+                      verdict
+                    />
+                    <Figure label="Before" value={result.tokens_before.toLocaleString()} sub="tokens" />
+                    <Figure label="After" value={result.tokens_after.toLocaleString()} sub="tokens" />
+                  </div>
 
-                {/* Cache bust warning */}
-                {result.cache_bust.detected && (
-                  <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm">
-                    <p className="font-semibold text-amber-300 mb-1 flex items-center gap-1.5">
-                      <svg className="w-4 h-4 text-amber-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-                      </svg>
-                      <span>Cache-busting pattern detected</span>
+                  {/* Cost saved: a settled outcome, hence the positive token */}
+                  <div className="rounded-xl border-[1.5px] border-[var(--color-positive)] bg-[var(--color-positive-bg)] p-4 text-center shadow-[2px_2px_0_var(--shadow-color)]">
+                    <p className="eyebrow-accent">Cost saved per request</p>
+                    <p className="tabular mt-1 font-serif text-3xl font-bold text-[var(--color-positive)]">
+                      ${result.cost_saved_usd}
                     </p>
-                    <p className="text-gray-400">
-                      Your system prompt contains{" "}
-                      {result.cache_bust.occurrences} dynamic value
-                      {result.cache_bust.occurrences !== 1 ? "s" : ""}{" "}
-                      (timestamp, UUID, etc.) that invalidate the provider&apos;s
-                      prefix cache on every request - costing you cached-token
-                      discounts.
+                    <p className="mt-2 flex flex-wrap items-center justify-center gap-2 text-xs font-medium text-[var(--color-muted)]">
+                      <span>at</span>
+                      <Stamp tone="other">{result.model}</Stamp>
+                      <span>
+                        rates · {techniquesApplied} compression technique
+                        {techniquesApplied !== 1 ? "s" : ""} applied
+                      </span>
                     </p>
                   </div>
-                )}
 
-                {/* Prompt diff */}
-                <div className="rounded-xl border border-white/10 bg-white/5 p-4 overflow-auto max-h-64">
-                  <p className="text-xs font-medium text-gray-400 mb-2">
-                    Compressed output
-                  </p>
-                  <pre className="text-xs text-gray-300 whitespace-pre-wrap font-mono">
-                    {result.prompt_after || "(no change)"}
-                  </pre>
-                </div>
-              </>
-            )}
+                  {/* Cache-busting: something to attend to, hence amber */}
+                  {result.cache_bust.detected && (
+                    <div
+                      role="status"
+                      className="rounded-xl border-[1.5px] border-[var(--color-amber)] bg-[var(--color-amber-bg)] p-4 text-sm"
+                    >
+                      <p className="flex items-center gap-1.5 font-bold text-[var(--color-amber)]">
+                        <svg
+                          aria-hidden="true"
+                          className="h-4 w-4 shrink-0"
+                          fill="none"
+                          viewBox="0 0 24 24"
+                          stroke="currentColor"
+                        >
+                          <path
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            strokeWidth="2"
+                            d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"
+                          />
+                        </svg>
+                        <span>Cache-busting pattern detected</span>
+                      </p>
+                      <p className="mt-1 text-xs font-medium leading-relaxed text-[var(--color-muted)]">
+                        Your system prompt contains {result.cache_bust.occurrences} dynamic value
+                        {result.cache_bust.occurrences !== 1 ? "s" : ""} (a timestamp, a UUID) that
+                        invalidate the provider&apos;s prefix cache on every request, so you pay full
+                        price for tokens that could have been cached.
+                      </p>
+                    </div>
+                  )}
+
+                  {/* Compressed output */}
+                  <div className="max-h-64 overflow-auto rounded-xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface2)] p-4">
+                    <p className="eyebrow-accent">Compressed output</p>
+                    <pre className="mt-2 whitespace-pre-wrap font-mono text-xs leading-relaxed text-[var(--color-ink)]">
+                      {result.prompt_after || "(no change)"}
+                    </pre>
+                  </div>
+                </>
+              )}
+            </div>
           </div>
         </div>
-
-        {/* CTA */}
-        <div className="mt-12 text-center">
-          <p className="text-gray-400 mb-4">
-            Ready to apply this to all your production traffic automatically?
-          </p>
-          <a
-            href="/signup"
-            className="inline-flex items-center gap-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-semibold px-8 py-3 text-sm transition-all duration-200 shadow-lg shadow-violet-500/20"
-          >
-            Get started free →
-          </a>
-        </div>
       </section>
-    </main>
+
+      {/* Call to action, bare on the desk */}
+      <section className="text-center">
+        <p className="text-sm font-semibold text-[var(--color-muted-on-desk)]">
+          Ready to apply this to all your production traffic automatically?
+        </p>
+        <Link
+          href="/signup"
+          className="mt-4 inline-flex items-center gap-2 rounded-lg border border-[var(--color-accent-dark)] bg-[var(--color-accent)] px-7 py-3 text-sm font-bold text-[var(--color-surface)] shadow-[3px_3px_0_var(--shadow-color)] transition-all hover:bg-[var(--color-accent-dark)] active:scale-95"
+        >
+          Get started free →
+        </Link>
+      </section>
+    </div>
+  );
+}
+
+/** One figure of the result: a mono eyebrow, a serif number and its unit. */
+function Figure({
+  label,
+  value,
+  sub,
+  verdict = false,
+}: {
+  label: string;
+  value: string;
+  sub: string;
+  /** The saving itself, in the positive token; the other figures stay in ink. */
+  verdict?: boolean;
+}) {
+  return (
+    <div
+      className={`rounded-xl border-[1.5px] p-4 text-center shadow-[2px_2px_0_var(--shadow-color)] ${
+        verdict
+          ? "border-[var(--color-positive)] bg-[var(--color-positive-bg)]"
+          : "border-[var(--color-ink)] bg-[var(--color-surface2)]"
+      }`}
+    >
+      <p className="font-mono text-[10px] font-bold uppercase tracking-[0.14em] text-[var(--color-muted-light)]">
+        {label}
+      </p>
+      <p
+        className={`tabular mt-1 font-serif text-xl font-bold ${
+          verdict ? "text-[var(--color-positive)]" : "text-[var(--color-ink)]"
+        }`}
+      >
+        {value}
+      </p>
+      <p className="text-xs font-medium text-[var(--color-muted)]">{sub}</p>
+    </div>
   );
 }

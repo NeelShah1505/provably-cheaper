@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { mockCompressionPreview, PREVIEW } from "./mock-gateway";
 
 /**
  * Smoke tests that need only the built dashboard (no gateway): the public pages render,
@@ -61,4 +62,32 @@ test("an unknown page is a 404 with the policy still applied", async ({ page }) 
   const response = await page.goto("/this-page-does-not-exist");
   expect(response?.status()).toBe(404);
   expect(response?.headers()["content-security-policy"]).toBeTruthy();
+});
+
+test("a058 /compress sends its preview to the dashboard's gateway, and the policy allows it", async ({
+  page,
+}) => {
+  const problems = watchConsole(page);
+  const previews = await mockCompressionPreview(page);
+
+  const response = await page.goto("/compress");
+  await page.getByRole("button", { name: "Preview compression →" }).click();
+  await expect(page.getByText("Cache-busting pattern detected")).toBeVisible();
+  await expect(page.getByText(`$${PREVIEW.cost_saved_usd}`)).toBeVisible();
+
+  // The page used to call http://localhost:8080 whatever the build was configured with
+  // (audit A-058), which the policy refuses everywhere but `next dev`. It now calls
+  // getApiUrl(), the one gateway connect-src names besides 'self': the configured origin,
+  // or a scheme-less `host:8080` for the same-host fallback, which takes the page's scheme.
+  // Read from the response rather than from the test's environment, which need not match
+  // the NEXT_PUBLIC_* values the build baked in.
+  const connectSrc = /(?:^|;)\s*connect-src ([^;]*)/.exec(
+    response?.headers()["content-security-policy"] ?? "",
+  )?.[1];
+  const [self, source = "", ...extra] = (connectSrc ?? "").trim().split(/\s+/);
+  expect(self).toBe("'self'");
+  expect(extra).toEqual([]);
+  const gateway = source.includes("://") ? source : `${new URL(page.url()).protocol}//${source}`;
+  expect(previews.map((url) => new URL(url).origin)).toEqual([gateway]);
+  expect(problems, problems.join("\n")).toEqual([]);
 });
