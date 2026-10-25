@@ -13,14 +13,17 @@ Resume protocol: read `CLAUDE.md`, this file, and `docs/roadmap.md`, then contin
   official rows wrong on `/v1/models`), cross-provider tools (P0 for agents), legacy compression
   fact loss (LQ-033), time-sensitive cache (LQ-032), Claude thinking truncation (LQ-035), retired
   models (LQ-036), streamed usage (LQ-034), stale nginx cache (FA-017, founder).
-- **Running (2026-10-25 14:26 IST), each in a fixed worktree with WIP commits and a two-lens review loop:**
-  - workflow `wf_3632b164-ec9`: **Q** pricing finish + sync onto `cabae3f` (migration renumbered
-    0028); **X** cross-provider tools + LQ-034/035/036/040; **R** routing v2 + compression v2
-    (stage 1) then cache v2 (stage 2) in the request path behind `AEGIS_ROUTING_STRATEGY` (D-021);
-    **P** dashboard tokens/page states/live layout findings; **C** org secrets sealing (sync + review).
-  - workflow `wf_ec9a7c23-898`: **D** CSP follow-ups + A-058 + retire the GitHub memory job;
-    **G** legacy scripts / historical docs hygiene.
-  - Briefs: scratchpad `briefs/*.md` (paths in the workflow scripts).
+- **Release 2a in flight (2026-10-26 03:30 IST).** Integration worktree `.claude/worktrees/integration-r2`
+  (branch `integration-r2`) holds merged and checked tracks **C** (org secrets sealed), **D** (CSP
+  follow-ups), **G** (legacy scripts), **P** (dashboard); web lint/typecheck/72 unit/build/98 smoke pass.
+  Approved, waiting to merge after Q: **S** (`track-s`: migration 0030 revokes keys published in git
+  history, disables the seed admin; D-022, FA-021). Still in review: **Q** (pricing at official prices +
+  model reachability, migrations 0028/0029; final isolation fix in workflow run `wf_3f76232d-197`,
+  script `scratchpad/wave7q.js`) and **H** (PII hardening; final fix run `wf_ccac255d-ec0`, script `scratchpad/wave7h.js`; earlier run `wf_13f729af-7d6`, script
+  `scratchpad/wave7.js`). Release 2b: **X** (tools, worktree `wf_ec75c059-18b-1`) and **R** (pillars v2,
+  worktree `wf_5f297119-5b2-1`) are paused at WIP commits until 2a ships.
+- A recurring watchdog (every 30 min) resumes workflows the session limit stops; `caffeinate` keeps
+  the Mac awake while plugged in.
 - **Next:** merge Q → C → X → R → P → D → G in an integration worktree with the full real-DB
   suite after each, evals, E2E; deploy (push `origin/main`); run `tools/batch_03_release2.py`
   (catalogue, cost vs the official record, Claude, retired, stream, validation, tools,
