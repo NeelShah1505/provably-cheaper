@@ -1626,6 +1626,7 @@ mod tests {
             techniques_fired: None,
             cache_bust_hits: 0,
             explanation: Vec::new(),
+            annotations: Default::default(),
         }
     }
 

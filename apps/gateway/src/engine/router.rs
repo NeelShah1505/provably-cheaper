@@ -1036,7 +1036,7 @@ pub(crate) fn is_allowed(model_id: &str, inputs: &RoutingInputs<'_>) -> bool {
 }
 
 /// Best guess at the provider for an unpriced model, from its prefix.
-fn infer_provider(model: &str) -> String {
+pub(crate) fn infer_provider(model: &str) -> String {
     if let Some((provider, _)) = model.split_once('/') {
         return provider.to_string();
     }

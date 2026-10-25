@@ -89,6 +89,69 @@ pub struct PipelineOutcome {
     /// which tells a customer that their request was downgraded "for complexity" and
     /// nothing about why — the question they actually ask support.
     pub explanation: Vec<String>,
+    /// What routing v2 adds to the outcome: the strategy, its decision record, and the
+    /// escalated / degraded flags. Default (all empty) on the legacy path.
+    pub annotations: RoutingAnnotations,
+}
+
+/// Routing v2's additions to a [`PipelineOutcome`].
+#[derive(Debug, Clone, Default)]
+pub struct RoutingAnnotations {
+    /// `x-aegis-routing-strategy`: `v2`, `legacy`, `shadow`, or the A/B arm.
+    pub strategy: Option<String>,
+    /// The structured decision record persisted with the usage record (plan, attempts,
+    /// check results, compression, strategy). See `pipeline_v2::decision_record`.
+    pub decision: Option<serde_json::Value>,
+    /// An output check rejected an answer and a stronger model answered instead.
+    pub escalated: bool,
+    /// Served below the routing bar: the plan was degraded, or an outage fallback below
+    /// the bar answered. Surfaced as `x-aegis-degraded` — never silent.
+    pub degraded: bool,
+    /// Compression's saving at the served model's input rate, in micro-cents. An estimate
+    /// (chars/4 tokens), reported on its own header and never part of `gross_savings` or
+    /// the savings-share fee (audit A-020).
+    pub compression_estimate_mc: i64,
+}
+
+/// One routing explanation line as a header-safe ASCII string.
+///
+/// Header values must be printable ASCII. The previous sanitiser replaced every other
+/// character with a space, so "task domain: language — routing prefers ..." reached clients
+/// as "language   routing" (live QA, 2026-10-25) and v2's "≥ 0.945 ± 0.15" would have read
+/// as gaps. Common symbols are spelled out instead and runs of spaces collapsed.
+pub(crate) fn header_safe(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '—' | '–' | '−' | '‐' => out.push('-'),
+            '≥' => out.push_str(">="),
+            '≤' => out.push_str("<="),
+            '±' => out.push_str("+/-"),
+            '→' => out.push_str("->"),
+            '×' => out.push('x'),
+            'ε' => out.push_str("eps"),
+            'σ' => out.push_str("sigma"),
+            '…' => out.push_str("..."),
+            '‘' | '’' => out.push('\''),
+            '“' | '”' => out.push('"'),
+            c if c.is_ascii() && !c.is_ascii_control() => out.push(c),
+            _ => out.push(' '),
+        }
+    }
+    let mut collapsed = String::with_capacity(out.len());
+    let mut previous_space = false;
+    for c in out.chars() {
+        if c == ' ' {
+            if !previous_space {
+                collapsed.push(c);
+            }
+            previous_space = true;
+        } else {
+            collapsed.push(c);
+            previous_space = false;
+        }
+    }
+    collapsed.trim().to_string()
 }
 
 /// Build the persisted compression breakdown, or `None` when nothing fired.
@@ -197,21 +260,27 @@ impl PipelineOutcome {
         }
         if !self.explanation.is_empty() {
             // Header values must be printable ASCII on one line, so the reasons are joined
-            // with a separator and anything else is dropped rather than producing a header
-            // the client's HTTP library will reject outright.
-            let joined: String = self
-                .explanation
-                .join("; ")
-                .chars()
-                .map(|c| {
-                    if c.is_ascii() && !c.is_ascii_control() {
-                        c
-                    } else {
-                        ' '
-                    }
-                })
-                .collect();
-            push("x-aegis-routing-explanation", joined);
+            // with a separator and made header-safe rather than producing a header the
+            // client's HTTP library will reject outright.
+            push(
+                "x-aegis-routing-explanation",
+                header_safe(&self.explanation.join("; ")),
+            );
+        }
+        if let Some(strategy) = &self.annotations.strategy {
+            push("x-aegis-routing-strategy", strategy.clone());
+        }
+        if self.annotations.escalated {
+            push("x-aegis-escalated", "true".to_string());
+        }
+        if self.annotations.degraded {
+            push("x-aegis-degraded", "true".to_string());
+        }
+        if self.annotations.compression_estimate_mc > 0 {
+            push(
+                "x-aegis-compression-savings-estimate",
+                MicroCents(self.annotations.compression_estimate_mc).to_usd_string(),
+            );
         }
         push(
             "x-aegis-latency",
@@ -260,6 +329,7 @@ impl PipelineOutcome {
         event.cache_bust_hits = self.cache_bust_hits as u32;
         event.region = Some(region.to_string());
         event.explanation = self.explanation.clone();
+        event.decision = self.annotations.decision.clone();
         // Who sent it, when the key names a person. Set here rather than passed into
         // `UsageEvent::new` because that constructor is already at fifteen positional
         // arguments and a sixteenth silently mis-ordered would be a billing bug nobody
@@ -289,11 +359,11 @@ impl OverheadClock {
         }
     }
 
-    fn enter_provider(&mut self) {
+    pub(crate) fn enter_provider(&mut self) {
         self.provider_started = Some(Instant::now());
     }
 
-    fn exit_provider(&mut self) {
+    pub(crate) fn exit_provider(&mut self) {
         if let Some(started) = self.provider_started.take() {
             self.provider_time += started.elapsed();
         }
@@ -417,6 +487,7 @@ pub(crate) fn cache_hit_outcome(
         techniques_fired: None,
         cache_bust_hits: 0,
         explanation: vec![explanation],
+        annotations: RoutingAnnotations::default(),
     }
 }
 
@@ -571,85 +642,35 @@ pub(crate) async fn tiered_exact_store(
         .await;
 }
 
-/// Run the full pipeline for one request.
-pub async fn execute(
-    state: &AppState,
-    auth: &AuthContext,
-    request: NormalizedRequest,
-    hint: RoutingHint,
-) -> Result<PipelineOutcome> {
-    execute_with_headroom(state, auth, request, hint, None).await
+/// What the legacy cache tiers found for one request.
+pub(crate) enum CacheLookup {
+    Hit(Box<PipelineOutcome>),
+    Miss(CacheMiss),
 }
 
-/// As [`execute`], told how much budget the organisation has left.
-///
-/// The headroom steers routing toward cheaper models as a hard cap approaches, so a
-/// customer running low degrades gracefully instead of hitting a wall of 402s. Split from
-/// `execute` rather than added to it so the many call sites that have no budget context —
-/// tests, the embeddings path — stay unchanged.
-pub async fn execute_with_headroom(
+/// A miss, and what storing the eventual answer needs from the lookup.
+pub(crate) struct CacheMiss {
+    pub fingerprint: fingerprint::Fingerprint,
+    /// Shared with routing's prompt-cache affinity: both must partition conversations the
+    /// same way.
+    pub affinity_key: Option<String>,
+    /// Paid for during the semantic lookup and reused to populate the semantic store, so a
+    /// novel question costs one embedding call, not two.
+    pub embedding: Option<Vec<f32>>,
+}
+
+/// The exact tiers (L1 → Redis → durable) and the semantic tier, on a request already
+/// redacted (LQ-023). Extracted from [`execute_with_headroom`] unchanged so routing v2 can
+/// run the same lookup in its own slot — after planning, before compression — until cache
+/// v2 replaces it there.
+pub(crate) async fn cache_lookup(
     state: &AppState,
     auth: &AuthContext,
-    mut request: NormalizedRequest,
-    hint: RoutingHint,
-    budget_headroom_mc: Option<i64>,
-) -> Result<PipelineOutcome> {
-    let mut clock = OverheadClock::start();
-    let request_id = Uuid::new_v4();
-    let requested_model = request.model.clone();
-
-    // ---- [4b] Token circuit breaker ------------------------------------------------
-    // As early as possible — before the fingerprint is computed, so a clamped value is
-    // what gets cached and hashed too, rather than letting an over-the-ceiling request
-    // fragment the cache key space for no benefit.
-    let token_limit_enforced = clamp_max_tokens(&mut request, state.config.max_tokens_per_request);
-    if token_limit_enforced {
-        tracing::info!(
-            org_id = %auth.org_id,
-            ceiling = state.config.max_tokens_per_request,
-            "token circuit breaker: clamped max_tokens for this request"
-        );
-    }
-
-    // ---- [3] Free-tier allowance -------------------------------------------------
-    if !budget::check_free_tier_allowance(state.store.as_ref(), auth, &state.config).await? {
-        return Err(AegisError::BudgetExceeded {
-            spend_micro_cents: usage::current_spend(state.store.as_ref(), auth.org_id)
-                .await
-                .as_i64(),
-            limit_micro_cents: 0,
-            also_exceeded: Vec::new(),
-        });
-    }
-
-    // ---- Regret Detection & Closed-loop Feedback --------------------------------
-    if let Some(user_msg) = request.last_user_message() {
-        let subject =
-            crate::engine::regret::RegretSubject::of(auth.org_id, auth.user_id, auth.api_key_id);
-        if let Some((band, penalized_model, penalized_cost)) = state
-            .regret_detector
-            .check_and_consume_regret_distributed(Some(state.store.as_ref()), &subject, &user_msg)
-            .await
-        {
-            state.bandit.record(
-                band,
-                &penalized_model,
-                false,
-                MicroCents::ZERO,
-                penalized_cost,
-            );
-            tracing::info!(
-                org_id = %auth.org_id,
-                penalized_model = %penalized_model,
-                band = %band.as_str(),
-                "regret detected: client re-prompted after model downgrade; penalized bandit arm"
-            );
-        }
-    }
-
-    // ---- [5] PII redaction, before any cache tier sees the request ------------------
-    let (policy, redact_pii) = apply_pii_policy(state, auth, &mut request, hint).await;
-
+    request: &NormalizedRequest,
+    request_id: Uuid,
+    requested_model: &str,
+    clock: &OverheadClock,
+) -> CacheLookup {
     // ---- [5a] Exact cache: tiered lookup (L1 in-process → L2 Redis → L3 durable) ----
     // Semantic caching (and the durable tier's promotion) is a Pro/Enterprise feature —
     // MASTER_BUILD.md lists it under the Pro plan, and free-tier traffic already runs on
@@ -684,17 +705,17 @@ pub async fn execute_with_headroom(
             }
         }
 
-        return Ok(cache_hit_outcome(
+        return CacheLookup::Hit(Box::new(cache_hit_outcome(
             state,
             request_id,
-            requested_model,
+            requested_model.to_string(),
             hit.response,
             hit.served_model,
             auth.savings_share_bp,
             CacheOutcome::Exact,
             tier.explanation().to_string(),
-            &clock,
-        ));
+            clock,
+        )));
     }
 
     // ---- [5b] Semantic cache -------------------------------------------------------
@@ -776,10 +797,10 @@ pub async fn execute_with_headroom(
                     )
                     .await;
 
-                    return Ok(cache_hit_outcome(
+                    return CacheLookup::Hit(Box::new(cache_hit_outcome(
                         state,
                         request_id,
-                        requested_model,
+                        requested_model.to_string(),
                         hit.entry.response,
                         hit.entry.served_model,
                         auth.savings_share_bp,
@@ -790,8 +811,8 @@ pub async fn execute_with_headroom(
                              provider was called and this request cost nothing",
                             hit.similarity * 100.0
                         ),
-                        &clock,
-                    ));
+                        clock,
+                    )));
                 }
                 Ok(None) => {
                     tracing::debug!(
@@ -832,6 +853,172 @@ pub async fn execute_with_headroom(
     } else {
         "miss"
     });
+
+    CacheLookup::Miss(CacheMiss {
+        fingerprint: request_fingerprint,
+        affinity_key,
+        embedding: request_embedding,
+    })
+}
+
+/// Store an answer into the hot exact tiers and, when the lookup paid for an embedding,
+/// the semantic tier — the legacy store, shared with routing v2 until cache v2 replaces it.
+pub(crate) async fn cache_store(
+    state: &AppState,
+    auth: &AuthContext,
+    request: &NormalizedRequest,
+    miss: CacheMiss,
+    response: &NormalizedResponse,
+    served_model: &str,
+) {
+    // Both tiers gated on the same cacheability rules the Redis tier enforces
+    // internally: L1 has no request context to check itself, and the first cut of this
+    // populate called it unconditionally — storing (and later replaying)
+    // temperature-0.9 responses that the Redis tier's own gate correctly refuses.
+    // Found in review; regression-tested below.
+    tiered_exact_store(
+        state,
+        auth,
+        request,
+        &miss.fingerprint,
+        response,
+        served_model,
+    )
+    .await;
+
+    // Only when we already paid for an embedding while checking for a semantic hit —
+    // never a second embedding call for the same request. The entry is stamped with the
+    // request's model/params/conversation so every future lookup's guard has something to
+    // enforce against.
+    if let Some(embedding) = miss.embedding {
+        let semantic_cache = SemanticCache::new(
+            state.semantic_store.as_ref(),
+            state.config.semantic_similarity_threshold,
+        );
+        // The same embedder produced `embedding`, so this names its model and files the
+        // entry in that model's collection (A-036).
+        let semantic_context =
+            semantic::SemanticContext::of(request, miss.affinity_key, state.embedder.model_id());
+        let _ = semantic_cache
+            .put(
+                embedding,
+                auth.org_id,
+                auth.zero_retention,
+                &semantic_context,
+                response,
+                served_model,
+            )
+            .await;
+    }
+}
+
+/// Run the full pipeline for one request.
+pub async fn execute(
+    state: &AppState,
+    auth: &AuthContext,
+    request: NormalizedRequest,
+    hint: RoutingHint,
+) -> Result<PipelineOutcome> {
+    execute_with_headroom(state, auth, request, hint, None).await
+}
+
+/// As [`execute`], told how much budget the organisation has left.
+///
+/// The headroom steers routing toward cheaper models as a hard cap approaches, so a
+/// customer running low degrades gracefully instead of hitting a wall of 402s. Split from
+/// `execute` rather than added to it so the many call sites that have no budget context —
+/// tests, the embeddings path — stay unchanged.
+pub async fn execute_with_headroom(
+    state: &AppState,
+    auth: &AuthContext,
+    mut request: NormalizedRequest,
+    hint: RoutingHint,
+    budget_headroom_mc: Option<i64>,
+) -> Result<PipelineOutcome> {
+    // AEGIS_ROUTING_STRATEGY: v2 (the default), the legacy pipeline below, legacy with a v2
+    // shadow plan, or a deterministic per-conversation A/B split.
+    let choice = crate::routes::pipeline_v2::choose_strategy(&state.config, auth.org_id, &request);
+    if choice.serve_v2 {
+        return crate::routes::pipeline_v2::execute(
+            state,
+            auth,
+            request,
+            hint,
+            budget_headroom_mc,
+            choice,
+        )
+        .await;
+    }
+
+    let mut clock = OverheadClock::start();
+    let request_id = Uuid::new_v4();
+    let requested_model = request.model.clone();
+
+    // ---- [4b] Token circuit breaker ------------------------------------------------
+    // As early as possible — before the fingerprint is computed, so a clamped value is
+    // what gets cached and hashed too, rather than letting an over-the-ceiling request
+    // fragment the cache key space for no benefit.
+    let token_limit_enforced = clamp_max_tokens(&mut request, state.config.max_tokens_per_request);
+    if token_limit_enforced {
+        tracing::info!(
+            org_id = %auth.org_id,
+            ceiling = state.config.max_tokens_per_request,
+            "token circuit breaker: clamped max_tokens for this request"
+        );
+    }
+
+    // ---- [3] Free-tier allowance -------------------------------------------------
+    if !budget::check_free_tier_allowance(state.store.as_ref(), auth, &state.config).await? {
+        return Err(AegisError::BudgetExceeded {
+            spend_micro_cents: usage::current_spend(state.store.as_ref(), auth.org_id)
+                .await
+                .as_i64(),
+            limit_micro_cents: 0,
+            also_exceeded: Vec::new(),
+        });
+    }
+
+    // ---- Regret Detection & Closed-loop Feedback --------------------------------
+    if let Some(user_msg) = request.last_user_message() {
+        let subject =
+            crate::engine::regret::RegretSubject::of(auth.org_id, auth.user_id, auth.api_key_id);
+        if let Some((band, penalized_model, penalized_cost)) = state
+            .regret_detector
+            .check_and_consume_regret_distributed(Some(state.store.as_ref()), &subject, &user_msg)
+            .await
+        {
+            state.bandit.record(
+                band,
+                &penalized_model,
+                false,
+                MicroCents::ZERO,
+                penalized_cost,
+            );
+            tracing::info!(
+                org_id = %auth.org_id,
+                penalized_model = %penalized_model,
+                band = %band.as_str(),
+                "regret detected: client re-prompted after model downgrade; penalized bandit arm"
+            );
+        }
+    }
+
+    // ---- [5] PII redaction, before any cache tier sees the request ------------------
+    let (policy, redact_pii) = apply_pii_policy(state, auth, &mut request, hint).await;
+
+    // ---- [5a]/[5b] Exact and semantic cache ------------------------------------------
+    let CacheMiss {
+        fingerprint: request_fingerprint,
+        affinity_key,
+        embedding: request_embedding,
+    } = match cache_lookup(state, auth, &request, request_id, &requested_model, &clock).await {
+        CacheLookup::Hit(outcome) => {
+            let mut outcome = *outcome;
+            outcome.annotations.strategy = Some(choice.header_value());
+            return Ok(outcome);
+        }
+        CacheLookup::Miss(miss) => miss,
+    };
 
     // ---- [6b] Prefix cache-bust detection (technique #7, detect-only) -------------
     // Scanned on the system prompt as the customer actually sent it, before compression
@@ -893,6 +1080,23 @@ pub async fn execute_with_headroom(
     let pricing = state.pricing();
     let decision = router.route(&request, &pricing, &state.health, &inputs)?;
 
+    // Shadow mode: what v2 would have done, computed (never called) and recorded next to
+    // what legacy does, so the two can be compared on live traffic before v2 serves it.
+    let shadow = if choice.shadow() {
+        crate::routes::pipeline_v2::shadow_plan(
+            state,
+            auth,
+            &request,
+            hint,
+            budget_headroom_mc,
+            policy.clone(),
+            &decision.served_model,
+        )
+        .await
+    } else {
+        None
+    };
+
     // ---- [7] Provider execution with fallback -------------------------------------
     let requested_provider = pricing
         .get(&requested_model)
@@ -919,7 +1123,7 @@ pub async fn execute_with_headroom(
     let attempt = execute_with_fallback(state, auth, &request, &chain).await;
     clock.exit_provider();
 
-    let (response, served_model, provider_id, used_fallback) = attempt?;
+    let (response, served_model, provider_id, used_fallback, first_failure) = attempt?;
 
     // ---- [8]/[9] Usage and cost ---------------------------------------------------
     let tokens = resolve_usage(&response, &request);
@@ -996,17 +1200,16 @@ pub async fn execute_with_headroom(
         );
     }
 
-    // ---- [5a] Populate the hot cache (L1 in-memory + L2 Redis) ---------------------
-    // Both tiers gated on the same cacheability rules the Redis tier enforces
-    // internally: L1 has no request context to check itself, and the first cut of this
-    // populate called it unconditionally — storing (and later replaying)
-    // temperature-0.9 responses that the Redis tier's own gate correctly refuses.
-    // Found in review; regression-tested below.
-    tiered_exact_store(
+    // ---- [5a]/[5b] Populate the hot exact tiers and the semantic tier ---------------
+    cache_store(
         state,
         auth,
         &request,
-        &request_fingerprint,
+        CacheMiss {
+            fingerprint: request_fingerprint,
+            affinity_key: affinity_key.clone(),
+            embedding: request_embedding,
+        },
         &response,
         &served_model,
     )
@@ -1039,35 +1242,6 @@ pub async fn execute_with_headroom(
         }
     }
 
-    // ---- [5b] Populate the semantic cache -------------------------------------------
-    // Only when we already paid for an embedding above while checking for a semantic hit
-    // — never a second embedding call for the same request. The entry is stamped with
-    // the request's model/params/conversation so every future lookup's guard has
-    // something to enforce against.
-    if let Some(embedding) = request_embedding {
-        let semantic_cache = SemanticCache::new(
-            state.semantic_store.as_ref(),
-            state.config.semantic_similarity_threshold,
-        );
-        // The same embedder produced `embedding` above, so this names its model and
-        // files the entry in that model's collection (A-036).
-        let semantic_context = semantic::SemanticContext::of(
-            &request,
-            affinity_key.clone(),
-            state.embedder.model_id(),
-        );
-        let _ = semantic_cache
-            .put(
-                embedding,
-                auth.org_id,
-                auth.zero_retention,
-                &semantic_context,
-                &response,
-                &served_model,
-            )
-            .await;
-    }
-
     // ---- [7] Record the outcome for the bandit ------------------------------------
     let classification = router.classify(&request);
     state.bandit.record(
@@ -1087,9 +1261,23 @@ pub async fn execute_with_headroom(
     let mut explanation = decision.explanation.clone();
     if used_fallback {
         explanation.clear();
-        explanation.push(format!(
-            "Primary requested model ({requested_model}) was unavailable or failed upstream; safely served by failover candidate {served_model} ({provider_id})"
-        ));
+        explanation.push(match &first_failure {
+            Some((failed, class)) => format!(
+                "{failed} failed upstream ({class}); served by failover candidate {served_model} ({provider_id})"
+            ),
+            None => format!(
+                "{} was unavailable (circuit open or no credential); served by failover candidate {served_model} ({provider_id})",
+                decision.served_model
+            ),
+        });
+    }
+    let mut annotations = RoutingAnnotations {
+        strategy: Some(choice.header_value()),
+        ..RoutingAnnotations::default()
+    };
+    if let Some(shadow) = shadow {
+        explanation.push(shadow.explanation());
+        annotations.decision = Some(shadow.record(&choice));
     }
     if token_limit_enforced {
         explanation.push(format!(
@@ -1163,20 +1351,28 @@ pub async fn execute_with_headroom(
         tokens_saved_by_compression: compression.tokens_saved(),
         techniques_fired: techniques_fired_json(&compression),
         explanation,
+        annotations,
     })
 }
 
+/// What a fallback chain's first failed attempt was: the model, and why, as a status class
+/// (`pipeline_v2::failure_class`). The fallback explanation names it — before, it named the
+/// requested model, which for `auto` read "Primary requested model (auto) was unavailable"
+/// (live QA, 2026-10-25).
+pub(crate) type FirstFailure = Option<(String, String)>;
+
 /// Try each attempt in the chain, with retries inside each attempt.
 ///
-/// Returns the response, the model that produced it, its provider, and whether a fallback
-/// was needed.
+/// Returns the response, the model that produced it, its provider, whether a fallback was
+/// needed, and the first attempt that failed.
 async fn execute_with_fallback(
     state: &AppState,
     auth: &AuthContext,
     request: &NormalizedRequest,
     chain: &FallbackChain,
-) -> Result<(NormalizedResponse, String, String, bool)> {
+) -> Result<(NormalizedResponse, String, String, bool, FirstFailure)> {
     let mut last_error = None;
+    let mut first_failure: FirstFailure = None;
 
     for (index, attempt) in chain.attempts.iter().enumerate() {
         let Some(provider) = state.providers.for_model(&attempt.model_id) else {
@@ -1248,10 +1444,17 @@ async fn execute_with_fallback(
                     attempt.model_id.clone(),
                     actual_provider.id().to_string(),
                     index > 0,
+                    first_failure,
                 ));
             }
             Err(e) => {
                 record_provider_failure(state, actual_provider.id(), &e);
+                if first_failure.is_none() {
+                    first_failure = Some((
+                        attempt.model_id.clone(),
+                        crate::routes::pipeline_v2::failure_class(&e),
+                    ));
+                }
 
                 // Client-level 400 Bad Request will fail identically everywhere; other errors
                 // (e.g. 404 model not found, 401 unauthorized, 429 rate limited, 5xx) should
@@ -1810,7 +2013,7 @@ fn retry_fits_deadline(
 /// crude signal: it misses a refusal that streams word by word, and it flags "I cannot
 /// stress enough…". That is why a hit only ever moves on to the next candidate, and why the
 /// last candidate's reply is never screened at all.
-fn looks_like_refusal(first_delta: &str) -> bool {
+pub(crate) fn looks_like_refusal(first_delta: &str) -> bool {
     let text = first_delta.trim_start();
     text.starts_with("I cannot") || text.starts_with("I am unable") || text.starts_with("As an AI")
 }
@@ -1822,7 +2025,7 @@ fn looks_like_refusal(first_delta: &str) -> bool {
 /// a fixed deadline on its body. A reasoning model may go quiet for as long as it is
 /// allowed to take to start answering, because that silence is the thinking the longer
 /// timeout exists for; a shorter idle limit would cut exactly those requests.
-fn stream_timeouts_for(config: &crate::config::Config, model: &str) -> StreamTimeouts {
+pub(crate) fn stream_timeouts_for(config: &crate::config::Config, model: &str) -> StreamTimeouts {
     if is_reasoning_model(model) {
         StreamTimeouts {
             response: config.provider_timeout_reasoning,
@@ -1842,7 +2045,7 @@ fn stream_timeouts_for(config: &crate::config::Config, model: &str) -> StreamTim
 
 /// Reasoning models think for far longer, and cutting them off at 30 seconds turns a
 /// slow success into a billed failure.
-fn is_reasoning_model(model: &str) -> bool {
+pub(crate) fn is_reasoning_model(model: &str) -> bool {
     let bare = model.split_once('/').map(|(_, m)| m).unwrap_or(model);
     // The model's own id, also behind a vendor path (`openrouter/google/gemini-2.5-pro`).
     let last = model.rsplit('/').next().unwrap_or(model);
@@ -1915,7 +2118,7 @@ pub(crate) async fn resolve_credential(
 ///
 /// An estimate is always marked as such on the usage record, so a customer disputing an
 /// invoice can see exactly which figures came from the provider and which did not.
-fn resolve_usage(response: &NormalizedResponse, request: &NormalizedRequest) -> TokenUsage {
+pub(crate) fn resolve_usage(response: &NormalizedResponse, request: &NormalizedRequest) -> TokenUsage {
     if !response.usage.estimated && response.usage.total() > 0 {
         return response.usage;
     }
@@ -4615,6 +4818,7 @@ mod tests {
             techniques_fired: None,
             cache_bust_hits: 0,
             explanation: Vec::new(),
+            annotations: RoutingAnnotations::default(),
         };
 
         let body = to_openai_response(&outcome);
@@ -4655,6 +4859,7 @@ mod tests {
             techniques_fired: None,
             cache_bust_hits: 0,
             explanation: Vec::new(),
+            annotations: RoutingAnnotations::default(),
         };
         outcome.response.raw = Some(serde_json::json!({"system_fingerprint": "fp_x"}));
         assert_eq!(to_openai_response(&outcome)["system_fingerprint"], "fp_x");

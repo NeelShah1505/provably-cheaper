@@ -338,9 +338,33 @@ pub struct RequestLogRow {
     #[sqlx(default)]
     pub user_name: Option<String>,
     /// The routing decision's own explanation, persisted since migration 0014. `None` on
-    /// every request that predates it, or on a path that built no explanation.
+    /// every request that predates it, or on a path that built no explanation. Always an
+    /// array of steps once read (see [`RequestLogRow::split_decision`]).
     #[sqlx(default)]
     pub explanation: Option<serde_json::Value>,
+    /// Routing v2's structured decision record (strategy, plan, attempts, checks,
+    /// compression), when v2 served or shadowed the request.
+    #[sqlx(skip)]
+    pub decision: Option<serde_json::Value>,
+}
+
+impl RequestLogRow {
+    /// Routing v2 stores its decision record in the `explanation` column with the steps
+    /// under `"steps"`; the dashboard reads `explanation` as an array of steps. Split the
+    /// stored object back into the two.
+    pub fn split_decision(mut self) -> RequestLogRow {
+        match self.explanation.take() {
+            Some(serde_json::Value::Object(mut stored)) => {
+                let steps = stored
+                    .remove("steps")
+                    .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+                self.explanation = Some(steps);
+                self.decision = Some(serde_json::Value::Object(stored));
+            }
+            other => self.explanation = other,
+        }
+        self
+    }
 }
 
 /// Everything the hot path needs about a key, resolved in one query.
@@ -2492,12 +2516,30 @@ pub async fn insert_usage_record(
     .bind(event.cache_savings_mc)
     .bind(event.cache_bust_hits as i32)
     .bind(&event.techniques_fired)
-    .bind(serde_json::to_value(&event.explanation).ok())
+    .bind(stored_explanation(event))
     .execute(pool)
     .await
     .map_err(AegisError::Database)?;
 
     Ok(result.rows_affected() > 0)
+}
+
+/// The `explanation` column's value for a usage event: the plain array of steps on the
+/// legacy path (unchanged since migration 0014), or routing v2's decision record with the
+/// steps under `"steps"`. [`RequestLogRow::split_decision`] turns the second shape back
+/// into the array the dashboard reads, plus a `decision` object.
+fn stored_explanation(event: &crate::metering::usage::UsageEvent) -> Option<serde_json::Value> {
+    match &event.decision {
+        Some(serde_json::Value::Object(decision)) => {
+            let mut stored = decision.clone();
+            stored.insert(
+                "steps".to_string(),
+                serde_json::to_value(&event.explanation).unwrap_or_default(),
+            );
+            Some(serde_json::Value::Object(stored))
+        }
+        _ => serde_json::to_value(&event.explanation).ok(),
+    }
 }
 
 /// Aggregated usage for an organisation over a period.
@@ -2847,6 +2889,7 @@ pub async fn list_requests(
     .bind(user_id)
     .fetch_all(pool)
     .await
+    .map(|rows| rows.into_iter().map(RequestLogRow::split_decision).collect())
     .map_err(AegisError::Database)
 }
 
@@ -2879,6 +2922,7 @@ pub async fn find_request(
     .bind(request_id)
     .fetch_optional(pool)
     .await
+    .map(|row| row.map(RequestLogRow::split_decision))
     .map_err(AegisError::Database)
 }
 

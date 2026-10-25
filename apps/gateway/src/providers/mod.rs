@@ -174,13 +174,14 @@ pub trait Provider: Send + Sync {
         })?;
 
         let status = response.status();
+        let retry_after = retry_after_header(response.headers());
         let body = response.text().await.unwrap_or_default();
 
         if !status.is_success() {
             return Err(AegisError::Provider {
                 provider: self.id().to_string(),
                 status: status.as_u16(),
-                message: extract_provider_error(&body),
+                message: with_retry_after(extract_provider_error(&body), status, retry_after),
             });
         }
 
@@ -240,6 +241,58 @@ pub fn build_http_client(config: &Config) -> reqwest::Result<reqwest::Client> {
         .connect_timeout(Duration::from_secs(10))
         .user_agent(concat!("aegis-gateway/", env!("CARGO_PKG_VERSION")))
         .build()
+}
+
+/// Marker appended to a rate-limited provider error's message when the provider sent a
+/// `Retry-After`. `AegisError::Provider` has no field for it (and fifty-odd construction
+/// sites), so the hint travels in the message, where [`retry_after_of`] reads it back and
+/// the client sees it too.
+const RETRY_AFTER_MARKER: &str = " (retry after ";
+
+/// Longest `Retry-After` honoured, seconds: anything longer is past every request deadline
+/// and is better answered by failing over.
+const MAX_RETRY_AFTER_SECS: u64 = 60;
+
+/// A `Retry-After` header in delta-seconds form (the form providers send on 429s).
+pub fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(|secs| Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS)))
+}
+
+/// `message`, with the provider's `Retry-After` noted on a 429.
+pub fn with_retry_after(
+    message: String,
+    status: reqwest::StatusCode,
+    retry_after: Option<Duration>,
+) -> String {
+    match retry_after {
+        Some(after) if status.as_u16() == 429 => {
+            format!("{message}{RETRY_AFTER_MARKER}{}s)", after.as_secs())
+        }
+        _ => message,
+    }
+}
+
+/// The `Retry-After` a rate-limited provider error carries, if any (see
+/// [`with_retry_after`]). Routing v2's retry delay is never shorter than it.
+pub fn retry_after_of(error: &AegisError) -> Option<Duration> {
+    let AegisError::Provider {
+        status: 429,
+        message,
+        ..
+    } = error
+    else {
+        return None;
+    };
+    let tail = &message[message.rfind(RETRY_AFTER_MARKER)? + RETRY_AFTER_MARKER.len()..];
+    let secs: u64 = tail.strip_suffix("s)")?.parse().ok()?;
+    Some(Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS)))
 }
 
 /// Append an `Idempotency-Key` header when the caller supplied one.
@@ -496,6 +549,36 @@ mod tests {
             .expect("the stand-in answers 200");
         let body = seen.lock().unwrap().take();
         body.expect("the adapter called its API")
+    }
+
+    #[test]
+    fn a_rate_limit_retry_after_survives_into_the_error_and_back() {
+        let message = with_retry_after(
+            "slow down".into(),
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            Some(Duration::from_secs(7)),
+        );
+        let error = AegisError::Provider {
+            provider: "openai".into(),
+            status: 429,
+            message,
+        };
+        assert_eq!(retry_after_of(&error), Some(Duration::from_secs(7)));
+        // Only a 429 carries it, and a missing hint is none.
+        assert_eq!(
+            with_retry_after(
+                "boom".into(),
+                reqwest::StatusCode::BAD_GATEWAY,
+                Some(Duration::from_secs(7))
+            ),
+            "boom"
+        );
+        let plain = AegisError::Provider {
+            provider: "openai".into(),
+            status: 429,
+            message: "slow down".into(),
+        };
+        assert_eq!(retry_after_of(&plain), None);
     }
 
     #[tokio::test]

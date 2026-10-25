@@ -1,0 +1,1958 @@
+//! Routing v2 and compression v2 on the request path (`AEGIS_ROUTING_STRATEGY`).
+//!
+//! The engines (`engine::routing`, `engine::compression`) were built and measured offline
+//! against the legacy pillars (`docs/ai-architecture.md`, `docs/evals/`). Live QA against
+//! production on 2026-10-25 then showed what the legacy pillars still did on real traffic:
+//! a multi-step timetable problem scored "simple" and answered wrong by `gpt-4o-mini`,
+//! requests naming `openai/gpt-5` downgraded to cheap models for the same prompt, a Python
+//! one-liner sent to a $10/$50 frontier model in quality mode, and a 30-turn session that
+//! fit every window truncated until all four planted facts were gone. This module puts the
+//! v2 engines in front of real traffic, behind a strategy switch whose `legacy` value is
+//! the production kill switch.
+//!
+//! # Order
+//!
+//! token clamp → free-tier allowance → regret (also a negative served-answer observation in
+//! the v2 feedback book) → PII redaction (before every cache tier, LQ-023/LQ-024/A-031) →
+//! routing context (policy, allowed models, effective-plan ceiling with the BYOK lift,
+//! configured providers, per-credential health) → **plan** → cache lookup (the legacy tiers
+//! for now; cache v2 slots in here, because its admission rule needs the routed model) →
+//! **compression v2** for the routed model's window → second redaction pass → the call:
+//! primary with retries, provider-side errors to the plan's fallbacks, a failed output
+//! check to its escalation ladder → health and feedback → metering.
+//!
+//! # Exact decisions (LQ-002)
+//!
+//! A passthrough hint, a policy passthrough, a policy pin and an unknown pin name one model
+//! and no other. They are planned with no fallbacks and no escalation: the named model is
+//! retried, and if it still fails the caller gets its error, never another model's answer.
+
+use crate::config::{Config, RoutingStrategy};
+use crate::engine::classifier::Classifier;
+use crate::engine::compression::{self, Report as CompressionReport};
+use crate::engine::fallback;
+use crate::engine::policy::{PolicyContext, RoutingPolicy};
+use crate::engine::regret::{RegretSubject, RegretV2};
+use crate::engine::router::{infer_provider, is_allowed_model, RoutingInputs};
+use crate::engine::routing::{
+    self, checks, health::retry_delay, Admission, Affinity, CallOutcome, CheckFailure, Mode,
+    Objective, PlanError, PlanInput, PlannedModel, ProfileHints, ResponseView, RoutePlan,
+};
+use crate::error::{AegisError, Result};
+use crate::metering::pricing::{ModelPricing, PricingTable, RETIRED_MODEL_IDS};
+use crate::metering::savings::{SavingsBreakdown, SavingsComponents};
+use crate::middleware::auth::AuthContext;
+use crate::middleware::budget;
+use crate::money::MicroCents;
+use crate::providers::{Credential, Provider};
+use crate::routes::openai_compat::{
+    apply_pii_policy, cache_lookup, cache_store, clamp_max_tokens, conversation_affinity_key,
+    is_reasoning_model, plan_tier_ceiling, resolve_credential, resolve_usage, CacheLookup,
+    OverheadClock, PipelineOutcome, RoutingAnnotations,
+};
+use crate::types::{
+    CacheOutcome, Complexity, ModelTier, NormalizedRequest, NormalizedResponse, RoutingHint,
+    RoutingReason, TokenUsage,
+};
+use crate::AppState;
+use serde::Serialize;
+use serde_json::json;
+use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+// ---------------------------------------------------------------------------
+// Strategy
+// ---------------------------------------------------------------------------
+
+/// Which router serves one request, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StrategyChoice {
+    /// `AEGIS_ROUTING_STRATEGY`.
+    pub configured: RoutingStrategy,
+    /// True when routing v2 serves this request.
+    pub serve_v2: bool,
+    /// The A/B bucket (0..100), under `ab:N`.
+    pub bucket: Option<u8>,
+}
+
+impl StrategyChoice {
+    /// Legacy serves and v2 plans alongside it.
+    pub fn shadow(&self) -> bool {
+        self.configured == RoutingStrategy::Shadow
+    }
+
+    /// The `x-aegis-routing-strategy` value: `v2`, `legacy`, `shadow`, or
+    /// `ab:<share>;bucket=<n>;arm=<v2|legacy>`.
+    pub fn header_value(&self) -> String {
+        match (self.configured, self.bucket) {
+            (RoutingStrategy::Ab(share), Some(bucket)) => format!(
+                "ab:{share};bucket={bucket};arm={}",
+                if self.serve_v2 { "v2" } else { "legacy" }
+            ),
+            (configured, _) => configured.as_label(),
+        }
+    }
+}
+
+/// Decide which router serves `request`.
+pub fn choose_strategy(config: &Config, org_id: Uuid, request: &NormalizedRequest) -> StrategyChoice {
+    let configured = config.routing_strategy;
+    match configured {
+        RoutingStrategy::V2 => StrategyChoice {
+            configured,
+            serve_v2: true,
+            bucket: None,
+        },
+        RoutingStrategy::Legacy | RoutingStrategy::Shadow => StrategyChoice {
+            configured,
+            serve_v2: false,
+            bucket: None,
+        },
+        RoutingStrategy::Ab(share) => {
+            let bucket = ab_bucket(org_id, request);
+            StrategyChoice {
+                configured,
+                serve_v2: bucket < share,
+                bucket: Some(bucket),
+            }
+        }
+    }
+}
+
+/// The A/B bucket (0..100) of a request: a hash of the organisation and the conversation's
+/// affinity key (system prompt and first user message), so every turn of one conversation
+/// lands in the same bucket and a conversation never switches routers mid-session. A
+/// request with neither has no conversation to keep together and buckets by organisation.
+pub fn ab_bucket(org_id: Uuid, request: &NormalizedRequest) -> u8 {
+    use sha2::{Digest, Sha256};
+    let conversation = conversation_affinity_key(org_id, request).unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(b"aegis-routing-ab-v1\x1f");
+    hasher.update(org_id.as_bytes());
+    hasher.update(b"\x1f");
+    hasher.update(conversation.as_bytes());
+    let digest = hasher.finalize();
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&digest[..8]);
+    (u64::from_be_bytes(first) % 100) as u8
+}
+
+// ---------------------------------------------------------------------------
+// Routing context
+// ---------------------------------------------------------------------------
+
+/// Everything about the caller that constrains which models may serve it.
+pub struct RouteContext {
+    pub policy: Option<RoutingPolicy>,
+    /// Providers this organisation can reach: its own BYOK providers when it has any,
+    /// otherwise the deployment's pooled ones (`get_configured_providers`). `None` when
+    /// neither exists.
+    pub configured_providers: Option<HashSet<String>>,
+    /// Providers the organisation holds its own credential for. A call on one of these uses
+    /// that credential (`resolve_credential`), so its health is scoped to the organisation.
+    pub byok_providers: HashSet<String>,
+    /// The effective plan's model-tier ceiling; lifted when the org brings its own keys.
+    pub plan_ceiling: Option<ModelTier>,
+}
+
+impl RouteContext {
+    /// One credential query for both the provider set and the BYOK lift (the legacy path
+    /// makes two).
+    pub async fn load(
+        state: &AppState,
+        auth: &AuthContext,
+        policy: Option<RoutingPolicy>,
+    ) -> RouteContext {
+        let byok_providers: HashSet<String> = match state.db.as_ref() {
+            Some(pool) => crate::db::repo::list_credentials(pool, auth.org_id)
+                .await
+                .map(|creds| creds.into_iter().map(|c| c.provider).collect())
+                .unwrap_or_default(),
+            None => HashSet::new(),
+        };
+        let configured_providers = if byok_providers.is_empty() {
+            let shared: HashSet<String> = state
+                .config
+                .shared_provider_keys
+                .iter()
+                .filter(|(_, keys)| !keys.is_empty())
+                .map(|(provider, _)| provider.clone())
+                .collect();
+            (!shared.is_empty()).then_some(shared)
+        } else {
+            Some(byok_providers.clone())
+        };
+        // A free organisation that brings its own keys pays for those calls itself, so the
+        // platform's tier ceiling no longer applies; pooled keys keep it (as legacy).
+        let plan_ceiling = if byok_providers.is_empty() {
+            plan_tier_ceiling(state.config.effective_plan(&auth.plan))
+        } else {
+            None
+        };
+        RouteContext {
+            policy,
+            configured_providers,
+            byok_providers,
+            plan_ceiling,
+        }
+    }
+
+    /// The health scope of a call to `provider` for this organisation: `byok:<org_id>` on
+    /// the organisation's own credential, `pool` on the deployment's. One tenant's revoked
+    /// key or exhausted quota never opens a breaker another tenant routes through (A-018).
+    pub fn health_scope(&self, org_id: Uuid, provider: &str) -> String {
+        if self.byok_providers.contains(provider) {
+            format!("byok:{org_id}")
+        } else {
+            "pool".to_string()
+        }
+    }
+
+    fn provider_configured(&self, provider: &str) -> bool {
+        match &self.configured_providers {
+            None => true,
+            // Any model is reachable through OpenRouter when the org has it (as legacy).
+            Some(configured) => configured.contains(provider) || configured.contains("openrouter"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Directives: what the caller and the organisation's policy allow routing to do
+// ---------------------------------------------------------------------------
+
+enum Directive {
+    /// Exactly this model and no other may answer (LQ-002).
+    Exact {
+        model: String,
+        provider: String,
+        reason: RoutingReason,
+        why: String,
+    },
+    /// Plan with this objective, below this ceiling.
+    Plan {
+        mode: Mode,
+        tier_ceiling: Option<ModelTier>,
+        reason: RoutingReason,
+        why: Option<String>,
+    },
+}
+
+/// Virtual model names the router resolves itself.
+pub fn is_virtual_model(model: &str) -> bool {
+    RoutingHint::from_model_str(model).is_some() || model.trim().eq_ignore_ascii_case("speed")
+}
+
+fn hint_mode(hint: RoutingHint) -> Mode {
+    match hint {
+        RoutingHint::Quality => Mode::Quality,
+        RoutingHint::Economy => Mode::Economy,
+        RoutingHint::Auto | RoutingHint::Balanced | RoutingHint::Passthrough => Mode::Balanced,
+    }
+}
+
+/// The objective a request asks for: the virtual model's own mode (`speed`, `quality`,
+/// `economy`, ...) over the hint, exactly the legacy precedence; `auto` is balanced.
+fn mode_for(model: &str, hint: RoutingHint) -> Mode {
+    if model.trim().eq_ignore_ascii_case("speed") {
+        return Mode::Speed;
+    }
+    hint_mode(RoutingHint::from_model_str(model).unwrap_or(hint))
+}
+
+fn not_permitted(model: &str) -> AegisError {
+    AegisError::ModelNotAllowed(format!(
+        "model {model} is not permitted by this API key's allowed scope"
+    ))
+}
+
+/// Resolve the hint and the organisation's policy into a directive, with the legacy
+/// router's precedence: the passthrough hint outranks everything, then policy (deny, pin,
+/// passthrough, tier, mode), then the request's own mode.
+fn directive(
+    request: &NormalizedRequest,
+    pricing: &PricingTable,
+    hint: RoutingHint,
+    ctx: &RouteContext,
+    auth: &AuthContext,
+) -> Result<Directive> {
+    let inputs = RoutingInputs {
+        allowed_models: auth.allowed_models.clone(),
+        ..Default::default()
+    };
+    let virtual_model = is_virtual_model(&request.model);
+    let requested = pricing.get(&request.model);
+
+    // An unpriced model cannot be compared, so it cannot be substituted: it is served as
+    // named, and only as named.
+    if requested.is_none() && !virtual_model {
+        if !is_allowed_model(&request.model, &inputs, Some(pricing)) {
+            return Err(not_permitted(&request.model));
+        }
+        return Ok(Directive::Exact {
+            model: request.model.clone(),
+            provider: infer_provider(&request.model),
+            reason: RoutingReason::Passthrough,
+            why: format!(
+                "{} is not in the pricing table, so it cannot be compared or substituted; \
+                 served only by it",
+                request.model
+            ),
+        });
+    }
+
+    if hint == RoutingHint::Passthrough {
+        if let Some(requested) = requested {
+            if !is_allowed_model(&requested.model_id, &inputs, Some(pricing))
+                && !is_allowed_model(&request.model, &inputs, Some(pricing))
+            {
+                return Err(not_permitted(&requested.model_id));
+            }
+            return Ok(Directive::Exact {
+                model: requested.model_id.clone(),
+                provider: requested.provider.clone(),
+                reason: RoutingReason::UserOverride,
+                why: format!(
+                    "caller sent X-Aegis-Routing-Hint: passthrough; served only by {}",
+                    requested.model_id
+                ),
+            });
+        }
+        // A virtual name has nothing to pass through to. Quality is the mode that trades
+        // nothing away for cost.
+        return Ok(Directive::Plan {
+            mode: Mode::Quality,
+            tier_ceiling: ctx.plan_ceiling,
+            reason: RoutingReason::Complexity,
+            why: Some(format!(
+                "passthrough on the virtual model {} has no model to pass through to; planned at quality",
+                request.model
+            )),
+        });
+    }
+
+    let mut mode = mode_for(&request.model, hint);
+    let mut tier_ceiling = ctx.plan_ceiling;
+    let mut reason = RoutingReason::Complexity;
+    let mut why = None;
+
+    if let Some(policy) = ctx.policy.as_ref() {
+        // Policies are written against the legacy classifier's complexity bands, so they
+        // are matched with it on both strategies: a rule means the same thing whichever
+        // router serves the request.
+        let context = PolicyContext {
+            complexity: Some(Classifier::new().classify(request).complexity),
+            model_requested: request.model.clone(),
+            team: auth.team_name.clone(),
+            user: auth.user_email.clone(),
+            routing_mode: Some(hint.as_str().to_string()),
+            requires_tools: request.requires_tools(),
+            estimated_input_tokens: request.estimated_input_tokens(),
+        };
+        if let Some(action) = policy.evaluate_routing(&context) {
+            if action.is_deny() {
+                return Err(AegisError::ModelNotAllowed(format!(
+                    "an organisation policy forbids routing {} for this request",
+                    request.model
+                )));
+            }
+            let keep_requested = |why: String| -> Directive {
+                match requested {
+                    Some(model) => Directive::Exact {
+                        model: model.model_id.clone(),
+                        provider: model.provider.clone(),
+                        reason: RoutingReason::Policy,
+                        why,
+                    },
+                    None => Directive::Plan {
+                        mode: Mode::Quality,
+                        tier_ceiling,
+                        reason: RoutingReason::Policy,
+                        why: Some(why),
+                    },
+                }
+            };
+            if action.is_passthrough()
+                || action.routing_mode_hint() == Some(RoutingHint::Passthrough)
+            {
+                return Ok(keep_requested(format!(
+                    "an organisation policy requires {} to pass through unchanged",
+                    request.model
+                )));
+            }
+            if let Some(pinned) = &action.pin_model {
+                if let Some(model) = pricing.get(pinned) {
+                    return Ok(Directive::Exact {
+                        model: model.model_id.clone(),
+                        provider: model.provider.clone(),
+                        reason: RoutingReason::Policy,
+                        why: format!(
+                            "an organisation policy pins this request to {}",
+                            model.model_id
+                        ),
+                    });
+                }
+                // A pin to a model nobody can price is a configuration error. The operator
+                // wanted control, not a downgrade: serve the request as named.
+                tracing::warn!(model = %pinned, "policy pins an unknown model; passing through");
+                return Ok(keep_requested(format!(
+                    "an organisation policy pins an unknown model ({pinned}); served on {} unchanged",
+                    request.model
+                )));
+            }
+            if let Some(tier) = action.target_tier().or(action.tier_ceiling()) {
+                tier_ceiling = Some(tier_ceiling.map_or(tier, |ceiling| ceiling.min(tier)));
+                reason = RoutingReason::Policy;
+                why = Some(format!(
+                    "an organisation policy limits this request to {} tier models or below",
+                    tier.as_str()
+                ));
+            } else if let Some(policy_hint) = action.routing_mode_hint() {
+                mode = hint_mode(policy_hint);
+                why = Some(format!(
+                    "an organisation policy sets the {} routing mode",
+                    mode.as_str()
+                ));
+            } else {
+                // Matched, but named nothing actionable: keep the requested model, the
+                // reading that can never be a downgrade.
+                return Ok(keep_requested(format!(
+                    "an organisation policy matched with no routing action; served on {} unchanged",
+                    request.model
+                )));
+            }
+        }
+    }
+
+    Ok(Directive::Plan {
+        mode,
+        tier_ceiling,
+        reason,
+        why,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Planning
+// ---------------------------------------------------------------------------
+
+/// A routed request: the plan to execute and how it came about.
+pub struct Route {
+    pub plan: RoutePlan,
+    /// Only `plan.primary` may answer (LQ-002).
+    pub exact: bool,
+    /// `p_accept` values are the planner's. False for an exact model it could not score
+    /// (unpriced, or no longer active): feedback then learns nothing from the answer.
+    pub scored: bool,
+    pub reason: RoutingReason,
+    pub mode: Mode,
+    pub tier_ceiling: Option<ModelTier>,
+    /// Policy, re-plan and compression notes for the explanation.
+    pub notes: Vec<String>,
+}
+
+/// Planning for one request: the eligibility rule and the planner's inputs.
+pub struct Planner<'a> {
+    pub state: &'a AppState,
+    pub auth: &'a AuthContext,
+    pub ctx: &'a RouteContext,
+    pub pricing: &'a PricingTable,
+    pub headroom_mc: Option<i64>,
+    pub affinity: Option<Affinity>,
+}
+
+impl Planner<'_> {
+    /// Whether `model` may be planned for this caller: active and not retired (A-029,
+    /// LQ-004 — the planner skips inactive rows too), served by an adapter, on a configured
+    /// provider, on the key's allow-list, within the tier ceiling, and on a credential whose
+    /// circuit is not open.
+    fn eligible(
+        &self,
+        model: &ModelPricing,
+        tier_ceiling: Option<ModelTier>,
+        inputs: &RoutingInputs<'_>,
+        now: Instant,
+    ) -> bool {
+        model.is_active
+            && !RETIRED_MODEL_IDS.contains(&model.model_id.as_str())
+            && self.state.providers.for_model(&model.model_id).is_some()
+            && self.ctx.provider_configured(&model.provider)
+            && is_allowed_model(&model.model_id, inputs, Some(self.pricing))
+            && tier_ceiling.is_none_or(|ceiling| model.tier <= ceiling)
+            && self.state.routing_v2.health.is_available(
+                &model.provider,
+                &self.ctx.health_scope(self.auth.org_id, &model.provider),
+                now,
+            )
+    }
+
+    /// Plan `request` with `mode`, over every eligible model that also passes `extra`.
+    pub fn plan(
+        &self,
+        request: &NormalizedRequest,
+        mode: Mode,
+        tier_ceiling: Option<ModelTier>,
+        extra: &dyn Fn(&ModelPricing) -> bool,
+    ) -> std::result::Result<RoutePlan, PlanError> {
+        let engine = &self.state.routing_v2;
+        let inputs = RoutingInputs {
+            allowed_models: self.auth.allowed_models.clone(),
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let eligible = |m: &ModelPricing| self.eligible(m, tier_ceiling, &inputs, now) && extra(m);
+        let scope = self.auth.org_id.to_string();
+        let feedback = engine.feedback.for_scope(&scope);
+        let mut objective = Objective::preset(mode);
+        // With a hard budget, prefer acceptable models whose expected cost fits what is
+        // left. The planner ignores the cap when nothing acceptable fits under it, so a
+        // tight budget never buys a worse answer here — the budget check refuses instead.
+        objective.max_cost_mc = self.headroom_mc.map(|headroom| headroom.max(0));
+        routing::plan(&PlanInput {
+            request,
+            objective,
+            pricing: self.pricing,
+            registry: &engine.registry,
+            difficulty_model: engine.difficulty_model,
+            eligible: &eligible,
+            feedback: Some(&feedback),
+            critical_hint: false,
+            affinity: self.affinity.as_ref(),
+            difficulty_hint: None,
+        })
+    }
+
+    /// The largest context window among eligible models with the request's capabilities.
+    fn largest_window(&self, request: &NormalizedRequest, tier_ceiling: Option<ModelTier>) -> Option<u64> {
+        let inputs = RoutingInputs {
+            allowed_models: self.auth.allowed_models.clone(),
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let tools = request.requires_tools();
+        let vision = request.requires_vision();
+        self.pricing
+            .all()
+            .filter(|m| m.supports_chat)
+            .filter(|m| (!tools || m.supports_tools) && (!vision || m.supports_vision))
+            .filter(|m| self.eligible(m, tier_ceiling, &inputs, now))
+            .map(|m| u64::from(m.context_window))
+            .max()
+    }
+
+    /// A plan holding only `model_id`, for an exact decision: the planner scores it (task,
+    /// difficulty, predicted acceptance), and there is nothing else to fall back to.
+    fn exact_plan(&self, request: &NormalizedRequest, model_id: &str, provider: &str, mode: Mode) -> (RoutePlan, bool) {
+        let engine = &self.state.routing_v2;
+        let only = |m: &ModelPricing| m.model_id == model_id;
+        let scored = routing::plan(&PlanInput {
+            request,
+            objective: Objective::preset(mode),
+            pricing: self.pricing,
+            registry: &engine.registry,
+            difficulty_model: engine.difficulty_model,
+            eligible: &only,
+            feedback: None,
+            critical_hint: false,
+            affinity: None,
+            difficulty_hint: None,
+        });
+        match scored {
+            Ok(mut plan) if plan.primary.model_id == model_id => {
+                plan.fallbacks.clear();
+                plan.escalation.clear();
+                plan.cascade = false;
+                // A named or pinned model is the caller's or the organisation's own choice;
+                // it is not "below the bar" in the sense x-aegis-degraded reports.
+                plan.degraded = false;
+                (plan, true)
+            }
+            _ => {
+                let requested_top_tier = self
+                    .pricing
+                    .get(&request.model)
+                    .is_some_and(|m| m.tier >= ModelTier::Premium);
+                let profile = routing::analyze(
+                    request,
+                    engine.difficulty_model,
+                    ProfileHints {
+                        critical: false,
+                        requested_top_tier,
+                    },
+                );
+                (
+                    RoutePlan {
+                        profile,
+                        objective: Objective::preset(mode),
+                        bar: 0.0,
+                        reference: "requested",
+                        reference_p: 0.0,
+                        primary: PlannedModel {
+                            model_id: model_id.to_string(),
+                            provider: provider.to_string(),
+                            p_accept: 0.0,
+                            expected_cost_mc: 0,
+                            expected_latency_ms: 0.0,
+                        },
+                        escalation: Vec::new(),
+                        fallbacks: Vec::new(),
+                        cascade: false,
+                        degraded: false,
+                        candidates_considered: 1,
+                        explanation: Vec::new(),
+                    },
+                    false,
+                )
+            }
+        }
+    }
+}
+
+/// The error for a request no permitted model can serve at all.
+fn nothing_available(auth: &AuthContext) -> AegisError {
+    if auth.allowed_models.is_some() {
+        AegisError::ModelNotAllowed(
+            "no active models permitted by this API key's allowed scope are currently available"
+                .to_string(),
+        )
+    } else {
+        AegisError::ModelNotAllowed(
+            "no available models match provider configuration".to_string(),
+        )
+    }
+}
+
+/// The error for a request too large for every available context window, even compacted.
+fn context_too_large(tokens: u64, max_tokens: Option<u32>, window: u64) -> AegisError {
+    AegisError::BadRequest(format!(
+        "this request does not fit any model available to it: about {tokens} input tokens \
+         plus max_tokens {} exceed the largest context window ({window} tokens), and the \
+         conversation could not be compacted to fit without dropping what it depends on",
+        max_tokens.unwrap_or(0)
+    ))
+}
+
+/// Route a request: resolve the directive, then plan. A request too large for every
+/// eligible window is planned on its compacted form (compression v2 is stateless, so the
+/// compaction is recomputed for the routed model in [`fit`]).
+pub fn route_request(
+    planner: &Planner<'_>,
+    request: &NormalizedRequest,
+    hint: RoutingHint,
+) -> Result<Route> {
+    match directive(request, planner.pricing, hint, planner.ctx, planner.auth)? {
+        Directive::Exact {
+            model,
+            provider,
+            reason,
+            why,
+        } => {
+            let mode = mode_for(&request.model, hint);
+            let (plan, scored) = planner.exact_plan(request, &model, &provider, mode);
+            Ok(Route {
+                plan,
+                exact: true,
+                scored,
+                reason,
+                mode,
+                tier_ceiling: None,
+                notes: vec![why],
+            })
+        }
+        Directive::Plan {
+            mode,
+            tier_ceiling,
+            reason,
+            why,
+        } => {
+            let notes: Vec<String> = why.into_iter().collect();
+            match planner.plan(request, mode, tier_ceiling, &|_| true) {
+                Ok(plan) => Ok(Route {
+                    plan,
+                    exact: false,
+                    scored: true,
+                    reason,
+                    mode,
+                    tier_ceiling,
+                    notes,
+                }),
+                Err(PlanError::NoCapableModel) => {
+                    let Some(window) = planner.largest_window(request, tier_ceiling) else {
+                        return Err(nothing_available(planner.auth));
+                    };
+                    let tokens = request.estimated_input_tokens();
+                    if compression::fits(tokens, request.max_tokens, window)
+                        || planner.auth.zero_retention
+                    {
+                        // It would fit the largest window, so size is not what excluded
+                        // every model (tools, vision, health...); or this organisation's
+                        // prompts are never rewritten.
+                        if planner.auth.zero_retention
+                            && !compression::fits(tokens, request.max_tokens, window)
+                        {
+                            return Err(context_too_large(tokens, request.max_tokens, window));
+                        }
+                        return Err(nothing_available(planner.auth));
+                    }
+                    let (compacted, report) =
+                        compression::compress(request, window, &compression::Config::default());
+                    if report.does_not_fit
+                        || !compression::fits(report.tokens_after, request.max_tokens, window)
+                    {
+                        return Err(context_too_large(tokens, request.max_tokens, window));
+                    }
+                    let after = report.tokens_after;
+                    let max_tokens = request.max_tokens;
+                    let fits_compacted =
+                        |m: &ModelPricing| compression::fits(after, max_tokens, u64::from(m.context_window));
+                    let plan = planner
+                        .plan(&compacted, mode, tier_ceiling, &fits_compacted)
+                        .map_err(|_| context_too_large(tokens, request.max_tokens, window))?;
+                    Ok(Route {
+                        plan,
+                        exact: false,
+                        scored: true,
+                        reason,
+                        mode,
+                        tier_ceiling,
+                        notes,
+                    })
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compression v2: fit the request to the routed model
+// ---------------------------------------------------------------------------
+
+/// What compression v2 did for one request.
+#[derive(Debug, Clone)]
+pub struct Fitted {
+    pub request: NormalizedRequest,
+    pub report: CompressionReport,
+    /// `none`, `lossless`, `compacted`, `replanned` (routed to a larger window instead of
+    /// compacting), or `off` (zero-retention: delivered exactly as written).
+    pub action: &'static str,
+    pub window: Option<u64>,
+}
+
+impl Fitted {
+    /// Tokens compression removed, estimated (chars/4). Zero when nothing changed.
+    pub fn tokens_saved(&self) -> u64 {
+        match self.action {
+            "lossless" | "compacted" => self.report.tokens_before.saturating_sub(self.report.tokens_after),
+            _ => 0,
+        }
+    }
+
+    fn explanation(&self, model: &str) -> String {
+        let window = self.window.map(|w| format!("{w}-token")).unwrap_or_else(|| "unknown".into());
+        match self.action {
+            "compacted" => format!(
+                "compacted {} earlier turns into {} quoted lines to fit {model}'s {window} window \
+                 (~{} -> ~{} tokens, estimated)",
+                self.report.turns_compacted,
+                self.report.state_lines,
+                self.report.tokens_before,
+                self.report.tokens_after
+            ),
+            "lossless" => format!(
+                "fits {model}'s {window} window; cleaned {} tool outputs losslessly (terminal codes, JSON whitespace)",
+                self.report.lossless_rewrites
+            ),
+            "off" => "zero-retention organisation: the prompt is delivered exactly as written".to_string(),
+            _ => format!("fits {model}'s {window} window; sent unchanged"),
+        }
+    }
+}
+
+/// Compress `request` for the routed model's window (`Mode::Fit`). A conversation that does
+/// not fit is re-planned onto a model whose window holds all of it before anything is
+/// compacted — "when unsure, keep more context". Only when no eligible model holds it is it
+/// compacted, and only when compaction cannot make it fit is the request refused.
+pub fn fit(planner: &Planner<'_>, request: NormalizedRequest, route: &mut Route) -> Result<Fitted> {
+    let zero_retention = planner.auth.zero_retention;
+    let max_tokens = request.max_tokens;
+    let window = planner
+        .pricing
+        .get(&route.plan.primary.model_id)
+        .map(|m| u64::from(m.context_window));
+    let lossless = compression::Config {
+        mode: if zero_retention {
+            compression::Mode::Off
+        } else {
+            compression::Mode::Lossless
+        },
+        ..compression::Config::default()
+    };
+    let unchanged_action = |report: &CompressionReport| {
+        if zero_retention {
+            "off"
+        } else if report.lossless_rewrites > 0 {
+            "lossless"
+        } else {
+            "none"
+        }
+    };
+
+    let Some(window) = window else {
+        // An unpriced exact model: its window is unknown, so only lossless clean-up.
+        let (cleaned, report) = compression::compress(&request, u64::MAX, &lossless);
+        let action = unchanged_action(&report);
+        return Ok(Fitted {
+            request: cleaned,
+            report,
+            action,
+            window: None,
+        });
+    };
+
+    let (cleaned, report) = compression::compress(&request, window, &lossless);
+    if compression::fits(report.tokens_after, max_tokens, window) {
+        let action = unchanged_action(&report);
+        return Ok(Fitted {
+            request: cleaned,
+            report,
+            action,
+            window: Some(window),
+        });
+    }
+
+    let tokens = report.tokens_after;
+    if !route.exact {
+        let whole = |m: &ModelPricing| compression::fits(tokens, max_tokens, u64::from(m.context_window));
+        if let Ok(plan) = planner.plan(&cleaned, route.mode, route.tier_ceiling, &whole) {
+            let new_window = planner
+                .pricing
+                .get(&plan.primary.model_id)
+                .map(|m| u64::from(m.context_window));
+            route.notes.push(format!(
+                "the conversation (~{tokens} tokens) does not fit {}'s {window}-token window; \
+                 re-planned to {} rather than compacting it",
+                route.plan.primary.model_id, plan.primary.model_id
+            ));
+            route.plan = plan;
+            return Ok(Fitted {
+                request: cleaned,
+                report,
+                action: "replanned",
+                window: new_window,
+            });
+        }
+    }
+    if zero_retention {
+        return Err(context_too_large(tokens, max_tokens, window));
+    }
+
+    let (compacted, compact_report) =
+        compression::compress(&request, window, &compression::Config::default());
+    if compact_report.does_not_fit
+        || !compression::fits(compact_report.tokens_after, max_tokens, window)
+    {
+        return Err(context_too_large(tokens, max_tokens, window));
+    }
+    // Every other model the plan may call must hold the compacted request too.
+    let after = compact_report.tokens_after;
+    let holds = |planned: &PlannedModel| {
+        planner
+            .pricing
+            .get(&planned.model_id)
+            .is_some_and(|m| compression::fits(after, max_tokens, u64::from(m.context_window)))
+    };
+    route.plan.fallbacks.retain(holds);
+    route.plan.escalation.retain(holds);
+    Ok(Fitted {
+        request: compacted,
+        report: compact_report,
+        action: "compacted",
+        window: Some(window),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Execution
+// ---------------------------------------------------------------------------
+
+/// Retries per candidate on a plan with fallbacks: one, the configuration the offline eval
+/// measured (`apps/eval/src/routing/v2.rs`, `retries_per_candidate: 1`) — another provider
+/// at the same bar is a better second try than the same one. An exact decision has nothing
+/// to fall back to, so it gets the legacy pipeline's full retry budget.
+const RETRIES_WITH_FALLBACKS: u32 = 1;
+
+/// Slack kept between the last attempt and the request deadline, so the gateway answers
+/// before the outer `TimeoutLayer` cancels the handler mid-call (which would lose the
+/// health and feedback observations of that call).
+const DEADLINE_SLACK: Duration = Duration::from_secs(2);
+
+/// No attempt starts with less time than this left.
+const MIN_ATTEMPT: Duration = Duration::from_secs(1);
+
+/// The request deadline, as the budget every attempt is cut to.
+#[derive(Debug, Clone, Copy)]
+pub struct Deadline {
+    until: Instant,
+}
+
+impl Deadline {
+    pub fn new(config: &Config) -> Deadline {
+        Deadline {
+            until: Instant::now() + config.request_deadline.saturating_sub(DEADLINE_SLACK),
+        }
+    }
+
+    pub fn remaining(&self) -> Duration {
+        self.until.saturating_duration_since(Instant::now())
+    }
+
+    /// The timeout for one call: the model's own, cut to what the deadline leaves. `None`
+    /// when too little is left to start one.
+    pub fn budget_for(&self, timeout: Duration) -> Option<Duration> {
+        let remaining = self.remaining();
+        (remaining >= MIN_ATTEMPT).then(|| timeout.min(remaining))
+    }
+}
+
+/// One upstream call (or a candidate skipped before one), as the decision record shows it.
+#[derive(Debug, Clone, Serialize)]
+pub struct AttemptRecord {
+    pub model: String,
+    /// The provider actually called (OpenRouter when the model's own had no credential).
+    pub provider: String,
+    /// `primary`, `fallback` or `escalation`.
+    pub role: &'static str,
+    /// `ok`, `provider_error`, `timeout`, `rate_limited`, `client_error`, `circuit_open`,
+    /// `no_credential`, `no_adapter`, `deadline`, `empty_stream`, `refusal`.
+    pub result: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// The output check that rejected this answer, when one did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check: Option<&'static str>,
+    pub retries: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_mc: i64,
+}
+
+impl AttemptRecord {
+    fn skipped(planned: &PlannedModel, provider: &str, role: &'static str, result: &'static str) -> AttemptRecord {
+        AttemptRecord {
+            model: planned.model_id.clone(),
+            provider: provider.to_string(),
+            role,
+            result,
+            status: None,
+            check: None,
+            retries: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_mc: 0,
+        }
+    }
+}
+
+/// A short, customer-readable class for a failed call: what an explanation and the decision
+/// record say about it. Never the provider's message, which can echo request content.
+pub fn failure_class(error: &AegisError) -> String {
+    match error {
+        AegisError::ProviderTimeout(_) | AegisError::StreamTimeout { .. } => "timeout".to_string(),
+        AegisError::Provider { status: 429, .. } => "rate limited (429)".to_string(),
+        AegisError::Provider { status, .. } if *status >= 500 => format!("provider error {status}"),
+        AegisError::Provider { status, .. } => format!("rejected by the provider ({status})"),
+        AegisError::BadRequest(_) => "no credential for its provider".to_string(),
+        AegisError::AllProvidersFailed(_) => "unavailable".to_string(),
+        other => other.error_type().to_string(),
+    }
+}
+
+fn result_class(error: &AegisError) -> &'static str {
+    match error {
+        AegisError::ProviderTimeout(_) | AegisError::StreamTimeout { .. } => "timeout",
+        AegisError::Provider { status: 429, .. } => "rate_limited",
+        AegisError::Provider { status: 408, .. } => "timeout",
+        AegisError::Provider { status, .. } if *status >= 500 => "provider_error",
+        AegisError::Provider { .. } => "client_error",
+        _ => "provider_error",
+    }
+}
+
+/// What a failed call tells the health book: provider-side failures only (LQ-003, A-018).
+pub fn call_outcome(error: &AegisError) -> CallOutcome {
+    match error {
+        AegisError::Provider { status: 429, .. } => CallOutcome::RateLimited {
+            retry_after: crate::providers::retry_after_of(error),
+        },
+        e if fallback::counts_toward_circuit(e) => CallOutcome::ProviderError,
+        _ => CallOutcome::ClientError,
+    }
+}
+
+/// A uniform draw in [0, 1) for full-jitter backoff.
+fn jitter() -> f64 {
+    rand::random::<f64>()
+}
+
+/// The adapter and credential a call to `model_id` uses: its provider's, or OpenRouter's
+/// when the org has no key for that provider but has one for OpenRouter (as legacy).
+pub(crate) async fn credential_for(
+    state: &AppState,
+    auth: &AuthContext,
+    model_id: &str,
+) -> std::result::Result<(Arc<dyn Provider>, Credential), (&'static str, AegisError)> {
+    let Some(adapter) = state.providers.for_model(model_id) else {
+        return Err((
+            "no_adapter",
+            AegisError::AllProvidersFailed(format!("no provider adapter serves {model_id}")),
+        ));
+    };
+    match resolve_credential(state, auth, adapter.id()).await {
+        Ok(credential) => Ok((adapter, credential)),
+        Err(e) => match (
+            resolve_credential(state, auth, "openrouter").await,
+            state.providers.get("openrouter"),
+        ) {
+            (Ok(credential), Some(openrouter)) => Ok((openrouter, credential)),
+            _ => Err(("no_credential", e)),
+        },
+    }
+}
+
+/// One successful answer.
+struct Answer {
+    response: NormalizedResponse,
+    planned: PlannedModel,
+    provider: String,
+    role: &'static str,
+    tokens: TokenUsage,
+    cost: MicroCents,
+    input_cost: MicroCents,
+    output_cost: MicroCents,
+    /// Index of this answer's record in the attempt list.
+    record: usize,
+}
+
+struct Executor<'a> {
+    state: &'a AppState,
+    auth: &'a AuthContext,
+    ctx: &'a RouteContext,
+    pricing: &'a PricingTable,
+    request: &'a NormalizedRequest,
+    deadline: Deadline,
+    attempts: Vec<AttemptRecord>,
+}
+
+impl Executor<'_> {
+    /// Call one planned model, retrying it within the deadline. Every call's outcome goes to
+    /// the health book under the credential's scope.
+    async fn call(
+        &mut self,
+        planned: &PlannedModel,
+        role: &'static str,
+        retries_allowed: u32,
+        clock: &mut OverheadClock,
+    ) -> Result<Answer> {
+        let (provider, credential) = match credential_for(self.state, self.auth, &planned.model_id).await {
+            Ok(found) => found,
+            Err((result, error)) => {
+                self.attempts
+                    .push(AttemptRecord::skipped(planned, &planned.provider, role, result));
+                return Err(error);
+            }
+        };
+        let engine = &self.state.routing_v2;
+        let scope = self.ctx.health_scope(self.auth.org_id, provider.id());
+        if engine.health.admit(provider.id(), &scope, Instant::now()) == Admission::Rejected {
+            self.attempts
+                .push(AttemptRecord::skipped(planned, provider.id(), role, "circuit_open"));
+            return Err(AegisError::AllProvidersFailed(format!(
+                "{} is cooling down after provider errors",
+                provider.id()
+            )));
+        }
+        let base_timeout = if is_reasoning_model(&planned.model_id) {
+            self.state.config.provider_timeout_reasoning
+        } else {
+            self.state.config.provider_timeout
+        };
+        // One key for every retry of this candidate, so a retry after our own timeout is
+        // recognisable upstream as the same logical request (see `call_with_retries`).
+        let idempotency_key = format!("aegis-{}", Uuid::new_v4());
+        let mut retries = 0u32;
+        loop {
+            let Some(timeout) = self.deadline.budget_for(base_timeout) else {
+                self.attempts
+                    .push(AttemptRecord::skipped(planned, provider.id(), role, "deadline"));
+                return Err(AegisError::ProviderTimeout(base_timeout.as_secs()));
+            };
+            let started = Instant::now();
+            clock.enter_provider();
+            let result = provider
+                .chat(
+                    &self.state.http,
+                    self.request,
+                    &planned.model_id,
+                    &credential,
+                    timeout,
+                    Some(&idempotency_key),
+                )
+                .await;
+            clock.exit_provider();
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
+            match result {
+                Ok(response) => {
+                    engine
+                        .health
+                        .record(provider.id(), &scope, CallOutcome::Success, Instant::now());
+                    self.state.metrics.record_provider_latency_ms(
+                        provider.id(),
+                        &planned.model_id,
+                        elapsed_ms,
+                    );
+                    let tokens = resolve_usage(&response, self.request);
+                    let model = self.pricing.get(&planned.model_id);
+                    let cost = model.map(|m| m.cost_of(&tokens)).unwrap_or(MicroCents::ZERO);
+                    let input_cost = model.map(|m| m.input_cost_of(&tokens)).unwrap_or(MicroCents::ZERO);
+                    let output_cost = model.map(|m| m.output_cost_of(&tokens)).unwrap_or(MicroCents::ZERO);
+                    self.attempts.push(AttemptRecord {
+                        model: planned.model_id.clone(),
+                        provider: provider.id().to_string(),
+                        role,
+                        result: "ok",
+                        status: None,
+                        check: None,
+                        retries,
+                        input_tokens: tokens.total_input(),
+                        output_tokens: tokens.output_tokens,
+                        cost_mc: cost.as_i64(),
+                    });
+                    return Ok(Answer {
+                        response,
+                        planned: planned.clone(),
+                        provider: provider.id().to_string(),
+                        role,
+                        tokens,
+                        cost,
+                        input_cost,
+                        output_cost,
+                        record: self.attempts.len() - 1,
+                    });
+                }
+                Err(error) => {
+                    engine
+                        .health
+                        .record(provider.id(), &scope, call_outcome(&error), Instant::now());
+                    self.state
+                        .metrics
+                        .record_provider_error(provider.id(), error.error_type());
+                    if retries < retries_allowed && fallback::is_retryable(&error) {
+                        let delay =
+                            retry_delay(retries, crate::providers::retry_after_of(&error), jitter());
+                        // A retry must still be able to finish: after a timeout it needs the
+                        // whole timeout again (the same rule as `retry_fits_deadline`).
+                        let needs = match error {
+                            AegisError::ProviderTimeout(_) => base_timeout,
+                            _ => MIN_ATTEMPT,
+                        };
+                        if self.deadline.remaining() >= delay + needs {
+                            tokio::time::sleep(delay).await;
+                            retries += 1;
+                            continue;
+                        }
+                    }
+                    let status = match &error {
+                        AegisError::Provider { status, .. } => Some(*status),
+                        _ => None,
+                    };
+                    self.attempts.push(AttemptRecord {
+                        model: planned.model_id.clone(),
+                        provider: provider.id().to_string(),
+                        role,
+                        result: result_class(&error),
+                        status,
+                        check: None,
+                        retries,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cost_mc: 0,
+                    });
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
+/// The request itself is malformed: every model and provider would reject it the same way,
+/// so the error goes back to the caller rather than down the plan.
+fn fails_everywhere(error: &AegisError) -> bool {
+    matches!(error, AegisError::Provider { status: 400, .. })
+}
+
+fn view(response: &NormalizedResponse) -> ResponseView<'_> {
+    ResponseView {
+        content: &response.content,
+        finish_reason: response.finish_reason.as_deref(),
+        tool_calls: response.tool_calls.as_ref(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The non-streaming pipeline
+// ---------------------------------------------------------------------------
+
+/// Regret detection on the v2 path: a re-ask within the window is a negative served-answer
+/// observation for the previous answer's model and task in the v2 feedback book (and, for
+/// continuity, the legacy bandit arm it always penalised).
+pub async fn observe_regret(state: &AppState, auth: &AuthContext, request: &NormalizedRequest) {
+    let Some(user_msg) = request.last_user_message() else {
+        return;
+    };
+    let subject = RegretSubject::of(auth.org_id, auth.user_id, auth.api_key_id);
+    let Some(record) = state
+        .regret_detector
+        .check_and_consume_record_distributed(Some(state.store.as_ref()), &subject, &user_msg)
+        .await
+    else {
+        return;
+    };
+    state
+        .bandit
+        .record(record.band, &record.served_model, false, MicroCents::ZERO, record.cost);
+    if let Some(v2) = &record.v2 {
+        if let Some(task) = routing::TaskType::parse(&v2.task) {
+            let engine = &state.routing_v2;
+            let detectable = engine.registry.task_prior(task).detectable_failure_share;
+            engine.feedback.record_served(
+                &auth.org_id.to_string(),
+                &record.served_model,
+                task,
+                v2.p_accept,
+                detectable,
+                true,
+            );
+        }
+    }
+    tracing::info!(
+        org_id = %auth.org_id,
+        penalized_model = %record.served_model,
+        "regret detected: the caller re-asked after a routed answer; recorded as negative feedback"
+    );
+}
+
+/// The conversation's prompt-cache affinity for the planner: the model that served the
+/// previous turn holds the prefix in its provider cache.
+async fn affinity_for(
+    state: &AppState,
+    affinity_key: Option<&str>,
+    request: &NormalizedRequest,
+) -> Option<Affinity> {
+    let key = affinity_key?;
+    let model_id = state.store.get(key).await.ok().flatten()?;
+    if request.messages.len() < 2 {
+        return None;
+    }
+    // Everything but the newest message is the prefix the provider cached last turn.
+    let mut prefix = request.clone();
+    prefix.messages.pop();
+    let cached_prefix_tokens = prefix.estimated_input_tokens();
+    // Providers do not cache prompts shorter than about a thousand tokens.
+    (cached_prefix_tokens >= 1_024).then_some(Affinity {
+        model_id,
+        cached_prefix_tokens,
+    })
+}
+
+/// Run one non-streaming request through routing v2 and compression v2.
+pub async fn execute(
+    state: &AppState,
+    auth: &AuthContext,
+    mut request: NormalizedRequest,
+    hint: RoutingHint,
+    budget_headroom_mc: Option<i64>,
+    choice: StrategyChoice,
+) -> Result<PipelineOutcome> {
+    let mut clock = OverheadClock::start();
+    let deadline = Deadline::new(&state.config);
+    let request_id = Uuid::new_v4();
+    let requested_model = request.model.clone();
+
+    // ---- [4b] Token circuit breaker ------------------------------------------------
+    let token_limit_enforced = clamp_max_tokens(&mut request, state.config.max_tokens_per_request);
+
+    // ---- [3] Free-tier allowance -------------------------------------------------
+    enforce_free_tier(state, auth).await?;
+
+    // ---- Regret: feeds the v2 feedback book ---------------------------------------
+    observe_regret(state, auth, &request).await;
+
+    // ---- [5] PII redaction, before any cache tier sees the request (LQ-023) ----------
+    let (policy, redact_pii) = apply_pii_policy(state, auth, &mut request, hint).await;
+
+    // ---- [6] Plan ------------------------------------------------------------------
+    let ctx = RouteContext::load(state, auth, policy).await;
+    let pricing = state.pricing();
+    let affinity_key = conversation_affinity_key(auth.org_id, &request);
+    let affinity = affinity_for(state, affinity_key.as_deref(), &request).await;
+    let planner = Planner {
+        state,
+        auth,
+        ctx: &ctx,
+        pricing: &pricing,
+        headroom_mc: budget_headroom_mc,
+        affinity,
+    };
+    let mut route = route_request(&planner, &request, hint)?;
+
+    // ---- [5a]/[5b] Cache: after planning, before compression -------------------------
+    // The legacy tiers for now. Cache v2 replaces this lookup in this slot: its admission
+    // rule compares the cached answer's model with `route.plan.primary`.
+    let miss = match cache_lookup(state, auth, &request, request_id, &requested_model, &clock).await {
+        CacheLookup::Hit(outcome) => {
+            let mut outcome = *outcome;
+            outcome.annotations.strategy = Some(choice.header_value());
+            outcome.annotations.decision = Some(json!({
+                "strategy": choice.configured.as_label(),
+                "arm": "v2",
+                "bucket": choice.bucket,
+                "cache": outcome.cache.as_str(),
+                "planned": route.plan.primary.model_id,
+            }));
+            return Ok(outcome);
+        }
+        CacheLookup::Miss(miss) => miss,
+    };
+
+    // ---- [6c] Compression v2 for the routed model's window --------------------------
+    let cache_bust_report = crate::engine::cache_bust::scan(&request.system_text());
+    for hit in &cache_bust_report.hits {
+        state.metrics.record_cache_bust(hit.kind);
+    }
+    let fitted = fit(&planner, request, &mut route)?;
+    state.metrics.record_compression_v2(fitted.action);
+    let mut request = fitted.request.clone();
+    // Compression rewrites tool output (terminal codes, JSON whitespace) and quotes old
+    // turns into a state block; either can turn text the first redaction pass could not
+    // match into text it can (hotfix final review).
+    if redact_pii {
+        crate::engine::pii::redact_request_pii(&mut request);
+    }
+
+    // ---- [7] Execute -----------------------------------------------------------------
+    let mut executor = Executor {
+        state,
+        auth,
+        ctx: &ctx,
+        pricing: &pricing,
+        request: &request,
+        deadline,
+        attempts: Vec::new(),
+    };
+    let retries = if route.exact {
+        fallback::MAX_RETRIES
+    } else {
+        RETRIES_WITH_FALLBACKS
+    };
+    let candidates: Vec<(PlannedModel, &'static str)> = std::iter::once((route.plan.primary.clone(), "primary"))
+        .chain(route.plan.fallbacks.iter().cloned().map(|f| (f, "fallback")))
+        .collect();
+    let mut answer: Option<Answer> = None;
+    let mut last_error: Option<AegisError> = None;
+    for (planned, role) in &candidates {
+        match executor.call(planned, *role, retries, &mut clock).await {
+            Ok(found) => {
+                answer = Some(found);
+                break;
+            }
+            Err(error) => {
+                if fails_everywhere(&error) {
+                    return Err(error);
+                }
+                last_error = Some(error);
+            }
+        }
+    }
+    let Some(mut answer) = answer else {
+        return Err(last_error.unwrap_or_else(|| {
+            AegisError::AllProvidersFailed(
+                "no configured provider could serve this request".to_string(),
+            )
+        }));
+    };
+
+    // ---- [7b] Output checks and escalation ------------------------------------------
+    let engine = &state.routing_v2;
+    let task = route.plan.profile.task;
+    let detectable = engine.registry.task_prior(task).detectable_failure_share;
+    let org_scope = auth.org_id.to_string();
+    let mut earlier: Vec<Answer> = Vec::new();
+    let mut ladder: VecDeque<PlannedModel> = route.plan.escalation.iter().cloned().collect();
+    let mut unresolved: Option<CheckFailure> = None;
+    let mut escalation_notes: Vec<String> = Vec::new();
+    loop {
+        let failure = checks::assess(&request, &route.plan.profile, &view(&answer.response), false);
+        if let Some(failure) = failure {
+            executor.attempts[answer.record].check = Some(failure.as_str());
+        }
+        if route.scored {
+            engine.feedback.record_check(
+                &org_scope,
+                &answer.planned.model_id,
+                task,
+                answer.planned.p_accept,
+                detectable,
+                failure.is_some(),
+            );
+        }
+        let Some(failure) = failure else {
+            break;
+        };
+        // The next rung must be strictly better than the answer that failed.
+        let next = loop {
+            match ladder.pop_front() {
+                Some(next)
+                    if next.model_id != answer.planned.model_id
+                        && next.p_accept > answer.planned.p_accept =>
+                {
+                    break Some(next)
+                }
+                Some(_) => continue,
+                None => break None,
+            }
+        };
+        let Some(next) = next else {
+            unresolved = Some(failure);
+            break;
+        };
+        let spent: i64 = earlier.iter().map(|a| a.cost.as_i64()).sum::<i64>() + answer.cost.as_i64();
+        if budget_headroom_mc.is_some_and(|headroom| spent + next.expected_cost_mc > headroom) {
+            escalation_notes.push(format!(
+                "{}'s answer failed the {} check; escalating to {} would exceed the budget headroom",
+                answer.planned.model_id,
+                failure.as_str(),
+                next.model_id
+            ));
+            unresolved = Some(failure);
+            break;
+        }
+        state.metrics.record_routing_escalation(task.as_str(), failure.as_str());
+        match executor.call(&next, "escalation", RETRIES_WITH_FALLBACKS, &mut clock).await {
+            Ok(better) => {
+                escalation_notes.push(format!(
+                    "{}'s answer failed the {} check; escalated to {}",
+                    answer.planned.model_id,
+                    failure.as_str(),
+                    better.planned.model_id
+                ));
+                earlier.push(std::mem::replace(&mut answer, better));
+            }
+            Err(error) => {
+                escalation_notes.push(format!(
+                    "{}'s answer failed the {} check; escalation to {} failed ({}), so that answer is served",
+                    answer.planned.model_id,
+                    failure.as_str(),
+                    next.model_id,
+                    failure_class(&error)
+                ));
+                unresolved = Some(failure);
+                break;
+            }
+        }
+    }
+    if route.scored && unresolved.is_none() {
+        engine.feedback.record_served(
+            &org_scope,
+            &answer.planned.model_id,
+            task,
+            answer.planned.p_accept,
+            detectable,
+            false,
+        );
+    }
+    let attempts = executor.attempts;
+
+    // ---- [8]/[9] Metering: every attempt is billed ------------------------------------
+    let served_model = answer.planned.model_id.clone();
+    let tokens = earlier.iter().fold(answer.tokens, |sum, a| add_usage(sum, a.tokens));
+    let actual_cost = earlier.iter().fold(answer.cost, |sum, a| sum + a.cost);
+    let input_cost = earlier.iter().fold(answer.input_cost, |sum, a| sum + a.input_cost);
+    let output_cost = earlier.iter().fold(answer.output_cost, |sum, a| sum + a.output_cost);
+    // The baseline is what one call to the requested model would have cost for the answer
+    // served, priced on the provider-reported tokens. Compression's estimated saving is not
+    // added back (audit A-020): it is reported on its own, as an estimate, and the
+    // savings-share fee is charged on measured savings only.
+    let baseline_cost = baseline(&pricing, &requested_model, ctx.plan_ceiling, auth, &answer.tokens);
+    let savings = SavingsBreakdown::compute(baseline_cost, actual_cost, auth.savings_share_bp);
+    state.metrics.record_savings(savings.gross_savings.as_i64());
+    if savings.is_overspend() {
+        tracing::warn!(
+            requested = %requested_model,
+            served = %served_model,
+            overspend = %savings.overspend_amount(),
+            "routing decision cost more than the requested model"
+        );
+    }
+    let served_pricing = pricing.get(&served_model);
+    let cache_savings_raw = served_pricing
+        .map(|m| m.cache_discount_of(&answer.tokens))
+        .unwrap_or(MicroCents::ZERO);
+    let savings_components =
+        SavingsComponents::compute(savings.gross_savings, MicroCents::ZERO, cache_savings_raw);
+    let compression_estimate = served_pricing
+        .map(|m| {
+            let (input_rate, _) = m.rates_for(answer.tokens.total_input());
+            MicroCents::cost_for_tokens(input_rate, fitted.tokens_saved())
+        })
+        .unwrap_or(MicroCents::ZERO);
+
+    // ---- Cache store, affinity, regret ------------------------------------------------
+    cache_store(state, auth, &request, miss, &answer.response, &served_model).await;
+    if let Some(ref key) = affinity_key {
+        let should_pin = answer.tokens.cached_input_tokens > 0
+            || answer.tokens.cache_write_tokens > 0
+            || answer.tokens.total() >= 1024;
+        if should_pin {
+            let _ = state
+                .store
+                .set_ex(key, &served_model, Duration::from_secs(1800))
+                .await;
+        }
+    }
+    record_dispatch(state, auth, &request, &requested_model, &route, &answer.planned, actual_cost).await;
+
+    // ---- Decision, explanation, metrics ----------------------------------------------
+    let fallback_served = answer.role == "fallback";
+    let degraded = !route.exact
+        && (route.plan.degraded
+            || (fallback_served && answer.planned.p_accept < route.plan.bar - 1e-9));
+    let escalated = !earlier.is_empty();
+    let routing_reason = if fallback_served {
+        RoutingReason::Fallback
+    } else if route.reason == RoutingReason::Complexity
+        && pricing.get(&requested_model).is_some_and(|m| m.model_id == served_model)
+    {
+        RoutingReason::Passthrough
+    } else {
+        route.reason
+    };
+    state.metrics.record_routing(routing_reason.as_str(), &served_model);
+    state
+        .metrics
+        .record_routing_v2_decision(task.as_str(), route.mode.as_str(), &served_model);
+    if degraded {
+        state.metrics.record_routing_degraded();
+    }
+    if fallback_served {
+        state
+            .metrics
+            .record_fallback(&route.plan.primary.provider, &answer.provider);
+    }
+
+    let mut explanation = steps(&choice, &route, &fitted, &attempts, &answer.planned.model_id, unresolved, &escalation_notes);
+    if token_limit_enforced {
+        explanation.push(format!(
+            "max_tokens was capped at {} by Aegis's platform-wide token circuit breaker",
+            state.config.max_tokens_per_request
+        ));
+    }
+    let decision = decision_record(
+        &choice,
+        &route,
+        &fitted,
+        &attempts,
+        &answer.planned,
+        degraded,
+        escalated,
+        unresolved,
+        compression_estimate.as_i64(),
+    );
+    tracing::info!(
+        org_id = %auth.org_id,
+        request_id = %request_id,
+        strategy = %choice.header_value(),
+        task = task.as_str(),
+        mode = route.mode.as_str(),
+        served = %served_model,
+        degraded,
+        escalated,
+        compression = fitted.action,
+        "routing v2 served a request"
+    );
+
+    Ok(PipelineOutcome {
+        request_id,
+        cache_bust_hits: cache_bust_report.count(),
+        savings_components,
+        response: answer.response,
+        served_model,
+        requested_model,
+        provider: answer.provider,
+        savings,
+        input_cost_mc: input_cost.as_i64(),
+        output_cost_mc: output_cost.as_i64(),
+        cache: CacheOutcome::Miss,
+        routing_reason,
+        complexity_score: Some(route.plan.profile.difficulty as f32),
+        tokens,
+        gateway_overhead_ms: clock.overhead_ms(),
+        total_latency_ms: clock.total_ms(),
+        tokens_saved_by_compression: fitted.tokens_saved(),
+        techniques_fired: techniques_fired(&fitted),
+        explanation,
+        annotations: RoutingAnnotations {
+            strategy: Some(choice.header_value()),
+            decision: Some(decision),
+            escalated,
+            degraded,
+            compression_estimate_mc: compression_estimate.as_i64(),
+        },
+    })
+}
+
+/// The free-tier monthly allowance (A-051: on every inference path, streaming included).
+pub async fn enforce_free_tier(state: &AppState, auth: &AuthContext) -> Result<()> {
+    if budget::check_free_tier_allowance(state.store.as_ref(), auth, &state.config).await? {
+        return Ok(());
+    }
+    Err(AegisError::BudgetExceeded {
+        spend_micro_cents: crate::metering::usage::current_spend(state.store.as_ref(), auth.org_id)
+            .await
+            .as_i64(),
+        limit_micro_cents: 0,
+        also_exceeded: Vec::new(),
+    })
+}
+
+fn add_usage(a: TokenUsage, b: TokenUsage) -> TokenUsage {
+    TokenUsage {
+        input_tokens: a.input_tokens + b.input_tokens,
+        output_tokens: a.output_tokens + b.output_tokens,
+        cached_input_tokens: a.cached_input_tokens + b.cached_input_tokens,
+        cache_write_tokens: a.cache_write_tokens + b.cache_write_tokens,
+        estimated: a.estimated || b.estimated,
+    }
+}
+
+/// What the requested model would have cost for `tokens`: the savings baseline, as legacy
+/// computes it (the anchor model for a virtual name, within the plan ceiling and the key's
+/// allow-list).
+pub fn baseline(
+    pricing: &PricingTable,
+    requested_model: &str,
+    plan_ceiling: Option<ModelTier>,
+    auth: &AuthContext,
+    tokens: &TokenUsage,
+) -> MicroCents {
+    pricing
+        .anchor_model_for_scoped(requested_model, plan_ceiling, auth.allowed_models.as_deref())
+        .and_then(|m| pricing.cost_of(&m.model_id, tokens))
+        .or_else(|| pricing.cost_of(requested_model, tokens))
+        .unwrap_or_else(|| {
+            tracing::warn!(
+                requested = %requested_model,
+                "requested model not found in pricing table; baseline set to zero"
+            );
+            MicroCents::ZERO
+        })
+}
+
+/// Remember a routed answer for regret detection, with what v2 planned for it.
+pub async fn record_dispatch(
+    state: &AppState,
+    auth: &AuthContext,
+    request: &NormalizedRequest,
+    requested_model: &str,
+    route: &Route,
+    served: &PlannedModel,
+    cost: MicroCents,
+) {
+    let Some(user_msg) = request.last_user_message() else {
+        return;
+    };
+    let v2 = route.scored.then(|| RegretV2 {
+        task: route.plan.profile.task.as_str().to_string(),
+        p_accept: served.p_accept,
+    });
+    state
+        .regret_detector
+        .record_downgrade_distributed_with(
+            Some(state.store.as_ref()),
+            &RegretSubject::of(auth.org_id, auth.user_id, auth.api_key_id),
+            auth.zero_retention,
+            &user_msg,
+            requested_model,
+            &served.model_id,
+            Complexity::from_score(route.plan.profile.difficulty as f32),
+            cost,
+            v2,
+        )
+        .await;
+}
+
+/// `usage_records.techniques_fired` for compression v2: what it did, or `None` when it
+/// changed nothing (the column's own convention).
+pub fn techniques_fired(fitted: &Fitted) -> Option<serde_json::Value> {
+    match fitted.action {
+        "lossless" | "compacted" => Some(json!({
+            "compression_v2": fitted.action,
+            "lossless_rewrites": fitted.report.lossless_rewrites,
+            "turns_compacted": fitted.report.turns_compacted,
+            "state_lines": fitted.report.state_lines,
+        })),
+        _ => None,
+    }
+}
+
+/// The human-readable decision steps: `x-aegis-routing-explanation` (compact) and the
+/// usage record's trace. They name only models that were actually candidates, and a
+/// fallback names the model that failed and why.
+pub fn steps(
+    choice: &StrategyChoice,
+    route: &Route,
+    fitted: &Fitted,
+    attempts: &[AttemptRecord],
+    served: &str,
+    unresolved: Option<CheckFailure>,
+    escalation_notes: &[String],
+) -> Vec<String> {
+    let plan = &route.plan;
+    let profile = &plan.profile;
+    let mut out = vec![format!(
+        "routing v2 ({}), {} objective: task {}, difficulty {:.2} ± {:.2}{}",
+        choice.header_value(),
+        route.mode.as_str(),
+        profile.task.as_str(),
+        profile.difficulty,
+        profile.difficulty_sd,
+        profile
+            .critical
+            .as_ref()
+            .map(|c| format!(", {}", c.describe()))
+            .unwrap_or_default()
+    )];
+    out.extend(route.notes.iter().cloned());
+    if route.exact {
+        out.push(format!("exact: only {} may answer; no fallback, no escalation", plan.primary.model_id));
+    } else {
+        out.push(format!(
+            "{} {} (predicted acceptance {:.3} ≥ bar {:.3} vs {} {:.3}; est. {} micro-cents) from {} capable candidates",
+            if plan.cascade { "first try" } else { "chose" },
+            plan.primary.model_id,
+            plan.primary.p_accept,
+            plan.bar,
+            plan.reference,
+            plan.reference_p,
+            plan.primary.expected_cost_mc,
+            plan.candidates_considered
+        ));
+        if plan.cascade {
+            if let Some(next) = plan.escalation.first() {
+                out.push(format!("cascade: escalates to {} when an output check fails", next.model_id));
+            }
+        }
+        if plan.degraded {
+            out.push(format!(
+                "degraded: no reachable model meets the bar for {}; best available planned",
+                plan.reference
+            ));
+        }
+    }
+    out.push(fitted.explanation(&plan.primary.model_id));
+    // A fallback names the model that failed and why.
+    for pair in attempts.windows(2) {
+        let (failed, next) = (&pair[0], &pair[1]);
+        if failed.result != "ok" && next.role != "escalation" {
+            out.push(format!(
+                "{} {}; fell back to {}",
+                failed.model,
+                attempt_failure_text(failed),
+                next.model
+            ));
+        }
+    }
+    if let Some(last) = attempts.last() {
+        if last.result != "ok" && attempts.iter().all(|a| a.result != "ok") {
+            out.push(format!("{} {}", last.model, attempt_failure_text(last)));
+        }
+    }
+    out.extend(escalation_notes.iter().cloned());
+    if let Some(failure) = unresolved {
+        if escalation_notes.is_empty() {
+            out.push(format!(
+                "{served}'s answer failed the {} check and no stronger model was planned",
+                failure.as_str()
+            ));
+        }
+    }
+    out
+}
+
+fn attempt_failure_text(attempt: &AttemptRecord) -> String {
+    match (attempt.result, attempt.status) {
+        ("circuit_open", _) => "was skipped (its circuit is open after provider errors)".to_string(),
+        ("no_credential", _) => "has no credential configured for its provider".to_string(),
+        ("no_adapter", _) => "has no provider adapter".to_string(),
+        ("deadline", _) => "was not tried (request deadline)".to_string(),
+        ("timeout", _) => "timed out".to_string(),
+        ("rate_limited", _) => "was rate limited (429)".to_string(),
+        ("empty_stream", _) => "opened a stream that closed without data".to_string(),
+        ("refusal", _) => "refused before its first token".to_string(),
+        (class, Some(status)) => format!("failed ({} {status})", class.replace('_', " ")),
+        (class, None) => format!("failed ({})", class.replace('_', " ")),
+    }
+}
+
+/// The structured decision record persisted with the usage record.
+#[allow(clippy::too_many_arguments)]
+pub fn decision_record(
+    choice: &StrategyChoice,
+    route: &Route,
+    fitted: &Fitted,
+    attempts: &[AttemptRecord],
+    served: &PlannedModel,
+    degraded: bool,
+    escalated: bool,
+    unresolved: Option<CheckFailure>,
+    compression_estimate_mc: i64,
+) -> serde_json::Value {
+    let plan = &route.plan;
+    let profile = &plan.profile;
+    json!({
+        "strategy": choice.configured.as_label(),
+        "arm": "v2",
+        "bucket": choice.bucket,
+        "mode": route.mode.as_str(),
+        "task": profile.task.as_str(),
+        "difficulty": profile.difficulty,
+        "difficulty_sd": profile.difficulty_sd,
+        "critical": profile.critical.as_ref().map(|c| c.describe()),
+        "hard_shape": profile.hard_shape.map(|s| s.as_str()),
+        "exact": route.exact,
+        "reason": route.reason.as_str(),
+        "bar": plan.bar,
+        "reference": plan.reference,
+        "reference_p": plan.reference_p,
+        "primary": plan.primary,
+        "fallbacks": plan.fallbacks,
+        "escalation": plan.escalation,
+        "cascade": plan.cascade,
+        "candidates": plan.candidates_considered,
+        "plan_explanation": plan.explanation,
+        "served": {"model": served.model_id, "provider": served.provider, "p_accept": served.p_accept},
+        "scored": route.scored,
+        "attempts": attempts,
+        "escalated": escalated,
+        "unresolved_check": unresolved.map(|c| c.as_str()),
+        "degraded": degraded,
+        "compression": {
+            "action": fitted.action,
+            "window": fitted.window,
+            "tokens_before": fitted.report.tokens_before,
+            "tokens_after": fitted.report.tokens_after,
+            "lossless_rewrites": fitted.report.lossless_rewrites,
+            "turns_compacted": fitted.report.turns_compacted,
+            "state_lines": fitted.report.state_lines,
+            "estimated_savings_mc": compression_estimate_mc,
+        },
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Shadow mode
+// ---------------------------------------------------------------------------
+
+/// What v2 would have done for a request legacy served.
+pub struct ShadowPlan {
+    pub primary: String,
+    pub p_accept: f64,
+    pub expected_cost_mc: i64,
+    pub task: &'static str,
+    pub mode: &'static str,
+    pub exact: bool,
+    pub agreed: bool,
+}
+
+impl ShadowPlan {
+    pub fn explanation(&self) -> String {
+        format!(
+            "shadow_v2: would serve {} (predicted acceptance {:.3}, est. {} micro-cents; task {}, {} objective){}",
+            self.primary,
+            self.p_accept,
+            self.expected_cost_mc,
+            self.task,
+            self.mode,
+            if self.agreed { "; agrees with legacy" } else { "; differs from legacy" }
+        )
+    }
+
+    pub fn record(&self, choice: &StrategyChoice) -> serde_json::Value {
+        json!({
+            "strategy": choice.configured.as_label(),
+            "arm": "legacy",
+            "shadow_v2": {
+                "primary": self.primary,
+                "p_accept": self.p_accept,
+                "expected_cost_mc": self.expected_cost_mc,
+                "task": self.task,
+                "mode": self.mode,
+                "exact": self.exact,
+                "agreed": self.agreed,
+            }
+        })
+    }
+}
+
+/// Plan `request` with v2 without calling anything, and record whether it agrees with the
+/// model legacy chose. Never fails the request: a shadow plan that cannot be made is logged
+/// and skipped.
+pub async fn shadow_plan(
+    state: &AppState,
+    auth: &AuthContext,
+    request: &NormalizedRequest,
+    hint: RoutingHint,
+    budget_headroom_mc: Option<i64>,
+    policy: Option<RoutingPolicy>,
+    legacy_served: &str,
+) -> Option<ShadowPlan> {
+    let ctx = RouteContext::load(state, auth, policy).await;
+    let pricing = state.pricing();
+    let planner = Planner {
+        state,
+        auth,
+        ctx: &ctx,
+        pricing: &pricing,
+        headroom_mc: budget_headroom_mc,
+        affinity: None,
+    };
+    let route = match route_request(&planner, request, hint) {
+        Ok(route) => route,
+        Err(error) => {
+            tracing::info!(org_id = %auth.org_id, error = %error, "shadow_v2: no plan");
+            return None;
+        }
+    };
+    let agreed = route.plan.primary.model_id == legacy_served;
+    state.metrics.record_routing_shadow_agreement(agreed);
+    let shadow = ShadowPlan {
+        primary: route.plan.primary.model_id.clone(),
+        p_accept: route.plan.primary.p_accept,
+        expected_cost_mc: route.plan.primary.expected_cost_mc,
+        task: route.plan.profile.task.as_str(),
+        mode: route.mode.as_str(),
+        exact: route.exact,
+        agreed,
+    };
+    tracing::info!(
+        org_id = %auth.org_id,
+        legacy = %legacy_served,
+        shadow_v2 = %shadow.primary,
+        p_accept = shadow.p_accept,
+        expected_cost_mc = shadow.expected_cost_mc,
+        agreed,
+        "shadow_v2 plan"
+    );
+    Some(shadow)
+}

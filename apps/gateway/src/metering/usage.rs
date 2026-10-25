@@ -119,6 +119,14 @@ pub struct UsageEvent {
     #[serde(default)]
     pub explanation: Vec<String>,
 
+    /// Routing v2's structured decision record — strategy, plan, every attempt with its
+    /// check result, compression, the degraded flag. Persisted in the same `explanation`
+    /// column as `{"steps": explanation, ...decision}` (`repo::insert_usage_record`), so a
+    /// past request keeps its whole decision trace and `/v1/feedback` can find the task
+    /// it was routed as. `None` on the legacy path, whose column stays a plain array.
+    #[serde(default)]
+    pub decision: Option<serde_json::Value>,
+
     /// Volatile spans (timestamps, UUIDs, request ids, nonces) found in the system prompt
     /// that would bust the provider's own prefix cache on every turn. Detect-only — see
     /// [`crate::engine::cache_bust`]. Zero on a cache hit, since no provider was called.
@@ -214,6 +222,7 @@ impl UsageEvent {
             techniques_fired: None,
             cache_bust_hits: 0,
             explanation: Vec::new(),
+            decision: None,
             created_at: Utc::now(),
         }
     }
@@ -283,6 +292,7 @@ impl UsageEvent {
             techniques_fired: None,
             cache_bust_hits: 0,
             explanation: Vec::new(),
+            decision: None,
             created_at: Utc::now(),
         }
     }

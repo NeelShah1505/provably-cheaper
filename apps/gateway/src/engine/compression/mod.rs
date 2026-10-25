@@ -232,6 +232,22 @@ fn state_message(lines: &[&state::Candidate], turns: usize, images: usize) -> Me
     Message::text(Role::User, text)
 }
 
+/// The input tokens a model with `context_window` tokens can take once the caller's
+/// output allowance and a safety margin (2% of the window, at least 256 tokens) are set
+/// aside; `None` when the allowance alone does not fit.
+pub fn input_budget(context_window: u64, max_tokens: Option<u32>) -> Option<u64> {
+    let reserve = u64::from(max_tokens.unwrap_or(0));
+    let margin = (context_window / 50).max(256);
+    context_window.checked_sub(reserve + margin)
+}
+
+/// Whether `input_tokens` fit a model with `context_window` tokens: the test [`compress`]
+/// applies before it compacts anything, exposed so the request path can prefer a model
+/// whose window holds the whole conversation over compacting it.
+pub fn fits(input_tokens: u64, max_tokens: Option<u32>, context_window: u64) -> bool {
+    input_budget(context_window, max_tokens).is_some_and(|budget| input_tokens <= budget)
+}
+
 /// Compress `request` for a model with `context_window` tokens.
 pub fn compress(
     request: &NormalizedRequest,
@@ -255,9 +271,7 @@ pub fn compress(
         return (out, report);
     }
 
-    let reserve = u64::from(out.max_tokens.unwrap_or(0));
-    let margin = (context_window / 50).max(256);
-    let Some(budget) = context_window.checked_sub(reserve + margin) else {
+    let Some(budget) = input_budget(context_window, out.max_tokens) else {
         report.does_not_fit = true;
         return (out, report);
     };
