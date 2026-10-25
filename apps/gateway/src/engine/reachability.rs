@@ -20,7 +20,11 @@
 //! The evidence is gathered per request by the caller ([`Evidence`]): the provider
 //! listings the credential test records (`provider_model_discovery`, org-scoped) and the
 //! models a provider answered "no such model" for in the last [`UNAVAILABLE_TTL`], kept in
-//! the shared store per credential scope ([`load_unavailable`]).
+//! the shared store per credential scope ([`load_unavailable`]). Only the provider's own
+//! 404 about the id it was sent counts ([`is_model_unavailable`]); on the platform's pooled
+//! keys, whose scope every organisation without keys of its own shares, only its answer to
+//! the gateway's own probe does ([`confirmation_probe`]), so no tenant can place a mark
+//! another tenant reads (track Q review round 3).
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
