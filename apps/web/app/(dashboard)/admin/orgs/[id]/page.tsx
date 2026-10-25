@@ -193,7 +193,7 @@ export default function AdminOrgDetailPage() {
               id="detail-plan"
               value={plan}
               onChange={(event) => setPlan(event.target.value)}
-              className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm capitalize text-[var(--color-ink)]"
+              className="mt-1.5 w-full rounded-[12px] border border-[var(--color-ink)] bg-[var(--color-surface2)] px-3 py-2 text-sm capitalize text-[var(--color-ink)] focus:border-[var(--color-accent)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
             >
               {PLANS.map((p) => (
                 <option key={p} value={p} className="capitalize">
@@ -215,7 +215,7 @@ export default function AdminOrgDetailPage() {
               onChange={(event) =>
                 setDefaultRoutingMode(event.target.value as RoutingMode | "")
               }
-              className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm capitalize text-[var(--color-ink)]"
+              className="mt-1.5 w-full rounded-[12px] border border-[var(--color-ink)] bg-[var(--color-surface2)] px-3 py-2 text-sm capitalize text-[var(--color-ink)] focus:border-[var(--color-accent)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
             >
               <option value="">Unset</option>
               {ROUTING_MODES.map((mode) => (

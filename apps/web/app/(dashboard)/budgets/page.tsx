@@ -469,7 +469,7 @@ export default function BudgetsPage() {
                   id="scope"
                   value={scope}
                   onChange={(event) => setScope(event.target.value)}
-                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)]"
+                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-ink)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)] focus:border-[var(--color-accent)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
                 >
                   <option value="org">Whole organisation</option>
                   <optgroup label="Project">
@@ -500,7 +500,7 @@ export default function BudgetsPage() {
                   id="period"
                   value={period}
                   onChange={(event) => setPeriod(event.target.value)}
-                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)] capitalize"
+                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-ink)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)] capitalize focus:border-[var(--color-accent)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
                 >
                   {PERIODS.map((option) => (
                     <option key={option} value={option}>
@@ -524,7 +524,7 @@ export default function BudgetsPage() {
                   step="1"
                   value={limitUsd}
                   onChange={(event) => setLimitUsd(event.target.value)}
-                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 font-mono text-sm text-[var(--color-ink)]"
+                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-ink)] bg-[var(--color-surface2)] px-3 py-2 font-mono text-sm text-[var(--color-ink)] focus:border-[var(--color-accent)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
                 />
               </div>
 
@@ -543,7 +543,7 @@ export default function BudgetsPage() {
                   placeholder="Uncapped"
                   value={limitTokens}
                   onChange={(event) => setLimitTokens(event.target.value)}
-                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 font-mono text-sm text-[var(--color-ink)]"
+                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-ink)] bg-[var(--color-surface2)] px-3 py-2 font-mono text-sm text-[var(--color-ink)] focus:border-[var(--color-accent)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
                 />
               </div>
             </div>

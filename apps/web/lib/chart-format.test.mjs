@@ -48,6 +48,22 @@ test("ticks at the $1,000 scale carry no wasted decimals", () => {
   ]);
 });
 
+test("a tick finer than the axis scale keeps its own decimals (the $8 and $0.3M review bug)", () => {
+  // $10 axis, quarter steps: 7.5 used to print "$8" and 2.5 "$3".
+  assert.deepEqual(ticks(10).map(usdTickFormatter(10)), ["$0", "$2.50", "$5", "$7.50", "$10"]);
+  // $1M axis: 250k and 750k used to print "$0.3M" and "$0.8M".
+  assert.deepEqual(ticks(1_000_000).map(usdTickFormatter(1_000_000)), [
+    "$0",
+    "$0.25M",
+    "$0.5M",
+    "$0.75M",
+    "$1M",
+  ]);
+  // Recharts' default steps include 0.35 of a power of ten: 1.05M must not read "$1.1M".
+  assert.equal(formatUsdTick(1_050_000, 1_400_000), "$1.05M");
+  assert.equal(formatUsdTick(2_500, 10_000), "$2.5k");
+});
+
 test("large axes switch to k and M", () => {
   assert.equal(formatUsdTick(25_000, 40_000), "$25k");
   assert.equal(formatUsdTick(12_500, 40_000), "$12.5k");

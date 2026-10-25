@@ -40,11 +40,19 @@ import { UsageMatrix } from "@/components/usage-matrix";
 import { SmartRoutingGuideModal } from "@/components/smart-routing-guide";
 
 /**
- * The request log.
- *
- * There is no content column and there never will be. Principle 4: we store operational
- * metadata only, so there is nothing to show even if someone asked. Saying that on the
- * page is better than leaving people to wonder whether we simply have not built it yet.
+ * What the page says about content. The request log has no content column (Principle 4:
+ * the log keeps operational metadata only), so there is nothing to show. It must not say
+ * content is never stored anywhere: the cache tiers hold responses until they expire
+ * (cache/exact.rs `CachedResponse`, cache/semantic.rs, cache/durable.rs encrypted), and
+ * only zero-retention organisations are never cached (PP1 review). The smoke suite bans
+ * the old claim.
+ */
+const REQUEST_LOG_CONTENT_NOTE =
+  "Request logs keep metadata only, so prompt and response text is not shown here. Cached answers are held for the cache's lifetime, and zero-retention organisations are never cached.";
+
+/**
+ * The request log. Saying on the page that there is no content column is better than
+ * leaving people to wonder whether we simply have not built it yet.
  */
 export default function RequestsPage() {
   const [rows, setRows] = useState<RequestLogRow[]>([]);
@@ -159,8 +167,8 @@ export default function RequestsPage() {
         title="Requests"
         description={
           selectedProjectName
-            ? `Metadata for every request ${selectedProjectName} sent. Prompt and response content is never stored, so it is not shown here - that is by design, not an omission.`
-            : "Metadata for every request, organised by project. Prompt and response content is never stored, so it is not shown here - that is by design, not an omission."
+            ? `Metadata for every request ${selectedProjectName} sent. ${REQUEST_LOG_CONTENT_NOTE}`
+            : `Metadata for every request, organised by project. ${REQUEST_LOG_CONTENT_NOTE}`
         }
         action={
           <div className="flex items-center gap-3">
@@ -184,7 +192,7 @@ export default function RequestsPage() {
                   id="requests-member"
                   value={userId}
                   onChange={(event) => setUserId(event.target.value)}
-                  className="rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-1.5 text-xs font-bold text-[var(--color-ink)]"
+                  className="rounded-[12px] border border-[var(--color-ink)] bg-[var(--color-surface2)] px-3 py-1.5 text-xs font-bold text-[var(--color-ink)] focus:border-[var(--color-accent)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
                 >
                   <option value="">All members</option>
                   {roster.map((member) => (

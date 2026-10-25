@@ -106,7 +106,7 @@ export default function AdminAuditPage() {
           <select
             value={orgId}
             onChange={(event) => setOrgId(event.target.value)}
-            className="rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-xs font-bold text-[var(--color-ink)]"
+            className="rounded-[12px] border border-[var(--color-ink)] bg-[var(--color-surface2)] px-3 py-2 text-xs font-bold text-[var(--color-ink)] focus:border-[var(--color-accent)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
           >
             <option value="">All tenants</option>
             {orgs.map((org) => (

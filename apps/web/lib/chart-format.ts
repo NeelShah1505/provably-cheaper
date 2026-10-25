@@ -25,6 +25,20 @@ function trimDecimals(fixed: string): string {
 }
 
 /**
+ * `x` with at least `min` decimals, and more (up to `max`) while rounding at fewer would
+ * change the value. The scale sets the starting precision, but a tick can be finer than
+ * the scale: on a $10 axis the 7.5 tick printed "$8", and on a $1M axis 250k printed
+ * "$0.3M" (PP1 review). The labels stayed distinct, so only an exactness check catches it.
+ */
+function fixedExact(x: number, min: number, max: number): string {
+  for (let decimals = min; decimals < max; decimals += 1) {
+    const fixed = x.toFixed(decimals);
+    if (Math.abs(Number(fixed) - x) <= Math.abs(x) * 1e-9) return fixed;
+  }
+  return x.toFixed(max);
+}
+
+/**
  * One tick label on an axis whose largest value is `maxUsd` (dollars, not micro-cents:
  * the charts plot dollars).
  */
@@ -35,15 +49,21 @@ export function formatUsdTick(value: number, maxUsd: number): string {
   const magnitude = Math.abs(value);
   const scale = Math.max(Math.abs(Number.isFinite(maxUsd) ? maxUsd : 0), magnitude);
 
-  // "$25k", not "$25.0k"; "$12.5k" keeps its one decimal.
-  if (scale >= 1_000_000) return `${sign}$${(magnitude / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
-  if (scale >= 10_000) return `${sign}$${(magnitude / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
-  if (scale >= 10) return `${sign}$${Math.round(magnitude).toLocaleString("en-US")}`;
-  if (scale >= 1) return `${sign}$${magnitude.toFixed(2)}`;
+  // "$25k", not "$25.0k"; "$12.5k" and "$0.25M" keep the decimals they need. Recharts'
+  // steps are multiples of 0.05 of a power of ten, so two decimals of the unit is exact.
+  if (scale >= 1_000_000) return `${sign}$${fixedExact(magnitude / 1_000_000, 0, 2)}M`;
+  if (scale >= 10_000) return `${sign}$${fixedExact(magnitude / 1_000, 0, 2)}k`;
+  if (scale >= 10) {
+    // Whole dollars when the tick is whole; cents otherwise ("$7.50", never "$7.5").
+    const cents = fixedExact(magnitude, 0, 2).includes(".") ? 2 : 0;
+    return `${sign}$${magnitude.toLocaleString("en-US", { minimumFractionDigits: cents, maximumFractionDigits: cents })}`;
+  }
+  if (scale >= 1) return `${sign}$${fixedExact(magnitude, 2, 4)}`;
   // Below a dollar: two significant places past the scale's leading digit, which keeps
-  // quarter-steps distinct (0.00005 vs 0.0001 at a $0.0002 scale).
+  // quarter-steps distinct (0.00005 vs 0.0001 at a $0.0002 scale), and more if the tick
+  // itself is finer.
   const decimals = Math.min(10, Math.ceil(-Math.log10(scale)) + 2);
-  return `${sign}$${trimDecimals(magnitude.toFixed(decimals))}`;
+  return `${sign}$${trimDecimals(fixedExact(magnitude, decimals, Math.min(12, decimals + 2)))}`;
 }
 
 /** A Recharts `tickFormatter` for an axis whose largest plotted value is `maxUsd`. */

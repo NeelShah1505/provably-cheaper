@@ -316,7 +316,7 @@ export default function BillingPage() {
                     value={referralCode}
                     onChange={(event) => setReferralCode(event.target.value)}
                     placeholder="their-org-slug"
-                    className="min-w-0 flex-1 rounded-xl border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 font-mono text-[11px] text-[var(--color-ink)]"
+                    className="min-w-0 flex-1 rounded-xl border border-[var(--color-ink)] bg-[var(--color-surface2)] px-3 py-2 font-mono text-[11px] text-[var(--color-ink)] focus:border-[var(--color-accent)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
                   />
                   <Button
                     type="submit"

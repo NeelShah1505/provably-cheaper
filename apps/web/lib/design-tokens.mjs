@@ -56,6 +56,12 @@ const DARK_VARIANT = /(?<![\w-])(?:[\w-]+:)*dark:[!\w[-][^\s"'`]*/g;
  * report the right line. Strings and template literals (with nested `${}`) are kept as
  * they are - class names live in them. A quote inside JSX text (`Don't`) is read as a
  * string opener; ending such strings at the newline confines the misread to one line.
+ *
+ * `//` glued to a word character or a colon is not a comment: JSX text is code to this
+ * lexer, and a URL in it (`<p>See https://x.y <span className="text-red-600">`) used to
+ * blank the rest of the line, so the raw colour after it passed (PP1 review). Real line
+ * comments follow whitespace or punctuation. Erring this way is safe: a misread comment
+ * gets scanned and fails the lint visibly, where a misread URL hid a colour silently.
  */
 export function stripComments(source) {
   let out = "";
@@ -66,7 +72,7 @@ export function stripComments(source) {
     const c = source[i];
     const next = source[i + 1];
     if (mode === "code") {
-      if (c === "/" && next === "/") {
+      if (c === "/" && next === "/" && !/[\w:]/.test(source[i - 1] ?? "")) {
         mode = "line";
         out += "  ";
         i += 1;

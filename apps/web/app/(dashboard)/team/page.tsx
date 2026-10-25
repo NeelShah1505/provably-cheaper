@@ -1370,7 +1370,7 @@ export default function TeamPage() {
                     <div className="flex justify-end gap-2">
                       <Link
                         href={`/team/${team.id}`}
-                        className="inline-flex items-center rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-1.5 text-xs font-bold text-[var(--color-ink)] transition-colors hover:bg-[var(--color-accent-bg)]"
+                        className="inline-flex items-center rounded-[12px] border border-[var(--color-ink)] bg-[var(--color-surface2)] px-3 py-1.5 text-xs font-bold text-[var(--color-ink)] transition-colors hover:bg-[var(--color-accent-bg)]"
                       >
                         Open
                       </Link>

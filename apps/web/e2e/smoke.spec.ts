@@ -237,6 +237,17 @@ test.describe("dashboard states", () => {
     await expect(page.getByText("served from cache")).toBeVisible();
   });
 
+  test("the request log says what it keeps, without claiming content is never stored", async ({ page }) => {
+    // The cache tiers hold responses until they expire, so "never stored" was false for
+    // every organisation without zero retention (PP1 review).
+    await mockGateway(page, { role: "owner" });
+    await page.goto("/requests");
+    await settle(page);
+    await expect(page.getByText(/never stored|is never kept|never retain/i)).toHaveCount(0);
+    await expect(page.getByText(/Request logs keep metadata only/)).toBeVisible();
+    await expect(page.getByText(/zero-retention organisations are never cached/)).toBeVisible();
+  });
+
   test("savings chart ticks stay readable at sub-cent totals", async ({ page }) => {
     await mockGateway(page, { role: "owner" });
     await page.goto("/savings");

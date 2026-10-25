@@ -14,7 +14,10 @@ const KNOWN_FACTORS: Record<
 > = {
   "tool calling requested": {
     label: "Tool Calling Active",
-    impact: "Score floor of 0.40: a tool request is never sent to the cheap tier",
+    // The floor makes a tool request Medium, never Simple. It does not keep it off the
+    // cheap tier: economy maps Medium to Cheap (`RoutingHint::target_tier`, types.rs), and
+    // the v2 planner may pick a tool-capable cheap model.
+    impact: "Score floor of 0.40 (Medium): a tool request is never treated as Simple",
     weight: "floor 0.40",
     type: "floor",
   },

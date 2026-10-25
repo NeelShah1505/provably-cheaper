@@ -10,6 +10,9 @@
  * - active in the catalogue (`is_active`; retired models stay priced for old usage
  *   records but are not routable),
  * - reachable with the organisation's keys,
+ * - within the plan's tier ceiling (`within_plan_tier`): a model above it is not refused
+ *   but silently served by the best model the plan allows (lib/api.ts), so a Free-plan
+ *   owner who copied a frontier chip would get a cheaper model than the id they pasted,
  * - a chat model (the clients the chips are for speak chat completions; image, audio,
  *   embedding and realtime models are one click away on the Models page),
  * - not a dated snapshot - the undated alias of the same model is the one to copy, and
@@ -26,6 +29,7 @@ export interface ChipModel {
   tier: string;
   is_active: boolean;
   is_reachable?: boolean;
+  within_plan_tier?: boolean;
   supports_chat?: boolean;
 }
 
@@ -57,6 +61,8 @@ export function chipModels<T extends ChipModel>(models: T[]): T[] {
       (model) =>
         model.is_active &&
         model.is_reachable === true &&
+        // Unknown (an older gateway that does not report it) counts as within the plan.
+        model.within_plan_tier !== false &&
         model.supports_chat !== false &&
         !NON_CHAT_NAME.test(model.model_id.toLowerCase()) &&
         !isDatedSnapshot(model.model_id),

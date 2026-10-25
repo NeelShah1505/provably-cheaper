@@ -144,6 +144,24 @@ test("comments are not violations, but strings that contain // still are", () =>
   );
 });
 
+test("a URL in JSX text is not a comment, so a colour after it is still caught", () => {
+  // The review's case: `https://` used to start a line comment and blank the span.
+  assert.deepEqual(
+    matches('<p>See https://x.y <span className="text-red-600">a</span></p>'),
+    ["text-red-600"],
+  );
+  assert.deepEqual(matches("<a>file://share then bg-gray-100</a>"), ["bg-gray-100"]);
+  // Real comments, including ones that contain a URL, are still ignored.
+  assert.deepEqual(
+    matches(`
+      const a = 1; // see https://x.y text-red-600
+      foo(b, c);// bg-gray-100
+      // text-white
+    `),
+    [],
+  );
+});
+
 test("template literals, including nested substitutions, are scanned", () => {
   const source = "className={`p-2 ${active ? `bg-black ${size}` : \"text-red-600\"} border-[#3C3324]`}";
   assert.deepEqual(matches(source), ["bg-black", "text-red-600", "#3C3324"]);

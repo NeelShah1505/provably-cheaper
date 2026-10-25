@@ -94,6 +94,18 @@ test("retired, unreachable and non-chat models are never offered", () => {
   assert.deepEqual(ids, ["openai/gpt-4o"]);
 });
 
+test("models above the plan's tier ceiling are not offered, because the gateway would substitute them", () => {
+  // A Free-plan owner: frontier and premium ids are reachable with shared keys but
+  // capped by the plan, so copying one would be served by a cheap model instead.
+  const ids = chipModels([
+    model("openai/gpt-5", { tier: "frontier", within_plan_tier: false }),
+    model("anthropic/claude-opus-4-5", { tier: "premium", within_plan_tier: false }),
+    model("openai/gpt-4o-mini", { tier: "cheap", within_plan_tier: true }),
+    model("google/gemini-2.5-flash", { tier: "cheap" }),
+  ]).map((m) => m.model_id);
+  assert.deepEqual(ids, ["google/gemini-2.5-flash", "openai/gpt-4o-mini"]);
+});
+
 test("stable releases come before previews, then the strongest tier first", () => {
   const ids = chipModels([
     model("a/cheap-model", { tier: "cheap" }),
