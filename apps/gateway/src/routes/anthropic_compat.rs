@@ -247,7 +247,10 @@ fn canonical_assistant(blocks: &[serde_json::Value]) -> Message {
                     .unwrap_or_else(|| serde_json::json!({}));
                 calls.push(canonical_tool_call(
                     block.get("id").and_then(|v| v.as_str()).unwrap_or_default(),
-                    block.get("name").and_then(|v| v.as_str()).unwrap_or_default(),
+                    block
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default(),
                     &input.to_string(),
                 ));
             }
@@ -460,10 +463,7 @@ pub fn to_anthropic_response(outcome: &PipelineOutcome) -> serde_json::Value {
             "input": crate::types::tool_call_arguments(call),
         }));
     }
-    let stop_reason = if content
-        .iter()
-        .any(|block| block["type"] == "tool_use")
-    {
+    let stop_reason = if content.iter().any(|block| block["type"] == "tool_use") {
         "tool_use"
     } else {
         normalize_stop_reason(outcome.response.finish_reason.as_deref())
@@ -497,9 +497,7 @@ pub fn to_anthropic_response(outcome: &PipelineOutcome) -> serde_json::Value {
 /// own values pass through.
 fn normalize_stop_reason(reason: Option<&str>) -> &'static str {
     match reason {
-        Some("length") | Some("max_tokens") | Some("model_context_window_exceeded") => {
-            "max_tokens"
-        }
+        Some("length") | Some("max_tokens") | Some("model_context_window_exceeded") => "max_tokens",
         Some("tool_calls") | Some("tool_use") => "tool_use",
         Some("content_filter") | Some("refusal") => "refusal",
         Some("stop_sequence") => "stop_sequence",
@@ -1808,7 +1806,11 @@ mod tests {
             output_tokens, 3,
             "output tokens only appear on message_delta"
         );
-        assert_eq!(finish.as_deref(), Some("stop"), "normalised to OpenAI's vocabulary");
+        assert_eq!(
+            finish.as_deref(),
+            Some("stop"),
+            "normalised to OpenAI's vocabulary"
+        );
     }
 
     #[test]
@@ -2215,7 +2217,14 @@ mod tests {
         let roles: Vec<Role> = request.messages.iter().map(|m| m.role).collect();
         assert_eq!(
             roles,
-            [Role::System, Role::User, Role::Assistant, Role::Tool, Role::Tool, Role::User]
+            [
+                Role::System,
+                Role::User,
+                Role::Assistant,
+                Role::Tool,
+                Role::Tool,
+                Role::User
+            ]
         );
         assert_eq!(request.system_text(), "You are Claude Code.");
         assert_eq!(
@@ -2244,8 +2253,17 @@ mod tests {
         assert_eq!(request.messages[5].text_content(), "Keep going.");
         // No Anthropic block survives into the canonical messages.
         let canonical = serde_json::to_string(&request.messages).unwrap();
-        for anthropic_only in ["tool_use", "tool_result", "thinking", "signature", "cache_control"] {
-            assert!(!canonical.contains(anthropic_only), "{anthropic_only}: {canonical}");
+        for anthropic_only in [
+            "tool_use",
+            "tool_result",
+            "thinking",
+            "signature",
+            "cache_control",
+        ] {
+            assert!(
+                !canonical.contains(anthropic_only),
+                "{anthropic_only}: {canonical}"
+            );
         }
 
         // Custom tools become OpenAI functions; the server tool lives only in the original.
@@ -2255,11 +2273,21 @@ mod tests {
                 "name": "Read", "description": "Read a file", "parameters": {"type": "object"}}})]
         );
         assert_eq!(request.tool_choice, Some(serde_json::json!("auto")));
-        assert_eq!(request.extra.get("parallel_tool_calls"), Some(&serde_json::json!(false)));
+        assert_eq!(
+            request.extra.get("parallel_tool_calls"),
+            Some(&serde_json::json!(false))
+        );
 
-        let original = request.anthropic.as_ref().expect("the original rides along");
+        let original = request
+            .anthropic
+            .as_ref()
+            .expect("the original rides along");
         assert_eq!(original.messages.len(), 3);
-        assert_eq!(original.messages[2].digests.len(), 3, "one user turn, three canonical messages");
+        assert_eq!(
+            original.messages[2].digests.len(),
+            3,
+            "one user turn, three canonical messages"
+        );
         assert!(original.configures_thinking());
         assert_eq!(original.params["top_k"], 20);
         assert!(
@@ -2290,10 +2318,19 @@ mod tests {
         redacted.messages[1].content = Some(Content::Text("Why does this fail? [EMAIL]".into()));
         let body = crate::providers::anthropic::AnthropicProvider
             .build_body(&redacted, "anthropic/claude-sonnet-4-6");
-        assert_eq!(body["messages"][0]["content"][0]["text"], "Why does this fail? [EMAIL]");
+        assert_eq!(
+            body["messages"][0]["content"][0]["text"],
+            "Why does this fail? [EMAIL]"
+        );
         let assistant = body["messages"][1]["content"].as_array().unwrap();
-        assert!(assistant.iter().all(|b| b["type"] != "thinking"), "{assistant:?}");
-        assert_eq!(assistant[1]["id"], "toolu_1", "the rest of the turn is still as sent");
+        assert!(
+            assistant.iter().all(|b| b["type"] != "thinking"),
+            "{assistant:?}"
+        );
+        assert_eq!(
+            assistant[1]["id"], "toolu_1",
+            "the rest of the turn is still as sent"
+        );
         assert_eq!(body["messages"][2], sent["messages"][2]);
     }
 
@@ -2313,7 +2350,10 @@ mod tests {
             serde_json::json!([{"type": "tool_use", "id": "call_1503061", "name": "get_weather",
                                 "input": {"city": "Paris"}}])
         );
-        assert_eq!(body["stop_reason"], "tool_use", "Gemini says STOP; the client must run the tool");
+        assert_eq!(
+            body["stop_reason"], "tool_use",
+            "Gemini says STOP; the client must run the tool"
+        );
     }
 
     #[test]
@@ -2325,7 +2365,9 @@ mod tests {
             &StreamChunk {
                 thinking: Some(ThinkingDelta {
                     index: 0,
-                    start: Some(serde_json::json!({"type": "thinking", "thinking": "", "signature": ""})),
+                    start: Some(
+                        serde_json::json!({"type": "thinking", "thinking": "", "signature": ""}),
+                    ),
                     delta: None,
                 }),
                 ..Default::default()
@@ -2353,7 +2395,10 @@ mod tests {
             },
             &request_id,
         );
-        assert_eq!(text[0].0, "content_block_stop", "the thinking block closes first");
+        assert_eq!(
+            text[0].0, "content_block_stop",
+            "the thinking block closes first"
+        );
         assert_eq!(text[1].1["index"], 1);
     }
 }

@@ -1254,7 +1254,10 @@ mod tests {
     #[test]
     fn a012_multi_part_content_keeps_every_part_while_its_text_is_compressed() {
         let image = serde_json::json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}});
-        let pretty = serde_json::to_string_pretty(&serde_json::json!({"rows": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]})).unwrap();
+        let pretty = serde_json::to_string_pretty(
+            &serde_json::json!({"rows": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]}),
+        )
+        .unwrap();
         let mut request = NormalizedRequest {
             messages: vec![Message {
                 role: Role::User,
@@ -1271,7 +1274,10 @@ mod tests {
         };
         let result = compress(&mut request, &CompressorConfig::default());
         let Some(Content::Parts(after)) = &request.messages[0].content else {
-            panic!("multi-part content was flattened: {:?}", request.messages[0].content);
+            panic!(
+                "multi-part content was flattened: {:?}",
+                request.messages[0].content
+            );
         };
         assert_eq!(after.len(), 3);
         assert_eq!(after[0]["text"], "What does this show?");
@@ -1321,12 +1327,16 @@ mod tests {
         assert_eq!(result[1], shot);
         let text = result[0]["text"].as_str().unwrap();
         assert!(!text.contains('\x1b'), "ANSI stripped inside the text part");
-        assert!(text.contains("omitted to save context"), "stale result trimmed in place");
+        assert!(
+            text.contains("omitted to save context"),
+            "stale result trimmed in place"
+        );
     }
 
     #[test]
     fn a013_tool_output_and_unfenced_code_keep_their_indentation() {
-        let source = "def average(xs):\n    if not xs:\n        return 0\n    return sum(xs)  /  len(xs)\n";
+        let source =
+            "def average(xs):\n    if not xs:\n        return 0\n    return sum(xs)  /  len(xs)\n";
         let mut request = NormalizedRequest {
             messages: vec![
                 message(Role::User, "Here is my code:\ndef f():\n    return   1"),
@@ -1341,7 +1351,11 @@ mod tests {
             ..NormalizedRequest::simple("gpt-4o", "")
         };
         compress(&mut request, &CompressorConfig::default());
-        assert_eq!(request.messages[1].text_content(), source, "tool output is data");
+        assert_eq!(
+            request.messages[1].text_content(),
+            source,
+            "tool output is data"
+        );
         assert_eq!(
             request.messages[0].text_content(),
             "Here is my code:\ndef f():\n    return 1",
@@ -1357,8 +1371,10 @@ mod tests {
                 role: Role::Assistant,
                 content: None,
                 name: None,
-                tool_calls: Some(serde_json::json!([{"id": format!("c{i}"), "type": "function",
-                    "function": {"name": "step", "arguments": "{}"}}])),
+                tool_calls: Some(
+                    serde_json::json!([{"id": format!("c{i}"), "type": "function",
+                    "function": {"name": "step", "arguments": "{}"}}]),
+                ),
                 tool_call_id: None,
             });
             messages.push(Message {
@@ -1386,14 +1402,25 @@ mod tests {
             .iter()
             .find(|m| !matches!(m.role, Role::System))
             .unwrap();
-        assert_eq!(first_turn.role, Role::Assistant, "the window starts on the call");
+        assert_eq!(
+            first_turn.role,
+            Role::Assistant,
+            "the window starts on the call"
+        );
         let calls: std::collections::HashSet<String> = request
             .messages
             .iter()
-            .flat_map(|m| m.tool_call_list().iter().filter_map(|c| c["id"].as_str().map(str::to_string)))
+            .flat_map(|m| {
+                m.tool_call_list()
+                    .iter()
+                    .filter_map(|c| c["id"].as_str().map(str::to_string))
+            })
             .collect();
         for message in request.messages.iter().filter(|m| m.role == Role::Tool) {
-            assert!(calls.contains(message.tool_call_id.as_deref().unwrap()), "orphaned result");
+            assert!(
+                calls.contains(message.tool_call_id.as_deref().unwrap()),
+                "orphaned result"
+            );
         }
     }
 
@@ -1410,7 +1437,11 @@ mod tests {
             tool_call_id: None,
         };
         let mut request = NormalizedRequest {
-            messages: vec![with_image("AAAA"), with_image("BBBB"), message(Role::User, "compare")],
+            messages: vec![
+                with_image("AAAA"),
+                with_image("BBBB"),
+                message(Role::User, "compare"),
+            ],
             ..NormalizedRequest::simple("gpt-4o", "")
         };
         let result = compress(&mut request, &CompressorConfig::default());

@@ -861,8 +861,7 @@ fn projected_token_counts(request: &NormalizedRequest) -> (u64, u64) {
             bare,
             request.extra.get("reasoning_effort"),
         )
-        || (crate::providers::anthropic::thinks_by_default(bare)
-            && !request.configures_thinking())
+        || (crate::providers::anthropic::thinks_by_default(bare) && !request.configures_thinking())
     {
         projected_output = projected_output
             .saturating_add(u64::from(crate::providers::REASONING_ALLOWANCE_TOKENS));
@@ -919,9 +918,12 @@ mod tests {
         let configured = NormalizedRequest {
             max_tokens: Some(300),
             anthropic: Some(Box::new(crate::types::AnthropicOriginal {
-                params: [("thinking".to_string(), serde_json::json!({"type": "adaptive"}))]
-                    .into_iter()
-                    .collect(),
+                params: [(
+                    "thinking".to_string(),
+                    serde_json::json!({"type": "adaptive"}),
+                )]
+                .into_iter()
+                .collect(),
                 ..Default::default()
             })),
             ..NormalizedRequest::simple("anthropic/claude-haiku-5-5", "hi")

@@ -277,6 +277,7 @@ fn build(spec: &Spec) -> Result<CacheRequest> {
             response_format,
             user: spec.user.clone(),
             extra,
+            anthropic: None,
         },
         user: spec.user.clone(),
         mode: spec.mode.clone().unwrap_or_else(|| "balanced".into()),

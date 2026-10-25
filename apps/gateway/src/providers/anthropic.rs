@@ -65,7 +65,8 @@ pub fn build_body(request: &NormalizedRequest, model: &str) -> serde_json::Value
     // System and developer messages are hoisted out of the array into `system`.
     let system_text = request.system_text();
     let system_original = original.and_then(|o| o.system.as_ref()).filter(|system| {
-        !system_text.is_empty() && system.digest == Message::text(Role::System, &system_text).digest()
+        !system_text.is_empty()
+            && system.digest == Message::text(Role::System, &system_text).digest()
     });
     // Whether everything before the first message is as the client sent it: the condition,
     // with every earlier message, under which a thinking block the client replays is still
@@ -289,10 +290,7 @@ fn build_messages(
 /// 400 (Anthropic's history-editing check); omitted, the model simply answers without
 /// that turn's earlier reasoning, which is the documented recovery.
 fn strip_thinking(message: &mut serde_json::Value) {
-    if let Some(blocks) = message
-        .get_mut("content")
-        .and_then(|c| c.as_array_mut())
-    {
+    if let Some(blocks) = message.get_mut("content").and_then(|c| c.as_array_mut()) {
         blocks.retain(|block| {
             !matches!(
                 block.get("type").and_then(|t| t.as_str()),
@@ -352,7 +350,8 @@ fn canonical_message(message: &Message, built: &[serde_json::Value]) -> Option<s
                     "input": crate::types::tool_call_arguments(call),
                 }));
             }
-            (!blocks.is_empty()).then(|| serde_json::json!({"role": "assistant", "content": blocks}))
+            (!blocks.is_empty())
+                .then(|| serde_json::json!({"role": "assistant", "content": blocks}))
         }
         Role::Tool => {
             let block = tool_result_block(message, built);
@@ -388,7 +387,9 @@ fn tool_result_block(message: &Message, built: &[serde_json::Value]) -> serde_js
         is_error = marked;
         first["text"] = serde_json::json!(rest);
     }
-    blocks.retain(|b| b["type"] != "text" || b["text"].as_str().is_some_and(|t| !t.trim().is_empty()));
+    blocks.retain(|b| {
+        b["type"] != "text" || b["text"].as_str().is_some_and(|t| !t.trim().is_empty())
+    });
 
     if id.is_empty() || !called_in_previous_turn(built, id) {
         let mut text = format!("[Output of tool call {id}]");
@@ -588,7 +589,10 @@ pub fn parse_response(body: &serde_json::Value) -> Result<NormalizedResponse> {
         .iter()
         .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_use"))
         .map(|b| {
-            let input = b.get("input").cloned().unwrap_or_else(|| serde_json::json!({}));
+            let input = b
+                .get("input")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
             crate::types::canonical_tool_call(
                 b.get("id").and_then(|v| v.as_str()).unwrap_or_default(),
                 b.get("name").and_then(|v| v.as_str()).unwrap_or_default(),
@@ -923,7 +927,10 @@ impl Provider for AnthropicProvider {
         // `auto` with the tools still offered is the closest they accept.
         if rejects_forced_tool_choice(native) {
             if let Some(choice) = map.get_mut("tool_choice") {
-                if matches!(choice.get("type").and_then(|t| t.as_str()), Some("any") | Some("tool")) {
+                if matches!(
+                    choice.get("type").and_then(|t| t.as_str()),
+                    Some("any") | Some("tool")
+                ) {
                     tracing::info!(model = %native, "forced tool_choice is not accepted by this model; sending auto");
                     let serial = choice.get("disable_parallel_tool_use").cloned();
                     *choice = serde_json::json!({"type": "auto"});
@@ -1245,7 +1252,10 @@ mod tests {
         assert_eq!(parsed.finish_reason.as_deref(), Some("tool_calls"));
         assert_eq!(parsed.content, "");
         // The raw body, `caller` and all, is what a /v1/messages client still receives.
-        assert_eq!(parsed.raw.unwrap()["content"][0]["caller"]["type"], "direct");
+        assert_eq!(
+            parsed.raw.unwrap()["content"][0]["caller"]["type"],
+            "direct"
+        );
     }
 
     #[test]
@@ -1544,7 +1554,10 @@ mod tests {
     fn a_failed_tool_is_sent_back_with_is_error_and_the_marker_removed() {
         let request = tool_loop(
             Content::Text("Run it".into()),
-            Content::Text(format!("{}command not found", crate::types::TOOL_ERROR_MARKER)),
+            Content::Text(format!(
+                "{}command not found",
+                crate::types::TOOL_ERROR_MARKER
+            )),
         );
         let block = &build_body(&request, "claude-sonnet-4-6")["messages"][2]["content"][0];
         assert_eq!(block["is_error"], true);
@@ -1586,7 +1599,10 @@ mod tests {
         let body = build_body(&request, "claude-sonnet-4-6");
         let wire = body["messages"].to_string();
         assert!(!wire.contains("tool_result"), "{wire}");
-        assert!(wire.contains("old output"), "the model still sees it: {wire}");
+        assert!(
+            wire.contains("old output"),
+            "the model still sees it: {wire}"
+        );
     }
 
     #[test]
@@ -1612,7 +1628,10 @@ mod tests {
             assert!(!blocks.is_empty(), "{message}");
             for block in blocks {
                 if block["type"] == "text" {
-                    assert!(!block["text"].as_str().unwrap().trim().is_empty(), "{block}");
+                    assert!(
+                        !block["text"].as_str().unwrap().trim().is_empty(),
+                        "{block}"
+                    );
                 }
             }
         }
@@ -1622,9 +1641,13 @@ mod tests {
     #[test]
     fn a_forced_tool_choice_is_translated_and_downgraded_only_where_claude_rejects_it() {
         let mut request = tool_loop(Content::Text("q".into()), Content::Text("r".into()));
-        request.tool_choice = Some(serde_json::json!({"type": "function", "function": {"name": "read_file"}}));
+        request.tool_choice =
+            Some(serde_json::json!({"type": "function", "function": {"name": "read_file"}}));
         let body = AnthropicProvider.build_body(&request, "anthropic/claude-sonnet-4-6");
-        assert_eq!(body["tool_choice"], serde_json::json!({"type": "tool", "name": "read_file"}));
+        assert_eq!(
+            body["tool_choice"],
+            serde_json::json!({"type": "tool", "name": "read_file"})
+        );
 
         request.tool_choice = Some(serde_json::json!("required"));
         request
@@ -1673,8 +1696,17 @@ mod tests {
             // `budget_tokens` are 400s on several of these models.
             assert!(body.get("thinking").is_none(), "{model}");
         }
-        for model in ["claude-opus-4-8", "claude-opus-4-7", "claude-sonnet-4-6", "claude-haiku-4-5"] {
-            assert_eq!(AnthropicProvider.build_body(&request, model)["max_tokens"], 300, "{model}");
+        for model in [
+            "claude-opus-4-8",
+            "claude-opus-4-7",
+            "claude-sonnet-4-6",
+            "claude-haiku-4-5",
+        ] {
+            assert_eq!(
+                AnthropicProvider.build_body(&request, model)["max_tokens"],
+                300,
+                "{model}"
+            );
         }
         // Capped at the 128K maximum output.
         let big = NormalizedRequest {
@@ -1688,9 +1720,12 @@ mod tests {
         // A /v1/messages client that configured thinking sized max_tokens for it.
         let configured = NormalizedRequest {
             anthropic: Some(Box::new(AnthropicOriginal {
-                params: [("thinking".to_string(), serde_json::json!({"type": "adaptive"}))]
-                    .into_iter()
-                    .collect(),
+                params: [(
+                    "thinking".to_string(),
+                    serde_json::json!({"type": "adaptive"}),
+                )]
+                .into_iter()
+                .collect(),
                 ..Default::default()
             })),
             ..request
@@ -1704,7 +1739,9 @@ mod tests {
     fn top_k_is_stripped_with_temperature_and_top_p_on_claude_4_7_and_later() {
         let request = NormalizedRequest {
             anthropic: Some(Box::new(AnthropicOriginal {
-                params: [("top_k".to_string(), serde_json::json!(40))].into_iter().collect(),
+                params: [("top_k".to_string(), serde_json::json!(40))]
+                    .into_iter()
+                    .collect(),
                 ..Default::default()
             })),
             ..NormalizedRequest::simple("claude-haiku-5-5", "hi")
@@ -1792,10 +1829,11 @@ mod tests {
             .iter()
             .filter_map(|e| parse_stream_chunk(e).transpose())
             .collect();
-        let sequenced: Vec<StreamChunk> = sequence_tool_calls(Box::pin(futures::stream::iter(chunks)))
-            .map(|c| c.unwrap())
-            .collect()
-            .await;
+        let sequenced: Vec<StreamChunk> =
+            sequence_tool_calls(Box::pin(futures::stream::iter(chunks)))
+                .map(|c| c.unwrap())
+                .collect()
+                .await;
         let indices: Vec<u32> = sequenced
             .iter()
             .filter_map(|c| c.tool_call.as_ref().map(|t| t.index))

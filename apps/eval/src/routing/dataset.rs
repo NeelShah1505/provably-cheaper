@@ -231,6 +231,7 @@ fn expand(raw: RawItem) -> Result<Item> {
         response_format,
         user: None,
         extra: BTreeMap::new(),
+        anthropic: None,
     };
 
     let split = if fnv1a(&["split", &raw.id]) % 2 == 1 {

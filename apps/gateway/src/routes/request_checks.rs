@@ -74,9 +74,9 @@ pub fn retired_model_error(pricing: &PricingTable, model: &str) -> Option<AegisE
         Some((prefix, bare)) => (Some(prefix), bare),
         None => (None, model),
     };
-    let listed = RETIRED_MODELS.iter().find(|(id, providers, _)| {
-        *id == bare && prefix.is_none_or(|p| providers.contains(&p))
-    });
+    let listed = RETIRED_MODELS
+        .iter()
+        .find(|(id, providers, _)| *id == bare && prefix.is_none_or(|p| providers.contains(&p)));
     let catalogued_inactive = pricing.get(model).is_some_and(|m| !m.is_active);
     if listed.is_none() && !catalogued_inactive && !RETIRED_MODEL_IDS.contains(&model) {
         return None;
@@ -97,10 +97,19 @@ mod tests {
     fn lq036_provider_retired_models_are_refused_with_their_replacement() {
         let pricing = PricingTable::with_seed_data();
         for (model, replacement) in [
-            ("google/gemini-2.5-pro", Some("google/gemini-3.1-pro-preview")),
+            (
+                "google/gemini-2.5-pro",
+                Some("google/gemini-3.1-pro-preview"),
+            ),
             ("gemini-2.5-flash", Some("google/gemini-3.8-flash")),
-            ("google/gemini-2.5-flash-lite", Some("google/gemini-3.5-flash-lite")),
-            ("vertex/gemini-2.5-pro", Some("google/gemini-3.1-pro-preview")),
+            (
+                "google/gemini-2.5-flash-lite",
+                Some("google/gemini-3.5-flash-lite"),
+            ),
+            (
+                "vertex/gemini-2.5-pro",
+                Some("google/gemini-3.1-pro-preview"),
+            ),
             ("openai/gpt-4-turbo", None),
             ("gpt-4-turbo", None),
         ] {

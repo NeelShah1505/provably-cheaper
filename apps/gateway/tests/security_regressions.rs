@@ -2529,7 +2529,9 @@ async fn a005_send(state: &AppState, key: &str, path: &str, body: serde_json::Va
 #[tokio::test]
 async fn a005_two_users_asking_the_same_question_about_different_images_get_their_own_answers() {
     let Some(pool) = common::test_pool().await else {
-        return skip("a005_two_users_asking_the_same_question_about_different_images_get_their_own_answers");
+        return skip(
+            "a005_two_users_asking_the_same_question_about_different_images_get_their_own_answers",
+        );
     };
     let (base_url, served) = a005_numbered_upstream().await;
     let state = streaming_state(pool.clone(), |_| {});
@@ -2552,7 +2554,10 @@ async fn a005_two_users_asking_the_same_question_about_different_images_get_thei
     // the first user's answer about the first user's screenshot.
     let second = a005_send(&state, &key, "/v1/chat/completions", ask("VXNlckI=")).await;
     assert_eq!(served.load(Ordering::SeqCst), 2, "{second}");
-    assert!(first.contains("answer 1") && second.contains("answer 2"), "{first} {second}");
+    assert!(
+        first.contains("answer 1") && second.contains("answer 2"),
+        "{first} {second}"
+    );
 
     common::cleanup(&pool, &fixture).await;
 }
@@ -2581,7 +2586,11 @@ async fn a005_two_agent_turns_differing_only_in_a_tool_result_are_not_served_eac
 
     a005_send(&state, &key, "/v1/messages", turn("region: eu-central-1")).await;
     a005_send(&state, &key, "/v1/messages", turn("region: eu-central-1")).await;
-    assert_eq!(served.load(Ordering::SeqCst), 1, "the exact repeat is a hit");
+    assert_eq!(
+        served.load(Ordering::SeqCst),
+        1,
+        "the exact repeat is a hit"
+    );
     let other = a005_send(&state, &key, "/v1/messages", turn("region: us-east-1")).await;
     assert_eq!(served.load(Ordering::SeqCst), 2, "{other}");
     assert!(other.contains("answer 2"), "{other}");

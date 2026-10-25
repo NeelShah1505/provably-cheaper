@@ -191,15 +191,17 @@ impl Content {
     pub fn has_substance(&self) -> bool {
         match self {
             Content::Text(text) => !text.trim().is_empty(),
-            Content::Parts(parts) => parts.iter().any(|part| {
-                match part.get("type").and_then(|t| t.as_str()) {
-                    Some("text") => part
-                        .get("text")
-                        .and_then(|t| t.as_str())
-                        .is_some_and(|t| !t.trim().is_empty()),
-                    _ => true,
-                }
-            }),
+            Content::Parts(parts) => {
+                parts
+                    .iter()
+                    .any(|part| match part.get("type").and_then(|t| t.as_str()) {
+                        Some("text") => part
+                            .get("text")
+                            .and_then(|t| t.as_str())
+                            .is_some_and(|t| !t.trim().is_empty()),
+                        _ => true,
+                    })
+            }
         }
     }
 }
@@ -250,7 +252,8 @@ impl Message {
     /// Whether this message gives a provider anything to read: text or another part, or
     /// a tool call.
     pub fn has_substance(&self) -> bool {
-        self.content.as_ref().is_some_and(Content::has_substance) || !self.tool_call_list().is_empty()
+        self.content.as_ref().is_some_and(Content::has_substance)
+            || !self.tool_call_list().is_empty()
     }
 
     /// A digest of everything a provider would see in this message.
@@ -457,9 +460,11 @@ impl NormalizedRequest {
             any_substance |= message.has_substance() || message.role == Role::Tool;
         }
         if any_conversation && !any_substance {
-            return Err("messages contain no content: every message is empty or whitespace. \
+            return Err(
+                "messages contain no content: every message is empty or whitespace. \
                  Send at least one message with text or another content part."
-                .to_string());
+                    .to_string(),
+            );
         }
         for (index, tool) in self.tools.iter().enumerate() {
             validate_tool(tool).map_err(|problem| format!("tools[{index}]: {problem}"))?;
@@ -550,8 +555,15 @@ impl NormalizedRequest {
 /// tools, which Anthropic itself names) pass.
 fn validate_tool(tool: &serde_json::Value) -> std::result::Result<(), String> {
     let (name, schema, schema_field) = if let Some(function) = tool.get("function") {
-        (function.get("name"), function.get("parameters"), "function.parameters")
-    } else if tool.get("type").and_then(|t| t.as_str()).is_none_or(|t| t == "custom")
+        (
+            function.get("name"),
+            function.get("parameters"),
+            "function.parameters",
+        )
+    } else if tool
+        .get("type")
+        .and_then(|t| t.as_str())
+        .is_none_or(|t| t == "custom")
         && tool.get("name").is_some()
     {
         (tool.get("name"), tool.get("input_schema"), "input_schema")
@@ -562,8 +574,7 @@ fn validate_tool(tool: &serde_json::Value) -> std::result::Result<(), String> {
         Some(serde_json::Value::String(name)) if is_valid_tool_name(name) => {}
         Some(serde_json::Value::String(_)) => {
             return Err(
-                "function name must be 1-64 characters of letters, digits, '_' or '-'"
-                    .to_string(),
+                "function name must be 1-64 characters of letters, digits, '_' or '-'".to_string(),
             )
         }
         Some(_) => return Err("function name must be a string".to_string()),
@@ -1250,7 +1261,9 @@ mod tests {
         let blank_parts = NormalizedRequest {
             messages: vec![Message {
                 role: Role::User,
-                content: Some(Content::Parts(vec![serde_json::json!({"type": "text", "text": "  "})])),
+                content: Some(Content::Parts(vec![
+                    serde_json::json!({"type": "text", "text": "  "}),
+                ])),
                 name: None,
                 tool_calls: None,
                 tool_call_id: None,
@@ -1262,7 +1275,9 @@ mod tests {
         let image_only = NormalizedRequest {
             messages: vec![Message {
                 role: Role::User,
-                content: Some(Content::Parts(vec![serde_json::json!({"type": "image_url", "image_url": {"url": "https://x/y.png"}})])),
+                content: Some(Content::Parts(vec![
+                    serde_json::json!({"type": "image_url", "image_url": {"url": "https://x/y.png"}}),
+                ])),
                 name: None,
                 tool_calls: None,
                 tool_call_id: None,

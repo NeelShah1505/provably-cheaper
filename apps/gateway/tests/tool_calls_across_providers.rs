@@ -412,7 +412,11 @@ async fn a_cline_loop_served_by_claude_goes_up_as_tool_use_and_tool_result_block
 #[tokio::test]
 async fn a_cline_loop_served_by_gemini_goes_up_as_function_call_and_response_parts() {
     let stand_in = StandIn::start(vec![Reply::Json(gemini_function_call_reply())]).await;
-    let (state, token) = gateway(Arc::new(GoogleProvider), &stand_in, "google/gemini-3.8-flash");
+    let (state, token) = gateway(
+        Arc::new(GoogleProvider),
+        &stand_in,
+        "google/gemini-3.8-flash",
+    );
 
     let (status, body) = send(
         &state,
@@ -424,7 +428,10 @@ async fn a_cline_loop_served_by_gemini_goes_up_as_function_call_and_response_par
     assert_eq!(status, 200, "{body}");
 
     let (path, upstream) = stand_in.request(0);
-    assert!(path.contains("/models/gemini-3.8-flash:generateContent"), "{path}");
+    assert!(
+        path.contains("/models/gemini-3.8-flash:generateContent"),
+        "{path}"
+    );
     assert_eq!(
         upstream["systemInstruction"]["parts"][0]["text"],
         "You are Cline, a coding agent."
@@ -468,7 +475,8 @@ async fn a_cline_loop_served_by_gemini_goes_up_as_function_call_and_response_par
     let messages = next["messages"].as_array_mut().unwrap();
     messages.truncate(2);
     messages.push(choice["message"].clone());
-    messages.push(json!({"role": "tool", "tool_call_id": "call_1503061", "content": "file contents"}));
+    messages
+        .push(json!({"role": "tool", "tool_call_id": "call_1503061", "content": "file contents"}));
     let (status, _) = send(&state, &token, "/v1/chat/completions", &next).await;
     assert_eq!(status, 200);
     let (_, upstream) = stand_in.request(1);
@@ -602,7 +610,13 @@ async fn images_reach_each_provider_in_its_own_shape() {
     }))])
     .await;
     let (state, token) = gateway(Arc::new(OpenAiProvider), &stand_in, "openai/gpt-4o-mini");
-    let (status, _) = send(&state, &token, "/v1/messages", &request("openai/gpt-4o-mini")).await;
+    let (status, _) = send(
+        &state,
+        &token,
+        "/v1/messages",
+        &request("openai/gpt-4o-mini"),
+    )
+    .await;
     assert_eq!(status, 200);
     assert_eq!(
         stand_in.request(0).1["messages"][0]["content"][1],
@@ -614,7 +628,11 @@ async fn images_reach_each_provider_in_its_own_shape() {
         "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 2}
     }))])
     .await;
-    let (state, token) = gateway(Arc::new(GoogleProvider), &stand_in, "google/gemini-3.8-flash");
+    let (state, token) = gateway(
+        Arc::new(GoogleProvider),
+        &stand_in,
+        "google/gemini-3.8-flash",
+    );
     let (status, _) = send(
         &state,
         &token,
@@ -636,7 +654,12 @@ async fn images_reach_each_provider_in_its_own_shape() {
 fn anthropic_sse(events: &[Value]) -> Vec<String> {
     events
         .iter()
-        .map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap()))
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            )
+        })
         .collect()
 }
 
@@ -743,16 +766,26 @@ async fn a_claude_stream_reaches_an_openai_client_as_tool_call_deltas_and_one_us
     assert_eq!(
         streamed_calls(&payloads),
         // The first call is index 0 although Claude streamed it as block 1, after thinking.
-        [(0, "toolu_s1".into(), "read_file".into(), "{\"path\":\"stats.py\"}".into())]
+        [(
+            0,
+            "toolu_s1".into(),
+            "read_file".into(),
+            "{\"path\":\"stats.py\"}".into()
+        )]
     );
     assert!(payloads
         .iter()
         .any(|p| p["choices"][0]["finish_reason"] == "tool_calls"));
     // Thinking never leaks into OpenAI content, and nothing renders as an empty delta.
-    assert!(!body.contains("sig-stream") && !body.contains("thinking"), "{body}");
     assert!(
-        !payloads.iter().any(|p| p["choices"][0]["delta"] == json!({})
-            && p["choices"][0]["finish_reason"].is_null()),
+        !body.contains("sig-stream") && !body.contains("thinking"),
+        "{body}"
+    );
+    assert!(
+        !payloads
+            .iter()
+            .any(|p| p["choices"][0]["delta"] == json!({})
+                && p["choices"][0]["finish_reason"].is_null()),
         "{body}"
     );
 
@@ -761,7 +794,10 @@ async fn a_claude_stream_reaches_an_openai_client_as_tool_call_deltas_and_one_us
     assert_eq!(usage.len(), 1, "{body}");
     assert_eq!(usage[0]["choices"], json!([]));
     assert_eq!(usage[0]["usage"]["prompt_tokens"], 150);
-    assert_eq!(usage[0]["usage"]["prompt_tokens_details"]["cached_tokens"], 30);
+    assert_eq!(
+        usage[0]["usage"]["prompt_tokens_details"]["cached_tokens"],
+        30
+    );
     assert_eq!(usage[0]["usage"]["completion_tokens"], 25);
     assert_eq!(usage[0]["usage"]["total_tokens"], 175);
     assert!(body.trim_end().ends_with("data: [DONE]"));
@@ -780,7 +816,11 @@ async fn a_claude_stream_reaches_an_openai_client_as_tool_call_deltas_and_one_us
 #[tokio::test]
 async fn a_gemini_stream_reaches_an_openai_client_as_two_calls_with_their_signature() {
     let stand_in = StandIn::start(vec![Reply::Sse(gemini_streamed_tool_calls())]).await;
-    let (state, token) = gateway(Arc::new(GoogleProvider), &stand_in, "google/gemini-3.8-flash");
+    let (state, token) = gateway(
+        Arc::new(GoogleProvider),
+        &stand_in,
+        "google/gemini-3.8-flash",
+    );
     let (status, body) = send(
         &state,
         &token,
@@ -812,7 +852,10 @@ async fn a_gemini_stream_reaches_an_openai_client_as_two_calls_with_their_signat
     let usage = usage_chunks(&payloads);
     assert_eq!(usage.len(), 1, "{body}");
     assert_eq!(usage[0]["usage"]["prompt_tokens"], 90);
-    assert_eq!(usage[0]["usage"]["completion_tokens"], 20, "thinking is billed output");
+    assert_eq!(
+        usage[0]["usage"]["completion_tokens"], 20,
+        "thinking is billed output"
+    );
 }
 
 #[tokio::test]
@@ -843,7 +886,10 @@ async fn an_openai_stream_forwards_the_providers_usage_once_and_only_when_asked(
     .await;
     assert_eq!(status, 200);
     let usage = usage_chunks(&sse_payloads(&body)).len();
-    assert_eq!(usage, 1, "the provider's own chunk, not a second one: {body}");
+    assert_eq!(
+        usage, 1,
+        "the provider's own chunk, not a second one: {body}"
+    );
 
     // The gateway asks upstream for usage either way (billing never estimates), but a
     // client that did not ask is not sent it.
@@ -864,7 +910,11 @@ async fn an_openai_stream_forwards_the_providers_usage_once_and_only_when_asked(
 #[tokio::test]
 async fn a_gemini_stream_reaches_an_anthropic_client_as_tool_use_blocks() {
     let stand_in = StandIn::start(vec![Reply::Sse(gemini_streamed_tool_calls())]).await;
-    let (state, token) = gateway(Arc::new(GoogleProvider), &stand_in, "google/gemini-3.8-flash");
+    let (state, token) = gateway(
+        Arc::new(GoogleProvider),
+        &stand_in,
+        "google/gemini-3.8-flash",
+    );
     let (status, body) = send(
         &state,
         &token,
@@ -887,7 +937,10 @@ async fn a_gemini_stream_reaches_an_anthropic_client_as_tool_use_blocks() {
         .filter(|p| p["delta"]["type"] == "input_json_delta")
         .map(|p| p["delta"]["partial_json"].as_str().unwrap())
         .collect();
-    assert_eq!(fragments, ["{\"path\":\"stats.py\"}", "{\"path\":\"test_stats.py\"}"]);
+    assert_eq!(
+        fragments,
+        ["{\"path\":\"stats.py\"}", "{\"path\":\"test_stats.py\"}"]
+    );
     let stop = payloads
         .iter()
         .find(|p| p["type"] == "message_delta")
@@ -898,7 +951,10 @@ async fn a_gemini_stream_reaches_an_anthropic_client_as_tool_use_blocks() {
     // the tool_use and tool_result paired as functionCall / functionResponse.
     let (_, upstream) = stand_in.request(0);
     let wire = text_of(&upstream);
-    assert!(!wire.contains("thinking") && !wire.contains("tool_use"), "{wire}");
+    assert!(
+        !wire.contains("thinking") && !wire.contains("tool_use"),
+        "{wire}"
+    );
     assert_eq!(
         upstream["contents"][2]["parts"][0]["functionResponse"]["name"],
         "Read"
@@ -946,7 +1002,11 @@ async fn a_claude_stream_reaches_an_anthropic_client_with_its_thinking_block_and
 #[tokio::test]
 async fn lq036_a_retired_model_is_refused_with_410_on_both_surfaces_without_an_upstream_call() {
     let stand_in = StandIn::start(vec![Reply::Json(gemini_function_call_reply())]).await;
-    let (state, token) = gateway(Arc::new(GoogleProvider), &stand_in, "google/gemini-3.8-flash");
+    let (state, token) = gateway(
+        Arc::new(GoogleProvider),
+        &stand_in,
+        "google/gemini-3.8-flash",
+    );
     for (path, body) in [
         (
             "/v1/chat/completions",
@@ -984,8 +1044,15 @@ async fn lq036_a_retired_model_is_refused_with_410_on_both_surfaces_without_an_u
         &json!({"model": "google/gemini-2.5-pro", "messages": [{"role": "user", "content": "pong"}]}),
     )
     .await;
-    assert!(response.contains("google/gemini-3.1-pro-preview"), "{response}");
-    assert_eq!(stand_in.calls(), 0, "no retired request may reach a provider");
+    assert!(
+        response.contains("google/gemini-3.1-pro-preview"),
+        "{response}"
+    );
+    assert_eq!(
+        stand_in.calls(),
+        0,
+        "no retired request may reach a provider"
+    );
     assert!(
         state.health.is_available("google"),
         "a refusal is not the provider's failure"
@@ -995,7 +1062,11 @@ async fn lq036_a_retired_model_is_refused_with_410_on_both_surfaces_without_an_u
 #[tokio::test]
 async fn lq040_whitespace_only_messages_and_bad_tool_names_are_refused_before_any_provider() {
     let stand_in = StandIn::start(vec![Reply::Json(gemini_function_call_reply())]).await;
-    let (state, token) = gateway(Arc::new(GoogleProvider), &stand_in, "google/gemini-3.8-flash");
+    let (state, token) = gateway(
+        Arc::new(GoogleProvider),
+        &stand_in,
+        "google/gemini-3.8-flash",
+    );
     let cases = [
         (
             "/v1/chat/completions",
@@ -1043,7 +1114,10 @@ async fn lq040_whitespace_only_messages_and_bad_tool_names_are_refused_before_an
         let error: Value = serde_json::from_str(&response).unwrap();
         assert_eq!(error["error"]["type"], "invalid_request");
         assert!(
-            error["error"]["message"].as_str().unwrap().contains(expected),
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(expected),
             "{response}"
         );
     }

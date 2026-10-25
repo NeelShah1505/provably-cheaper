@@ -4800,7 +4800,10 @@ mod tests {
             ..usage_only.clone()
         };
         let payload = openai_stream_payload(&request_id, "m", &finishing, false).unwrap();
-        assert!(payload.contains("\"finish_reason\":\"stop\"") && !payload.contains("usage"), "{payload}");
+        assert!(
+            payload.contains("\"finish_reason\":\"stop\"") && !payload.contains("usage"),
+            "{payload}"
+        );
 
         // Another provider's usage or thinking event has nothing to say in OpenAI's shape.
         let anthropic_usage = crate::types::StreamChunk {

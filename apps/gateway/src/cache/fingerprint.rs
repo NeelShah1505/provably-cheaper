@@ -90,11 +90,19 @@ pub fn compute(request: &NormalizedRequest, org_id: Uuid) -> Fingerprint {
                 }
             }
         }
-        optional(&mut hasher, b"name", message.name.as_deref().map(str::as_bytes));
+        optional(
+            &mut hasher,
+            b"name",
+            message.name.as_deref().map(str::as_bytes),
+        );
         optional(
             &mut hasher,
             b"tool_calls",
-            message.tool_calls.as_ref().map(|c| c.to_string().into_bytes()).as_deref(),
+            message
+                .tool_calls
+                .as_ref()
+                .map(|c| c.to_string().into_bytes())
+                .as_deref(),
         );
         optional(
             &mut hasher,
@@ -104,8 +112,16 @@ pub fn compute(request: &NormalizedRequest, org_id: Uuid) -> Fingerprint {
     }
 
     // Sampling parameters change the output distribution, so they change the identity.
-    field(&mut hasher, b"temperature", format_option(request.temperature).as_bytes());
-    field(&mut hasher, b"top_p", format_option(request.top_p).as_bytes());
+    field(
+        &mut hasher,
+        b"temperature",
+        format_option(request.temperature).as_bytes(),
+    );
+    field(
+        &mut hasher,
+        b"top_p",
+        format_option(request.top_p).as_bytes(),
+    );
     field(
         &mut hasher,
         b"max_tokens",
@@ -118,12 +134,20 @@ pub fn compute(request: &NormalizedRequest, org_id: Uuid) -> Fingerprint {
     optional(
         &mut hasher,
         b"response_format",
-        request.response_format.as_ref().map(|f| f.to_string().into_bytes()).as_deref(),
+        request
+            .response_format
+            .as_ref()
+            .map(|f| f.to_string().into_bytes())
+            .as_deref(),
     );
     optional(
         &mut hasher,
         b"stop",
-        request.stop.as_ref().map(|s| s.to_string().into_bytes()).as_deref(),
+        request
+            .stop
+            .as_ref()
+            .map(|s| s.to_string().into_bytes())
+            .as_deref(),
     );
     count(&mut hasher, b"tools", request.tools.len());
     for tool in &request.tools {
@@ -132,7 +156,11 @@ pub fn compute(request: &NormalizedRequest, org_id: Uuid) -> Fingerprint {
     optional(
         &mut hasher,
         b"tool_choice",
-        request.tool_choice.as_ref().map(|c| c.to_string().into_bytes()).as_deref(),
+        request
+            .tool_choice
+            .as_ref()
+            .map(|c| c.to_string().into_bytes())
+            .as_deref(),
     );
 
     // Unmodelled parameters (seed, logit_bias, ...) also change the answer. `extra` is a
@@ -528,7 +556,9 @@ mod tests {
         assert_ne!(base, compute(&turn("alpha", "{\"p\":\"b\"}"), org()));
         // An Anthropic tool_result block kept as a part (a request built from blocks).
         let block = |output: &str| {
-            with_user_parts(vec![serde_json::json!({"type": "tool_result", "tool_use_id": "t", "content": output})])
+            with_user_parts(vec![
+                serde_json::json!({"type": "tool_result", "tool_use_id": "t", "content": output}),
+            ])
         };
         assert_ne!(compute(&block("one"), org()), compute(&block("two"), org()));
     }
@@ -536,23 +566,36 @@ mod tests {
     #[test]
     fn a005_field_boundaries_are_unambiguous() {
         // Version 1 separated fields with bytes that can appear in content.
-        let split = |a: &str, b: &str| with_user_parts(vec![
-            serde_json::json!({"type": "text", "text": a}),
-            serde_json::json!({"type": "text", "text": b}),
-        ]);
-        assert_ne!(compute(&split("ab", "c"), org()), compute(&split("a", "bc"), org()));
+        let split = |a: &str, b: &str| {
+            with_user_parts(vec![
+                serde_json::json!({"type": "text", "text": a}),
+                serde_json::json!({"type": "text", "text": b}),
+            ])
+        };
+        assert_ne!(
+            compute(&split("ab", "c"), org()),
+            compute(&split("a", "bc"), org())
+        );
         let mut chose = NormalizedRequest::simple("gpt-4o", "hi");
         chose.tool_choice = Some(serde_json::json!("required"));
-        assert_ne!(compute(&chose, org()), compute(&NormalizedRequest::simple("gpt-4o", "hi"), org()));
+        assert_ne!(
+            compute(&chose, org()),
+            compute(&NormalizedRequest::simple("gpt-4o", "hi"), org())
+        );
         let mut formatted = NormalizedRequest::simple("gpt-4o", "hi");
         formatted.response_format = Some(serde_json::json!({"type": "json_object"}));
-        assert_ne!(compute(&formatted, org()), compute(&NormalizedRequest::simple("gpt-4o", "hi"), org()));
+        assert_ne!(
+            compute(&formatted, org()),
+            compute(&NormalizedRequest::simple("gpt-4o", "hi"), org())
+        );
     }
 
     #[test]
     fn a005_anthropic_only_parameters_and_thinking_blocks_change_the_key() {
         let original = |top_k: u32| crate::types::AnthropicOriginal {
-            params: [("top_k".to_string(), serde_json::json!(top_k))].into_iter().collect(),
+            params: [("top_k".to_string(), serde_json::json!(top_k))]
+                .into_iter()
+                .collect(),
             ..Default::default()
         };
         let a = NormalizedRequest {

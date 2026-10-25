@@ -257,7 +257,11 @@ pub fn parse_response_with_usage(
 /// One response tool call in exactly the canonical shape.
 fn canonical_call(call: &serde_json::Value, index: usize) -> serde_json::Value {
     let mut canonical = call.clone();
-    if canonical.get("id").and_then(|v| v.as_str()).is_none_or(str::is_empty) {
+    if canonical
+        .get("id")
+        .and_then(|v| v.as_str())
+        .is_none_or(str::is_empty)
+    {
         canonical["id"] = serde_json::json!(format!("call_{index}"));
     }
     canonical["type"] = serde_json::json!("function");
@@ -1121,7 +1125,8 @@ mod tests {
     // -----------------------------------------------------------------------------------
 
     fn tool_loop_with_passengers() -> NormalizedRequest {
-        let mut call = crate::types::canonical_tool_call("call_1", "read_file", "{\"path\":\"a.py\"}");
+        let mut call =
+            crate::types::canonical_tool_call("call_1", "read_file", "{\"path\":\"a.py\"}");
         // A Gemini thought signature from an earlier turn Gemini served.
         call["extra_content"] = serde_json::json!({"google": {"thought_signature": "EpYC"}});
         NormalizedRequest {
@@ -1201,7 +1206,9 @@ mod tests {
         );
         // On a request that is not streamed, OpenAI answers stream_options with a 400.
         request.stream = false;
-        assert!(build_body(&request, "gpt-4o").get("stream_options").is_none());
+        assert!(build_body(&request, "gpt-4o")
+            .get("stream_options")
+            .is_none());
     }
 
     #[test]

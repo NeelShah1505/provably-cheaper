@@ -263,7 +263,8 @@ fn tool_response_parts(
         .or(message.name.as_deref())
         .filter(|_| !id.is_empty() || message.name.is_some())
     else {
-        let mut parts = vec![serde_json::json!({"text": format!("[Output of tool call {id}]\n{output}")})];
+        let mut parts =
+            vec![serde_json::json!({"text": format!("[Output of tool call {id}]\n{output}")})];
         parts.extend(by_url);
         return parts;
     };
@@ -323,9 +324,9 @@ fn gemini_part(part: &serde_json::Value) -> Option<serde_json::Value> {
         Some("file") => {
             let data_url = part.pointer("/file/file_data").and_then(|d| d.as_str());
             match data_url.and_then(crate::types::parse_data_url) {
-                Some((mime_type, data)) => Some(
-                    serde_json::json!({"inlineData": {"mimeType": mime_type, "data": data}}),
-                ),
+                Some((mime_type, data)) => {
+                    Some(serde_json::json!({"inlineData": {"mimeType": mime_type, "data": data}}))
+                }
                 None => {
                     tracing::info!("dropping a file part Gemini cannot read (no inline data)");
                     None
@@ -338,7 +339,9 @@ fn gemini_part(part: &serde_json::Value) -> Option<serde_json::Value> {
                 .pointer("/input_audio/format")
                 .and_then(|f| f.as_str())
                 .unwrap_or("wav");
-            Some(serde_json::json!({"inlineData": {"mimeType": format!("audio/{format}"), "data": data}}))
+            Some(
+                serde_json::json!({"inlineData": {"mimeType": format!("audio/{format}"), "data": data}}),
+            )
         }
         other => {
             tracing::info!(part_type = ?other, "dropping a content part Gemini has no equivalent for");
@@ -349,7 +352,11 @@ fn gemini_part(part: &serde_json::Value) -> Option<serde_json::Value> {
 
 /// The media type of a file by its URL's extension, when it is a common one.
 fn mime_type_from_url(url: &str) -> Option<&'static str> {
-    let path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+    let path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
     let extension = path.rsplit('.').next()?;
     Some(match extension {
         "png" => "image/png",
@@ -558,8 +565,7 @@ pub fn parse_response(body: &serde_json::Value) -> Result<NormalizedResponse> {
                 .id
                 .clone()
                 .unwrap_or_else(|| synthesized_call_id(response_id, index as u32, &call.name));
-            let mut canonical =
-                crate::types::canonical_tool_call(&id, &call.name, &call.arguments);
+            let mut canonical = crate::types::canonical_tool_call(&id, &call.name, &call.arguments);
             if let Some(extra) = signature_extra(&call.signature) {
                 canonical["extra_content"] = extra;
             }
@@ -659,24 +665,23 @@ impl GeminiStream {
         let usage = json.get("usageMetadata").map(parse_usage);
 
         let response_id = self.response_id.clone().unwrap_or_default();
-        let mut tool_calls: Vec<ToolCallDelta> = calls
-            .into_iter()
-            .map(|call| {
-                let index = self.calls;
-                self.calls += 1;
-                ToolCallDelta {
-                    index,
-                    id: Some(
-                        call.id
-                            .clone()
-                            .unwrap_or_else(|| synthesized_call_id(&response_id, index, &call.name)),
-                    ),
-                    name: Some(call.name.clone()),
-                    arguments_fragment: call.arguments.clone(),
-                    extra_content: signature_extra(&call.signature),
-                }
-            })
-            .collect();
+        let mut tool_calls: Vec<ToolCallDelta> =
+            calls
+                .into_iter()
+                .map(|call| {
+                    let index = self.calls;
+                    self.calls += 1;
+                    ToolCallDelta {
+                        index,
+                        id: Some(call.id.clone().unwrap_or_else(|| {
+                            synthesized_call_id(&response_id, index, &call.name)
+                        })),
+                        name: Some(call.name.clone()),
+                        arguments_fragment: call.arguments.clone(),
+                        extra_content: signature_extra(&call.signature),
+                    }
+                })
+                .collect();
         // Gemini reports STOP after calling a function; OpenAI clients look for
         // `tool_calls` before running the tool.
         if self.calls > 0 && finish_reason.as_deref() == Some("stop") {
@@ -1204,7 +1209,10 @@ mod tests {
                 ]}
             ])
         );
-        assert_eq!(body["systemInstruction"]["parts"][0]["text"], "You are a coding agent.");
+        assert_eq!(
+            body["systemInstruction"]["parts"][0]["text"],
+            "You are a coding agent."
+        );
         // Gemini rejects fields it does not know, such as OpenAI's `strict`.
         assert_eq!(
             body["tools"][0]["functionDeclarations"][0],
@@ -1216,13 +1224,18 @@ mod tests {
     fn a_call_made_by_another_model_gets_the_stand_in_signature_only_on_gemini_3() {
         let request = tool_loop(signed_call("call_1", None), Content::Text("ok".into()));
         let body = build_body(&request, "google/gemini-3.8-flash");
-        assert_eq!(body["contents"][1]["parts"][0]["thoughtSignature"], DUMMY_THOUGHT_SIGNATURE);
+        assert_eq!(
+            body["contents"][1]["parts"][0]["thoughtSignature"],
+            DUMMY_THOUGHT_SIGNATURE
+        );
         // Older models neither need a signature nor know call ids.
         let body = build_body(&request, "gemini-2.0-flash");
         let part = &body["contents"][1]["parts"][0];
         assert!(part.get("thoughtSignature").is_none(), "{part}");
         assert!(part["functionCall"].get("id").is_none(), "{part}");
-        assert!(body["contents"][2]["parts"][0]["functionResponse"].get("id").is_none());
+        assert!(body["contents"][2]["parts"][0]["functionResponse"]
+            .get("id")
+            .is_none());
     }
 
     #[test]
@@ -1271,7 +1284,10 @@ mod tests {
             ..NormalizedRequest::simple("google/gemini-3.8-flash", "")
         };
         let body = build_body(&next, "google/gemini-3.8-flash");
-        assert_eq!(body["contents"][1]["parts"][0]["thoughtSignature"], "EpYCsigFromGoogle");
+        assert_eq!(
+            body["contents"][1]["parts"][0]["thoughtSignature"],
+            "EpYCsigFromGoogle"
+        );
         assert_eq!(
             body["contents"][2]["parts"][0]["functionResponse"],
             serde_json::json!({"name": "get_weather", "id": "call_1503061", "response": {"output": "18C"}})
@@ -1315,7 +1331,10 @@ mod tests {
     fn a_failed_tool_reports_under_error_and_an_unknown_call_goes_as_text() {
         let request = tool_loop(
             signed_call("call_1", Some("s")),
-            Content::Text(format!("{}permission denied", crate::types::TOOL_ERROR_MARKER)),
+            Content::Text(format!(
+                "{}permission denied",
+                crate::types::TOOL_ERROR_MARKER
+            )),
         );
         let body = build_body(&request, "google/gemini-3.8-flash");
         assert_eq!(
@@ -1335,9 +1354,18 @@ mod tests {
     fn tool_choice_becomes_function_calling_config() {
         let mut request = tool_loop(signed_call("call_1", Some("s")), Content::Text("r".into()));
         for (choice, expected) in [
-            (serde_json::json!("auto"), serde_json::json!({"mode": "AUTO"})),
-            (serde_json::json!("required"), serde_json::json!({"mode": "ANY"})),
-            (serde_json::json!("none"), serde_json::json!({"mode": "NONE"})),
+            (
+                serde_json::json!("auto"),
+                serde_json::json!({"mode": "AUTO"}),
+            ),
+            (
+                serde_json::json!("required"),
+                serde_json::json!({"mode": "ANY"}),
+            ),
+            (
+                serde_json::json!("none"),
+                serde_json::json!({"mode": "NONE"}),
+            ),
             (
                 serde_json::json!({"type": "function", "function": {"name": "read_file"}}),
                 serde_json::json!({"mode": "ANY", "allowedFunctionNames": ["read_file"]}),
@@ -1365,7 +1393,10 @@ mod tests {
         let first = parse_response(&body).unwrap();
         let second = parse_response(&body).unwrap();
         assert_eq!(first.content, "Checking.");
-        assert_eq!(first.tool_calls, second.tool_calls, "stable for the same response");
+        assert_eq!(
+            first.tool_calls, second.tool_calls,
+            "stable for the same response"
+        );
         let calls = first.tool_calls.unwrap();
         assert_ne!(calls[0]["id"], calls[1]["id"]);
         assert!(calls[0]["id"].as_str().unwrap().starts_with("call_"));
@@ -1383,14 +1414,21 @@ mod tests {
         let a = first[0].tool_call.as_ref().unwrap();
         let b = first[1].tool_call.as_ref().unwrap();
         assert_eq!((a.index, b.index), (0, 1));
-        assert_eq!(a.extra_content.as_ref().unwrap()["google"]["thought_signature"], "sig");
+        assert_eq!(
+            a.extra_content.as_ref().unwrap()["google"]["thought_signature"],
+            "sig"
+        );
         assert_eq!(b.arguments_fragment, "{\"k\":2}");
 
         let last = stream.chunks_for(
             r#"{"responseId":"r","candidates":[{"content":{"parts":[{"functionCall":{"name":"c","args":{}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1}}"#,
         );
         assert_eq!(last.len(), 1);
-        assert_eq!(last[0].tool_call.as_ref().unwrap().index, 2, "never index 0 again");
+        assert_eq!(
+            last[0].tool_call.as_ref().unwrap().index,
+            2,
+            "never index 0 again"
+        );
         assert_eq!(last[0].finish_reason.as_deref(), Some("tool_calls"));
         assert!(last[0].usage.is_some());
     }
