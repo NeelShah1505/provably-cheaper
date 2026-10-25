@@ -21,7 +21,8 @@
 -- capability flags, the source: "migration 0027" becomes "migration 0028") and lowers
 -- `is_active` on the ones it left offered that are retired or price aliases (3.7 Flash,
 -- 3 Flash Preview, the `-latest` names). Such a row is superseded once more, so the
--- history of what was billed when stays complete. Vertex rows are not touched here.
+-- history of what was billed when stays complete. Vertex rows are not re-priced here; the
+-- retired Vertex 2.5 ids are in the retired list only so it equals RETIRED_MODEL_IDS.
 --
 -- The lists below come from the official JSON, metering::pricing::RETIRED_MODEL_IDS and
 -- metering::pricing::PRICE_ALIASES. Unit tests (metering::pricing::official_prices) fail
@@ -173,6 +174,8 @@ CREATE TEMP TABLE retired_0028 (model_id VARCHAR(100) NOT NULL) ON COMMIT DROP;
 INSERT INTO retired_0028 VALUES
     ('google/gemini-2.5-flash'), ('gemini-2.5-flash'), ('google/gemini-2.5-flash-lite'), ('gemini-2.5-flash-lite'),
     ('google/gemini-2.5-pro'), ('gemini-2.5-pro'), ('google/gemini-2.0-flash'), ('gemini-2.0-flash'),
+    -- Vertex AI retired the 2.5 trio on 2026-10-20, and 0026 already deactivated these rows.
+    ('vertex/gemini-2.5-flash'), ('vertex/gemini-2.5-flash-lite'), ('vertex/gemini-2.5-pro'),
     ('google/gemini-2.0-flash-001'), ('gemini-2.0-flash-001'), ('google/gemini-2.0-flash-lite'), ('gemini-2.0-flash-lite'),
     ('google/gemini-2.0-flash-lite-001'), ('gemini-2.0-flash-lite-001'), ('google/gemini-1.5-flash'), ('gemini-1.5-flash'),
     ('google/gemini-1.5-pro'), ('gemini-1.5-pro'), ('google/gemini-3-pro-preview'), ('gemini-3-pro-preview'),

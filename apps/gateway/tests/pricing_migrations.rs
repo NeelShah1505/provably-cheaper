@@ -188,22 +188,16 @@ async fn current_row(conn: &mut sqlx::PgConnection, model_id: &str) -> PricingRo
     .unwrap_or_else(|| panic!("{model_id} has a current row"))
 }
 
+/// A row as production holds it: (id, provider, input, output, tier, context window,
+/// active, source).
+type ProductionRow<'a> = (&'a str, &'a str, i64, i64, &'a str, i32, bool, &'a str);
+
 /// Replace `model_id`'s current row with one shaped the way production holds it before
 /// any pricing correction: 0022/0023's pattern prices or discovery's placeholders, the
 /// column defaults for cache rates and the long-context band, a name that is not the
 /// provider's.
-#[allow(clippy::too_many_arguments)]
-async fn put_production_row(
-    conn: &mut sqlx::PgConnection,
-    model_id: &str,
-    provider: &str,
-    input: i64,
-    output: i64,
-    tier: &str,
-    context_window: i32,
-    active: bool,
-    source: &str,
-) {
+async fn put_production_row(conn: &mut sqlx::PgConnection, row: ProductionRow<'_>) {
+    let (model_id, provider, input, output, tier, context_window, active, source) = row;
     sqlx::query(
         "UPDATE model_pricing SET effective_to = NOW()
          WHERE model_id = $1 AND effective_to IS NULL",
@@ -255,7 +249,7 @@ async fn pq001_migration_0028_after_0027_bills_every_live_model_its_official_pri
 
     // (id, provider, input, output, tier, context, active, source) as production held them
     // on 2026-10-25 (docs/qa/2026-10-25-live, docs/pricing/2026-10-25-audit.md PQ-001).
-    let production: &[(&str, &str, i64, i64, &str, i32, bool, &str)] = &[
+    let production: &[ProductionRow] = &[
         // The models the live key requested or was served.
         (
             "anthropic/claude-sonnet-4-6",
@@ -532,11 +526,8 @@ async fn pq001_migration_0028_after_0027_bills_every_live_model_its_official_pri
             discovered,
         ),
     ];
-    for &(id, provider, input, output, tier, context, active, source) in production {
-        put_production_row(
-            &mut tx, id, provider, input, output, tier, context, active, source,
-        )
-        .await;
+    for &row in production {
+        put_production_row(&mut tx, row).await;
     }
     sqlx::query(
         "UPDATE model_pricing SET supports_chat = false

@@ -4544,17 +4544,18 @@ mod official_prices {
         let start = MIGRATION
             .find(&format!("INSERT INTO {table} VALUES"))
             .unwrap_or_else(|| panic!("the migration fills {table}"));
-        let values = &MIGRATION[start..];
-        let values = &values[..values.find(';').unwrap()];
         // The quoted strings of each parenthesised tuple; parentheses inside a quoted
-        // display name ("(floating alias)") are text, not tuple boundaries.
+        // display name ("(floating alias)") are text, not tuple boundaries, and so is a
+        // semicolon inside a quoted source ("verified 2026-10-25; migration 0028"): the
+        // statement ends at the first one outside a string.
         let (mut rows, mut tuple, mut text) = (Vec::new(), Vec::new(), None::<String>);
-        for c in values.chars() {
+        for c in MIGRATION[start..].chars() {
             match (&mut text, c) {
                 (Some(_), '\'') => tuple.push(text.take().unwrap()),
                 (Some(t), c) => t.push(c),
                 (None, '\'') => text = Some(String::new()),
                 (None, ')') => rows.push(std::mem::take(&mut tuple)),
+                (None, ';') => break,
                 _ => {}
             }
         }
