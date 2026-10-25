@@ -187,20 +187,41 @@ You should see all 5 containers in **healthy** / **running** state:
 
 ---
 
-## Step 6: Seed Database & Pricing Tables
+## Step 6: Seed Pricing and Create the First Owner
 
-The database migrations run automatically on gateway startup. Now populate model pricing and bootstrap data:
+The database migrations run automatically on gateway startup. Now populate model pricing:
 
 ```bash
 docker exec -i $(docker compose -f infra/docker-compose.self-hosted.yml ps -q postgres) \
   psql -U aegis -d aegis < scripts/seed.sql
 ```
 
-This creates:
-- **Default Organization**: `Development Org`
-- **Initial Admin User**: `dev@aegis.local` / `aegis-development-password`
-- **Pre-configured Test Key**: `aegis_sk_dev_test_key_00000000000000000000000000000000000000000000`
-- **Model Pricing Table**: Exact micro-cent pricing for 30+ models (OpenAI, Anthropic, Gemini, DeepSeek, etc.).
+Run this way, the script loads the model pricing table only. It skips the development
+organisation, user and API key, because their credentials are published in this repository:
+on a server they would be a platform-admin login anyone can read (decision D-022). Never pass
+`-v i_am_local_dev=yes` on a server.
+
+Then create the first owner:
+
+1. Open `http://<SERVER_IP>:3000/signup` and sign up with your own email and a passphrase of
+   at least 12 characters. This creates your account and an organisation you own.
+2. Only if this account must also manage every organisation (platform admin, `/api/admin/*`),
+   grant that in the database. The API never grants it, on purpose:
+
+```bash
+docker exec -i $(docker compose -f infra/docker-compose.self-hosted.yml ps -q postgres) \
+  psql -U aegis -d aegis -c "UPDATE users SET is_admin = true WHERE email = 'you@your-company.com';"
+```
+
+> [!IMPORTANT]
+> **Upgrading a server where the old seed ran?** Migration 0030 revokes the seed's API key
+> and disables `dev@aegis.local` while it still has the published password. Sign up as above,
+> then, if the `Development Org` holds data you need, make your new account its owner:
+>
+> ```bash
+> docker exec -i $(docker compose -f infra/docker-compose.self-hosted.yml ps -q postgres) \
+>   psql -U aegis -d aegis -c "INSERT INTO org_memberships (org_id, user_id, role) SELECT '00000000-0000-0000-0000-000000000010', id, 'owner' FROM users WHERE email = 'you@your-company.com' ON CONFLICT (org_id, user_id) DO NOTHING;"
+> ```
 
 ---
 
@@ -217,10 +238,11 @@ curl http://<SERVER_IP>:8080/health
 ```
 
 ### 2. Verify an LLM Request & Caching
-Test the gateway with the seeded API key:
+Create an API key in the dashboard (**API Keys**, see 3 below; the key is shown once), then
+test the gateway with it:
 ```bash
 curl -X POST http://<SERVER_IP>:8080/v1/chat/completions \
-  -H "Authorization: Bearer aegis_sk_dev_test_key_00000000000000000000000000000000000000000000" \
+  -H "Authorization: Bearer <YOUR_AEGIS_API_KEY>" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "mock/mock-premium",
@@ -234,7 +256,7 @@ Open your browser and visit:
 ```
 http://<SERVER_IP>:3000
 ```
-- Log in with `dev@aegis.local` / `aegis-development-password`.
+- Log in with the account you signed up with in Step 6.
 - Head to **Settings -> Providers** to add your company's live OpenAI / Anthropic / Google keys.
 - Create new scoped API keys for your engineering team in **API Keys**.
 
