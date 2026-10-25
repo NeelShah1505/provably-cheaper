@@ -2892,12 +2892,38 @@ pub fn is_retired(model_id: &str) -> bool {
 ///
 /// Seed models are appended in declaration order ([`PricingTable::seed_models`]), after
 /// the database's rows, so the table built from the result is the same on every replica.
+///
+/// A database row whose price is a placeholder — model discovery's guess, `UNVERIFIED` or
+/// "discovered, unpriced" ([`crate::engine::reachability::is_placeholder_source`]) — gives
+/// way to a seed row that carries a verified price for the same id. The database row used
+/// to win whatever it held, and since reachability excludes placeholder-priced models, an
+/// organisation whose only key was a provider the first discovery had guessed prices for
+/// (Z.ai, Qwen, ...) had no routable model at all while its requests were still billed at
+/// the guess (fix round 2 review). The database row's deactivation still holds (A-029):
+/// the seed row replaces the price, never an operator's decision to stop offering it.
 pub fn merge_with_seed(mut models: Vec<ModelPricing>) -> Vec<ModelPricing> {
+    use crate::engine::reachability::is_placeholder_source;
+    let seed_models = PricingTable::seed_models();
+    let verified_seed: std::collections::HashMap<&str, &ModelPricing> = seed_models
+        .iter()
+        .filter(|seed| !is_placeholder_source(&seed.source))
+        .map(|seed| (seed.model_id.as_str(), seed))
+        .collect();
+    for model in &mut models {
+        if !is_placeholder_source(&model.source) {
+            continue;
+        }
+        if let Some(seed) = verified_seed.get(model.model_id.as_str()) {
+            let still_active = model.is_active && seed.is_active;
+            *model = (*seed).clone();
+            model.is_active = still_active;
+        }
+    }
     let known: std::collections::HashSet<String> =
         models.iter().map(|m| m.model_id.clone()).collect();
-    for seed_model in PricingTable::seed_models() {
+    for seed_model in &seed_models {
         if !known.contains(&seed_model.model_id) {
-            models.push(seed_model);
+            models.push(seed_model.clone());
         }
     }
     for model in &mut models {
@@ -3441,6 +3467,49 @@ mod tests {
         assert!(merged
             .all()
             .any(|m| m.model_id == "anthropic/claude-sonnet-4-5"));
+    }
+
+    #[test]
+    fn a_verified_seed_price_supersedes_a_placeholder_database_row_but_not_its_deactivation() {
+        // Fix round 2 review: a database row discovery wrote at a guessed price kept
+        // winning over the seed's verified one — billed at the guess, and (as a
+        // placeholder) never routable, so an org whose only key was that provider's had
+        // no model to route to.
+        let seeded = table().get("openai/gpt-4o-mini").expect("seeded").clone();
+        for source in [
+            "Discovered via live openai /models endpoint 2026-09-02".to_string(),
+            format!("Discovered via live openai /models endpoint 2026-10-01 — {UNVERIFIED}"),
+        ] {
+            let mut guessed = seeded.clone();
+            guessed.input_per_mtok = MicroCents(2_500_000);
+            guessed.output_per_mtok = MicroCents(10_000_000);
+            guessed.source = source;
+            let merged = PricingTable::from_models(merge_with_seed(vec![guessed.clone()]));
+            let row = merged.get_exact("openai/gpt-4o-mini").unwrap();
+            assert_eq!(row.input_per_mtok, seeded.input_per_mtok);
+            assert_eq!(row.source, seeded.source);
+            assert!(row.is_active);
+
+            // An operator's deactivation of the placeholder row still holds.
+            guessed.is_active = false;
+            let merged = PricingTable::from_models(merge_with_seed(vec![guessed]));
+            let row = merged.get_exact("openai/gpt-4o-mini").unwrap();
+            assert_eq!(row.input_per_mtok, seeded.input_per_mtok);
+            assert!(!row.is_active);
+        }
+
+        // A verified database row is the database's business, whatever the seed says.
+        let mut operator = seeded.clone();
+        operator.input_per_mtok = MicroCents(123_456);
+        operator.source = "operator — verified 2026-10-26".to_string();
+        let merged = PricingTable::from_models(merge_with_seed(vec![operator]));
+        assert_eq!(
+            merged
+                .get_exact("openai/gpt-4o-mini")
+                .unwrap()
+                .input_per_mtok,
+            MicroCents(123_456)
+        );
     }
 
     #[test]

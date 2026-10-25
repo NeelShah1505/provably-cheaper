@@ -1227,7 +1227,14 @@ async fn execute_with_fallback(
         {
             Ok(response) => {
                 let elapsed_ms = attempt_started.elapsed().as_secs_f64() * 1_000.0;
-                learn_availability(state, reach, &attempt.model_id, Ok(())).await;
+                learn_availability(
+                    state,
+                    reach,
+                    &attempt.model_id,
+                    actual_provider.id(),
+                    Ok(()),
+                )
+                .await;
                 // Feeds both the graded health the router now reads and the per-provider
                 // latency series the Grafana panel always promised but could not deliver.
                 state
@@ -1252,7 +1259,14 @@ async fn execute_with_fallback(
             }
             Err(e) => {
                 record_provider_failure(state, actual_provider.id(), &e);
-                learn_availability(state, reach, &attempt.model_id, Err(&e)).await;
+                learn_availability(
+                    state,
+                    reach,
+                    &attempt.model_id,
+                    actual_provider.id(),
+                    Err(&e),
+                )
+                .await;
 
                 // Client-level 400 Bad Request will fail identically everywhere; other errors
                 // (e.g. 404 model not found, 401 unauthorized, 429 rate limited, 5xx) should
@@ -1374,13 +1388,21 @@ pub(crate) async fn load_org_reach(state: &AppState, org_id: Uuid, plan: &str) -
     }
 }
 
-/// After a provider call for `model_id` under `reach`'s scope: a "no such model" answer
-/// keeps the model out of routing for 24 h; a success clears an earlier one. Never a
-/// circuit event — a 4xx is the credential's business, not the provider's health (LQ-003).
+/// After a provider call for `model_id`, sent to `provider_id`, under `reach`'s scope: a
+/// "no such model" answer keeps the model out of routing for 24 h; a success clears an
+/// earlier one. Never a circuit event — a 4xx is the credential's business, not the
+/// provider's health (LQ-003).
+///
+/// Only a model the catalogue has a row for is marked. An unknown id is passed straight
+/// through (the router's unknown-model path) and is never a routing candidate or listed,
+/// so a mark for it achieves nothing — and since the `pool` scope is shared by every
+/// organisation without keys of its own, marking whatever id a request names let any
+/// tenant grow the map every pooled request reads (fix round 2 review).
 async fn learn_availability(
     state: &AppState,
     reach: &OrgReach,
     model_id: &str,
+    provider_id: &str,
     outcome: std::result::Result<(), &AegisError>,
 ) {
     match outcome {
@@ -1392,7 +1414,13 @@ async fn learn_availability(
             )
             .await;
         }
-        Err(e) if crate::engine::reachability::is_model_unavailable(e) => {
+        Err(e)
+            if state.pricing().get_exact(model_id).is_some()
+                && crate::engine::reachability::is_model_unavailable(
+                    e,
+                    crate::providers::native_model_id(provider_id, model_id),
+                ) =>
+        {
             crate::engine::reachability::mark_unavailable(
                 state.store.as_ref(),
                 &reach.scope,
@@ -1619,7 +1647,14 @@ async fn open_stream_with_fallback(
                     state
                         .health
                         .record_success_with_latency(actual_provider.id(), elapsed_ms);
-                    learn_availability(state, reach, &attempt.model_id, Ok(())).await;
+                    learn_availability(
+                        state,
+                        reach,
+                        &attempt.model_id,
+                        actual_provider.id(),
+                        Ok(()),
+                    )
+                    .await;
                     // For a stream, time-to-open *is* time-to-first-token from the
                     // client's point of view — the number a streaming client experiences
                     // as responsiveness, which total latency cannot express because a long
@@ -1653,7 +1688,14 @@ async fn open_stream_with_fallback(
                         continue;
                     }
                     record_provider_failure(state, actual_provider.id(), &e);
-                    learn_availability(state, reach, &attempt.model_id, Err(&e)).await;
+                    learn_availability(
+                        state,
+                        reach,
+                        &attempt.model_id,
+                        actual_provider.id(),
+                        Err(&e),
+                    )
+                    .await;
                     // Client-level 400 Bad Request will fail identically everywhere; other errors
                     // should proceed down the fallback chain.
                     if let AegisError::Provider { status, .. } = &e {
@@ -1943,6 +1985,18 @@ fn is_reasoning_model(model: &str) -> bool {
         || crate::providers::google::is_thinking_model(last)
 }
 
+/// The organisation's key that dispatch spends for `provider_id`: its first for that
+/// provider in `repo::list_credentials` order (oldest first). One function, so the
+/// credential test records a provider listing only for the key requests actually go out
+/// on (`management::test_provider`; fix round 2 review): an org can hold several keys per
+/// provider, from projects with access to different models.
+pub(crate) fn dispatch_credential<'a>(
+    creds: &'a [crate::db::repo::ProviderCredential],
+    provider_id: &str,
+) -> Option<&'a crate::db::repo::ProviderCredential> {
+    creds.iter().find(|c| c.provider == provider_id)
+}
+
 /// Find a credential for a provider: the organisation's own key first, ours second.
 /// If the organisation has configured BYOK provider credentials, requests are strictly
 /// scoped to their configured providers: missing credentials fail with a helpful error
@@ -1961,7 +2015,7 @@ pub(crate) async fn resolve_credential(
                 for c in &creds {
                     configured_list.push(c.provider.clone());
                 }
-                if let Some(stored) = creds.into_iter().find(|c| c.provider == provider_id) {
+                if let Some(stored) = dispatch_credential(&creds, provider_id).cloned() {
                     // Current master key first, then any previous one, so a rotation in
                     // progress never breaks a BYOK request (audit A-039).
                     let plaintext = state

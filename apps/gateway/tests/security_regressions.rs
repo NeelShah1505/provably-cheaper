@@ -2614,6 +2614,20 @@ async fn pq_migration_tx(pool: &PgPool) -> sqlx::Transaction<'static, sqlx::Post
     tx
 }
 
+/// The replays' lock, held by a test that commits rows to `model_pricing` (a probe row,
+/// the credential test's discovered rows) from before its first write until after its
+/// cleanup. Hold the returned transaction for that long; dropping it releases the lock.
+///
+/// A replay counts and fingerprints the whole current catalogue inside one READ
+/// COMMITTED transaction, so a row another test committed between two of its reads —
+/// pq015's discovered row, pq003's probe — failed "migration 0028 is idempotent" at random
+/// (3 runs in 10, fix round 2 review). REPEATABLE READ in the replay is no cure: its
+/// snapshot is taken by the statement that waits for this lock, so a writer that held the
+/// lock would leave rows the replay's UPDATEs could fail to serialise against.
+async fn pq_catalogue_write_lock(pool: &PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    pq_migration_tx(pool).await
+}
+
 /// Put a live-catalogue row in place of whatever current row `model_id` has, as model
 /// discovery or migrations 0022/0023 left it in production.
 async fn pq_insert_live_row(
@@ -3491,6 +3505,7 @@ async fn pq003_a_model_deactivated_in_the_database_still_prices_after_a_refresh(
     // A model an operator deactivated. `load_pricing` used to skip it, so it vanished
     // from the table and an explicit request for it was passed through unpriced and
     // metered at $0 while the provider billed it.
+    let catalogue_lock = pq_catalogue_write_lock(&pool).await;
     let model_id = format!("openai/pq003-probe-{}", uuid::Uuid::new_v4().simple());
     sqlx::query(
         "INSERT INTO model_pricing
@@ -3527,6 +3542,7 @@ async fn pq003_a_model_deactivated_in_the_database_still_prices_after_a_refresh(
         .bind(&model_id)
         .execute(&pool)
         .await;
+    drop(catalogue_lock);
 }
 
 #[tokio::test]
@@ -4360,6 +4376,44 @@ async fn reach_catalogue_entry(
 
 const REACH_VIRTUAL: [&str; 5] = ["auto", "economy", "speed", "quality", "balanced"];
 
+/// The model a credential-gap substitution must serve for `requested`: the cheapest chat
+/// model an organisation with keys for `providers` and these listings can reach, at
+/// `requested`'s tier or above (`engine::router::passthrough_capped`, the rule
+/// `openai_compat::alternates_for` follows).
+fn reach_cheapest_at_or_above(
+    state: &AppState,
+    requested: &str,
+    providers: &[&str],
+    evidence: &aegis_gateway::engine::reachability::Evidence,
+) -> String {
+    let pricing = state.pricing();
+    let tier = pricing.get(requested).expect("priced").tier;
+    let configured: std::collections::HashSet<String> =
+        providers.iter().map(|p| p.to_string()).collect();
+    pricing
+        .all()
+        .filter(|m| m.tier >= tier && m.supports_chat)
+        .filter(|m| {
+            aegis_gateway::engine::reachability::reasons(
+                m,
+                &pricing,
+                Some(&configured),
+                Some(evidence),
+                None,
+                aegis_gateway::engine::reachability::Surface::Chat,
+            )
+            .is_empty()
+        })
+        .min_by(|a, b| {
+            a.blended_per_mtok()
+                .cmp(&b.blended_per_mtok())
+                .then_with(|| a.model_id.cmp(&b.model_id))
+        })
+        .expect("something is reachable")
+        .model_id
+        .clone()
+}
+
 #[tokio::test]
 async fn pq015_a_discovered_unpriced_id_is_recorded_but_never_billed_listed_or_routed() {
     let Some(pool) = common::test_pool().await else {
@@ -4367,6 +4421,8 @@ async fn pq015_a_discovered_unpriced_id_is_recorded_but_never_billed_listed_or_r
             "pq015_a_discovered_unpriced_id_is_recorded_but_never_billed_listed_or_routed",
         );
     };
+    // The credential test commits discovered rows to the shared catalogue.
+    let catalogue_lock = pq_catalogue_write_lock(&pool).await;
     let unique = &uuid::Uuid::new_v4().simple().to_string()[..10];
     let unpriced = format!("gpt-reach-{unique}");
     let tts = format!("tts-reach-{unique}");
@@ -4475,6 +4531,7 @@ async fn pq015_a_discovered_unpriced_id_is_recorded_but_never_billed_listed_or_r
         .execute(&pool)
         .await
         .unwrap();
+    drop(catalogue_lock);
     cleanup(&pool, &fixture).await;
 }
 
@@ -4523,8 +4580,10 @@ async fn lq004_an_org_whose_google_listing_lacks_gemini_2_5_pro_sees_it_not_list
     assert!(!listed.contains(&"google/gemini-2.5-pro".to_string()));
 
     // The router does not choose what the key cannot call: a request naming 3.6 Flash (no
-    // hint) is served by a model the listing has — the router's substitution rule, best
-    // available and never weaker — and says why. Google is never sent 3.6.
+    // hint) is served by a model the listing has — the cheapest one at 3.6 Flash's tier or
+    // above, never weaker and never dearer than it needs to be (fix round 2 review: the
+    // "best available" rule served it on 3.1 Pro Preview) — and says why. Google is never
+    // sent 3.6.
     let request = axum::http::Request::builder()
         .method("POST")
         .uri("/v1/chat/completions")
@@ -4547,9 +4606,25 @@ async fn lq004_an_org_whose_google_listing_lacks_gemini_2_5_pro_sees_it_not_list
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_string();
+    let mut evidence = aegis_gateway::engine::reachability::Evidence::default();
+    evidence.add_listing(
+        "google",
+        [
+            "gemini-3.8-flash".to_string(),
+            "gemini-3.1-pro-preview".to_string(),
+        ],
+    );
+    let cheapest =
+        reach_cheapest_at_or_above(&state, "google/gemini-3.6-flash", &["google"], &evidence);
+    assert_eq!(served, cheapest, "{explanation}");
+    let pricing = state.pricing();
     assert!(
-        ["google/gemini-3.8-flash", "google/gemini-3.1-pro-preview"].contains(&served.as_str()),
-        "{served}: {explanation}"
+        pricing.get(&served).unwrap().blended_per_mtok()
+            <= pricing
+                .get("google/gemini-3.1-pro-preview")
+                .unwrap()
+                .blended_per_mtok(),
+        "{served} is dearer than the listed alternative: {explanation}"
     );
     assert!(
         explanation.contains("not in the model list google returns"),
@@ -4745,4 +4820,479 @@ async fn the_public_model_list_is_the_priced_chat_catalogue_without_tts_image_or
     assert!(reach_listed_ids(&state, None, "?all=true")
         .await
         .contains(&"openai/text-embedding-3-small".to_string()));
+}
+
+// ---------------------------------------------------------------------------------------
+// Reachability, fix round 2: a credential gap is served like for like, marks need real
+// evidence and cannot be grown by a tenant, credential changes reset what was learned,
+// listings speak only for the key requests use, and no tenant sees another's discovery.
+// ---------------------------------------------------------------------------------------
+
+/// A loopback that answers as OpenAI (`…/chat/completions`), Anthropic (`…/messages`) and
+/// Google (anything else: `models/{model}:generateContent`). `seen` records the model of
+/// each OpenAI and Anthropic call and the path of each Google one.
+async fn reach_fake_any_provider() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback port");
+    let address = listener.local_addr().expect("bound address");
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorder = seen.clone();
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+        let seen = recorder.clone();
+        async move {
+            let path = uri.path().to_string();
+            let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let model = request["model"].as_str().unwrap_or_default().to_string();
+            if path.ends_with("/chat/completions") {
+                seen.lock().unwrap().push(model.clone());
+                Json(serde_json::json!({
+                    "id": "chatcmpl-reach", "object": "chat.completion", "model": model,
+                    "choices": [{"index": 0,
+                                 "message": {"role": "assistant", "content": "ok"},
+                                 "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5,
+                              "total_tokens": 15}
+                }))
+            } else if path.ends_with("/messages") {
+                seen.lock().unwrap().push(model.clone());
+                Json(serde_json::json!({
+                    "id": "msg_reach", "type": "message", "role": "assistant",
+                    "model": model, "content": [{"type": "text", "text": "ok"}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 10, "output_tokens": 5}
+                }))
+            } else {
+                seen.lock().unwrap().push(path);
+                Json(serde_json::json!({
+                    "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]},
+                                    "finishReason": "STOP"}],
+                    "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5,
+                                      "totalTokenCount": 15}
+                }))
+            }
+        }
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{address}"), seen)
+}
+
+/// Add a BYOK credential for `provider` at `base_url` to an existing organisation.
+async fn reach_add_credential(
+    pool: &PgPool,
+    state: &AppState,
+    fixture: &Fixture,
+    provider: &str,
+    base_url: &str,
+) -> uuid::Uuid {
+    let encrypted =
+        aegis_gateway::crypto::encrypt(&state.config.master_key, b"sk-reach-placeholder")
+            .expect("encrypt");
+    repo::create_credential(
+        pool,
+        fixture.org_id,
+        provider,
+        &encrypted,
+        Some("...lder"),
+        Some(base_url),
+        Some("reachability fake upstream"),
+        true,
+    )
+    .await
+    .expect("credential")
+    .id
+}
+
+/// A prompt the router never downgrades (complex), so only its substitution rule can move
+/// a request off the model it names.
+const REACH_COMPLEX_PROMPT: &str = "Analyze this stack trace, diagnose the root cause, and \
+     architect a fix that prevents the same class of bug across the codebase.";
+
+#[tokio::test]
+async fn lq004_a_named_model_the_keys_cannot_reach_is_served_like_for_like_never_by_a_frontier_model(
+) {
+    let Some(pool) = common::test_pool().await else {
+        return skip(
+            "lq004_a_named_model_the_keys_cannot_reach_is_served_like_for_like_never_by_a_frontier_model",
+        );
+    };
+    // Fix round 2 review: an org with OpenAI, Anthropic and Google keys whose Google
+    // listing lacks Gemini 3.6 Flash, or whose OpenAI key was told gpt-4.1 does not exist,
+    // had every non-exact request naming that model served by the most expensive model it
+    // could reach — Fable 5.1 or GPT-6 Astra at $10 / $50 — and billed so.
+    let (base, seen) = reach_fake_any_provider().await;
+    let state = streaming_state(pool.clone(), |_| {});
+    let (fixture, key) = org_with_byok_provider_endpoint(
+        &pool,
+        &state,
+        "reach-like-for-like",
+        "google",
+        &format!("{base}/v1beta"),
+    )
+    .await;
+    reach_add_credential(&pool, &state, &fixture, "openai", &format!("{base}/v1")).await;
+    reach_add_credential(&pool, &state, &fixture, "anthropic", &format!("{base}/v1")).await;
+    let listed_google = [
+        "gemini-3.8-flash".to_string(),
+        "gemini-3.1-pro-preview".to_string(),
+    ];
+    repo::record_provider_model_discovery(&pool, fixture.org_id, "google", &listed_google)
+        .await
+        .unwrap();
+    let scope = aegis_gateway::engine::reachability::credential_scope(fixture.org_id, true);
+    aegis_gateway::engine::reachability::mark_unavailable(
+        state.store.as_ref(),
+        &scope,
+        "openai/gpt-4.1",
+    )
+    .await;
+    let mut evidence = aegis_gateway::engine::reachability::Evidence::default();
+    evidence.add_listing("google", listed_google.iter().cloned());
+    evidence.unavailable.insert("openai/gpt-4.1".to_string());
+
+    let pricing = state.pricing();
+    // The frontier models are within reach: the old rule would have chosen one.
+    let configured: std::collections::HashSet<String> = ["openai", "anthropic", "google"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    for frontier in ["anthropic/claude-fable-5-1", "openai/gpt-6-astra"] {
+        assert!(aegis_gateway::engine::reachability::reasons(
+            pricing.get(frontier).unwrap(),
+            &pricing,
+            Some(&configured),
+            Some(&evidence),
+            None,
+            aegis_gateway::engine::reachability::Surface::Chat,
+        )
+        .is_empty());
+    }
+
+    for (requested, reason) in [
+        (
+            "google/gemini-3.6-flash",
+            "not in the model list google returns",
+        ),
+        (
+            "openai/gpt-4.1",
+            "does not exist for your organisation's key",
+        ),
+    ] {
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("authorization", format!("Bearer {key}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::json!({
+                    "model": requested,
+                    "messages": [{"role": "user", "content": REACH_COMPLEX_PROMPT}]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let response = build_router(state.clone()).oneshot(request).await.unwrap();
+        let status = response.status();
+        let served = pq_header(response.headers(), "x-aegis-model").to_string();
+        let explanation = response
+            .headers()
+            .get("x-aegis-routing-explanation")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert_eq!(status, StatusCode::OK, "{requested}: {explanation}");
+        let expected = reach_cheapest_at_or_above(
+            &state,
+            requested,
+            &["openai", "anthropic", "google"],
+            &evidence,
+        );
+        assert_eq!(served, expected, "{requested}: {explanation}");
+        let served_model = pricing.get(&served).unwrap();
+        let requested_model = pricing.get(requested).unwrap();
+        assert!(served_model.tier >= requested_model.tier, "never weaker");
+        for frontier in ["anthropic/claude-fable-5-1", "openai/gpt-6-astra"] {
+            assert!(
+                served_model.blended_per_mtok() < pricing.get(frontier).unwrap().blended_per_mtok(),
+                "{requested} was routed up to {served}"
+            );
+        }
+        assert!(explanation.contains(reason), "{explanation}");
+    }
+    // Neither unreachable model was sent upstream.
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        seen.iter()
+            .all(|call| !call.contains("gemini-3.6-flash") && call != "gpt-4.1"),
+        "{seen:?}"
+    );
+
+    cleanup(&pool, &fixture).await;
+}
+
+#[tokio::test]
+async fn lq004_a_404_for_an_id_the_catalogue_does_not_know_marks_nothing() {
+    let Some(pool) = common::test_pool().await else {
+        return skip("lq004_a_404_for_an_id_the_catalogue_does_not_know_marks_nothing");
+    };
+    // Fix round 2 review: every model-not-found answer was marked, unknown ids included,
+    // and every org without keys of its own shares the `pool` scope — a tenant looping
+    // random 1-2 KB model names grew a map every pooled request reads and parses.
+    let unique = uuid::Uuid::new_v4().simple().to_string();
+    let unknown = format!("gpt-nonexistent-{unique}");
+    let fake = reach_fake_openai(&[]).await;
+    fake.missing.lock().unwrap().insert(unknown.clone());
+    let mut state = streaming_state(pool.clone(), |_| {});
+    if let Some(redis) = common::test_redis_store().await {
+        state.store = Arc::new(redis);
+    }
+    let (fixture, key) =
+        org_with_byok_endpoint(&pool, &state, "reach-unknown-404", &fake.base_url).await;
+    let scope = aegis_gateway::engine::reachability::credential_scope(fixture.org_id, true);
+
+    let (status, _, body) = pq_send(
+        &state,
+        &key,
+        "/v1/chat/completions",
+        serde_json::json!({
+            "model": format!("openai/{unknown}"),
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(fake.calls.lock().unwrap().as_slice(), [unknown.clone()]);
+    assert!(
+        state
+            .store
+            .get(&format!("aegis:model_unavailable:{scope}"))
+            .await
+            .unwrap()
+            .is_none(),
+        "nothing is written for an id no surface would ever offer"
+    );
+
+    // A 404 for a model the catalogue prices still marks it.
+    fake.missing.lock().unwrap().insert("gpt-4.1".to_string());
+    let (status, _, body) = pq_send(
+        &state,
+        &key,
+        "/v1/chat/completions",
+        serde_json::json!({
+            "model": "openai/gpt-4.1",
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let marks =
+        aegis_gateway::engine::reachability::load_unavailable(state.store.as_ref(), &scope).await;
+    assert_eq!(
+        marks,
+        ["openai/gpt-4.1".to_string()].into_iter().collect(),
+        "only the priced model is marked"
+    );
+
+    let _ = state
+        .store
+        .del(&format!("aegis:model_unavailable:{scope}"))
+        .await;
+    cleanup(&pool, &fixture).await;
+}
+
+#[tokio::test]
+async fn lq004_adding_or_deleting_a_providers_key_clears_what_the_old_key_was_told() {
+    let Some(pool) = common::test_pool().await else {
+        return skip("lq004_adding_or_deleting_a_providers_key_clears_what_the_old_key_was_told");
+    };
+    // Fix round 2 review: only a success cleared a mark, and a non-exact request for a
+    // marked model is never sent to it, so a replaced key stayed "unavailable" for a day.
+    let fake = reach_fake_openai(&[]).await;
+    let state = streaming_state(pool.clone(), |_| {});
+    let (fixture, _key) =
+        org_with_byok_endpoint(&pool, &state, "reach-key-change", &fake.base_url).await;
+    let headers = owner_session(&pool, &fixture).await;
+    let scope = aegis_gateway::engine::reachability::credential_scope(fixture.org_id, true);
+    let marks = || {
+        let store = state.store.clone();
+        let scope = scope.clone();
+        async move {
+            aegis_gateway::engine::reachability::load_unavailable(store.as_ref(), &scope).await
+        }
+    };
+    let mark_both = || {
+        let store = state.store.clone();
+        let scope = scope.clone();
+        async move {
+            for model in ["openai/gpt-4.1", "google/gemini-3.8-flash"] {
+                aegis_gateway::engine::reachability::mark_unavailable(
+                    store.as_ref(),
+                    &scope,
+                    model,
+                )
+                .await;
+            }
+        }
+    };
+
+    // Deleting the OpenAI key clears OpenAI's marks and nobody else's.
+    mark_both().await;
+    let credential = repo::list_credentials(&pool, fixture.org_id).await.unwrap()[0].id;
+    let response =
+        management::delete_provider(State(state.clone()), headers.clone(), Path(credential)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        marks().await,
+        ["google/gemini-3.8-flash".to_string()]
+            .into_iter()
+            .collect()
+    );
+
+    // So does adding one.
+    mark_both().await;
+    let response = management::create_provider(
+        State(state.clone()),
+        headers.clone(),
+        Json(management::CreateCredentialRequest {
+            provider: "openai".into(),
+            api_key: "sk-reach-new-key".into(),
+            base_url: None,
+            label: None,
+            is_default: None,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        marks().await,
+        ["google/gemini-3.8-flash".to_string()]
+            .into_iter()
+            .collect()
+    );
+
+    cleanup(&pool, &fixture).await;
+}
+
+#[tokio::test]
+async fn lq004_the_credential_test_records_a_listing_only_for_the_key_requests_go_out_on() {
+    let Some(pool) = common::test_pool().await else {
+        return skip(
+            "lq004_the_credential_test_records_a_listing_only_for_the_key_requests_go_out_on",
+        );
+    };
+    // Fix round 2 review: dispatch spends an org's first key for a provider; testing a
+    // second key, from a project with access to fewer models, recorded *its* listing as
+    // the org's reach while requests kept going out on the first.
+    let first = reach_fake_openai(&["gpt-4o-mini".to_string(), "gpt-4.1".to_string()]).await;
+    let second = reach_fake_openai(&["gpt-4o-mini".to_string()]).await;
+    let state = streaming_state(pool.clone(), |_| {});
+    let (fixture, _key) =
+        org_with_byok_endpoint(&pool, &state, "reach-two-keys", &first.base_url).await;
+    let first_id = repo::list_credentials(&pool, fixture.org_id).await.unwrap()[0].id;
+    let second_id = reach_add_credential(&pool, &state, &fixture, "openai", &second.base_url).await;
+    let headers = owner_session(&pool, &fixture).await;
+
+    let body = body_json(
+        management::test_provider(State(state.clone()), headers.clone(), Path(second_id)).await,
+    )
+    .await;
+    assert_eq!(body["ok"], true, "{body}");
+    assert!(
+        repo::list_provider_model_discovery(&pool, fixture.org_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the second key's listing does not speak for the key requests use"
+    );
+
+    let body = body_json(
+        management::test_provider(State(state.clone()), headers.clone(), Path(first_id)).await,
+    )
+    .await;
+    assert_eq!(body["ok"], true, "{body}");
+    let listings = repo::list_provider_model_discovery(&pool, fixture.org_id)
+        .await
+        .unwrap();
+    assert_eq!(listings.len(), 1);
+    assert!(listings[0].1.contains(&"gpt-4.1".to_string()));
+
+    cleanup(&pool, &fixture).await;
+}
+
+#[tokio::test]
+async fn a_placeholder_row_another_tenants_key_discovered_is_not_in_this_tenants_catalogue() {
+    let Some(pool) = common::test_pool().await else {
+        return skip(
+            "a_placeholder_row_another_tenants_key_discovered_is_not_in_this_tenants_catalogue",
+        );
+    };
+    // Fix round 2 review (CLAUDE.md rule 2): the first discovery wrote every id any
+    // org's key listed into the shared price list — an org's own OpenAI fine-tunes,
+    // named after the org, among them — and `/api/models` now lists inactive rows too.
+    let catalogue_lock = pq_catalogue_write_lock(&pool).await;
+    let unique = &uuid::Uuid::new_v4().simple().to_string()[..10];
+    let fine_tune = format!("ft:gpt-4o-mini:acme-{unique}:secret:abc");
+    let row_id = format!("openai/{fine_tune}");
+    sqlx::query(
+        "INSERT INTO model_pricing
+            (model_id, provider, display_name, tier, input_cost_per_mtok_mc,
+             output_cost_per_mtok_mc, context_window, is_active, source)
+         VALUES ($1, 'openai', 'OPENAI (ft)', 'mid', 2500000, 10000000, 128000, false,
+                 'Discovered via live openai /models endpoint 2026-09-02 — UNVERIFIED')",
+    )
+    .bind(&row_id)
+    .execute(&pool)
+    .await
+    .expect("legacy discovered row");
+    let fake = reach_fake_openai(&[]).await;
+    let state = streaming_state(pool.clone(), |_| {});
+    aegis_gateway::workers::pricing_refresh::refresh_once(&state)
+        .await
+        .expect("refresh");
+    assert!(state.pricing().get_exact(&row_id).is_some(), "loaded");
+
+    let (owner, _) = org_with_byok_endpoint(&pool, &state, "reach-ft-owner", &fake.base_url).await;
+    let (other, _) = org_with_byok_endpoint(&pool, &state, "reach-ft-other", &fake.base_url).await;
+    repo::record_provider_model_discovery(
+        &pool,
+        owner.org_id,
+        "openai",
+        &["gpt-4o-mini".to_string(), fine_tune.clone()],
+    )
+    .await
+    .unwrap();
+    let ids = |headers: HeaderMap| {
+        let state = state.clone();
+        async move {
+            body_json(management::model_catalogue(State(state), headers).await).await["models"]
+                .as_array()
+                .expect("models")
+                .iter()
+                .map(|m| m["model_id"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+
+    let theirs = ids(owner_session(&pool, &other).await).await;
+    assert!(
+        !theirs.contains(&row_id),
+        "another tenant's discovery leaked"
+    );
+    assert!(theirs.contains(&"openai/gpt-4o-mini".to_string()));
+    // The org whose key listed it sees it, and why it cannot be routed.
+    let headers = owner_session(&pool, &owner).await;
+    assert!(ids(headers.clone()).await.contains(&row_id));
+    let entry = reach_catalogue_entry(&state, &headers, &row_id).await;
+    assert_eq!(entry["unreachable_reason"], "unpriced");
+
+    sqlx::query("DELETE FROM model_pricing WHERE model_id = $1")
+        .bind(&row_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    drop(catalogue_lock);
+    cleanup(&pool, &owner).await;
+    cleanup(&pool, &other).await;
 }

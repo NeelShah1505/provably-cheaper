@@ -172,6 +172,15 @@ impl Evidence {
         self.listed.contains_key(provider)
     }
 
+    /// Whether the organisation's own listing for `provider` names `native`: `false` when
+    /// no listing is recorded (unlike the reachability check, where no listing restricts
+    /// nothing). For showing an organisation only what its own key discovered.
+    pub fn names(&self, provider: &str, native: &str) -> bool {
+        self.listed
+            .get(provider)
+            .is_some_and(|ids| ids.contains(&native.to_ascii_lowercase()))
+    }
+
     fn lists(&self, provider: &str, native: &str) -> bool {
         self.listed
             .get(provider)
@@ -239,10 +248,25 @@ pub fn reasons(
     reasons
 }
 
-/// Whether `model`'s price is a placeholder rather than one somebody verified.
+/// The `source` the first model discovery (before the `UNVERIFIED` marker existed) wrote
+/// for every id a provider listed, at a guessed price and usually active. Migration 0022
+/// still finds those rows by it (`LIKE '%Discovered%'`), and 0028 deactivated them only
+/// for OpenAI, Anthropic and Google, so production can still hold such rows for every
+/// other provider (fix round 2 review).
+pub const LEGACY_DISCOVERED: &str = "Discovered via";
+
+/// Whether `model`'s price is a placeholder rather than one somebody verified: a
+/// "discovered, unpriced" row, an `UNVERIFIED` one, or one the first discovery guessed
+/// ([`LEGACY_DISCOVERED`]).
 pub fn is_unpriced(model: &ModelPricing) -> bool {
-    model.source.starts_with(DISCOVERED_UNPRICED)
-        || model.source.contains(crate::metering::pricing::UNVERIFIED)
+    is_placeholder_source(&model.source)
+}
+
+/// [`is_unpriced`] on a row's `source` alone, for callers holding a database row.
+pub fn is_placeholder_source(source: &str) -> bool {
+    source.starts_with(DISCOVERED_UNPRICED)
+        || source.starts_with(LEGACY_DISCOVERED)
+        || source.contains(crate::metering::pricing::UNVERIFIED)
 }
 
 /// The credential scope a learned unavailability belongs to: the organisation's own keys
@@ -261,24 +285,37 @@ fn unavailable_key(scope: &str) -> String {
     format!("aegis:model_unavailable:{scope}")
 }
 
-/// Whether `error` is a provider saying the model does not exist, or not for this key:
-/// OpenAI's `404 … does not exist or you do not have access to it` (code
-/// `model_not_found`), Google's `404 models/… is not found` and `… is no longer available
-/// to new users`, Anthropic's `404 model: …`. A bare 404 that names no model (a wrong
-/// base URL answering with a web server's page) is not evidence about any one model, so
-/// it marks nothing.
-pub fn is_model_unavailable(error: &AegisError) -> bool {
+/// Whether `error` is the provider saying that `native_id` — the id it was sent — does not
+/// exist, or not for this key: OpenAI's `404 The model `…` does not exist or you do not
+/// have access to it`, Google's `404 models/… is not found` and `… is no longer available
+/// to new users`, Anthropic's `404 model: …`.
+///
+/// Both halves are required, because one mark keeps the model out of routing for a day
+/// and, under the `pool` scope, for every organisation on the pooled keys (fix round 2
+/// review):
+///
+/// * a not-found answer: HTTP 404 or 410, or an explicit `model_not_found` /
+///   `not_found_error` code. A 400 rejecting one of the request's own features ("this
+///   parameter is no longer available") or a 503 ("service is no longer available") says
+///   nothing about the model;
+/// * naming the model that was sent. A bare 404 (a wrong base URL answering with a web
+///   server's page) or one about another resource is not evidence about this model.
+pub fn is_model_unavailable(error: &AegisError, native_id: &str) -> bool {
     let AegisError::Provider {
         status, message, ..
     } = error
     else {
         return false;
     };
+    let native = native_id.trim().to_ascii_lowercase();
+    if native.is_empty() {
+        return false;
+    }
     let message = message.to_ascii_lowercase();
-    let named = message.contains("model_not_found")
-        || message.contains("is no longer available")
-        || message.contains("does not exist or you do not have access to it");
-    named || (*status == 404 && message.contains("model"))
+    let not_found = matches!(*status, 404 | 410)
+        || message.contains("model_not_found")
+        || message.contains("not_found_error");
+    not_found && message.contains(&native)
 }
 
 /// The models learned unavailable under `scope` that have not expired. A store error
@@ -293,16 +330,36 @@ pub async fn load_unavailable(store: &dyn KvStore, scope: &str) -> HashSet<Strin
         .collect()
 }
 
+/// The most marks one scope keeps. Every request under the scope reads and parses the
+/// whole map, and the `pool` scope is shared by every organisation without keys of its
+/// own, so its size must not be something a tenant can grow (fix round 2 review). The
+/// callers only mark models the catalogue prices, so a scope needs far fewer than this;
+/// past it the mark that expires soonest is dropped.
+pub const MAX_MARKS_PER_SCOPE: usize = 256;
+
 /// Record that the provider answered "no such model" for `model_id` under `scope`.
 ///
 /// One JSON map per scope, read, changed and written back. Two requests marking different
 /// models at the same instant can lose one mark; the next 404 records it again, which is
-/// cheaper than a store round trip per model on every request's read.
+/// cheaper than a store round trip per model on every request's read. The map never holds
+/// more than [`MAX_MARKS_PER_SCOPE`] marks.
 pub async fn mark_unavailable(store: &dyn KvStore, scope: &str, model_id: &str) {
     let now = chrono::Utc::now().timestamp();
     let mut marks = read_marks(store, scope).await;
     marks.retain(|_, expires| *expires > now);
     marks.insert(model_id.to_string(), now + UNAVAILABLE_TTL.as_secs() as i64);
+    while marks.len() > MAX_MARKS_PER_SCOPE {
+        // Never the mark just made: it is the freshest evidence there is.
+        let Some(soonest) = marks
+            .iter()
+            .filter(|(model, _)| model.as_str() != model_id)
+            .min_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)))
+            .map(|(model, _)| model.clone())
+        else {
+            break;
+        };
+        marks.remove(&soonest);
+    }
     write_marks(store, scope, &marks).await;
     tracing::info!(
         scope = %scope,
@@ -316,6 +373,22 @@ pub async fn mark_unavailable(store: &dyn KvStore, scope: &str, model_id: &str) 
 pub async fn clear_unavailable(store: &dyn KvStore, scope: &str, model_id: &str) {
     let mut marks = read_marks(store, scope).await;
     if marks.remove(model_id).is_some() {
+        write_marks(store, scope, &marks).await;
+    }
+}
+
+/// A credential for `provider` was added or removed under `scope`: what the old key was
+/// told is no evidence about the new one, so every mark for that provider's models goes.
+/// Otherwise only a success could clear a mark, and a non-exact request for a marked
+/// model is never sent to it, so a replaced key stayed "unavailable" for up to a day
+/// (fix round 2 review). An OpenRouter key serves every provider's models when the org has
+/// no key of their own (`openai_compat::dispatch`), so a change to one clears the scope.
+pub async fn clear_provider_unavailable(store: &dyn KvStore, scope: &str, provider: &str) {
+    let prefix = format!("{provider}/");
+    let mut marks = read_marks(store, scope).await;
+    let before = marks.len();
+    marks.retain(|model, _| provider != "openrouter" && !model.starts_with(&prefix));
+    if marks.len() != before {
         write_marks(store, scope, &marks).await;
     }
 }
@@ -515,24 +588,150 @@ mod tests {
             status,
             message: message.into(),
         };
-        assert!(is_model_unavailable(&err(
-            404,
-            "The model `gpt-4.1-nano` does not exist or you do not have access to it."
-        )));
-        assert!(is_model_unavailable(&err(
-            404,
-            "This model models/gemini-2.5-flash is no longer available to new users."
-        )));
-        assert!(is_model_unavailable(&err(
-            404,
-            "model: claude-3-opus-20240229"
-        )));
-        assert!(!is_model_unavailable(&err(404, "<html>Not Found</html>")));
-        assert!(!is_model_unavailable(&err(
-            500,
-            "upstream model overloaded"
-        )));
-        assert!(!is_model_unavailable(&AegisError::ProviderTimeout(30)));
+        assert!(is_model_unavailable(
+            &err(
+                404,
+                "The model `gpt-4.1-nano` does not exist or you do not have access to it."
+            ),
+            "gpt-4.1-nano"
+        ));
+        assert!(is_model_unavailable(
+            &err(
+                404,
+                "This model models/gemini-2.5-flash is no longer available to new users."
+            ),
+            "gemini-2.5-flash"
+        ));
+        assert!(is_model_unavailable(
+            &err(404, "model: claude-3-opus-20240229"),
+            "claude-3-opus-20240229"
+        ));
+        assert!(is_model_unavailable(
+            &err(410, "Model Gemini-Old has been shut down"),
+            "gemini-old"
+        ));
+        assert!(!is_model_unavailable(
+            &err(404, "<html>Not Found</html>"),
+            "gpt-4o"
+        ));
+        assert!(!is_model_unavailable(
+            &err(500, "upstream model gpt-4o overloaded"),
+            "gpt-4o"
+        ));
+        assert!(!is_model_unavailable(
+            &AegisError::ProviderTimeout(30),
+            "gpt-4o"
+        ));
+    }
+
+    #[test]
+    fn a_not_found_phrase_marks_nothing_without_a_not_found_status_or_the_model_sent() {
+        // One mark keeps a model out of routing for a day, for every pooled organisation
+        // under the `pool` scope; only the provider saying *this* model is not found may
+        // place one (fix round 2 review).
+        let err = |status: u16, message: &str| AegisError::Provider {
+            provider: "openai".into(),
+            status,
+            message: message.into(),
+        };
+        // A request feature the provider dropped, on a 400.
+        assert!(!is_model_unavailable(
+            &err(
+                400,
+                "The parameter `logprobs` is no longer available for gpt-4o"
+            ),
+            "gpt-4o"
+        ));
+        // A service-level outage.
+        assert!(!is_model_unavailable(
+            &err(503, "service is no longer available"),
+            "gpt-4o"
+        ));
+        // A 404 about some other model, or another resource.
+        assert!(!is_model_unavailable(
+            &err(
+                404,
+                "The model `gpt-4o-mini` does not exist or you do not have access to it."
+            ),
+            "gpt-4.1"
+        ));
+        assert!(!is_model_unavailable(
+            &err(404, "file-abc123 not found; check the model's files"),
+            "gpt-4o"
+        ));
+        // An explicit not-found code on another status still counts, when it names the model.
+        assert!(is_model_unavailable(
+            &err(
+                400,
+                r#"{"code":"model_not_found","message":"glm-9 unknown"}"#
+            ),
+            "glm-9"
+        ));
+        assert!(!is_model_unavailable(&err(404, "anything"), ""));
+    }
+
+    #[test]
+    fn legacy_discovered_rows_are_unpriced_too() {
+        // The first discovery wrote this source, with no UNVERIFIED marker, at a guessed
+        // price; 0028 deactivated such rows only for OpenAI, Anthropic and Google.
+        let pricing = table();
+        let mut model = pricing
+            .get_exact("zai/glm-4.6")
+            .cloned()
+            .unwrap_or_else(|| {
+                pricing
+                    .get_exact("google/gemini-3.8-flash")
+                    .unwrap()
+                    .clone()
+            });
+        model.source = "Discovered via live zai /models endpoint 2026-09-02".to_string();
+        assert!(is_unpriced(&model));
+        let r = reasons(&model, &pricing, None, None, None, Surface::Chat);
+        assert_eq!(r.first(), Some(Unreachable::Unpriced));
+    }
+
+    #[tokio::test]
+    async fn a_scope_never_holds_more_than_its_cap_and_drops_the_soonest_expiry_first() {
+        let store = crate::store::MemoryStore::new();
+        // An old mark that expires soonest, then more fresh ones than the cap allows.
+        let now = chrono::Utc::now().timestamp();
+        store
+            .set_ex(
+                &unavailable_key("pool"),
+                &format!(r#"{{"openai/oldest":{}}}"#, now + 60),
+                Duration::from_secs(120),
+            )
+            .await
+            .unwrap();
+        for i in 0..MAX_MARKS_PER_SCOPE + 10 {
+            mark_unavailable(&store, "pool", &format!("openai/model-{i}")).await;
+        }
+        let marks = load_unavailable(&store, "pool").await;
+        assert_eq!(marks.len(), MAX_MARKS_PER_SCOPE);
+        assert!(
+            !marks.contains("openai/oldest"),
+            "the soonest expiry goes first"
+        );
+        // A full scope still takes every new mark, whatever its name sorts as.
+        for i in 0..10 {
+            let model = format!("aaa/fresh-{i}");
+            mark_unavailable(&store, "pool", &model).await;
+            let marks = load_unavailable(&store, "pool").await;
+            assert!(marks.contains(&model));
+            assert_eq!(marks.len(), MAX_MARKS_PER_SCOPE);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_credential_change_clears_only_that_providers_marks() {
+        let store = crate::store::MemoryStore::new();
+        let scope = credential_scope(Uuid::new_v4(), true);
+        mark_unavailable(&store, &scope, "openai/gpt-5").await;
+        mark_unavailable(&store, &scope, "google/gemini-3.8-flash").await;
+        clear_provider_unavailable(&store, &scope, "openai").await;
+        let marks = load_unavailable(&store, &scope).await;
+        assert!(!marks.contains("openai/gpt-5"));
+        assert!(marks.contains("google/gemini-3.8-flash"));
     }
 
     #[tokio::test]
