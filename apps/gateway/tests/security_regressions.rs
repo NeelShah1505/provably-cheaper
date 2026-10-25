@@ -5387,10 +5387,12 @@ async fn lq004_the_fallback_chain_never_ends_on_a_named_model_the_keys_cannot_re
 
     for stream in [false, true] {
         fake.calls.lock().unwrap().clear();
-        let (status, _, _, body) =
-            reach_send_complex(&state, &key, "openai/gpt-4.1", stream).await;
+        let (status, _, _, body) = reach_send_complex(&state, &key, "openai/gpt-4.1", stream).await;
         let calls = fake.calls.lock().unwrap().clone();
-        assert!(!calls.is_empty(), "stream={stream}: the substitute was tried");
+        assert!(
+            !calls.is_empty(),
+            "stream={stream}: the substitute was tried"
+        );
         assert!(
             calls.iter().all(|model| model != "gpt-4.1"),
             "stream={stream}: {calls:?}"
@@ -5529,20 +5531,47 @@ async fn lq004_a_provider_listing_older_than_a_week_restricts_nothing() {
 }
 
 #[tokio::test]
-async fn lq004_the_health_sweep_rerecords_the_dispatch_keys_listing_and_no_other_keys() {
+async fn lq004_the_health_sweep_refreshes_the_dispatch_keys_listing_and_creates_none() {
     let Some(pool) = common::test_pool().await else {
-        return skip(
-            "lq004_the_health_sweep_rerecords_the_dispatch_keys_listing_and_no_other_keys",
-        );
+        return skip("lq004_the_health_sweep_refreshes_the_dispatch_keys_listing_and_creates_none");
     };
     // Track Q review round 3: the sweep already GETs every credential's `/models` every
-    // few hours and threw the body away, so only a manual Test ever recorded a listing.
+    // few hours and threw the body away, so only a manual Test ever recorded a listing,
+    // and a model priced or granted after it stayed hidden until someone tested again.
     let first = reach_fake_openai(&["gpt-4o-mini".to_string(), "gpt-4.1".to_string()]).await;
     let second = reach_fake_openai(&["gpt-4o-mini".to_string()]).await;
     let state = streaming_state(pool.clone(), |_| {});
     let (fixture, _key) =
         org_with_byok_endpoint(&pool, &state, "reach-sweep-listing", &first.base_url).await;
     let second_id = reach_add_credential(&pool, &state, &fixture, "openai", &second.base_url).await;
+    let credentials = repo::list_credentials(&pool, fixture.org_id).await.unwrap();
+    let dispatch = credentials.iter().find(|c| c.id != second_id).unwrap();
+    let other = credentials.iter().find(|c| c.id == second_id).unwrap();
+    let sweep = |credential: &repo::ProviderCredential, is_dispatch_key: bool| {
+        let (state, credential) = (state.clone(), credential.clone());
+        async move {
+            aegis_gateway::workers::provider_health::sweep_credential(
+                &state,
+                &credential,
+                is_dispatch_key,
+            )
+            .await
+        }
+    };
+    let listings = || {
+        let pool = pool.clone();
+        async move {
+            repo::list_provider_model_discovery(&pool, fixture.org_id)
+                .await
+                .unwrap()
+        }
+    };
+
+    // No credential test, no listing: the sweep does not create one, so the org's reach
+    // is not narrowed by a listing nobody looked at.
+    assert_eq!(sweep(dispatch, true).await, Some(true));
+    assert!(listings().await.is_empty());
+
     // What a Test recorded long ago, before the key gained gpt-4.1.
     repo::record_provider_model_discovery(
         &pool,
@@ -5552,36 +5581,21 @@ async fn lq004_the_health_sweep_rerecords_the_dispatch_keys_listing_and_no_other
     )
     .await
     .unwrap();
-    let credentials = repo::list_credentials(&pool, fixture.org_id).await.unwrap();
-    let dispatch = credentials.iter().find(|c| c.id != second_id).unwrap();
-    let other = credentials.iter().find(|c| c.id == second_id).unwrap();
-    let listing = || {
-        let pool = pool.clone();
-        async move {
-            let listings = repo::list_provider_model_discovery(&pool, fixture.org_id)
-                .await
-                .unwrap();
-            assert_eq!(listings.len(), 1);
-            listings[0].1.clone()
-        }
-    };
 
     // The second key is not the one requests go out on: its listing never speaks for
     // the org, even if the sweep took it for the dispatch key (the write checks).
     for claimed in [false, true] {
-        let reachable =
-            aegis_gateway::workers::provider_health::sweep_credential(&state, other, claimed)
-                .await;
-        assert_eq!(reachable, Some(true));
-        assert_eq!(listing().await, ["gpt-4o-mini"]);
+        assert_eq!(sweep(other, claimed).await, Some(true));
+        let now = listings().await;
+        assert_eq!(now.len(), 1);
+        assert_eq!(now[0].1, ["gpt-4o-mini"]);
     }
 
-    // The dispatch key's sweep replaces the old listing with what it lists now.
-    let reachable =
-        aegis_gateway::workers::provider_health::sweep_credential(&state, dispatch, true).await;
-    assert_eq!(reachable, Some(true));
-    let now = listing().await;
-    assert!(now.contains(&"gpt-4.1".to_string()), "{now:?}");
+    // The dispatch key's sweep refreshes the listing with what it lists now.
+    assert_eq!(sweep(dispatch, true).await, Some(true));
+    let now = listings().await;
+    assert_eq!(now.len(), 1);
+    assert!(now[0].1.contains(&"gpt-4.1".to_string()), "{now:?}");
     let headers = owner_session(&pool, &fixture).await;
     let entry = reach_catalogue_entry(&state, &headers, "openai/gpt-4.1").await;
     assert_eq!(entry["is_reachable"], true, "{entry}");
@@ -5602,7 +5616,9 @@ async fn pq015_an_unpriced_model_is_refused_on_the_pooled_keys_and_passed_throug
     // ceiling and the budget projection. ASSUMPTION (for the founder): refused on the
     // pool; an organisation on its own keys keeps the passthrough, as it pays its provider.
     // The mock provider stands in for a pooled provider so no real API is ever called.
-    let mock = Arc::new(aegis_gateway::providers::mock::MockProvider::returning("ok"));
+    let mock = Arc::new(aegis_gateway::providers::mock::MockProvider::returning(
+        "ok",
+    ));
     let mut registry = aegis_gateway::providers::ProviderRegistry::with_builtins();
     registry.register(mock.clone());
     let state = AppState {

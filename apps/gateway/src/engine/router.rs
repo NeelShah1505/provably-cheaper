@@ -1948,7 +1948,10 @@ mod tests {
         // at $0.75 / $3.75 — under an explanation saying the policy required that.
         let pricing = runtime_pricing();
         for (alias, _, _) in crate::metering::pricing::PRICE_ALIASES {
-            assert!(!pricing.get(alias).unwrap().is_active, "{alias} is inactive");
+            assert!(
+                !pricing.get(alias).unwrap().is_active,
+                "{alias} is inactive"
+            );
             let policy = RoutingPolicy::from_json(&format!(
                 r#"[{{"when": {{}}, "then": {{"pin_model": "{alias}"}}}}]"#
             ));
@@ -1998,7 +2001,9 @@ mod tests {
         let mut evidence = crate::engine::reachability::Evidence::default();
         evidence
             .unavailable
-            .insert(crate::engine::reachability::availability_id(alias, &pricing));
+            .insert(crate::engine::reachability::availability_id(
+                alias, &pricing,
+            ));
         let inputs = RoutingInputs {
             evidence: Some(&evidence),
             ..inputs
@@ -2959,9 +2964,11 @@ mod tests {
             .join(" ")
             .contains("not in the model list"));
 
-        evidence.unavailable.insert(
-            crate::engine::reachability::availability_id(&requested, &table),
-        );
+        evidence
+            .unavailable
+            .insert(crate::engine::reachability::availability_id(
+                &requested, &table,
+            ));
         let inputs = RoutingInputs {
             configured_providers: Some(three_providers()),
             evidence: Some(&evidence),

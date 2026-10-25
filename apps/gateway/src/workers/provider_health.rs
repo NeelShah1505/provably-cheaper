@@ -129,17 +129,23 @@ pub async fn sweep_once(state: &AppState) -> crate::error::Result<SweepReport> {
 }
 
 /// Probe one credential and, when it is the key requests for its provider go out on,
-/// record what its `/models` listed as the organisation's reach for that provider
-/// (`provider_model_discovery`, read by `engine::reachability`).
+/// refresh the listing a credential test recorded for that provider with what its
+/// `/models` lists now (`provider_model_discovery`, read by `engine::reachability`).
 ///
 /// The sweep already fetched every credential's listing and threw the body away, so a
 /// listing was recorded only by a manual credential test and never refreshed: a model
 /// priced, or granted to the key, after the org's last test stayed hidden from its
 /// catalogues and its routing until somebody pressed Test again (track Q review round 3).
-/// Only a complete listing is recorded, for the dispatch key only, exactly as the
-/// credential test does (`management::test_provider`); anything else leaves the recorded
+/// Only a complete listing counts, for the dispatch key only, exactly as the credential
+/// test records it (`management::test_provider`); anything else leaves the recorded
 /// listing alone, and [`crate::engine::reachability::LISTING_MAX_AGE_DAYS`] retires a
 /// listing nobody refreshes.
+///
+/// It refreshes, never creates: an organisation that never ran a credential test keeps no
+/// listing, and so no restriction, as before. Creating one for every key on the first
+/// sweep after a deploy would narrow every BYOK organisation's routing at once, on
+/// listings no one has looked at, for every provider whose listing ids the catalogue has
+/// never been checked against.
 pub async fn sweep_credential(
     state: &AppState,
     credential: &repo::ProviderCredential,
@@ -147,7 +153,7 @@ pub async fn sweep_credential(
 ) -> Option<bool> {
     let probe = probe(state, credential, is_dispatch_key).await;
     if let (Some(listed), Ok(pool)) = (probe.listing, state.db()) {
-        if let Err(e) = repo::record_dispatch_key_listing(
+        if let Err(e) = repo::refresh_dispatch_key_listing(
             pool,
             credential.org_id,
             credential.id,
@@ -160,7 +166,7 @@ pub async fn sweep_credential(
                 org_id = %credential.org_id,
                 provider = %credential.provider,
                 error = %e,
-                "the provider's model listing could not be recorded"
+                "the provider's model listing could not be refreshed"
             );
         }
     }
@@ -295,9 +301,8 @@ async fn probe(
                 reachable: Some(true),
                 listing: body.and_then(|json| {
                     let listed = crate::engine::reachability::listed_model_ids(&json);
-                    (!listed.is_empty()
-                        && crate::engine::reachability::listing_is_complete(&json))
-                    .then_some(listed)
+                    (!listed.is_empty() && crate::engine::reachability::listing_is_complete(&json))
+                        .then_some(listed)
                 }),
             },
             // This provider has no listing endpoint. That is a fact about the provider,

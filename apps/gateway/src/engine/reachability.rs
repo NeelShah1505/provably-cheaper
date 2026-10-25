@@ -155,8 +155,8 @@ pub struct Evidence {
 
 /// How long a recorded provider listing counts as evidence of what a key can call.
 ///
-/// The provider-health sweep re-records the dispatch key's listing every few hours
-/// (`workers::provider_health`), so a listing this old means the key has not been
+/// The provider-health sweep refreshes the dispatch key's recorded listing every few
+/// hours (`workers::provider_health`), so a listing this old means the key has not been
 /// listable for a week; it then restricts nothing, which is how a key behaved before
 /// listings existed. A listing that never expired hid every model priced after an
 /// organisation's last credential test from its catalogues and its routing for as long as
@@ -445,7 +445,9 @@ pub fn models_marked_on_every_key(
         }
     }
     for (model, fingerprints) in told {
-        let provider = model.split_once('/').map_or(model, |(provider, _)| provider);
+        let provider = model
+            .split_once('/')
+            .map_or(model, |(provider, _)| provider);
         let keys = pooled_keys(provider);
         if keys.iter().all(|key| fingerprints.contains(key.as_str())) {
             every_key.insert(model.to_string());
@@ -894,7 +896,12 @@ mod tests {
             .insert(availability_id(&canonical, &pricing));
         for model in [&canonical, &twin] {
             let r = reasons(model, &pricing, None, Some(&evidence), None, Surface::Chat);
-            assert_eq!(r.first(), Some(Unreachable::Unavailable), "{}", model.model_id);
+            assert_eq!(
+                r.first(),
+                Some(Unreachable::Unavailable),
+                "{}",
+                model.model_id
+            );
         }
     }
 
@@ -903,15 +910,19 @@ mod tests {
         // Track Q review round 3: the deployment can pool several keys per provider, from
         // projects with different model access; one key's 404 took the model away from
         // every pooled organisation for a day while the other keys served it.
-        let (one, two) = (key_fingerprint("sk-pool-one"), key_fingerprint("sk-pool-two"));
+        let (one, two) = (
+            key_fingerprint("sk-pool-one"),
+            key_fingerprint("sk-pool-two"),
+        );
         let openai_keys = |provider: &str| -> HashSet<String> {
             match provider {
                 "openai" => [one.clone(), two.clone()].into_iter().collect(),
                 _ => HashSet::new(),
             }
         };
-        let mut marks: HashSet<String> =
-            [mark_entry("openai/gpt-6-astra", Some(&one))].into_iter().collect();
+        let mut marks: HashSet<String> = [mark_entry("openai/gpt-6-astra", Some(&one))]
+            .into_iter()
+            .collect();
         assert!(models_marked_on_every_key(&marks, openai_keys).is_empty());
 
         marks.insert(mark_entry("openai/gpt-6-astra", Some(&two)));
@@ -922,8 +933,9 @@ mod tests {
 
         // With one pooled key its mark is enough, as the one shared mark was.
         let single = |_: &str| -> HashSet<String> { [one.clone()].into_iter().collect() };
-        let marks: HashSet<String> =
-            [mark_entry("openai/gpt-6-astra", Some(&one))].into_iter().collect();
+        let marks: HashSet<String> = [mark_entry("openai/gpt-6-astra", Some(&one))]
+            .into_iter()
+            .collect();
         assert_eq!(models_marked_on_every_key(&marks, single).len(), 1);
         // An entry that names no key counts for every key.
         let marks: HashSet<String> = ["openai/gpt-6-astra".to_string()].into_iter().collect();

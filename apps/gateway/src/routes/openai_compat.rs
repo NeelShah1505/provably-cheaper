@@ -1472,7 +1472,8 @@ async fn learn_availability(
         Ok(()) => {
             // A mark stored under the canonical id (before marks were named by native
             // id) is cleared by a success too.
-            for marked in [entry.as_str(), model_id] {
+            let legacy = (model_id != entry).then_some(model_id);
+            for marked in std::iter::once(entry.as_str()).chain(legacy) {
                 if reach.marks.contains(marked) {
                     crate::engine::reachability::clear_unavailable(
                         state.store.as_ref(),
@@ -4024,8 +4025,7 @@ mod tests {
         let not_found = AegisError::Provider {
             provider: "openai".into(),
             status: 404,
-            message: "The model `gpt-4.1` does not exist or you do not have access to it."
-                .into(),
+            message: "The model `gpt-4.1` does not exist or you do not have access to it.".into(),
         };
         let unavailable = || async { load_org_reach(&state, org, "free").await };
         let reach = unavailable().await;
@@ -4065,7 +4065,12 @@ mod tests {
         learn_availability(&state, &reach, "openai/gpt-4.1", "openai", &key_one, Ok(())).await;
         let reach = unavailable().await;
         assert!(!reach.evidence.unavailable.contains("openai/gpt-4.1"));
-        assert_eq!(reach.marks.len(), 1, "key two's mark stands: {:?}", reach.marks);
+        assert_eq!(
+            reach.marks.len(),
+            1,
+            "key two's mark stands: {:?}",
+            reach.marks
+        );
     }
 
     #[test]

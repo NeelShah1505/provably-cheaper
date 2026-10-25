@@ -1708,7 +1708,7 @@ pub async fn create_credential(
 ///
 /// Oldest first within a provider, `id` breaking a tie: dispatch spends the first
 /// (`openai_compat::dispatch_credential`), and the provider-health sweep and
-/// [`record_dispatch_key_listing`] must agree with it on which key that is.
+/// [`refresh_dispatch_key_listing`] must agree with it on which key that is.
 pub async fn list_credentials(pool: &PgPool, org_id: Uuid) -> Result<Vec<ProviderCredential>> {
     sqlx::query_as::<_, ProviderCredential>(
         "SELECT id, org_id, provider, encrypted_key, key_hint, base_url, label,
@@ -1801,7 +1801,7 @@ pub async fn delete_credential(pool: &PgPool, org_id: Uuid, credential_id: Uuid)
 /// ([`provider_health_summary`]) *is* org-scoped.
 ///
 /// In [`list_credentials`]'s order within each organisation, so the first row for an
-/// (organisation, provider) is the key dispatch spends, whose listing the sweep records.
+/// (organisation, provider) is the key dispatch spends, whose listing the sweep refreshes.
 pub async fn list_credentials_for_health_sweep(pool: &PgPool) -> Result<Vec<ProviderCredential>> {
     sqlx::query_as::<_, ProviderCredential>(
         "SELECT id, org_id, provider, encrypted_key, key_hint, base_url, label,
@@ -3307,26 +3307,26 @@ pub async fn record_provider_model_discovery(
     Ok(())
 }
 
-/// Record what `provider`'s `/models` listed for the key `credential_id`, but only while
-/// that key is still the one requests for the provider go out on (the oldest,
-/// [`list_credentials`]' order). For the provider-health sweep, which reads every
-/// credential first and lists them over minutes: a key deleted or superseded meanwhile
-/// must not leave its listing speaking for another key. Returns whether it was recorded.
-pub async fn record_dispatch_key_listing(
+/// Refresh the listing a credential test recorded for `provider` with what its `/models`
+/// lists now for the key `credential_id`, but only while that key is still the one
+/// requests for the provider go out on (the oldest, [`list_credentials`]' order). For the
+/// provider-health sweep, which reads every credential first and lists them over minutes:
+/// a key deleted or superseded meanwhile must not leave its listing speaking for another
+/// key. It never creates a listing: an organisation that never ran a credential test is
+/// not narrowed by one, as before the sweep refreshed them. Returns whether it refreshed.
+pub async fn refresh_dispatch_key_listing(
     pool: &PgPool,
     org_id: Uuid,
     credential_id: Uuid,
     provider: &str,
     model_ids: &[String],
 ) -> Result<bool> {
-    let recorded = sqlx::query(
-        "INSERT INTO provider_model_discovery (org_id, provider, model_ids, discovered_at)
-         SELECT $1, $2, $3, NOW()
-         WHERE $4 = (SELECT id FROM provider_credentials
+    let refreshed = sqlx::query(
+        "UPDATE provider_model_discovery SET model_ids = $3, discovered_at = NOW()
+         WHERE org_id = $1 AND provider = $2
+           AND $4 = (SELECT id FROM provider_credentials
                      WHERE org_id = $1 AND provider = $2
-                     ORDER BY created_at, id LIMIT 1)
-         ON CONFLICT (org_id, provider) DO UPDATE
-             SET model_ids = EXCLUDED.model_ids, discovered_at = EXCLUDED.discovered_at",
+                     ORDER BY created_at, id LIMIT 1)",
     )
     .bind(org_id)
     .bind(provider)
@@ -3336,7 +3336,7 @@ pub async fn record_dispatch_key_listing(
     .await
     .map_err(AegisError::Database)?
     .rows_affected();
-    Ok(recorded > 0)
+    Ok(refreshed > 0)
 }
 
 /// Every provider listing recorded for this organisation in the last
