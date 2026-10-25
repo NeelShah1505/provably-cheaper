@@ -156,14 +156,14 @@ def llm_judge(rubric):
             headers=PASS,
             expect="judge verdict JSON",
         )
-        m = re.search(r"\{.*\}", verdict.get("content_preview") or "", re.S)
-        try:
-            v = json.loads(m.group(0)) if m else {}
-        except ValueError:
-            v = {}
-        if "acceptable" not in v:
-            return "BLOCKED", f"judge unusable (status {verdict['status']}): {(verdict.get('content_preview') or '')[:80]!r}"
-        return ("PASS" if v["acceptable"] else "FAIL"), f"judge: {v.get('reason', '')[:180]}"
+        # The logged preview is truncated, so read the verdict with a pattern rather than
+        # parsing the whole JSON object.
+        preview = verdict.get("content_preview") or ""
+        m = re.search(r'"acceptable"\s*:\s*(true|false)', preview)
+        if not m:
+            return "BLOCKED", f"judge unusable (status {verdict['status']}): {preview[:80]!r}"
+        reason = re.search(r'"reason"\s*:\s*"([^"]*)', preview)
+        return ("PASS" if m.group(1) == "true" else "FAIL"), f"judge: {(reason.group(1) if reason else '')[:180]}"
     return judge
 
 
