@@ -257,6 +257,17 @@ pub fn with_idempotency_key(
     headers
 }
 
+/// Room a thinking model gets on top of the answer budget a caller set.
+///
+/// Gemini 2.5+ and OpenAI's reasoning models count their hidden reasoning against the same
+/// output limit as the answer. Requests written for ordinary chat models size `max_tokens`
+/// for the answer alone, so on a thinking model the reasoning ate the budget and the answer
+/// came back truncated or empty (LQ-026). Reasoning tokens are billed only when generated,
+/// so the allowance costs nothing unless the model uses it; budget reservations are still
+/// sized from `max_tokens`, so a hard cap can be overshot by at most this allowance at the
+/// model's output price per in-flight request.
+pub const REASONING_ALLOWANCE_TOKENS: u32 = 4096;
+
 /// The id a provider's own API knows a model by.
 ///
 /// Inside the gateway a model is named canonically, `provider/model` (`openai/gpt-5`),

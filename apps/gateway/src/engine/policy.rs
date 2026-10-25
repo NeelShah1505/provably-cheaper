@@ -143,6 +143,20 @@ impl RoutingPolicy {
             .map(|rule| &rule.action)
     }
 
+    /// The action from the first matching rule that says anything about routing.
+    ///
+    /// A rule that only redacts PII (the dashboard's "Enterprise PII & Privacy Shield"
+    /// template is `{when: {}, then: {redact_pii: true}}`) matched every request and, with
+    /// no routing field, sent every request down the router's "matched but nothing to act
+    /// on" passthrough: turning PII protection on switched smart routing off for the whole
+    /// organisation. Such rules are skipped here; [`Self::redacts_pii_for`] applies them.
+    pub fn evaluate_routing(&self, context: &PolicyContext) -> Option<&Action> {
+        self.rules
+            .iter()
+            .find(|rule| rule.action.affects_routing() && rule.condition.matches(context))
+            .map(|rule| &rule.action)
+    }
+
     /// Whether any rule that applies to this request asks for PII redaction.
     ///
     /// The request path used "the first rule with `redact_pii`" whatever its `when`
@@ -209,6 +223,17 @@ impl Condition {
 }
 
 impl Action {
+    /// True when this action changes how the request is routed (as opposed to, say, only
+    /// asking for PII redaction).
+    pub fn affects_routing(&self) -> bool {
+        self.model_tier.is_some()
+            || self.max_model_tier.is_some()
+            || self.pin_model.is_some()
+            || self.deny.is_some()
+            || self.passthrough.is_some()
+            || self.routing_mode.is_some()
+    }
+
     /// The tier to target, if this action sets one.
     pub fn target_tier(&self) -> Option<ModelTier> {
         self.model_tier.as_deref().map(ModelTier::parse)

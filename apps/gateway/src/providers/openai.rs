@@ -380,6 +380,11 @@ const OPENAI_MODELS: &[&str] = &[
 /// `o4-mini`, …) or GPT-5 onward (`gpt-5`, `gpt-5.1`, `gpt-5-nano`, `gpt-6-astra`, …).
 pub fn is_reasoning_model(native: &str) -> bool {
     let id = native.to_ascii_lowercase();
+    // The chat-tuned GPT-5 variants (`gpt-5-chat-latest`) are not reasoning models: they
+    // take temperature and top_p like any chat model.
+    if id.contains("-chat") {
+        return false;
+    }
     let o_series = id.len() >= 2 && id.starts_with('o') && id.as_bytes()[1].is_ascii_digit();
     let gpt_five_onward = id
         .strip_prefix("gpt-")
@@ -391,17 +396,28 @@ pub fn is_reasoning_model(native: &str) -> bool {
 
 /// Rewrite a chat body into the shape OpenAI's reasoning models accept.
 ///
-/// They reject `max_tokens` ("use max_completion_tokens instead") and any non-default
-/// sampling or penalty parameter with a 400. The gateway sets `max_tokens` on every
-/// request (`clamp_max_tokens`) and the router can send a request that set `temperature`
-/// to `gpt-5-nano`, so without this every such call failed — and a 400 ends the fallback
-/// chain (hotfix review of LQ-001).
+/// They reject `max_tokens` ("use max_completion_tokens instead") and non-default
+/// sampling, penalty and `stop` parameters with a 400. The gateway sets `max_tokens` on
+/// every request (`clamp_max_tokens`) and the router can send a request that set
+/// `temperature` to `gpt-5-nano`, so without this every such call failed — and a 400 ends
+/// the fallback chain (hotfix review of LQ-001).
+///
+/// `max_completion_tokens` becomes the smaller of the client's own value and the clamped
+/// `max_tokens`: keeping a larger client value let one request bypass the per-request
+/// token ceiling the budget reservation is sized from (hotfix re-review).
 fn adapt_for_reasoning_model(body: &mut serde_json::Value) {
     let Some(map) = body.as_object_mut() else {
         return;
     };
-    if let Some(max_tokens) = map.remove("max_tokens") {
-        map.entry("max_completion_tokens").or_insert(max_tokens);
+    if let Some(clamped) = map.remove("max_tokens").and_then(|v| v.as_u64()) {
+        let effective = match map.get("max_completion_tokens").and_then(|v| v.as_u64()) {
+            // The caller used the reasoning-aware parameter itself: respected, within the cap.
+            Some(client) => client.min(clamped),
+            // A classic `max_tokens` sizes the answer; the reasoning gets room on top, or
+            // a routed simple request came back empty (LQ-026, as on Gemini).
+            None => clamped.saturating_add(u64::from(super::REASONING_ALLOWANCE_TOKENS)),
+        };
+        map.insert("max_completion_tokens".into(), serde_json::json!(effective));
     }
     for unsupported in [
         "temperature",
@@ -411,6 +427,7 @@ fn adapt_for_reasoning_model(body: &mut serde_json::Value) {
         "logprobs",
         "top_logprobs",
         "logit_bias",
+        "stop",
     ] {
         map.remove(unsupported);
     }
@@ -575,7 +592,11 @@ mod tests {
         ] {
             let body = OpenAiProvider.build_body(&request(), model);
             assert_eq!(body["model"], model.trim_start_matches("openai/"));
-            assert_eq!(body["max_completion_tokens"], 256, "{model}");
+            assert_eq!(
+                body["max_completion_tokens"],
+                256 + super::super::REASONING_ALLOWANCE_TOKENS,
+                "{model}"
+            );
             assert!(body.get("max_tokens").is_none(), "{model}");
             assert!(body.get("temperature").is_none(), "{model}");
         }
@@ -589,6 +610,20 @@ mod tests {
         // OpenRouter shares the free builder and must not be rewritten.
         let body = build_body(&request(), "openai/gpt-5-nano");
         assert_eq!(body["max_tokens"], 256);
+
+        // A client's own max_completion_tokens never exceeds the clamped ceiling.
+        let mut with_client_value = request();
+        with_client_value
+            .extra
+            .insert("max_completion_tokens".into(), serde_json::json!(100_000));
+        let body = OpenAiProvider.build_body(&with_client_value, "openai/gpt-5");
+        assert_eq!(body["max_completion_tokens"], 256);
+        let mut smaller = request();
+        smaller
+            .extra
+            .insert("max_completion_tokens".into(), serde_json::json!(100));
+        let body = OpenAiProvider.build_body(&smaller, "openai/gpt-5");
+        assert_eq!(body["max_completion_tokens"], 100);
     }
 
     #[test]
@@ -610,6 +645,7 @@ mod tests {
             "gpt-4-turbo",
             "omni-moderation-latest",
             "gpt-3.5-turbo",
+            "gpt-5-chat-latest",
         ] {
             assert!(!is_reasoning_model(id), "{id}");
         }

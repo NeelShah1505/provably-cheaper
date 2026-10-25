@@ -48,7 +48,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures::StreamExt;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// Everything the pipeline produced for one request.
@@ -900,7 +900,7 @@ pub async fn execute_with_headroom(
     let chain = FallbackChain::build_scoped(
         &decision.served_model,
         &decision.provider,
-        &canonical_model_id(state, &requested_model),
+        &chain_tail(state, &decision, &requested_model),
         &requested_provider,
         &alternates_for(
             state,
@@ -1180,21 +1180,21 @@ async fn execute_with_fallback(
             continue;
         };
 
-        // A circuit-open provider is skipped without spending a timeout on it.
-        if !state.health.is_available(provider.id()) || !state.health.try_probe(provider.id()) {
+        // A circuit-open provider is skipped without spending a timeout on it. The claim
+        // holds a half-open circuit's probe slot for this attempt and gives it back however
+        // the attempt ends, including cancellation.
+        if !state.health.is_available(provider.id()) {
             continue;
         }
+        let Some(_probe) = state.health.claim_probe(provider.id()) else {
+            continue;
+        };
 
         let (actual_provider, credential) = match resolve_credential(state, auth, provider.id())
             .await
         {
             Ok(credential) => (provider, credential),
             Err(e) => {
-                // This provider is not called on this attempt (no credential; at most its
-                // model goes out through OpenRouter, whose outcome is recorded against
-                // "openrouter"), so the probe slot claimed for it above goes back. Holding
-                // it left the circuit half-open with a probe nobody finishes (A-024).
-                state.health.release_probe(provider.id());
                 if let Ok(openrouter_cred) = resolve_credential(state, auth, "openrouter").await {
                     if let Some(openrouter_prov) = state.providers.get("openrouter") {
                         (openrouter_prov, openrouter_cred)
@@ -1356,7 +1356,7 @@ pub(crate) async fn open_stream_for(
     let chain = FallbackChain::build_scoped(
         &decision.served_model,
         &decision.provider,
-        &canonical_model_id(state, requested_model),
+        &chain_tail(state, decision, requested_model),
         &requested_provider,
         &alternates_for(
             state,
@@ -1399,20 +1399,18 @@ async fn open_stream_with_fallback(
         let Some(provider) = state.providers.for_model(&attempt.model_id) else {
             continue;
         };
-        if !state.health.is_available(provider.id()) || !state.health.try_probe(provider.id()) {
+        if !state.health.is_available(provider.id()) {
             continue;
         }
+        let Some(_probe) = state.health.claim_probe(provider.id()) else {
+            continue;
+        };
 
         let (actual_provider, credential) = match resolve_credential(state, auth, provider.id())
             .await
         {
             Ok(credential) => (provider, credential),
             Err(e) => {
-                // This provider is not called on this attempt (no credential; at most its
-                // model goes out through OpenRouter, whose outcome is recorded against
-                // "openrouter"), so the probe slot claimed for it above goes back. Holding
-                // it left the circuit half-open with a probe nobody finishes (A-024).
-                state.health.release_probe(provider.id());
                 if let Ok(openrouter_cred) = resolve_credential(state, auth, "openrouter").await {
                     if let Some(openrouter_prov) = state.providers.get("openrouter") {
                         (openrouter_prov, openrouter_cred)
@@ -1574,7 +1572,10 @@ async fn open_stream_with_fallback(
                 Err(e) => {
                     // `tries` already counts this open, so this allows `MAX_RETRIES` retries
                     // after the first try, exactly as before.
-                    if tries <= fallback::MAX_RETRIES && fallback::is_retryable(&e) {
+                    if tries <= fallback::MAX_RETRIES
+                        && fallback::is_retryable(&e)
+                        && retry_fits_deadline(&state.config, &e, timeouts.response)
+                    {
                         tokio::time::sleep(fallback::retry_delay(tries)).await;
                         continue;
                     }
@@ -1609,11 +1610,9 @@ fn record_provider_failure(state: &AppState, provider_id: &str, error: &AegisErr
         .metrics
         .record_provider_error(provider_id, error.error_type());
     // Only provider-side failures move the shared circuit (LQ-003); a 4xx is the
-    // request's or the credential's problem and says nothing about the provider. The
-    // probe slot is still given back, or a half-open circuit would wait forever for an
-    // outcome this attempt will never record.
+    // request's or the credential's problem and says nothing about the provider. Any probe
+    // slot this attempt held goes back when its `ProbeClaim` drops.
     if !fallback::counts_toward_circuit(error) {
-        state.health.release_probe(provider_id);
         return;
     }
     let state_after = state.health.record_failure(provider_id);
@@ -1637,6 +1636,25 @@ fn canonical_model_id(state: &AppState, model: &str) -> String {
         .get(model)
         .map(|m| m.model_id.clone())
         .unwrap_or_else(|| model.to_string())
+}
+
+/// The model the fallback chain ends on.
+///
+/// Normally the caller's requested model, so a total failure of our optimisation still
+/// ends on what they asked for. For an exact decision (the passthrough hint, a policy
+/// passthrough or pin) it is the decided model itself: ending a pinned request on the
+/// model the policy pinned it away from was the last way a pin could still be answered
+/// by a different model (hotfix re-review of LQ-002).
+fn chain_tail(
+    state: &AppState,
+    decision: &crate::engine::router::RoutingDecision,
+    requested_model: &str,
+) -> String {
+    if decision.exact {
+        decision.served_model.clone()
+    } else {
+        canonical_model_id(state, requested_model)
+    }
 }
 
 /// Cross-provider substitutes for the selected model, cheapest first.
@@ -1754,13 +1772,32 @@ async fn call_with_retries(
             Ok(response) => return Ok(response),
             Err(e) => {
                 attempt += 1;
-                if attempt > fallback::MAX_RETRIES || !fallback::is_retryable(&e) {
+                if attempt > fallback::MAX_RETRIES
+                    || !fallback::is_retryable(&e)
+                    || !retry_fits_deadline(&state.config, &e, timeout)
+                {
                     return Err(e);
                 }
                 tokio::time::sleep(fallback::retry_delay(attempt)).await;
             }
         }
     }
+}
+
+/// Whether retrying after `error` can still finish before the request deadline.
+///
+/// A timed-out call retried with the same timeout needs that much time again. With the
+/// 120 s reasoning timeout a retry could never finish inside the 180 s request deadline:
+/// the deadline cancelled it mid-flight, so the timeout was never recorded, the half-open
+/// probe was never settled, and the chain never reached its alternates (hotfix re-review).
+/// Returning the timeout instead lets the circuit hear about it and the chain move on.
+fn retry_fits_deadline(
+    config: &crate::config::Config,
+    error: &AegisError,
+    timeout: Duration,
+) -> bool {
+    !matches!(error, AegisError::ProviderTimeout(_))
+        || timeout.saturating_mul(2) < config.request_deadline
 }
 
 /// Whether a stream's first chunk reads like the model declining to answer.
@@ -1804,37 +1841,16 @@ fn stream_timeouts_for(config: &crate::config::Config, model: &str) -> StreamTim
 /// slow success into a billed failure.
 fn is_reasoning_model(model: &str) -> bool {
     let bare = model.split_once('/').map(|(_, m)| m).unwrap_or(model);
+    // The model's own id, also behind a vendor path (`openrouter/google/gemini-2.5-pro`).
+    let last = model.rsplit('/').next().unwrap_or(model);
     bare.starts_with('o')
         || bare.contains("reasoner")
         || bare.contains("thinking")
         // GPT-5 onward and Gemini 2.5+ think silently before the first token too. Under
         // the 30 s ceiling a long reasoning turn was cut off and retried, each attempt
         // billed (hotfix review of LQ-001).
-        || crate::providers::openai::is_reasoning_model(bare)
-        || is_gemini_thinking_model(bare)
-}
-
-/// Gemini models that think by default: 2.5 and later, and the `-latest` aliases that
-/// point at them.
-fn is_gemini_thinking_model(bare: &str) -> bool {
-    let Some(rest) = bare.strip_prefix("gemini-") else {
-        return false;
-    };
-    if rest.ends_with("-latest") {
-        return true;
-    }
-    let version: Vec<u32> = rest
-        .split('-')
-        .next()
-        .unwrap_or("")
-        .split('.')
-        .map_while(|part| part.parse().ok())
-        .collect();
-    match version.as_slice() {
-        [major, ..] if *major >= 3 => true,
-        [2, minor, ..] => *minor >= 5,
-        _ => false,
-    }
+        || crate::providers::openai::is_reasoning_model(last)
+        || crate::providers::google::is_thinking_model(last)
 }
 
 /// Find a credential for a provider: the organisation's own key first, ours second.
@@ -2487,7 +2503,7 @@ async fn stream_chat(
     let chain = FallbackChain::build_scoped(
         &decision.served_model,
         &decision.provider,
-        &canonical_model_id(state, &requested_model),
+        &chain_tail(state, &decision, &requested_model),
         &requested_provider,
         &alternates_for(
             state,
@@ -3592,8 +3608,15 @@ mod tests {
         // every caller until a restart.
         let state = test_state(Arc::new(MockProvider::returning("x")));
         state.health.force_half_open("mock");
-        assert!(state.health.try_probe("mock"), "the first caller probes");
-        assert!(!state.health.try_probe("mock"), "and holds the only slot");
+        let probe = state
+            .health
+            .claim_probe("mock")
+            .expect("the first caller probes");
+        assert!(probe.is_probe());
+        assert!(
+            state.health.claim_probe("mock").is_none(),
+            "and holds the only slot"
+        );
 
         let not_found = AegisError::Provider {
             provider: "mock".into(),
@@ -3601,14 +3624,16 @@ mod tests {
             message: "model not found".into(),
         };
         record_provider_failure(&state, "mock", &not_found);
+        drop(probe); // the attempt ends, as the chain loop's iteration does
 
         assert_eq!(
             state.health.state("mock"),
             fallback::CircuitState::HalfOpen,
             "a 4xx says nothing about the provider, so the circuit does not re-open"
         );
+        let next = state.health.claim_probe("mock");
         assert!(
-            state.health.try_probe("mock"),
+            next.is_some(),
             "the slot is free again, so the next request can probe"
         );
 
@@ -3619,7 +3644,33 @@ mod tests {
             message: "overloaded".into(),
         };
         record_provider_failure(&state, "mock", &unavailable);
+        drop(next);
         assert_eq!(state.health.state("mock"), fallback::CircuitState::Open);
+    }
+
+    #[test]
+    fn a_timeout_retry_is_skipped_when_it_cannot_finish_before_the_deadline() {
+        let config = crate::config::Config::for_tests();
+        let timed_out = AegisError::ProviderTimeout(120);
+        assert!(retry_fits_deadline(
+            &config,
+            &timed_out,
+            config.provider_timeout
+        ));
+        assert!(
+            !retry_fits_deadline(&config, &timed_out, config.provider_timeout_reasoning),
+            "two 120 s calls cannot fit a 180 s deadline; the deadline would cancel the retry"
+        );
+        let unavailable = AegisError::Provider {
+            provider: "openai".into(),
+            status: 503,
+            message: String::new(),
+        };
+        assert!(retry_fits_deadline(
+            &config,
+            &unavailable,
+            config.provider_timeout_reasoning
+        ));
     }
 
     #[test]
@@ -3644,6 +3695,60 @@ mod tests {
         ] {
             assert!(!is_reasoning_model(model), "{model}");
         }
+    }
+
+    #[tokio::test]
+    async fn lq002_a_pinned_request_whose_pin_fails_never_reaches_the_requested_model() {
+        // Re-review: alternates were gone, but the chain still ended on the caller's
+        // requested model, so a failing pin was answered by the model the policy pinned away
+        // from.
+        let mock = Arc::new(MockProvider::failing(404, "model not found"));
+        let state = test_state(Arc::clone(&mock));
+        let auth = auth_context("pro");
+        set_policy(
+            &state,
+            &auth,
+            r#"[{"when": {}, "then": {"pin_model": "mock/mock-cheap"}}]"#,
+        )
+        .await;
+
+        let request = NormalizedRequest::simple("mock/mock-premium", "What is 2+2?");
+        let result = execute(&state, &auth, request, RoutingHint::Auto).await;
+
+        assert!(result.is_err(), "the pin's error surfaces");
+        let models: Vec<String> = mock.calls().into_iter().map(|c| c.model).collect();
+        assert!(!models.is_empty());
+        assert!(
+            models.iter().all(|m| m == "mock/mock-cheap"),
+            "only the pinned model may be called: {models:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_redaction_only_policy_leaves_smart_routing_on() {
+        // The dashboard's PII template matched every request and, naming no routing field,
+        // sent every request down the policy passthrough: PII protection turned smart
+        // routing off for the whole organisation (re-review).
+        let mock = Arc::new(MockProvider::returning("4"));
+        let state = test_state(Arc::clone(&mock));
+        let auth = auth_context("pro");
+        set_policy(
+            &state,
+            &auth,
+            r#"[{"when": {}, "then": {"redact_pii": true}}]"#,
+        )
+        .await;
+
+        let request = NormalizedRequest::simple("mock/mock-premium", "What is 2+2?");
+        let outcome = execute(&state, &auth, request, RoutingHint::Auto)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            outcome.served_model, "mock/mock-cheap",
+            "still routed to the cheaper model"
+        );
+        assert_eq!(outcome.routing_reason, RoutingReason::Complexity);
     }
 
     #[test]

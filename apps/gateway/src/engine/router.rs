@@ -256,7 +256,7 @@ impl Router {
                     requested.model_id
                 )));
             }
-            return Ok(self.passthrough(requested, RoutingReason::UserOverride));
+            return Ok(self.passthrough(requested, RoutingReason::UserOverride, true));
         }
 
         let classification = self.classifier.classify(request);
@@ -284,7 +284,7 @@ impl Router {
                 estimated_input_tokens: request.estimated_input_tokens(),
             };
 
-            if let Some(action) = policy.evaluate(&context) {
+            if let Some(action) = policy.evaluate_routing(&context) {
                 if action.is_deny() {
                     return Err(AegisError::ModelNotAllowed(format!(
                         "an organisation policy forbids routing {} for this request",
@@ -292,7 +292,7 @@ impl Router {
                     )));
                 }
                 if action.is_passthrough() {
-                    return Ok(self.passthrough(requested, RoutingReason::Policy));
+                    return Ok(self.passthrough(requested, RoutingReason::Policy, true));
                 }
                 if let Some(pinned) = &action.pin_model {
                     if let Some(model) = pricing.get(pinned) {
@@ -313,7 +313,7 @@ impl Router {
                     // Passing through is the safe reading: the operator wanted control,
                     // not a downgrade.
                     tracing::warn!(model = %pinned, "policy pins an unknown model; passing through");
-                    return Ok(self.passthrough(requested, RoutingReason::Policy));
+                    return Ok(self.passthrough(requested, RoutingReason::Policy, true));
                 }
 
                 let ceiling = combine_ceilings(action.tier_ceiling(), inputs.plan_tier_ceiling);
@@ -331,7 +331,7 @@ impl Router {
                     ) {
                         return Ok(decision);
                     }
-                    return Ok(self.passthrough(requested, RoutingReason::Policy));
+                    return Ok(self.passthrough(requested, RoutingReason::Policy, false));
                 }
 
                 if let Some(mode) = action.routing_mode_hint() {
@@ -344,7 +344,7 @@ impl Router {
                     // Matched, but named no actionable field at all: the safest reading is
                     // passthrough, unchanged from this function's behaviour before
                     // `routing_mode` existed.
-                    return Ok(self.passthrough(requested, RoutingReason::Policy));
+                    return Ok(self.passthrough(requested, RoutingReason::Policy, false));
                 }
             }
         }
@@ -363,6 +363,9 @@ impl Router {
         if let Some(pinned_id) = &inputs.affinity_model {
             if let Some(pinned) = pricing.get(pinned_id) {
                 if classification.complexity != Complexity::Complex
+                    // `get` also returns inactive (retired) models so they stay priced;
+                    // a conversation pinned before a retirement must not keep using one.
+                    && pinned.is_active
                     && health.is_available(&pinned.provider)
                     && is_allowed(&pinned.model_id, inputs)
                     && is_provider_configured(&pinned.provider, &pinned.model_id, inputs)
@@ -485,13 +488,18 @@ impl Router {
         self.classifier.classify(request)
     }
 
+    /// Serve the requested model unchanged. `exact` is true only when the caller or a
+    /// policy named this model (the hint, a policy passthrough, an unknown pin): then no
+    /// other model may answer. A tier policy that found nothing cheaper is not exact and
+    /// keeps its failover (hotfix re-review).
     fn passthrough(
         &self,
         requested: &crate::metering::pricing::ModelPricing,
         reason: RoutingReason,
+        exact: bool,
     ) -> RoutingDecision {
         RoutingDecision {
-            exact: matches!(reason, RoutingReason::UserOverride | RoutingReason::Policy),
+            exact,
             served_model: requested.model_id.clone(),
             provider: requested.provider.clone(),
             reason,

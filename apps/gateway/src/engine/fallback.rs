@@ -269,6 +269,34 @@ impl ProviderHealth {
         true
     }
 
+    /// Claim the right to call `provider` now, as a guard.
+    ///
+    /// `None` while another request holds a half-open circuit's single probe slot. On a
+    /// half-open circuit the claim holds that slot until it is dropped; on a closed one it
+    /// holds nothing. Dropping a real claim gives the slot back, so a probe that ends
+    /// without an outcome — a 4xx, a missing credential, a switch to another provider's
+    /// credential, the request deadline or a client disconnect cancelling the call, a
+    /// panic — can never leave the circuit half-open with nobody probing (hotfix
+    /// re-review; audit A-024). Recording an outcome first is fine: it already cleared the
+    /// slot, and the release is then a no-op.
+    pub fn claim_probe(&self, provider: &str) -> Option<ProbeClaim<'_>> {
+        let claimed = if self.state(provider) == CircuitState::HalfOpen {
+            let mut entry = self.breakers.entry(provider.to_string()).or_default();
+            if entry.probing {
+                return None;
+            }
+            entry.probing = true;
+            true
+        } else {
+            false
+        };
+        Some(ProbeClaim {
+            health: self,
+            provider: provider.to_string(),
+            claimed,
+        })
+    }
+
     /// Give a claimed probe slot back without recording an outcome.
     ///
     /// For an attempt that says nothing about the provider's health: a 4xx (the request's
@@ -318,6 +346,29 @@ impl ProviderHealth {
     /// Force a circuit closed. For the admin console and for tests.
     pub fn reset(&self, provider: &str) {
         self.breakers.remove(provider);
+    }
+}
+
+/// A provider call's claim on its circuit; see [`ProviderHealth::claim_probe`].
+#[must_use = "dropping the claim immediately gives the probe slot back"]
+pub struct ProbeClaim<'a> {
+    health: &'a ProviderHealth,
+    provider: String,
+    claimed: bool,
+}
+
+impl ProbeClaim<'_> {
+    /// Whether this claim holds a half-open circuit's probe slot.
+    pub fn is_probe(&self) -> bool {
+        self.claimed
+    }
+}
+
+impl Drop for ProbeClaim<'_> {
+    fn drop(&mut self) {
+        if self.claimed {
+            self.health.release_probe(&self.provider);
+        }
     }
 }
 
@@ -718,6 +769,30 @@ mod tests {
             }
         }
         assert_eq!(health.state("google"), CircuitState::Open);
+    }
+
+    #[test]
+    fn a_probe_claim_dropped_without_an_outcome_gives_the_slot_back() {
+        // A cancelled probe — the request deadline or a client disconnect drops the call
+        // mid-flight — used to leave the circuit half-open with nobody probing, forever.
+        let health = ProviderHealth::new();
+        health.force_half_open("openai");
+        {
+            let claim = health.claim_probe("openai").expect("first caller probes");
+            assert!(claim.is_probe());
+            assert!(health.claim_probe("openai").is_none());
+        } // dropped with no outcome recorded
+        assert!(
+            health.claim_probe("openai").is_some(),
+            "the slot is free again"
+        );
+
+        // A claim on a closed circuit holds nothing and releases nothing.
+        let closed = ProviderHealth::new();
+        let claim = closed.claim_probe("openai").unwrap();
+        assert!(!claim.is_probe());
+        drop(claim);
+        assert_eq!(closed.state("openai"), CircuitState::Closed);
     }
 
     #[test]
