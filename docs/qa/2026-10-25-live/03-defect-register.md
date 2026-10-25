@@ -26,6 +26,10 @@ deployment's own request log and audit trail).
 | LQ-015 | P3 | No dashboard page has an `<h1>`; screen readers get no page title heading | P track |
 | LQ-016 | PASS | Cost header equals usage × catalogue price to the micro-dollar for gemini-flash-latest, gemini-pro-latest, gemini-3.8-flash (requests 26–28); exact-repeat cache hit served at $0 (requests 30–31) | — |
 | LQ-017 | **P1** | As the owner, `GET /api/org/settings/email` answers **500** on `/settings` and `/team`: `repo::get_org_email_settings` decodes `settings->'email'` as a non-optional JSON value, and an org that never saved email settings has SQL NULL there | fixed in the secrets track (wave 3a C, `ef7ecbc`); merge pending review |
+| LQ-018 | P2 | The `x-aegis-request-id` a client receives is not the id its record is stored under (request 26: header `b937414f…`, stored `0adb2c77…`); the correlation middleware overwrote the handler's id. Nothing can be looked up by the id a customer quotes | **fixed on branch** `153307a` |
+| LQ-019 | P1 | The exact cache answers a request for one model with another model's answer: stored rows show `anthropic/claude-sonnet-4-5` requests served from cache by `google/gemini-pro-latest` (records `c58a8e5f`, `1997db60`). Keys use the requested model, not the served one (audit A-009) | cache v2 admission (wave 3b); until then do not demo "named model + cache" |
+| LQ-020 | P2 | Failed requests (400/403/404/503) never appear in the request log or analytics: 14 rows stored for this org, all 200s, while 13 of the test requests failed. Errors, denials and outages are invisible to the manager | open — wave 4 (D1 logging) |
+| LQ-021 | PASS | Stored request costs equal the per-request `x-aegis-cost` headers to the micro-cent for every batch-1 request (196, 3014, 202, 6, 2, 0 µ¢); month-to-date spend in `/api/org` ($0.00357) equals the sum of the test log | — |
 | LQ-012 | info | `x-api-key: <aegis key>` is accepted as authentication on the OpenAI-shaped endpoint (Anthropic SDK compatibility); worth stating in the API docs | open |
 
 Phase 1 authentication and validation checks (no spend, requests 17–25): missing key → 401
