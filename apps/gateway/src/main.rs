@@ -139,10 +139,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 PricingSnapshot::seed()
             } else {
                 let db_models = rows.len();
-                let known_ids = db::repo::current_model_ids(&pool).await?;
                 let models: Vec<ModelPricing> = aegis_gateway::metering::pricing::merge_with_seed(
                     rows.into_iter().map(Into::into).collect(),
-                    &known_ids,
                 );
                 tracing::info!(
                     db_models,

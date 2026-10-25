@@ -908,7 +908,7 @@ pub async fn execute_with_headroom(
     let chain = FallbackChain::build_scoped(
         &decision.served_model,
         &decision.provider,
-        &requested_model,
+        &canonical_model_id(state, &requested_model),
         &requested_provider,
         &alternates_for(
             state,
@@ -1198,6 +1198,11 @@ async fn execute_with_fallback(
         {
             Ok(credential) => (provider, credential),
             Err(e) => {
+                // This provider is not called on this attempt (no credential; at most its
+                // model goes out through OpenRouter, whose outcome is recorded against
+                // "openrouter"), so the probe slot claimed for it above goes back. Holding
+                // it left the circuit half-open with a probe nobody finishes (A-024).
+                state.health.release_probe(provider.id());
                 if let Ok(openrouter_cred) = resolve_credential(state, auth, "openrouter").await {
                     if let Some(openrouter_prov) = state.providers.get("openrouter") {
                         (openrouter_prov, openrouter_cred)
@@ -1359,7 +1364,7 @@ pub(crate) async fn open_stream_for(
     let chain = FallbackChain::build_scoped(
         &decision.served_model,
         &decision.provider,
-        requested_model,
+        &canonical_model_id(state, requested_model),
         &requested_provider,
         &alternates_for(
             state,
@@ -1411,6 +1416,11 @@ async fn open_stream_with_fallback(
         {
             Ok(credential) => (provider, credential),
             Err(e) => {
+                // This provider is not called on this attempt (no credential; at most its
+                // model goes out through OpenRouter, whose outcome is recorded against
+                // "openrouter"), so the probe slot claimed for it above goes back. Holding
+                // it left the circuit half-open with a probe nobody finishes (A-024).
+                state.health.release_probe(provider.id());
                 if let Ok(openrouter_cred) = resolve_credential(state, auth, "openrouter").await {
                     if let Some(openrouter_prov) = state.providers.get("openrouter") {
                         (openrouter_prov, openrouter_cred)
@@ -1607,8 +1617,11 @@ fn record_provider_failure(state: &AppState, provider_id: &str, error: &AegisErr
         .metrics
         .record_provider_error(provider_id, error.error_type());
     // Only provider-side failures move the shared circuit (LQ-003); a 4xx is the
-    // request's or the credential's problem and says nothing about the provider.
+    // request's or the credential's problem and says nothing about the provider. The
+    // probe slot is still given back, or a half-open circuit would wait forever for an
+    // outcome this attempt will never record.
     if !fallback::counts_toward_circuit(error) {
+        state.health.release_probe(provider_id);
         return;
     }
     let state_after = state.health.record_failure(provider_id);
@@ -1617,6 +1630,21 @@ fn record_provider_failure(state: &AppState, provider_id: &str, error: &AegisErr
             .metrics
             .record_circuit_change(provider_id, state_after.as_str());
     }
+}
+
+/// The canonical id of a model name as the caller wrote it (`gpt-4o-mini` →
+/// `openai/gpt-4o-mini`), or the name unchanged when the table does not know it.
+///
+/// The fallback chain appends the requested model as its last resort and dedupes by id.
+/// Comparing the raw name meant a bare or aliased request got the same model twice — two
+/// billable calls and two circuit failures per outage — and the tail was then resolved by
+/// a bare-name scan that could pick `vertex/` for a Gemini name (hotfix review).
+fn canonical_model_id(state: &AppState, model: &str) -> String {
+    state
+        .pricing()
+        .get(model)
+        .map(|m| m.model_id.clone())
+        .unwrap_or_else(|| model.to_string())
 }
 
 /// Cross-provider substitutes for the selected model, cheapest first.
@@ -1641,13 +1669,13 @@ fn alternates_for(
     configured_providers: Option<&std::collections::HashSet<String>>,
     allowed_models: Option<&Vec<String>>,
 ) -> Vec<(String, String)> {
-    // `X-Aegis-Routing-Hint: passthrough` is the caller saying "this model and no other".
-    // Answering it from another provider's model turned a provider error into a different
-    // model's answer behind the caller's back — live QA saw a passthrough request for
-    // `openai/gpt-4.1-mini` served by `google/gemini-pro-latest` (LQ-002). The caller gets
-    // the provider's error instead and decides for itself. Complex requests the router
-    // keeps on the requested model (`Passthrough`) still get same-tier redundancy.
-    if decision.reason == RoutingReason::UserOverride {
+    // A passthrough hint, a policy passthrough or a policy pin names one model and no
+    // other. Answering it from another provider's model turned a provider error into a
+    // different model's answer behind the caller's back — live QA saw a passthrough request
+    // for `openai/gpt-4.1-mini` served by `google/gemini-pro-latest` (LQ-002). The caller
+    // gets the provider's error instead and decides for itself. Requests the router merely
+    // keeps on their requested model (`Passthrough`) still get same-tier redundancy.
+    if decision.exact {
         return Vec::new();
     }
     let pricing = state.pricing();
@@ -1784,7 +1812,37 @@ fn stream_timeouts_for(config: &crate::config::Config, model: &str) -> StreamTim
 /// slow success into a billed failure.
 fn is_reasoning_model(model: &str) -> bool {
     let bare = model.split_once('/').map(|(_, m)| m).unwrap_or(model);
-    bare.starts_with('o') || bare.contains("reasoner") || bare.contains("thinking")
+    bare.starts_with('o')
+        || bare.contains("reasoner")
+        || bare.contains("thinking")
+        // GPT-5 onward and Gemini 2.5+ think silently before the first token too. Under
+        // the 30 s ceiling a long reasoning turn was cut off and retried, each attempt
+        // billed (hotfix review of LQ-001).
+        || crate::providers::openai::is_reasoning_model(bare)
+        || is_gemini_thinking_model(bare)
+}
+
+/// Gemini models that think by default: 2.5 and later, and the `-latest` aliases that
+/// point at them.
+fn is_gemini_thinking_model(bare: &str) -> bool {
+    let Some(rest) = bare.strip_prefix("gemini-") else {
+        return false;
+    };
+    if rest.ends_with("-latest") {
+        return true;
+    }
+    let version: Vec<u32> = rest
+        .split('-')
+        .next()
+        .unwrap_or("")
+        .split('.')
+        .map_while(|part| part.parse().ok())
+        .collect();
+    match version.as_slice() {
+        [major, ..] if *major >= 3 => true,
+        [2, minor, ..] => *minor >= 5,
+        _ => false,
+    }
 }
 
 /// Find a credential for a provider: the organisation's own key first, ours second.
@@ -2414,7 +2472,7 @@ async fn stream_chat(
     let chain = FallbackChain::build_scoped(
         &decision.served_model,
         &decision.provider,
-        &requested_model,
+        &canonical_model_id(state, &requested_model),
         &requested_provider,
         &alternates_for(
             state,
@@ -2444,6 +2502,10 @@ async fn stream_chat(
         used_fallback,
         ttft_ms,
     } = opened;
+    // The model that actually opened, which after a failover is not the router's pick.
+    // The header used `decision.served_model` while the usage record used this, so the two
+    // disagreed whenever a stream failed over (hotfix review).
+    let served_model_header = served_model.clone();
 
     let request_for_stream = request.clone();
     let request_fingerprint_for_stream = request_fingerprint.clone();
@@ -2760,7 +2822,7 @@ async fn stream_chat(
     response_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     response_headers.insert(
         HeaderName::from_static("x-aegis-model"),
-        HeaderValue::from_str(&decision.served_model)
+        HeaderValue::from_str(&served_model_header)
             .unwrap_or_else(|_| HeaderValue::from_static("unknown")),
     );
     response_headers.insert(
@@ -3473,7 +3535,8 @@ mod tests {
             ..state
         };
         let request = NormalizedRequest::simple("mock/mock-premium", "What is 2+2?");
-        let decision = |reason| crate::engine::router::RoutingDecision {
+        let decision = |reason, exact| crate::engine::router::RoutingDecision {
+            exact,
             served_model: "mock/mock-premium".into(),
             provider: "mock".into(),
             reason,
@@ -3485,7 +3548,7 @@ mod tests {
         let kept = alternates_for(
             &state,
             &request,
-            &decision(RoutingReason::Passthrough),
+            &decision(RoutingReason::Passthrough, false),
             None,
             None,
         );
@@ -3495,16 +3558,114 @@ mod tests {
             "a request the router keeps on its model still gets same-tier redundancy"
         );
 
-        let forced = alternates_for(
-            &state,
-            &request,
-            &decision(RoutingReason::UserOverride),
-            None,
-            None,
+        for (reason, what) in [
+            (RoutingReason::UserOverride, "an explicit passthrough"),
+            (RoutingReason::Policy, "a policy pin or policy passthrough"),
+        ] {
+            let forced = alternates_for(&state, &request, &decision(reason, true), None, None);
+            assert!(
+                forced.is_empty(),
+                "{what} must never be answered by a different model"
+            );
+        }
+    }
+
+    #[test]
+    fn lq003_a_4xx_on_the_half_open_probe_gives_the_probe_slot_back() {
+        // Hotfix review: with 4xx no longer counting toward the circuit, nothing cleared
+        // `probing` after a 4xx probe, so the provider stayed half-open and skipped by
+        // every caller until a restart.
+        let state = test_state(Arc::new(MockProvider::returning("x")));
+        state.health.force_half_open("mock");
+        assert!(state.health.try_probe("mock"), "the first caller probes");
+        assert!(!state.health.try_probe("mock"), "and holds the only slot");
+
+        let not_found = AegisError::Provider {
+            provider: "mock".into(),
+            status: 404,
+            message: "model not found".into(),
+        };
+        record_provider_failure(&state, "mock", &not_found);
+
+        assert_eq!(
+            state.health.state("mock"),
+            fallback::CircuitState::HalfOpen,
+            "a 4xx says nothing about the provider, so the circuit does not re-open"
         );
         assert!(
-            forced.is_empty(),
-            "an explicit passthrough must never be answered by a different model"
+            state.health.try_probe("mock"),
+            "the slot is free again, so the next request can probe"
+        );
+
+        // A provider-side failure on the probe still re-opens the circuit as before.
+        let unavailable = AegisError::Provider {
+            provider: "mock".into(),
+            status: 503,
+            message: "overloaded".into(),
+        };
+        record_provider_failure(&state, "mock", &unavailable);
+        assert_eq!(state.health.state("mock"), fallback::CircuitState::Open);
+    }
+
+    #[test]
+    fn thinking_models_get_the_reasoning_timeout() {
+        for model in [
+            "openai/gpt-5",
+            "gpt-5.1",
+            "openai/gpt-6-astra",
+            "openai/o3-mini",
+            "google/gemini-2.5-pro",
+            "google/gemini-3.8-flash",
+            "google/gemini-flash-latest",
+            "deepseek/deepseek-reasoner",
+        ] {
+            assert!(is_reasoning_model(model), "{model}");
+        }
+        for model in [
+            "openai/gpt-4.1",
+            "openai/gpt-4o-mini",
+            "google/gemini-2.0-flash",
+            "anthropic/claude-haiku-5-5",
+        ] {
+            assert!(!is_reasoning_model(model), "{model}");
+        }
+    }
+
+    #[test]
+    fn lq002_the_router_marks_hint_pin_and_policy_passthrough_decisions_exact() {
+        let pricing = crate::metering::pricing::PricingTable::with_seed_data();
+        let health = fallback::ProviderHealth::new();
+        let router = Router::with_classifier(Classifier::new());
+        let request = NormalizedRequest::simple("openai/gpt-4o", "What is 2+2?");
+
+        let hint = RoutingInputs {
+            hint: RoutingHint::Passthrough,
+            ..Default::default()
+        };
+        assert!(
+            router
+                .route(&request, &pricing, &health, &hint)
+                .unwrap()
+                .exact
+        );
+
+        let pin = RoutingPolicy::from_json(
+            r#"[{"when": {}, "then": {"pin_model": "anthropic/claude-sonnet-4-5"}}]"#,
+        );
+        let pinned = RoutingInputs {
+            policy: Some(&pin),
+            ..Default::default()
+        };
+        let decision = router.route(&request, &pricing, &health, &pinned).unwrap();
+        assert_eq!(decision.served_model, "anthropic/claude-sonnet-4-5");
+        assert!(decision.exact, "a pinned decision must not be substituted");
+
+        let routed = router
+            .route(&request, &pricing, &health, &RoutingInputs::default())
+            .unwrap();
+        assert!(
+            !routed.exact,
+            "a model the router chose itself may fail over"
         );
     }
 

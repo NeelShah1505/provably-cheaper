@@ -61,6 +61,11 @@ pub struct RoutingDecision {
     pub complexity_score: Option<f32>,
     /// Number of cheaper candidates considered.
     pub candidates_considered: usize,
+    /// True when the caller or an organisation policy named this exact model, so the
+    /// request must not be answered by a different one: no cross-model alternates go into
+    /// the fallback chain (LQ-002). Set for the passthrough hint, policy passthrough and a
+    /// policy pin; never for a model the router chose itself.
+    pub exact: bool,
     /// A human-readable account of *why*, in the customer's terms.
     ///
     /// Returned on `X-Aegis-Routing-Explanation` and stored on the usage record. A
@@ -224,6 +229,7 @@ impl Router {
                         )));
                     }
                     return Ok(RoutingDecision {
+                        exact: false,
                         served_model: request.model.clone(),
                         provider: infer_provider(&request.model),
                         reason: RoutingReason::Passthrough,
@@ -291,6 +297,7 @@ impl Router {
                 if let Some(pinned) = &action.pin_model {
                     if let Some(model) = pricing.get(pinned) {
                         return Ok(RoutingDecision {
+                            exact: true,
                             served_model: model.model_id.clone(),
                             provider: model.provider.clone(),
                             reason: RoutingReason::Policy,
@@ -372,6 +379,7 @@ impl Router {
                         .is_none_or(|ceiling| pinned.tier <= ceiling)
                 {
                     return Ok(RoutingDecision {
+                        exact: false,
                         served_model: pinned.model_id.clone(),
                         provider: pinned.provider.clone(),
                         reason: RoutingReason::Complexity,
@@ -407,6 +415,7 @@ impl Router {
                     classification.score
                 ));
                 return Ok(RoutingDecision {
+                    exact: false,
                     served_model: requested.model_id.clone(),
                     provider: requested.provider.clone(),
                     reason: RoutingReason::Complexity,
@@ -482,6 +491,7 @@ impl Router {
         reason: RoutingReason,
     ) -> RoutingDecision {
         RoutingDecision {
+            exact: matches!(reason, RoutingReason::UserOverride | RoutingReason::Policy),
             served_model: requested.model_id.clone(),
             provider: requested.provider.clone(),
             reason,
@@ -545,6 +555,7 @@ impl Router {
                 ]
             };
             return Ok(RoutingDecision {
+                exact: false,
                 served_model: requested.model_id.clone(),
                 provider: requested.provider.clone(),
                 reason,
@@ -573,6 +584,7 @@ impl Router {
 
         match fallback {
             Some(model) => Ok(RoutingDecision {
+                exact: false,
                 served_model: model.model_id.clone(),
                 provider: model.provider.clone(),
                 // Substitution, not policy. Recording an outage-driven substitution as
@@ -601,6 +613,7 @@ impl Router {
                     )));
                 }
                 Ok(RoutingDecision {
+                    exact: false,
                     served_model: requested.model_id.clone(),
                     provider: requested.provider.clone(),
                     reason: RoutingReason::Passthrough,
@@ -799,6 +812,7 @@ impl Router {
         }
 
         Some(RoutingDecision {
+            exact: false,
             served_model: model.model_id.clone(),
             provider: model.provider.clone(),
             reason,

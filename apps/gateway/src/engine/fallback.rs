@@ -269,6 +269,33 @@ impl ProviderHealth {
         true
     }
 
+    /// Give a claimed probe slot back without recording an outcome.
+    ///
+    /// For an attempt that says nothing about the provider's health: a 4xx (the request's
+    /// or the credential's problem, LQ-003), a missing credential, or a switch to another
+    /// provider's credential. `record_failure` and `record_success` used to be the only
+    /// ways to clear `probing`, so any of these left the half-open circuit holding a probe
+    /// nobody would ever finish, and every later caller skipped the provider until a
+    /// restart (audit A-024; reintroduced for every 4xx by the first LQ-003 fix).
+    pub fn release_probe(&self, provider: &str) {
+        if let Some(mut entry) = self.breakers.get_mut(provider) {
+            entry.probing = false;
+        }
+    }
+
+    /// Put a circuit into the half-open state, as if it had opened `OPEN_DURATION` ago.
+    #[cfg(test)]
+    pub(crate) fn force_half_open(&self, provider: &str) {
+        self.breakers.insert(
+            provider.to_string(),
+            BreakerEntry {
+                consecutive_failures: FAILURE_THRESHOLD,
+                opened_at: Some(Instant::now() - OPEN_DURATION - Duration::from_secs(1)),
+                ..Default::default()
+            },
+        );
+    }
+
     /// Consecutive failures currently recorded.
     pub fn consecutive_failures(&self, provider: &str) -> u32 {
         self.breakers

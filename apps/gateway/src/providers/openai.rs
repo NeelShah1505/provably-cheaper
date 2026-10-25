@@ -376,6 +376,46 @@ const OPENAI_MODELS: &[&str] = &[
     "text-embedding-3-large",
 ];
 
+/// Whether a bare OpenAI model id belongs to a reasoning family: the o-series (`o1`, `o3`,
+/// `o4-mini`, …) or GPT-5 onward (`gpt-5`, `gpt-5.1`, `gpt-5-nano`, `gpt-6-astra`, …).
+pub fn is_reasoning_model(native: &str) -> bool {
+    let id = native.to_ascii_lowercase();
+    let o_series = id.len() >= 2 && id.starts_with('o') && id.as_bytes()[1].is_ascii_digit();
+    let gpt_five_onward = id
+        .strip_prefix("gpt-")
+        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|major| major.parse::<u32>().ok())
+        .is_some_and(|major| major >= 5);
+    o_series || gpt_five_onward
+}
+
+/// Rewrite a chat body into the shape OpenAI's reasoning models accept.
+///
+/// They reject `max_tokens` ("use max_completion_tokens instead") and any non-default
+/// sampling or penalty parameter with a 400. The gateway sets `max_tokens` on every
+/// request (`clamp_max_tokens`) and the router can send a request that set `temperature`
+/// to `gpt-5-nano`, so without this every such call failed — and a 400 ends the fallback
+/// chain (hotfix review of LQ-001).
+fn adapt_for_reasoning_model(body: &mut serde_json::Value) {
+    let Some(map) = body.as_object_mut() else {
+        return;
+    };
+    if let Some(max_tokens) = map.remove("max_tokens") {
+        map.entry("max_completion_tokens").or_insert(max_tokens);
+    }
+    for unsupported in [
+        "temperature",
+        "top_p",
+        "presence_penalty",
+        "frequency_penalty",
+        "logprobs",
+        "top_logprobs",
+        "logit_bias",
+    ] {
+        map.remove(unsupported);
+    }
+}
+
 /// The OpenAI adapter.
 pub struct OpenAiProvider;
 
@@ -396,7 +436,12 @@ impl Provider for OpenAiProvider {
     fn build_body(&self, request: &NormalizedRequest, model: &str) -> serde_json::Value {
         // The free `build_body` is shared with OpenRouter, whose ids keep their vendor
         // prefix, so the canonical id is narrowed here, in OpenAI's own adapter (LQ-001).
-        build_body(request, super::native_model_id(self.id(), model))
+        let native = super::native_model_id(self.id(), model);
+        let mut body = build_body(request, native);
+        if is_reasoning_model(native) {
+            adapt_for_reasoning_model(&mut body);
+        }
+        body
     }
 
     fn parse_response(&self, body: &serde_json::Value) -> Result<NormalizedResponse> {
@@ -515,6 +560,58 @@ mod tests {
             temperature: Some(0.2),
             max_tokens: Some(256),
             ..NormalizedRequest::simple("gpt-4o", "What is 2+2?")
+        }
+    }
+
+    #[test]
+    fn reasoning_models_get_max_completion_tokens_and_no_sampling_parameters() {
+        // OpenAI answers 400 to `max_tokens` or a non-default temperature on these models,
+        // and the router can send any request (temperature 0.2 here) to gpt-5-nano.
+        for model in [
+            "openai/gpt-5-nano",
+            "openai/gpt-5.1",
+            "openai/gpt-6-astra",
+            "openai/o3-mini",
+        ] {
+            let body = OpenAiProvider.build_body(&request(), model);
+            assert_eq!(body["model"], model.trim_start_matches("openai/"));
+            assert_eq!(body["max_completion_tokens"], 256, "{model}");
+            assert!(body.get("max_tokens").is_none(), "{model}");
+            assert!(body.get("temperature").is_none(), "{model}");
+        }
+        // Everything else keeps the classic parameters.
+        for model in ["openai/gpt-4.1", "openai/gpt-4o-mini"] {
+            let body = OpenAiProvider.build_body(&request(), model);
+            assert_eq!(body["max_tokens"], 256, "{model}");
+            assert_eq!(body["temperature"], 0.2, "{model}");
+            assert!(body.get("max_completion_tokens").is_none(), "{model}");
+        }
+        // OpenRouter shares the free builder and must not be rewritten.
+        let body = build_body(&request(), "openai/gpt-5-nano");
+        assert_eq!(body["max_tokens"], 256);
+    }
+
+    #[test]
+    fn reasoning_families_are_recognised_by_id() {
+        for id in [
+            "gpt-5",
+            "gpt-5-mini",
+            "gpt-5.1",
+            "gpt-6-astra",
+            "o1",
+            "o3-mini",
+            "o4-mini",
+        ] {
+            assert!(is_reasoning_model(id), "{id}");
+        }
+        for id in [
+            "gpt-4o",
+            "gpt-4.1-mini",
+            "gpt-4-turbo",
+            "omni-moderation-latest",
+            "gpt-3.5-turbo",
+        ] {
+            assert!(!is_reasoning_model(id), "{id}");
         }
     }
 

@@ -501,6 +501,13 @@ mod tests {
         // OpenRouter shares OpenAI's body builder but its ids keep the vendor prefix.
         let body = body_sent_upstream(&openrouter::OpenRouterProvider, "openai/gpt-4o-mini").await;
         assert_eq!(body["model"], "openai/gpt-4o-mini");
+        // ...and our own `openrouter/` prefix (discovered OpenRouter rows) never goes out,
+        // while OpenRouter's own one-segment ids keep theirs.
+        let body =
+            body_sent_upstream(&openrouter::OpenRouterProvider, "openrouter/openai/gpt-4o").await;
+        assert_eq!(body["model"], "openai/gpt-4o");
+        let body = body_sent_upstream(&openrouter::OpenRouterProvider, "openrouter/auto").await;
+        assert_eq!(body["model"], "openrouter/auto");
     }
 
     #[test]

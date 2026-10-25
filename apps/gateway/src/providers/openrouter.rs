@@ -56,6 +56,13 @@ impl Provider for OpenRouterProvider {
     }
 
     fn build_body(&self, request: &NormalizedRequest, model: &str) -> serde_json::Value {
+        // Our own canonical prefix never goes upstream (LQ-001): `openrouter/openai/gpt-4o`
+        // is OpenRouter's `openai/gpt-4o`. OpenRouter's own one-segment ids, such as
+        // `openrouter/auto`, keep it.
+        let model = model
+            .strip_prefix("openrouter/")
+            .filter(|rest| rest.contains('/'))
+            .unwrap_or(model);
         // OpenRouter expects namespaced model IDs like openai/gpt-4o or anthropic/claude-3.5-sonnet
         let normalized_model = if model.contains('/') {
             model.to_string()

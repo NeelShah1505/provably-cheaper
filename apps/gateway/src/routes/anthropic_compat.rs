@@ -773,6 +773,9 @@ async fn stream_messages(
     let state_for_stream = state.clone();
     let auth_for_stream = auth_context.clone();
     let served_model = opened.model_id.clone();
+    // Reported in `x-aegis-model`: the model that opened, not the router's first pick,
+    // which differs after a failover (hotfix review).
+    let served_model_header = served_model.clone();
 
     // Pin or refresh conversation affinity in Redis (30-minute sliding window)
     if let Some(ref key) = affinity_key {
@@ -1071,7 +1074,7 @@ async fn stream_messages(
     );
     headers.insert(
         "x-aegis-model",
-        HeaderValue::from_str(&decision.served_model)
+        HeaderValue::from_str(&served_model_header)
             .unwrap_or_else(|_| HeaderValue::from_static("unknown")),
     );
     headers.insert(
