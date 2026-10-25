@@ -755,8 +755,9 @@ mod tests {
     /// D-022 / FA-021: `scripts/seed.sql` creates a platform admin whose password, and an API
     /// key whose plaintext, are printed in the file and readable on every remote. The deploy
     /// runbooks had operators run it after the gateway's startup migrations, so migration 0030
-    /// (which disables both) had already run and the published admin came back, for good, on
-    /// every fresh server. Everything that creates an account, a membership or a key must
+    /// (which revokes the key and disables the account) had already run and the published
+    /// admin came back, for good, on every fresh server. Everything that creates an account,
+    /// an organisation, a membership or a key must
     /// therefore sit inside the `\if :{?i_am_local_dev}` guard, behind the explicit `= 'yes'`
     /// confirmation, so that a run on a server loads only the rest of the script.
     #[test]

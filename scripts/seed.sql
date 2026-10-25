@@ -33,12 +33,12 @@ BEGIN;
 -- ============================================================================
 --
 -- The account below is a PLATFORM ADMIN whose password is printed in this file, and the
--- key's plaintext is printed too. Both are on every remote, so on any database people other
--- than you can reach they are a public admin login (D-022, FA-021). Migration 0030 disables
--- them where they already exist, but it runs once, at the first gateway start, and the
--- deploy runbooks ran this script after that, so the guard has to live here: without
--- `-v i_am_local_dev=yes` this section is skipped and only the rest of the script runs,
--- exactly like scripts/dev-demo-accounts.sql.
+-- key's plaintext is printed too. Both are on every remote, so on any database other people
+-- can reach they let anyone in, the account as a platform admin (D-022, FA-021). Migration
+-- 0030 revokes the key and disables the account where they already exist, but it runs once,
+-- at the first gateway start, and the deploy runbooks ran this script after that, so the
+-- guard has to live here: without `-v i_am_local_dev=yes` this section is skipped and only
+-- the rest of the script runs, exactly like scripts/dev-demo-accounts.sql.
 --
 --   psql "$DATABASE_URL" -v i_am_local_dev=yes -f scripts/seed.sql
 \if :{?i_am_local_dev}
