@@ -2505,6 +2505,14 @@ pub async fn create_provider(
             request.is_default.unwrap_or(true),
         )
         .await?;
+        // What the provider told the org's previous key ("no such model") is no evidence
+        // about this one; only a success used to clear it (fix round 2 review).
+        crate::engine::reachability::clear_provider_unavailable(
+            state.store.as_ref(),
+            &crate::engine::reachability::credential_scope(context.org_id, true),
+            &request.provider,
+        )
+        .await;
 
         audit(
             &state,
@@ -2534,9 +2542,23 @@ pub async fn delete_provider(
 ) -> Response {
     match async {
         let context = require_writer(&state, &headers).await?;
-        let deleted = repo::delete_credential(state.db()?, context.org_id, credential_id).await?;
+        let pool = state.db()?;
+        let provider = repo::find_credential(pool, context.org_id, credential_id)
+            .await?
+            .map(|credential| credential.provider);
+        let deleted = repo::delete_credential(pool, context.org_id, credential_id).await?;
         if !deleted {
             return Err(AegisError::NotFound("credential not found".into()));
+        }
+        // The deleted key's "no such model" answers say nothing about whichever key (or
+        // none) now serves the provider (fix round 2 review).
+        if let Some(provider) = provider {
+            crate::engine::reachability::clear_provider_unavailable(
+                state.store.as_ref(),
+                &crate::engine::reachability::credential_scope(context.org_id, true),
+                &provider,
+            )
+            .await;
         }
         audit(
             &state,
@@ -2559,29 +2581,22 @@ pub async fn delete_provider(
     }
 }
 
-/// Build a placeholder pricing row for a model the live `/models` discovery found but
-/// the pricing table has no verified price for.
+/// The row model discovery records for an id a provider's `/models` listed that the
+/// catalogue has no verified price for: inactive, $0, sourced
+/// [`crate::engine::reachability::DISCOVERED_UNPRICED`].
 ///
-/// **The price is a deliberate over-estimate, not a guess at the real rate.** Every
-/// discovered-only row is priced at the frontier placeholder ($2.50/$10 per Mtok).
-/// Two properties follow, both in the conservative direction the pricing table's own
-/// rules demand:
+/// **No price is guessed any more.** This used to price such an id at a placeholder
+/// ($2.50/$10 for "frontier", $0.15/$0.60 for anything named flash or mini) and, for most
+/// providers, write it active — which is how TTS, image, music and legacy completion
+/// models, and dated snapshots, came to be offered, routed and billed at made-up prices
+/// (pricing audit PQ-015, the founder's reachability request). A placeholder is no
+/// ceiling either: GPT-6 Astra is $10/$50. The row is never loaded into the pricing table
+/// (`repo::load_pricing` skips it), so routing and billing treat the id as unknown;
+/// `GET /api/admin/pricing` lists it for an operator to price.
 ///
-/// 1. The router will never *downgrade into* the model — downgrade candidates must be
-///    strictly cheaper than the requested model, and a frontier-tier blend loses that
-///    comparison against almost everything. A keyword-guessed "$0.01 flash-class" used
-///    to do the opposite: it made unpriceable models the router's favourite target,
-///    and any real price above the guess meant silently under-billed actual costs and
-///    inflated savings — the exact discrepancy class this table exists to prevent.
-/// 2. If a caller explicitly requests the model, the booked cost is *over*-stated
-///    until a human verifies the row. Over-stating is loud (the customer sees it and
-///    asks; the row carries the full UNVERIFIED marker and is counted by
-///    `unverified_count`); under-stating is silent.
-///
-/// Capability and context-window heuristics remain: they are metadata about what the
-/// model can do, not money, and getting them right makes the row usable the moment a
-/// verified price lands.
-fn infer_model_pricing_row(provider: &str, raw_id: &str) -> repo::PricingRow {
+/// The tier and capability flags are the name heuristics' reading, kept as hints for
+/// whoever prices the row; nothing reads them until a verified row supersedes this one.
+fn discovered_unpriced_row(provider: &str, raw_id: &str) -> repo::PricingRow {
     let canonical_id = if raw_id.starts_with(&format!("{provider}/")) {
         raw_id.to_string()
     } else {
@@ -2674,29 +2689,15 @@ fn infer_model_pricing_row(provider: &str, raw_id: &str) -> repo::PricingRow {
         || (lowered.contains("gpt-4.1") && !lowered.contains("mini") && !lowered.contains("nano"))
         || lowered.contains("large");
 
-    let (tier, input_mc, output_mc) = if is_cheap {
-        let in_rate = if is_embedding {
-            20_000
-        } else if is_moderation {
-            0
-        } else {
-            150_000
-        };
-        let out_rate = if is_embedding || is_moderation {
-            0
-        } else {
-            600_000
-        };
-        ("cheap", in_rate, out_rate)
-    } else if is_video {
-        ("frontier", 5_000_000, 20_000_000)
-    } else if is_flagship {
-        ("frontier", 2_500_000, 10_000_000)
+    let tier = if is_cheap {
+        "cheap"
+    } else if is_video || is_flagship {
+        "frontier"
     } else if is_premium {
-        ("premium", 2_000_000, 8_000_000)
+        "premium"
     } else {
         // Workhorse Mid tier (minis, flashes, audio, transcribe, codestral, gemma, ft:gpt-4o, etc.)
-        ("mid", 600_000, 2_400_000)
+        "mid"
     };
 
     let context_window =
@@ -2716,17 +2717,18 @@ fn infer_model_pricing_row(provider: &str, raw_id: &str) -> repo::PricingRow {
         provider: provider.to_string(),
         display_name: format!("{} ({bare_id})", provider.to_uppercase()),
         tier: tier.to_string(),
-        input_cost_per_mtok_mc: input_mc,
-        output_cost_per_mtok_mc: output_mc,
+        input_cost_per_mtok_mc: 0,
+        output_cost_per_mtok_mc: 0,
         context_window,
         supports_tools,
         supports_vision,
         supports_chat,
-        is_active: true,
+        is_active: false,
         source: format!(
-            "Discovered via live {provider} /models endpoint {} — {} (inferred {tier} tier)",
+            "{} — listed by the live {provider} /models endpoint {}; no official price, add \
+             one with docs/runbooks/pricing-update.md (name suggests the {tier} tier)",
+            crate::engine::reachability::DISCOVERED_UNPRICED,
             Utc::now().format("%Y-%m-%d"),
-            crate::metering::pricing::UNVERIFIED,
         ),
         cache_read_bp: 10_000,
         cache_write_bp: 10_000,
@@ -2734,6 +2736,54 @@ fn infer_model_pricing_row(provider: &str, raw_id: &str) -> repo::PricingRow {
         long_context_input_per_mtok_mc: None,
         long_context_output_per_mtok_mc: None,
     }
+}
+
+/// The `model_pricing` row model discovery writes for an id a provider's `/models` listed,
+/// if any.
+///
+/// * None for an id the table already prices from a verified source and the same provider
+///   — the id itself, an alias the gateway serves as it, or a dated snapshot of it
+///   (`gpt-5.4-mini-2026-03-17`, `claude-haiku-4-5-20251001`). Billing already prices a
+///   snapshot with no row of its own as its model (`PricingTable::cost_of`). Discovery used
+///   to write a copy of the model's price under the snapshot's id, and because `resolve()`
+///   matches an exact row before the dateless model, the next price change to the model
+///   left every copied snapshot billing the old price — invisible to the nightly drift
+///   check, which compares a row with itself (fix round 2 review). Before that it wrote a
+///   guessed placeholder (GPT-5.4 mini at $0.40/$1.60 against $0.75/$4.50, PQ-015).
+/// * None for an OpenAI fine-tune (`ft:…:<org-name>:…`): it is the organisation's own,
+///   and `model_pricing` is the platform's one price list, read for every tenant. The
+///   organisation's own listing still records it (`provider_model_discovery`).
+/// * Otherwise, for every provider, [`discovered_unpriced_row`]: inactive, unpriced, never
+///   loaded, routed or listed, shown to an operator to price. Providers other than OpenAI,
+///   Anthropic and Google used to get an active placeholder-priced row (an ASSUMPTION of
+///   the first pricing review); the reachability work removed that guessed-price path for
+///   all of them.
+fn discovered_model_row(
+    pricing: &crate::metering::pricing::PricingTable,
+    provider: &str,
+    raw_id: &str,
+) -> Option<repo::PricingRow> {
+    use crate::metering::pricing::{snapshot_base, UNVERIFIED};
+
+    let row = discovered_unpriced_row(provider, raw_id);
+    let bare = crate::providers::native_model_id(provider, &row.model_id);
+    if bare.starts_with("ft:") {
+        return None;
+    }
+    let verified = |m: &&crate::metering::pricing::ModelPricing| {
+        m.provider == provider
+            && !m.source.contains(UNVERIFIED)
+            && !m.source.contains("Discovered")
+            && !crate::engine::reachability::is_unpriced(m)
+    };
+    // `get` already follows aliases and `-YYYY-MM-DD` snapshots; Anthropic's
+    // `-YYYYMMDD` snapshots need `snapshot_base`.
+    let known = pricing.get(&row.model_id).filter(verified).or_else(|| {
+        snapshot_base(&row.model_id)
+            .and_then(|base| pricing.get(base))
+            .filter(verified)
+    });
+    known.is_none().then_some(row)
 }
 
 /// `POST /api/providers/:id/test`
@@ -2776,7 +2826,12 @@ pub async fn test_provider(
             .base_url
             .as_deref()
             .unwrap_or_else(|| provider.default_base_url());
-        let models_url = format!("{}/models", base_url.trim_end_matches('/'));
+        // Anthropic pages its list at 20 and Google at 50 by default; ask for the most a
+        // page may hold (1000 for both), so a listing is complete in one call. A listing
+        // that still says it has more is not recorded (see `listing_is_complete`).
+        let page_size =
+            crate::engine::reachability::listing_page_query(credential.provider.as_str());
+        let models_url = format!("{}/models{page_size}", base_url.trim_end_matches('/'));
         let send_models_query = |target_url: &str| {
             let mut req = state
                 .http
@@ -2820,41 +2875,88 @@ pub async fn test_provider(
                 repo::update_credential_base_url(pool, context.org_id, credential_id, &w_url).await;
         }
 
+        // Every id the provider listed, as its API names it, and whether the list was
+        // complete. Only a complete list is recorded as the key's reach.
+        //
+        // Read up to `MAX_LISTING_BYTES` and kept only up to `MAX_LISTED_IDS`: a custom
+        // endpoint's base URL is a server the tenant controls, and every id listed becomes
+        // a probe candidate, a discovery row and part of a listing read on every request
+        // (track Q review round 3). A longer listing is ignored whole, as an unreadable one
+        // is: the adapter's own model list is probed instead.
+        let mut listed: Vec<String> = Vec::new();
+        let mut listing_complete = false;
         if let Some(res) = models_res {
             if res.status().is_success() {
-                if let Ok(json) = res.json::<serde_json::Value>().await {
-                    // Standard OpenAI format: { "data": [ { "id": "..." } ] }
-                    if let Some(arr) = json.get("data").and_then(|d| d.as_array()) {
-                        for item in arr {
-                            if let Some(id) = item.get("id").and_then(|i| i.as_str()) {
-                                if !id.contains("embed")
-                                    && !id.contains("whisper")
-                                    && !id.contains("tts")
-                                    && !id.contains("guard")
-                                    && !id.contains("moderation")
-                                    && !id.contains("dall-e")
-                                {
-                                    candidates.push(id.to_string());
-                                }
-                            }
-                        }
-                    }
-                    // Google format: { "models": [ { "name": "models/..." } ] }
-                    if let Some(arr) = json.get("models").and_then(|d| d.as_array()) {
-                        for item in arr {
-                            if let Some(name) = item.get("name").and_then(|i| i.as_str()) {
-                                let bare = name.strip_prefix("models/").unwrap_or(name);
-                                if !bare.contains("embed")
-                                    && !bare.contains("aqa")
-                                    && !bare.contains("imagen")
-                                {
-                                    candidates.push(bare.to_string());
-                                }
-                            }
-                        }
-                    }
+                if let Some(json) = crate::engine::reachability::read_listing(res).await {
+                    listed = crate::engine::reachability::listed_model_ids(&json);
+                    listing_complete = crate::engine::reachability::listing_is_complete(&json);
                 }
             }
+        }
+        if listed.len() > crate::engine::reachability::MAX_LISTED_IDS {
+            tracing::warn!(
+                provider = %credential.provider,
+                listed = listed.len(),
+                "the provider's model listing is longer than any real one; ignored"
+            );
+            listed.clear();
+            listing_complete = false;
+        }
+        // Chat candidates to probe and to record prices for; the listing itself keeps
+        // every id.
+        for id in &listed {
+            if !id.contains("embed")
+                && !id.contains("whisper")
+                && !id.contains("tts")
+                && !id.contains("guard")
+                && !id.contains("moderation")
+                && !id.contains("dall-e")
+                && !id.contains("aqa")
+                && !id.contains("imagen")
+            {
+                candidates.push(id.clone());
+            }
+        }
+
+        // Availability, never a price (engine::reachability): what this key's provider
+        // serves it, so the catalogue and the router stop offering what it cannot call.
+        //
+        // Recorded only for the key requests for this provider actually go out on
+        // (`openai_compat::dispatch_credential`). The listing is kept per organisation and
+        // provider, and an org may hold several keys for one provider, from projects with
+        // access to different models: testing a second key recorded *its* reach while
+        // requests kept going out on the first (fix round 2 review).
+        let is_dispatch_key = crate::routes::openai_compat::dispatch_credential(
+            &repo::list_credentials(pool, context.org_id).await?,
+            &credential.provider,
+        )
+        .is_some_and(|dispatched| dispatched.id == credential_id);
+        if !listed.is_empty() && listing_complete && !is_dispatch_key {
+            tracing::info!(
+                provider = %credential.provider,
+                "tested key is not the one requests for this provider use; its model listing is not recorded"
+            );
+        } else if !listed.is_empty() && listing_complete {
+            if let Err(e) = repo::record_provider_model_discovery(
+                pool,
+                context.org_id,
+                &credential.provider,
+                &listed,
+            )
+            .await
+            {
+                tracing::warn!(
+                    provider = %credential.provider,
+                    error = %e,
+                    "the provider's model listing could not be recorded"
+                );
+            }
+        } else if !listed.is_empty() {
+            tracing::warn!(
+                provider = %credential.provider,
+                listed = listed.len(),
+                "the provider's model listing has more pages; not recorded, so it narrows nothing"
+            );
         }
 
         // 2. Fall back to static supported models if /models was not supported or returned none
@@ -2866,15 +2968,22 @@ pub async fn test_provider(
             }
         }
 
-        // 3. Batch upsert all discovered models into model_pricing so they are immediately
-        // reachable, listed on the dashboard, and returned by /v1/models to clients like Cline
-        if !candidates.is_empty() {
+        // 3. Record the discovered ids the catalogue has no price for in model_pricing, as
+        // "discovered, unpriced": nothing routes, lists or bills them; an operator prices
+        // them. A model the table already prices (a dated snapshot of one included) needs
+        // no row, and an org's own fine-tune gets none (`discovered_model_row`). Existing
+        // rows are never touched (pricing audit PQ-015). The static fallback list is the
+        // adapter's own, not the provider's, so it records nothing.
+        if !listed.is_empty() {
+            let pricing = state.pricing();
             let rows: Vec<repo::PricingRow> = candidates
                 .iter()
-                .map(|id| infer_model_pricing_row(&credential.provider, id))
+                .filter_map(|id| discovered_model_row(&pricing, &credential.provider, id))
                 .collect();
-            let _ = repo::batch_upsert_discovered_models(pool, &rows).await;
-            let _ = crate::workers::pricing_refresh::refresh_once(&state).await;
+            if !rows.is_empty() {
+                let _ = repo::batch_upsert_discovered_models(pool, &rows).await;
+                let _ = crate::workers::pricing_refresh::refresh_once(&state).await;
+            }
         }
 
         let mut ok = false;
@@ -4465,42 +4574,41 @@ pub async fn billing_plan(State(state): State<AppState>, headers: HeaderMap) -> 
 pub async fn model_catalogue(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match async {
         let context = require_reader(&state, &headers).await?;
-        let configured_providers =
-            crate::routes::openai_compat::get_configured_providers(&state, context.org_id).await;
-        // The same ceiling `openai_compat::dispatch` actually enforces on every real
-        // request — see that function's own doc comment. Without this, "reachable" only
-        // ever asked "does *some* credential exist for this provider" (the org's own, or
-        // our pooled shared keys), which is true for nearly every model on a deployment
-        // that configures shared keys broadly. A Free-plan org would see every frontier
-        // model marked "Reachable" with nothing distinguishing it from a model their plan
-        // can actually be routed to — cosmetically true, functionally misleading, since a
-        // real request to one of those models is silently served by the best model the
-        // ceiling allows instead (`router.rs`'s own "is above your plan's model tier"
-        // explanation). Found live, on a fresh Free-plan signup against a deployment with
-        // shared keys configured for every provider.
-        //
-        // Like dispatch, the ceiling comes from the effective plan (`Config::effective_plan`)
-        // and never from the environment: Dev and SelfHosted used to show a free org no
-        // ceiling at all (audit A-006). `plan` in the response stays the stored plan.
-        //
-        // And like dispatch, there is no ceiling at all once the organisation has a
-        // provider key of its own (`openai_compat::has_byok_credentials`): every request
-        // path (chat, streaming, `/v1/messages`, `/v1/models`) lifts it for a BYOK org, so
-        // a catalogue that kept it marked models "above your plan" that a real request is
-        // routed to (ST5 review). This mirrors those call sites line for line; change them
-        // together.
-        let byok_configured =
-            crate::routes::openai_compat::has_byok_credentials(&state, context.org_id).await;
-        let plan_ceiling = if byok_configured {
-            None
-        } else {
-            crate::routes::openai_compat::plan_tier_ceiling(
-                state.config.effective_plan(&context.plan),
-            )
-        };
+        // The ceiling `openai_compat::dispatch` actually enforces on every real request:
+        // from the effective plan (`Config::effective_plan`), never the environment (audit
+        // A-006), and none at all once the organisation has a provider key of its own, as
+        // every request path lifts it for a BYOK org (ST5 review). Without it a Free-plan
+        // org saw every frontier model reachable while a real request to one is served by
+        // the best model the ceiling allows instead. `load_org_reach` is the same load the
+        // request paths use, so this cannot drift from them; `plan` in the response stays
+        // the stored plan.
+        let reach =
+            crate::routes::openai_compat::load_org_reach(&state, context.org_id, &context.plan)
+                .await;
+        let configured_providers = reach.configured_providers.clone();
+        let plan_ceiling = reach.plan_ceiling;
 
         let pricing = state.pricing();
-        let all: Vec<_> = pricing.all().collect();
+        // Inactive rows too, each with the reason it is not reachable: the Models page
+        // hides them unless "show retired" is on, and says why when it is.
+        //
+        // Except a placeholder-priced row this organisation's own key never listed.
+        // `model_pricing` is the platform's one price list, and model discovery used to
+        // write into it every id any organisation's key listed — OpenAI's `/models`
+        // includes an org's own fine-tunes, `ft:…:<org-name>:…` — so listing those rows
+        // here showed every tenant ids another tenant's key had discovered (CLAUDE.md
+        // rule 2; fix round 2 review). A placeholder row is never reachable anyway; the
+        // operator sees all of them in `GET /api/admin/pricing`.
+        let all: Vec<_> = pricing
+            .all_including_inactive()
+            .filter(|m| {
+                !crate::engine::reachability::is_unpriced(m)
+                    || reach.evidence.names(
+                        &m.provider,
+                        crate::engine::reachability::native_id(m, &pricing),
+                    )
+            })
+            .collect();
 
         // Cheapest blended price within each tier — this is the number the router is
         // actually comparing against when it considers a downgrade.
@@ -4538,34 +4646,37 @@ pub async fn model_catalogue(State(state): State<AppState>, headers: HeaderMap) 
                     0
                 };
 
-                let is_reachable = match &configured_providers {
-                    Some(configured) => {
-                        // OpenRouter is an aggregator: when it is configured it can serve
-                        // any model in the catalog, not just models prefixed "openrouter/".
-                        // Without this, adding an OpenRouter key showed 0 reachable models
-                        // because the pricing table stores native-provider IDs like
-                        // "openai/gpt-4o" with provider="openai", not provider="openrouter".
-                        if configured.contains("openrouter") {
-                            true
-                        } else {
-                            configured.contains(&m.provider)
-                        }
-                    }
-                    None => true,
-                };
-                // "Some credential can technically reach this provider" (is_reachable)
-                // and "your plan's ceiling permits routing here directly" are independent
-                // — a Free-plan org has shared credentials for every provider but a
-                // Cheap-only ceiling, so a Frontier-tier Anthropic model is reachable and
-                // still above the plan. `None` means no ceiling at all (every paid plan).
+                // Whether a request can actually be served by this model, and if not, why
+                // (`engine::reachability`, the decision routing and `/v1/models` make too).
+                // It used to be "some credential reaches the provider", so a model the org's
+                // key cannot call — Gemini 2.5 for a new Google project, a TTS row discovery
+                // had added — was shown ready to route.
+                let reasons = crate::engine::reachability::reasons(
+                    m,
+                    &pricing,
+                    configured_providers.as_ref(),
+                    Some(&reach.evidence),
+                    plan_ceiling,
+                    crate::engine::reachability::Surface::Chat,
+                );
+                let is_reachable = reasons.is_empty();
+                // Kept for the dashboard's "Above your plan" badge: independent of the
+                // other reasons, as before.
                 let within_plan_tier = plan_ceiling.is_none_or(|ceiling| m.tier <= ceiling);
 
+                let prices = m.price_fields();
                 serde_json::json!({
                     "model_id": m.model_id,
+                    "display_name": m.display_name,
                     "provider": m.provider,
                     "tier": m.tier.as_str(),
                     "input_per_mtok_mc": m.input_per_mtok.as_i64(),
                     "output_per_mtok_mc": m.output_per_mtok.as_i64(),
+                    // What a cache read and a cache write actually bill at, and the
+                    // long-context band — all billed before, none shown (PQ-007).
+                    "cached_input_per_mtok_mc": m.cached_input_per_mtok().as_i64(),
+                    "cache_write_per_mtok_mc": m.cache_write_per_mtok().as_i64(),
+                    "long_context": prices["long_context"],
                     "blended_per_mtok_mc": blended,
                     "cheapest_in_tier_mc": floor,
                     "potential_saving_pct": potential_saving_pct,
@@ -4575,6 +4686,7 @@ pub async fn model_catalogue(State(state): State<AppState>, headers: HeaderMap) 
                     "supports_chat": m.supports_chat,
                     "is_active": m.is_active,
                     "is_reachable": is_reachable,
+                    "unreachable_reason": reasons.first().map(|r| r.as_str()),
                     "within_plan_tier": within_plan_tier,
                     // Provenance travels with the price. A number nobody can trace is a
                     // number nobody should bill against.
@@ -5123,38 +5235,40 @@ mod tests {
     }
 
     #[test]
-    fn a_discovered_model_row_is_flagged_unverified_the_way_the_admin_scan_detects() {
-        // The admin pricing endpoint counts unverified rows with an exact substring
-        // match against `pricing::UNVERIFIED`. This test asserts the *same* predicate
-        // the production scan uses, not a paraphrase — a marker that reads similarly
-        // but is not a contiguous match would make every discovered row invisible to
-        // `unverified_count` while still looking flagged to a human reading the code.
-        let row = infer_model_pricing_row("zai", "glm-4.6-flash");
+    fn a_discovered_unpriced_row_carries_no_price_and_the_marker_the_loader_skips() {
+        // `repo::load_pricing` skips, and `repo::list_discovered_unpriced_models` lists,
+        // rows whose source *starts with* the marker (SQL `LIKE 'discovered, unpriced%'`).
+        // This asserts that same predicate, not a paraphrase: a row that merely mentioned
+        // the words would be loaded and billed at $0.
+        let row = discovered_unpriced_row("zai", "glm-4.6-flash");
         assert!(
-            row.source.contains(crate::metering::pricing::UNVERIFIED),
-            "the admin scan would not count this row: {}",
+            row.source
+                .starts_with(crate::engine::reachability::DISCOVERED_UNPRICED),
+            "{}",
             row.source
         );
-        // Part 13 #8: every price owes a dated source, even a placeholder one.
+        assert_eq!(
+            (row.input_cost_per_mtok_mc, row.output_cost_per_mtok_mc),
+            (0, 0),
+            "no guessed price"
+        );
+        assert!(!row.is_active);
+        // Part 13 #8: every row owes a dated source, and says whose list it came from.
         assert!(
             row.source.contains(" /models endpoint 20"),
-            "the source should name the discovery date: {}",
+            "{}",
             row.source
         );
-        assert!(
-            row.source.contains("zai"),
-            "the source should name the provider: {}",
-            row.source
-        );
+        assert!(row.source.contains("zai"), "{}", row.source);
     }
 
     #[test]
     fn discovered_models_segregate_accurately_into_tiers_and_capabilities() {
-        let cheap_flash = infer_model_pricing_row("zai", "glm-4.6-flash");
-        let cheap_mini = infer_model_pricing_row("openai", "gpt-4o-mini");
-        let embedding = infer_model_pricing_row("openai", "text-embedding-3-small");
-        let flagship = infer_model_pricing_row("openai", "gpt-6-pro-max");
-        let audio_tts = infer_model_pricing_row("openai", "tts-1-hd");
+        let cheap_flash = discovered_unpriced_row("zai", "glm-4.6-flash");
+        let cheap_mini = discovered_unpriced_row("openai", "gpt-4o-mini");
+        let embedding = discovered_unpriced_row("openai", "text-embedding-3-small");
+        let flagship = discovered_unpriced_row("openai", "gpt-6-pro-max");
+        let audio_tts = discovered_unpriced_row("openai", "tts-1-hd");
 
         assert_eq!(cheap_flash.tier, "cheap");
         assert_eq!(cheap_mini.tier, "cheap");
@@ -5167,6 +5281,101 @@ mod tests {
 
         assert_eq!(flagship.tier, "frontier");
         assert!(flagship.supports_chat);
+    }
+
+    fn runtime_pricing() -> crate::metering::pricing::PricingTable {
+        crate::metering::pricing::PricingTable::from_models(
+            crate::metering::pricing::merge_with_seed(Vec::new()),
+        )
+    }
+
+    #[test]
+    fn pq015_a_discovered_snapshot_of_a_verified_model_writes_no_row_and_bills_as_its_model() {
+        // Discovery wrote `openai/gpt-5.4-mini-2026-03-17` at the $0.60/$2.40 placeholder
+        // (0023 later made it $0.40/$1.60); the model bills $0.75/$4.50. Round 1 copied the
+        // model's price under the snapshot's id instead, which the next price change to the
+        // model would have left stale, unseen by the drift check (fix round 2 review). No
+        // row at all: billing prices a snapshot as its model.
+        let pricing = runtime_pricing();
+        let usage = crate::types::TokenUsage {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            ..Default::default()
+        };
+        for (provider, snapshot, model) in [
+            ("openai", "gpt-5.4-mini-2026-03-17", "openai/gpt-5.4-mini"),
+            (
+                "anthropic",
+                "claude-haiku-4-5-20251001",
+                "anthropic/claude-haiku-4-5",
+            ),
+            ("openai", "gpt-6-astra-2026-09-30", "openai/gpt-6-astra"),
+            ("openai", "gpt-4o-mini", "openai/gpt-4o-mini"),
+        ] {
+            assert!(
+                discovered_model_row(&pricing, provider, snapshot).is_none(),
+                "{snapshot} is priced already"
+            );
+            assert_eq!(
+                pricing.cost_of(&format!("{provider}/{snapshot}"), &usage),
+                pricing.cost_of(model, &usage),
+                "{snapshot} bills as {model}"
+            );
+        }
+        // GPT-5.4 mini: $0.75 + $4.50 for a million tokens each way.
+        assert_eq!(
+            pricing
+                .cost_of("openai/gpt-5.4-mini-2026-03-17", &usage)
+                .map(|c| c.as_i64()),
+            Some(5_250_000)
+        );
+    }
+
+    #[test]
+    fn pq015_an_unknown_model_from_a_verified_provider_is_recorded_inactive() {
+        // No verified price exists: recorded as discovered and unpriced, never loaded,
+        // offered, routed or billed at a guess.
+        let pricing = runtime_pricing();
+        let row = discovered_model_row(&pricing, "openai", "gpt-7-preview").expect("recorded");
+        assert!(!row.is_active);
+        assert!(row
+            .source
+            .starts_with(crate::engine::reachability::DISCOVERED_UNPRICED));
+        assert_eq!(row.input_cost_per_mtok_mc, 0);
+
+        // A model shut down at its provider is priced already (retired, never routed,
+        // A-029): discovery writes nothing for it, snapshot or not.
+        for (provider, id) in [
+            ("openai", "o4-mini-2025-04-16"),
+            ("openai", "gpt-4-turbo"),
+            ("google", "gemini-2.5-flash"),
+            ("anthropic", "claude-3-5-haiku-20241022"),
+        ] {
+            assert!(
+                discovered_model_row(&pricing, provider, id).is_none(),
+                "{provider}/{id}"
+            );
+        }
+
+        // Every provider now: discovery no longer guesses a price for anyone (reachability
+        // work). The earlier ASSUMPTION kept other providers' unknown ids active at a
+        // placeholder so clients could autocomplete them; a model offered at a made-up price
+        // is what the founder asked to stop.
+        let zai = discovered_model_row(&pricing, "zai", "glm-9-preview").expect("recorded");
+        assert!(!zai.is_active);
+        assert!(zai
+            .source
+            .starts_with(crate::engine::reachability::DISCOVERED_UNPRICED));
+    }
+
+    #[test]
+    fn an_organisations_own_fine_tune_is_never_written_to_the_shared_price_list() {
+        // `model_pricing` is read for every tenant; OpenAI's `/models` lists an org's own
+        // fine-tunes under its organisation's name (fix round 2 review, CLAUDE.md rule 2).
+        let pricing = runtime_pricing();
+        assert!(
+            discovered_model_row(&pricing, "openai", "ft:gpt-4o-mini:acme:secret:abc123").is_none()
+        );
     }
 
     #[tokio::test]

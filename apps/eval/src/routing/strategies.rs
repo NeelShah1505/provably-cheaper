@@ -83,6 +83,10 @@ impl Strategy for Legacy {
             bandit: Some(&self.bandit),
             affinity_model: None,
             configured_providers: Some(env.configured.clone()),
+            // The simulated providers serve every model they price; no listing narrows it.
+            evidence: None,
+            // BYOK keys, as above: the pooled-key refusal of unpriced models never applies.
+            pooled_keys: false,
         };
         let decision = self
             .router

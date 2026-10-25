@@ -3,7 +3,7 @@
 export const dynamic = "force-dynamic";
 
 import { useEffect, useMemo, useState } from "react";
-import { api, type ModelPrice } from "@/lib/api";
+import { api, UNREACHABLE_LABELS, type ModelPrice } from "@/lib/api";
 import {
   Badge,
   Button,
@@ -122,13 +122,16 @@ export default function ModelsPage() {
     (model) => model.is_reachable && (showRetired || model.is_active),
   ).length;
 
-  const tier1Models = models.filter((m) => m.tier === "cheap");
+  // Tier totals count what the list shows: /api/models also returns retired, alias and
+  // unverified rows, which inflated every "N of M" while "show retired" was off.
+  const shown = models.filter((m) => showRetired || m.is_active);
+  const tier1Models = shown.filter((m) => m.tier === "cheap");
   const tier1Reachable = tier1Models.filter((m) => m.is_reachable).length;
 
-  const tier2Models = models.filter((m) => m.tier === "mid");
+  const tier2Models = shown.filter((m) => m.tier === "mid");
   const tier2Reachable = tier2Models.filter((m) => m.is_reachable).length;
 
-  const tier3Models = models.filter((m) => m.tier === "frontier" || m.tier === "premium");
+  const tier3Models = shown.filter((m) => m.tier === "frontier" || m.tier === "premium");
   const tier3Reachable = tier3Models.filter((m) => m.is_reachable).length;
 
   const header = (
@@ -440,17 +443,20 @@ export default function ModelsPage() {
                 </Td>
                 <Td muted>{model.provider}</Td>
                 <Td>
-                  {model.is_reachable && model.within_plan_tier === false ? (
-                    <Badge tone="warn" size="sm">
-                      Above your plan
-                    </Badge>
-                  ) : model.is_reachable ? (
+                  {model.is_reachable ? (
                     <Badge tone="success" size="sm">
                       Reachable
                     </Badge>
+                  ) : model.unreachable_reason === "above_plan_tier" ||
+                    (!model.unreachable_reason && model.within_plan_tier === false) ? (
+                    <Badge tone="warn" size="sm">
+                      Above your plan
+                    </Badge>
                   ) : (
                     <Badge tone="neutral" size="sm">
-                      Key needed
+                      {model.unreachable_reason
+                        ? UNREACHABLE_LABELS[model.unreachable_reason]
+                        : "Key needed"}
                     </Badge>
                   )}
                 </Td>

@@ -715,23 +715,20 @@ async fn stream_messages(
         None
     };
 
-    let configured_providers =
-        crate::routes::openai_compat::get_configured_providers(state, auth_context.org_id).await;
+    let reach = crate::routes::openai_compat::load_org_reach(
+        state,
+        auth_context.org_id,
+        &auth_context.plan,
+    )
+    .await;
+    let configured_providers = reach.configured_providers.clone();
     // Was hardcoded `policy: None` — every organisation policy (deny/pin/tier/routing_mode
     // rules) was silently unenforceable for any caller using Anthropic's native wire
     // format, with no error or warning anywhere: `/v1/messages` traffic simply never
     // consulted it, while the identical policy fully applied to the same org's traffic on
     // `/v1/chat/completions`. Found wiring `team`/`user` conditions into this same call.
 
-    let byok_configured =
-        crate::routes::openai_compat::has_byok_credentials(state, auth_context.org_id).await;
-    let plan_ceiling = if byok_configured {
-        None
-    } else {
-        crate::routes::openai_compat::plan_tier_ceiling(
-            state.config.effective_plan(&auth_context.plan),
-        )
-    };
+    let plan_ceiling = reach.plan_ceiling;
     let inputs = RoutingInputs {
         hint,
         policy: policy.as_ref(),
@@ -743,9 +740,22 @@ async fn stream_messages(
         bandit: Some(state.bandit.as_ref()),
         affinity_model,
         configured_providers,
+        evidence: Some(&reach.evidence),
+        pooled_keys: reach.on_pooled_keys(),
     };
     let router = Router::with_classifier(Classifier::new());
-    let decision = router.route(&request, &state.pricing(), &state.health, &inputs)?;
+    let decision = match router.route(&request, &state.pricing(), &state.health, &inputs) {
+        Ok(decision) => decision,
+        Err(e) => {
+            // Refused before anything was sent (a policy deny, the key's allow-list, an
+            // unpriced model on the pooled keys): give the projection back, as a failure to
+            // open the stream does. A `?` here kept the token reservation held until
+            // reconciliation, shrinking the scope's headroom with every refusal (track Q
+            // review round 3).
+            reservation.release(state.store.as_ref()).await;
+            return Err(e);
+        }
+    };
 
     // Retry and fail over while opening the stream, exactly as the OpenAI-compatible
     // endpoint does. Until the first byte reaches the client nothing is observable, so a
@@ -757,6 +767,7 @@ async fn stream_messages(
         &request,
         &decision,
         &requested_model,
+        &reach,
     )
     .await
     {
@@ -797,8 +808,9 @@ async fn stream_messages(
         .record_routing(routing_reason.as_str(), &served_model);
     let message_id = format!("msg_{}", request_id.simple());
 
-    let mut input_tokens: u64 = 0;
-    let mut output_tokens: u64 = 0;
+    // Every token class the provider reports across the stream, cache reads and writes
+    // included (pricing audit PQ-005).
+    let mut stream_usage = TokenUsage::default();
     let mut output_chars: u64 = 0;
     let mut stop_reason = "end_turn".to_string();
     // Set the moment the upstream stream reports a failure. Without it a provider that
@@ -843,12 +855,7 @@ async fn stream_messages(
                         yield Ok(axum::body::Bytes::from(sse_event(event, &data)));
                     }
                     if let Some(usage) = chunk.usage {
-                        if usage.input_tokens > 0 {
-                            input_tokens = usage.input_tokens;
-                        }
-                        if usage.output_tokens > 0 {
-                            output_tokens = usage.output_tokens;
-                        }
+                        usage::merge_stream_usage(&mut stream_usage, &usage);
                     }
                     if let Some(reason) = chunk.finish_reason {
                         stop_reason = normalize_stop_reason(Some(&reason)).to_string();
@@ -870,11 +877,10 @@ async fn stream_messages(
             }
         }
 
-        let final_output = if output_tokens > 0 {
-            output_tokens
-        } else {
-            (output_chars / 4).max(1)
-        };
+        // What this stream is metered at, estimating whatever the provider did not report
+        // (pricing audit PQ-006); the closing `message_delta` reports the same output count.
+        let tokens = usage::stream_usage_or_estimate(&stream_usage, estimated_input, output_chars);
+        let final_output = tokens.output_tokens;
 
         // A stream that failed partway ends on its `error` event, as Anthropic's own API
         // ends one. It gets no closing `message_delta`, whose `end_turn` would claim the
@@ -903,14 +909,8 @@ async fn stream_messages(
             )));
         }
 
-        // Meter after the stream closes. This runs even if the client disconnected: the
-        // provider produced those tokens and they are billable.
-        let tokens = TokenUsage {
-            input_tokens: if input_tokens > 0 { input_tokens } else { estimated_input },
-            output_tokens: final_output,
-            estimated: input_tokens == 0 || output_tokens == 0,
-            ..Default::default()
-        };
+        // Metered after the stream closes (`tokens`, above). This runs even if the client
+        // disconnected: the provider produced those tokens and they are billable.
 
         // Cache the assembled streaming response if the stream completed cleanly
         let cache_outcome = if stream_error.is_none() {
@@ -939,8 +939,7 @@ async fn stream_messages(
 
         let actual_cost = state_for_stream
             .pricing()
-            .cost_of(&served_model, &tokens)
-            .unwrap_or(MicroCents::ZERO);
+            .metered_cost(&served_model, &tokens);
         let baseline_cost = state_for_stream
             .pricing()
             .anchor_model_for(&requested_model, None)
@@ -1124,6 +1123,76 @@ mod tests {
     use crate::money::MicroCents;
     use crate::types::{CacheOutcome, NormalizedResponse, RoutingReason, TokenUsage};
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn a_messages_stream_the_router_refuses_gives_its_budget_reservation_back() {
+        // Track Q review round 3: the `/v1/messages` stream handler returned a routing error
+        // with `?`, keeping the projection reserved until reconciliation. An organisation
+        // with no key of its own naming a model the table cannot price is refused on the
+        // pooled keys before anything is sent.
+        use crate::middleware::budget;
+        use std::sync::Arc;
+        let mock = Arc::new(crate::providers::mock::MockProvider::returning("answer"));
+        let mut registry = crate::providers::ProviderRegistry::with_builtins();
+        registry.register(mock.clone());
+        let mut config = crate::config::Config::for_tests();
+        config
+            .shared_provider_keys
+            .insert("mock".into(), vec!["pooled-test-key".into()]);
+        let state = AppState {
+            config: Arc::new(config),
+            providers: Arc::new(registry),
+            ..AppState::for_tests()
+        };
+        let auth = crate::middleware::auth::AuthContext::from_key(crate::db::repo::KeyContext {
+            api_key_id: Uuid::new_v4(),
+            org_id: Uuid::new_v4(),
+            team_id: None,
+            assigned_to_user_id: None,
+            rate_limit_per_minute: 1_000,
+            monthly_budget_mc: None,
+            allowed_models: None,
+            plan: "free".to_string(),
+            savings_share_bp: 2_000,
+            zero_retention: false,
+            org_region: "test".into(),
+            team_name: None,
+            user_email: None,
+            key_default_routing_mode: None,
+            team_default_routing_mode: None,
+            org_default_routing_mode: None,
+        });
+        let budget::BudgetOutcome::Allowed(reservation) = budget::check_and_reserve(
+            state.store.as_ref(),
+            &auth,
+            &budget::BudgetLimits::default(),
+            None,
+            250_000,
+            0,
+        )
+        .await
+        .unwrap() else {
+            panic!("no limit is configured");
+        };
+        let spend = || async {
+            crate::metering::usage::current_spend(state.store.as_ref(), auth.org_id)
+                .await
+                .as_i64()
+        };
+        assert_eq!(spend().await, 250_000);
+
+        let request = NormalizedRequest {
+            stream: true,
+            ..NormalizedRequest::simple("mock/mock-unpriced", "hello")
+        };
+        match stream_messages(&state, &auth, request, RoutingHint::Auto, reservation).await {
+            Err(crate::error::AegisError::ModelNotAllowed(_)) => {}
+            Err(other) => panic!("refused for the wrong reason: {other:?}"),
+            Ok(_) => panic!("the stream was opened"),
+        }
+        assert_eq!(spend().await, 0, "the projection is given back");
+        assert_eq!(mock.call_count(), 0);
+    }
 
     fn parse(json: serde_json::Value) -> NormalizedRequest {
         serde_json::from_value::<AnthropicRequest>(json)

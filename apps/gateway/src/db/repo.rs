@@ -2041,16 +2041,29 @@ pub async fn create_credential(
     .await
     .map_err(AegisError::Database)?;
 
+    // A provider listing speaks for the key it came from; a new key may reach other models
+    // (engine::reachability). The next credential test records the new key's listing.
+    sqlx::query("DELETE FROM provider_model_discovery WHERE org_id = $1 AND provider = $2")
+        .bind(org_id)
+        .bind(provider)
+        .execute(&mut *tx)
+        .await
+        .map_err(AegisError::Database)?;
+
     tx.commit().await.map_err(AegisError::Database)?;
     Ok(credential)
 }
 
 /// List an organisation's credentials. Ciphertext is present but never serialized.
+///
+/// Oldest first within a provider, `id` breaking a tie: dispatch spends the first
+/// (`openai_compat::dispatch_credential`), and the provider-health sweep and
+/// [`refresh_dispatch_key_listing`] must agree with it on which key that is.
 pub async fn list_credentials(pool: &PgPool, org_id: Uuid) -> Result<Vec<ProviderCredential>> {
     sqlx::query_as::<_, ProviderCredential>(
         "SELECT id, org_id, provider, encrypted_key, key_hint, base_url, label,
                 is_default, last_tested_at, last_test_ok, created_at
-         FROM provider_credentials WHERE org_id = $1 ORDER BY provider, created_at",
+         FROM provider_credentials WHERE org_id = $1 ORDER BY provider, created_at, id",
     )
     .bind(org_id)
     .fetch_all(pool)
@@ -2103,15 +2116,28 @@ pub async fn find_credential(
     .map_err(AegisError::Database)
 }
 
-/// Delete a credential.
+/// Delete a credential, and the provider listing recorded for its provider: the listing
+/// spoke for a key that is gone (engine::reachability).
 pub async fn delete_credential(pool: &PgPool, org_id: Uuid, credential_id: Uuid) -> Result<bool> {
-    let result = sqlx::query("DELETE FROM provider_credentials WHERE id = $1 AND org_id = $2")
-        .bind(credential_id)
-        .bind(org_id)
-        .execute(pool)
-        .await
-        .map_err(AegisError::Database)?;
-    Ok(result.rows_affected() > 0)
+    let mut tx = pool.begin().await.map_err(AegisError::Database)?;
+    let provider: Option<String> = sqlx::query_scalar(
+        "DELETE FROM provider_credentials WHERE id = $1 AND org_id = $2 RETURNING provider",
+    )
+    .bind(credential_id)
+    .bind(org_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(AegisError::Database)?;
+    if let Some(provider) = &provider {
+        sqlx::query("DELETE FROM provider_model_discovery WHERE org_id = $1 AND provider = $2")
+            .bind(org_id)
+            .bind(provider)
+            .execute(&mut *tx)
+            .await
+            .map_err(AegisError::Database)?;
+    }
+    tx.commit().await.map_err(AegisError::Database)?;
+    Ok(provider.is_some())
 }
 
 /// Every provider credential in the system, for the periodic health sweep.
@@ -2123,12 +2149,15 @@ pub async fn delete_credential(pool: &PgPool, org_id: Uuid, credential_id: Uuid)
 /// derived from this ever reaches a customer response — the sweep writes each result back
 /// against that credential's own row, and the read path
 /// ([`provider_health_summary`]) *is* org-scoped.
+///
+/// In [`list_credentials`]'s order within each organisation, so the first row for an
+/// (organisation, provider) is the key dispatch spends, whose listing the sweep refreshes.
 pub async fn list_credentials_for_health_sweep(pool: &PgPool) -> Result<Vec<ProviderCredential>> {
     sqlx::query_as::<_, ProviderCredential>(
         "SELECT id, org_id, provider, encrypted_key, key_hint, base_url, label,
                 is_default, last_tested_at, last_test_ok, created_at
          FROM provider_credentials
-         ORDER BY org_id, provider",
+         ORDER BY org_id, provider, created_at, id",
     )
     .fetch_all(pool)
     .await
@@ -3432,13 +3461,21 @@ impl Default for PricingRow {
     }
 }
 
-/// Load every current pricing row, active or not.
+/// Load the current pricing table: every model's current row, **inactive ones included**.
 ///
-/// An inactive model must stay *priced*: a historical usage record, or an explicit
-/// request for a model some accounts can still reach, is billed at its real price, while
-/// the router never selects it ([`crate::metering::pricing::PricingTable::all`] skips
-/// inactive rows). Filtering inactive rows out here made a deactivated model unknown — an
-/// unpriced passthrough metered at $0 — and let the seed union revive it (audit A-029).
+/// An inactive model must stay *priced*. Inactive rows used to be filtered out here; a
+/// deactivated model then had no price at all, the router passes an unpriced model
+/// straight through, and an explicit request for one the provider still answers was
+/// served and metered at $0 (pricing audit PQ-003, audit A-029), while the seed union
+/// revived it. The in-memory table keeps inactive models out of every routing candidate
+/// set and out of the catalogue ([`crate::metering::pricing::PricingTable::all`] skips
+/// them); it only needs them to price.
+///
+/// A "discovered, unpriced" row is not a price at all
+/// ([`crate::engine::reachability::DISCOVERED_UNPRICED`]): it records that a provider
+/// listed an id nobody has priced, for the admin console. Loading it would make that id
+/// billable at $0 and look known to the router, so it is skipped here and the id behaves
+/// like any other unknown model until a verified price supersedes the row.
 pub async fn load_pricing(pool: &PgPool) -> Result<Vec<PricingRow>> {
     sqlx::query_as::<_, PricingRow>(concat!(
         "SELECT model_id, provider, display_name, tier, input_cost_per_mtok_mc, ",
@@ -3447,8 +3484,12 @@ pub async fn load_pricing(pool: &PgPool) -> Result<Vec<PricingRow>> {
         "       long_context_threshold_tokens, long_context_input_per_mtok_mc, ",
         "       long_context_output_per_mtok_mc ",
         "FROM model_pricing ",
-        "WHERE effective_to IS NULL ",
+        "WHERE effective_to IS NULL AND source NOT LIKE $1 ",
         "ORDER BY model_id",
+    ))
+    .bind(format!(
+        "{}%",
+        crate::engine::reachability::DISCOVERED_UNPRICED
     ))
     .fetch_all(pool)
     .await
@@ -3497,26 +3538,37 @@ pub async fn upsert_pricing(pool: &PgPool, row: &PricingRow) -> Result<()> {
     tx.commit().await.map_err(AegisError::Database)
 }
 
-/// Batch upsert discovered models into model_pricing, ensuring new models are persisted and active.
+/// Insert the models a credential test discovered; returns how many rows were new.
+///
+/// A model that already has a current row is left exactly as it is. On conflict this used
+/// to set `is_active = true` and overwrite the capability flags with
+/// `management::infer_model_pricing_row`'s guesses from the model's name, so every
+/// credential test re-activated rows a migration had retired (0026's Gemini 2.5, 0028's
+/// shut-down OpenAI models) and undid verified flags — vision off on GPT-4.1, Claude Haiku
+/// 5.5 and Fable 5.1, tools off on GPT-5 nano — after which vision and tool requests could
+/// no longer route to those models (pricing audit PQ-015). An existing row records a
+/// decision a migration, an operator or a price sheet made; a model's name is not better
+/// information.
+///
+/// Every pricing column is written, cache rates and the long-context band included: a new
+/// row for a dated snapshot carries its model's verified rates
+/// (`management::discovered_model_row`), and an `INSERT` naming fewer columns would reset
+/// them to "no discount, no band".
 pub async fn batch_upsert_discovered_models(pool: &PgPool, models: &[PricingRow]) -> Result<usize> {
     if models.is_empty() {
         return Ok(0);
     }
-    let mut count = 0;
+    let mut inserted = 0;
     for row in models {
         let res = sqlx::query(
             "INSERT INTO model_pricing
                 (model_id, provider, display_name, tier, input_cost_per_mtok_mc,
                  output_cost_per_mtok_mc, context_window, supports_tools, supports_vision,
-                 supports_chat, is_active, source)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-             ON CONFLICT (model_id) WHERE effective_to IS NULL DO UPDATE SET
-                 -- is_active is deliberately left alone: discovery finding a model in a
-                 -- provider's list must not undo an operator's or a migration's decision to
-                 -- stop routing to it (A-029; migration 0026 was undone this way).
-                 supports_chat = EXCLUDED.supports_chat,
-                 supports_tools = EXCLUDED.supports_tools,
-                 supports_vision = EXCLUDED.supports_vision",
+                 supports_chat, is_active, source, cache_read_bp, cache_write_bp,
+                 long_context_threshold_tokens, long_context_input_per_mtok_mc,
+                 long_context_output_per_mtok_mc)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+             ON CONFLICT (model_id) WHERE effective_to IS NULL DO NOTHING",
         )
         .bind(&row.model_id)
         .bind(&row.provider)
@@ -3530,14 +3582,151 @@ pub async fn batch_upsert_discovered_models(pool: &PgPool, models: &[PricingRow]
         .bind(row.supports_chat)
         .bind(row.is_active)
         .bind(&row.source)
+        .bind(row.cache_read_bp)
+        .bind(row.cache_write_bp)
+        .bind(row.long_context_threshold_tokens)
+        .bind(row.long_context_input_per_mtok_mc)
+        .bind(row.long_context_output_per_mtok_mc)
         .execute(pool)
         .await;
 
-        if res.is_ok() {
-            count += 1;
+        match res {
+            Ok(done) => inserted += done.rows_affected() as usize,
+            // One bad row (a CHECK constraint, an over-long id) must not stop the others.
+            Err(e) => tracing::warn!(
+                model = %row.model_id,
+                error = %e,
+                "a discovered model could not be recorded in model_pricing"
+            ),
         }
     }
-    Ok(count)
+    Ok(inserted)
+}
+
+/// A model a provider listed that has no price, as `GET /api/admin/pricing` shows it.
+#[derive(Debug, Clone, sqlx::FromRow, Serialize)]
+pub struct DiscoveredUnpricedModel {
+    pub model_id: String,
+    pub provider: String,
+    pub display_name: String,
+    pub supports_chat: bool,
+    pub discovered_at: DateTime<Utc>,
+}
+
+/// Every current "discovered, unpriced" row: ids a provider listed that the catalogue has
+/// no official price for, for an operator to price (`docs/runbooks/pricing-update.md`).
+///
+/// Not tenant-scoped: `model_pricing` is the platform's price list, holding no
+/// organisation data, and these rows name only a provider's model ids.
+pub async fn list_discovered_unpriced_models(
+    pool: &PgPool,
+) -> Result<Vec<DiscoveredUnpricedModel>> {
+    sqlx::query_as::<_, DiscoveredUnpricedModel>(
+        "SELECT model_id, provider, display_name, supports_chat,
+                effective_from AS discovered_at
+         FROM model_pricing
+         WHERE effective_to IS NULL AND source LIKE $1
+         ORDER BY provider, model_id",
+    )
+    .bind(format!(
+        "{}%",
+        crate::engine::reachability::DISCOVERED_UNPRICED
+    ))
+    .fetch_all(pool)
+    .await
+    .map_err(AegisError::Database)
+}
+
+/// Record what `provider`'s `/models` listed for this organisation's key, replacing the
+/// previous listing (`provider_model_discovery`, migration 0029).
+pub async fn record_provider_model_discovery(
+    pool: &PgPool,
+    org_id: Uuid,
+    provider: &str,
+    model_ids: &[String],
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO provider_model_discovery (org_id, provider, model_ids, discovered_at)
+         VALUES ($1, $2, $3, NOW())
+         ON CONFLICT (org_id, provider) DO UPDATE
+             SET model_ids = EXCLUDED.model_ids, discovered_at = EXCLUDED.discovered_at",
+    )
+    .bind(org_id)
+    .bind(provider)
+    .bind(model_ids)
+    .execute(pool)
+    .await
+    .map_err(AegisError::Database)?;
+    Ok(())
+}
+
+/// Refresh the listing a credential test recorded for `provider` with what its `/models`
+/// lists now for the key `credential_id`, but only while that key is still the one
+/// requests for the provider go out on (the oldest, [`list_credentials`]' order). For the
+/// provider-health sweep, which reads every credential first and lists them over minutes:
+/// a key deleted or superseded meanwhile must not leave its listing speaking for another
+/// key. It never creates a listing: an organisation that never ran a credential test is
+/// not narrowed by one, as before the sweep refreshed them. Returns whether it refreshed.
+pub async fn refresh_dispatch_key_listing(
+    pool: &PgPool,
+    org_id: Uuid,
+    credential_id: Uuid,
+    provider: &str,
+    model_ids: &[String],
+) -> Result<bool> {
+    let refreshed = sqlx::query(
+        "UPDATE provider_model_discovery SET model_ids = $3, discovered_at = NOW()
+         WHERE org_id = $1 AND provider = $2
+           AND $4 = (SELECT id FROM provider_credentials
+                     WHERE org_id = $1 AND provider = $2
+                     ORDER BY created_at, id LIMIT 1)",
+    )
+    .bind(org_id)
+    .bind(provider)
+    .bind(model_ids)
+    .bind(credential_id)
+    .execute(pool)
+    .await
+    .map_err(AegisError::Database)?
+    .rows_affected();
+    Ok(refreshed > 0)
+}
+
+/// Whether this organisation has a listing recorded for `provider`, of any age: exactly
+/// the rows [`refresh_dispatch_key_listing`] can refresh. The provider-health sweep asks
+/// for a key's `/models` body only when there is one.
+pub async fn has_provider_model_discovery(
+    pool: &PgPool,
+    org_id: Uuid,
+    provider: &str,
+) -> Result<bool> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM provider_model_discovery
+                        WHERE org_id = $1 AND provider = $2)",
+    )
+    .bind(org_id)
+    .bind(provider)
+    .fetch_one(pool)
+    .await
+    .map_err(AegisError::Database)
+}
+
+/// Every provider listing recorded for this organisation in the last
+/// [`crate::engine::reachability::LISTING_MAX_AGE_DAYS`]: (provider, native ids). An older
+/// one is no evidence of what the key can call now, so it restricts nothing.
+pub async fn list_provider_model_discovery(
+    pool: &PgPool,
+    org_id: Uuid,
+) -> Result<Vec<(String, Vec<String>)>> {
+    sqlx::query_as::<_, (String, Vec<String>)>(
+        "SELECT provider, model_ids FROM provider_model_discovery
+         WHERE org_id = $1 AND discovered_at > NOW() - make_interval(days => $2)",
+    )
+    .bind(org_id)
+    .bind(crate::engine::reachability::LISTING_MAX_AGE_DAYS)
+    .fetch_all(pool)
+    .await
+    .map_err(AegisError::Database)
 }
 
 /// Replace the entire `openrouter_pricing_reference` snapshot with `rows`.

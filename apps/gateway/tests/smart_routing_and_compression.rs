@@ -384,12 +384,16 @@ fn test_smart_routing_use_case_policy_pinning_and_budget_ceiling() {
 
     let request = NormalizedRequest::simple("openai/gpt-5", "Translate this greeting to Japanese");
 
-    // Policy pins to anthropic/claude-3-5-haiku
+    // Policy pins to anthropic/claude-haiku-4-5. This used to pin Claude 3.5 Haiku, which
+    // Anthropic retired on 2026-02-19: it is priced but inactive since the 2026-10-25
+    // pricing audit, and a pin to an inactive model passes through instead of dispatching
+    // to a model the provider no longer serves (router test
+    // pq003_a_policy_pinning_a_retired_model_passes_through_instead_of_dispatching_it).
     let policy = RoutingPolicy {
         rules: vec![Rule {
             condition: Condition::default(),
             action: Action {
-                pin_model: Some("anthropic/claude-3-5-haiku".into()),
+                pin_model: Some("anthropic/claude-haiku-4-5".into()),
                 ..Default::default()
             },
         }],
@@ -405,6 +409,6 @@ fn test_smart_routing_use_case_policy_pinning_and_budget_ceiling() {
         .route(&request, &table, &health, &inputs)
         .expect("routing decision succeeds");
 
-    assert_eq!(decision.served_model, "anthropic/claude-3-5-haiku");
+    assert_eq!(decision.served_model, "anthropic/claude-haiku-4-5");
     assert_eq!(decision.reason, RoutingReason::Policy);
 }

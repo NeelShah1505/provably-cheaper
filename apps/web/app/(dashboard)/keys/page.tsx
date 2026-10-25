@@ -135,7 +135,11 @@ export default function KeysPage() {
       setTeams(teamsResponse.teams);
       setMembers(membersResponse.members);
       setOrg(orgResponse);
-      setAllModels(modelsResponse.models);
+      // Current models only. /api/models also returns retired models, price aliases and
+      // rows deactivated as unverified (each with the reason it is not reachable, for the
+      // Models page); offered here, "Recommended" built a key from retired Gemini 2.5 ids
+      // and aliases that virtual models cannot route to (reachability review, round 2).
+      setAllModels(modelsResponse.models.filter((m) => m.is_active));
       if (provsResponse?.providers && provsResponse.providers.length > 0) {
         const provs = Array.from(new Set(provsResponse.providers.map((p) => p.provider)));
         setConfiguredProviders(provs);

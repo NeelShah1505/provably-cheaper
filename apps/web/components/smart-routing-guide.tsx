@@ -2,7 +2,7 @@
 
 import { useEffect, useId, useMemo, useState } from "react";
 import { Badge } from "./ui";
-import { api, getApiUrl, type ModelPrice } from "@/lib/api";
+import { api, getApiUrl, UNREACHABLE_LABELS, type ModelPrice, type UnreachableReason } from "@/lib/api";
 
 /**
  * "How routing works" - the explainer behind the button on Overview, Request Logs, Models
@@ -25,6 +25,7 @@ export interface SmartRoutingGuideModalProps {
     provider: string;
     tier: string | number;
     is_reachable?: boolean;
+    unreachable_reason?: UnreachableReason | null;
     is_active?: boolean;
     blended_per_mtok_mc?: number;
   }>;
@@ -369,7 +370,9 @@ export function SmartRoutingGuideModal({
                             {m.is_reachable ? (
                               <span className="font-bold text-[var(--color-positive)]">Reachable</span>
                             ) : (
-                              <span className="text-[var(--color-muted-light)]">Key needed</span>
+                              <span className="text-[var(--color-muted-light)]">
+                                {m.unreachable_reason ? UNREACHABLE_LABELS[m.unreachable_reason] : "Key needed"}
+                              </span>
                             )}
                           </td>
                         </tr>

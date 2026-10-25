@@ -101,16 +101,17 @@ Add through Coolify, in this order:
 4. **aegis-gateway** from the GitHub repository, Dockerfile at `apps/gateway/Dockerfile`.
 5. **aegis-web** from `apps/web/Dockerfile`.
 
-### 6. Migrate and seed
+### 6. Migrate
 
-Migrations run automatically at gateway startup. Then:
+Migrations run automatically at gateway startup, and they write the model pricing table:
+migration 0028 carries the providers' 2026-10-25 prices. Nothing else needs to run for
+pricing. **Do not run `scripts/seed.sql` here.** It creates a development organisation,
+user and API key whose credentials are published in the file, and it used to rewrite the
+pricing table: run after the migrations, it put the 2026-09-21 prices back and re-activated
+models their providers have shut down.
 
-```bash
-docker exec -i aegis-postgres psql -U aegis aegis < scripts/seed.sql
-```
-
-**Then immediately follow `docs/runbooks/pricing-update.md`.** The seed prices are marked
-`UNVERIFIED` and must not be used for billing.
+**Then follow "Verify the database" in `docs/runbooks/pricing-update.md`.** No active row
+may carry `UNVERIFIED`; price or retire any that does before customer traffic reaches it.
 
 ### 7. Verify
 
