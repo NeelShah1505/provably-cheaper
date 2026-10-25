@@ -349,6 +349,26 @@ pub(crate) fn conversation_affinity_key(
     Some(format!("aegis:affinity:{org_id}:{hash}"))
 }
 
+/// The longest `model` a request may name, in bytes. Real ids are far shorter (the
+/// longest, Bedrock inference-profile ARNs, are about 100 characters); the cap exists
+/// because the name is tenant-chosen and flows into process-wide state every tenant
+/// shares — the unpriced-model report set and the routing metrics' `served_model` label —
+/// and into log lines, so a 1 MB name per request grew all three without bound
+/// (integration review, release 2).
+pub(crate) const MAX_MODEL_NAME_BYTES: usize = 256;
+
+/// Refuses a request whose `model` is longer than [`MAX_MODEL_NAME_BYTES`]. Shared by
+/// `/v1/chat/completions` and `/v1/messages`, as [`clamp_max_tokens`] is.
+pub(crate) fn check_model_name(model: &str) -> Result<()> {
+    if model.len() > MAX_MODEL_NAME_BYTES {
+        return Err(AegisError::BadRequest(format!(
+            "model must be at most {MAX_MODEL_NAME_BYTES} bytes; got {}",
+            model.len()
+        )));
+    }
+    Ok(())
+}
+
 /// The token circuit breaker — stage [4b].
 ///
 /// Clamps (never raises) a request's effective `max_tokens` to `ceiling`, unconditionally.
@@ -2435,6 +2455,7 @@ async fn handle_chat(
             "messages must contain at least one message".into(),
         ));
     }
+    check_model_name(&request.model)?;
 
     // ---- [4b] Token circuit breaker -------------------------------------------------
     // Before the budget reservation below, deliberately: the reservation projects cost

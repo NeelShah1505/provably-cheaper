@@ -631,7 +631,7 @@ impl PricingTable {
             None => {
                 if first_report_of_unpriced(served_model) {
                     tracing::warn!(
-                        model = %served_model,
+                        model = %reported_model_name(served_model),
                         tokens = usage.total(),
                         "served model has no price in the pricing table; its requests are \
                          metered at $0 — add the model to model_pricing \
@@ -3364,9 +3364,58 @@ pub fn overdue_price_changes(table: &PricingTable, today: chrono::NaiveDate) -> 
 static UNPRICED_REPORTED: once_cell::sync::Lazy<dashmap::DashSet<String>> =
     once_cell::sync::Lazy::new(dashmap::DashSet::new);
 
-/// True the first time this process meters a request on `model` without a price.
+/// Whether the "too many unpriced models to report each one" line has been logged.
+static UNPRICED_REPORT_FULL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// How many distinct unpriced models one process reports individually. The served model
+/// of a passthrough is the tenant's own `model` string (an unknown model on a BYOK key or
+/// a custom endpoint that answers to anything), so without a cap any organisation could
+/// grow this process-wide set — shared by every tenant — without bound, one request per
+/// entry (integration review, release 2).
+pub(crate) const MAX_UNPRICED_REPORTED: usize = 1024;
+
+/// How much of an unpriced model's name is kept and logged: enough for any real model id
+/// (the longest Bedrock inference-profile ARNs are about 100 characters).
+pub(crate) const MAX_REPORTED_MODEL_CHARS: usize = 128;
+
+/// `model`, cut to [`MAX_REPORTED_MODEL_CHARS`] characters for a log line or a report key.
+pub(crate) fn reported_model_name(model: &str) -> &str {
+    match model.char_indices().nth(MAX_REPORTED_MODEL_CHARS) {
+        Some((cut, _)) => &model[..cut],
+        None => model,
+    }
+}
+
+/// True the first time this process meters a request on `model` without a price, for the
+/// first [`MAX_UNPRICED_REPORTED`] distinct models; past that, nothing more is stored and
+/// one line says so.
 fn first_report_of_unpriced(model: &str) -> bool {
-    UNPRICED_REPORTED.insert(model.to_string())
+    first_report_in(&UNPRICED_REPORTED, &UNPRICED_REPORT_FULL, model)
+}
+
+/// [`first_report_of_unpriced`] over a given set, so the cap is testable without filling
+/// the process-wide one other tests share.
+fn first_report_in(
+    reported: &dashmap::DashSet<String>,
+    full: &std::sync::atomic::AtomicBool,
+    model: &str,
+) -> bool {
+    let key = reported_model_name(model);
+    if reported.contains(key) {
+        return false;
+    }
+    if reported.len() >= MAX_UNPRICED_REPORTED {
+        if !full.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                limit = MAX_UNPRICED_REPORTED,
+                "more distinct unpriced models served than this process reports one by one; \
+                 further unpriced models are metered at $0 without a warning each"
+            );
+        }
+        return false;
+    }
+    reported.insert(key.to_string())
 }
 
 /// The model a dated snapshot id belongs to: `openai/o4-mini-2025-04-16` →
@@ -3967,6 +4016,40 @@ mod tests {
         assert!(first_report_of_unpriced(&model));
         assert!(!first_report_of_unpriced(&model));
         assert!(!first_report_of_unpriced(&model));
+    }
+
+    #[test]
+    fn the_unpriced_report_set_is_bounded_however_many_models_a_tenant_names() {
+        // Integration review (release 2): every distinct unpriced served model — a
+        // tenant-chosen string on a BYOK passthrough — was kept for the life of the
+        // process, at full length, in a set every tenant shares.
+        let reported = dashmap::DashSet::new();
+        let full = std::sync::atomic::AtomicBool::new(false);
+        let long = "x".repeat(10_000);
+        for i in 0..MAX_UNPRICED_REPORTED * 3 {
+            first_report_in(&reported, &full, &format!("custom/{i}-{long}"));
+        }
+        assert_eq!(reported.len(), MAX_UNPRICED_REPORTED);
+        assert!(full.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(reported
+            .iter()
+            .all(|m| m.chars().count() <= MAX_REPORTED_MODEL_CHARS));
+        // A model already reported stays reported; a new one past the cap is not stored.
+        assert!(!first_report_in(
+            &reported,
+            &full,
+            &format!("custom/0-{long}")
+        ));
+        assert!(!first_report_in(&reported, &full, "custom/new"));
+        assert_eq!(reported.len(), MAX_UNPRICED_REPORTED);
+    }
+
+    #[test]
+    fn a_reported_model_name_is_cut_on_a_character_boundary() {
+        assert_eq!(reported_model_name("openai/gpt-4o"), "openai/gpt-4o");
+        let long = "é".repeat(MAX_REPORTED_MODEL_CHARS + 10);
+        let cut = reported_model_name(&long);
+        assert_eq!(cut.chars().count(), MAX_REPORTED_MODEL_CHARS);
     }
 
     fn table_row(id: &str) -> ModelPricing {

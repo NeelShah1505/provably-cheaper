@@ -251,6 +251,7 @@ async fn handle_messages(
     }
 
     let mut request = inbound.normalize();
+    crate::routes::openai_compat::check_model_name(&request.model)?;
 
     // [4b] Token circuit breaker. Same reasoning and ordering as the OpenAI-compatible
     // endpoint (before the budget reservation, so the projection reflects the bound that

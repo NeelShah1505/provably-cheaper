@@ -35,14 +35,6 @@ import {
 
 const ALLOWLIST = [
   {
-    file: "app/(marketing)/compress/page.tsx",
-    reason: "migrated by another track — lead removes after merge",
-  },
-  {
-    file: "app/(dashboard)/policies/page.tsx",
-    reason: "migrated by another track — lead removes after merge",
-  },
-  {
     file: "app/(dashboard)/keys/page.tsx",
     reason: "migrated by another track — lead removes after merge",
   },

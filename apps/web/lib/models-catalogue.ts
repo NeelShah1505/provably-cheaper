@@ -571,9 +571,11 @@ export const STATIC_CATALOG: CatalogModel[] = [
     display_name: "o3",
     tier: "frontier",
     context_window: 200_000,
-    input_per_mtok_mc: 10_000_000,
-    output_per_mtok_mc: 40_000_000,
-    blended_per_mtok_mc: 17_500_000,
+    // docs/pricing/official-prices-2026-10-25.json: $2 / $8 (was $10 / $40, o3's launch
+    // price, five times what the gateway bills — shown whenever /api/models had no row).
+    input_per_mtok_mc: 2_000_000,
+    output_per_mtok_mc: 8_000_000,
+    blended_per_mtok_mc: 3_500_000,
     supports_vision: true,
     supports_tools: true,
     description: "Frontier reasoning model with state-of-the-art benchmarks",

@@ -156,6 +156,19 @@ impl Router {
         health: &ProviderHealth,
         inputs: &RoutingInputs<'_>,
     ) -> Result<RoutingDecision> {
+        let decision = self.decide(request, pricing, health, inputs)?;
+        refuse_unpriced_on_the_pool(&decision, pricing, inputs)?;
+        Ok(decision)
+    }
+
+    /// [`Router::route`] before the pooled-key price check.
+    fn decide(
+        &self,
+        request: &NormalizedRequest,
+        pricing: &PricingTable,
+        health: &ProviderHealth,
+        inputs: &RoutingInputs<'_>,
+    ) -> Result<RoutingDecision> {
         // The context a candidate must actually fit: the prompt *plus* whatever the caller
         // asked the model to generate. Checking the prompt alone — which is what this did
         // before — lets a 100k-token prompt with `max_tokens: 32000` route to a
@@ -238,25 +251,8 @@ impl Router {
                             request.model
                         )));
                     }
-                    // On the platform's pooled keys, a model nobody priced is refused.
-                    // Passed through, it is dispatched on a key Aegis pays for and metered
-                    // at $0 (`PricingTable::metered_cost`), past the plan ceiling and the
-                    // budget projection, which both read the price. Model discovery used to
-                    // give every id a provider listed a placeholder price; since it records
-                    // such ids as "discovered, unpriced" (track Q), every newly listed id
-                    // would be free on the pool (review round 3). A dated snapshot billed
-                    // as its model (`billing_row`) is priced. ASSUMPTION, for the founder:
-                    // an organisation on its own keys keeps the passthrough — it pays its
-                    // provider — as does a self-hosted model behind a custom endpoint,
-                    // which is always the organisation's own credential.
-                    if inputs.pooled_keys && pricing.billing_row(&request.model).is_none() {
-                        return Err(AegisError::ModelNotAllowed(format!(
-                            "model {} has no price on this platform yet, so it cannot be \
-                             served on Aegis's shared provider keys; add your own key for \
-                             its provider under Providers to use it",
-                            request.model
-                        )));
-                    }
+                    // On the platform's pooled keys a model nobody priced is refused
+                    // (`refuse_unpriced_on_the_pool`, applied to every decision).
                     return Ok(RoutingDecision {
                         exact: false,
                         served_model: request.model.clone(),
@@ -1073,6 +1069,51 @@ fn substitution_explanation(
     )
 }
 
+/// On the platform's pooled keys, a decision that would serve a model without a verified
+/// price is refused.
+///
+/// Passed through, such a model is dispatched on a key Aegis pays for and metered at $0
+/// (`PricingTable::metered_cost`) or at a guess, past the plan ceiling and the budget
+/// projection, which both read the price. Model discovery used to give every id a
+/// provider listed a placeholder price; since it records such ids as "discovered,
+/// unpriced" (track Q), every newly listed id would be free on the pool (review round 3).
+/// Rows the first discovery priced by guess (`reachability::LEGACY_DISCOVERED`) or marked
+/// `UNVERIFIED` still load, and a caller naming one — by the passthrough hint, a policy,
+/// or a request the router keeps on its model — was served on the pool and billed at the
+/// guess: `openai/gpt-5.5-pro` at a discovered $2.50 / $10 (integration review, release
+/// 2). The router never chooses such a model itself (`is_reachable`); this covers every
+/// path that serves the named one. A dated snapshot billed as its model (`billing_row`)
+/// is priced as that model is.
+///
+/// ASSUMPTION, for the founder: an organisation on its own keys keeps the passthrough — it
+/// pays its provider — as does a self-hosted model behind a custom endpoint, which is
+/// always the organisation's own credential.
+fn refuse_unpriced_on_the_pool(
+    decision: &RoutingDecision,
+    pricing: &PricingTable,
+    inputs: &RoutingInputs<'_>,
+) -> Result<()> {
+    if !inputs.pooled_keys {
+        return Ok(());
+    }
+    match pricing.billing_row(&decision.served_model) {
+        None => Err(AegisError::ModelNotAllowed(format!(
+            "model {} has no price on this platform yet, so it cannot be served on Aegis's \
+             shared provider keys; add your own key for its provider under Providers to use it",
+            decision.served_model
+        ))),
+        Some(row) if crate::engine::reachability::is_unpriced(row) => {
+            Err(AegisError::ModelNotAllowed(format!(
+                "model {} has no verified price on this platform yet, so it cannot be served \
+                 on Aegis's shared provider keys; add your own key for its provider under \
+                 Providers to use it",
+                decision.served_model
+            )))
+        }
+        Some(_) => Ok(()),
+    }
+}
+
 /// Median smoothed latency across candidates, used as the yardstick for "slow".
 ///
 /// A relative measure rather than an absolute threshold: what counts as slow for a small
@@ -1566,8 +1607,7 @@ mod tests {
             "the explanation must say the provider was down: {joined}"
         );
         assert!(
-            joined.contains("not a cost optimisation")
-                && joined.contains("x-aegis-baseline-cost"),
+            joined.contains("not a cost optimisation") && joined.contains("x-aegis-baseline-cost"),
             "an outage substitution's price can differ from the model requested — the \
              customer must be told where to compare: {joined}"
         );
@@ -2087,6 +2127,86 @@ mod tests {
         assert!(Router::new()
             .route(&snapshot, &pricing, &healthy(), &pooled)
             .is_ok());
+    }
+
+    #[test]
+    fn on_pooled_keys_a_model_priced_only_by_a_discovery_guess_is_refused() {
+        // Integration review (release 2): a row the first model discovery priced by guess
+        // still loads and still bills. Named by a caller — the passthrough hint, or a
+        // complex request the router keeps on its model — it was served on a pooled key
+        // and billed at the guess, not the provider's price.
+        let mut models = crate::metering::pricing::merge_with_seed(Vec::new());
+        let mut guessed = models
+            .iter()
+            .find(|m| m.model_id == "openai/gpt-5.4")
+            .unwrap()
+            .clone();
+        guessed.model_id = "openai/gpt-5.5-pro-guess".to_string();
+        guessed.display_name = "GPT-5.5 Pro (discovered)".to_string();
+        guessed.source = format!(
+            "{} live /models endpoint",
+            crate::engine::reachability::LEGACY_DISCOVERED
+        );
+        guessed.is_active = false;
+        models.push(guessed.clone());
+        let pricing = PricingTable::from_models(models);
+        assert!(crate::engine::reachability::is_unpriced(
+            pricing.get(&guessed.model_id).unwrap()
+        ));
+
+        for hint in [
+            RoutingHint::Passthrough,
+            RoutingHint::Auto,
+            RoutingHint::Quality,
+        ] {
+            let pooled = RoutingInputs {
+                hint,
+                pooled_keys: true,
+                ..RoutingInputs::default()
+            };
+            match Router::new().route(
+                &complex_naming(&guessed.model_id),
+                &pricing,
+                &healthy(),
+                &pooled,
+            ) {
+                Err(AegisError::ModelNotAllowed(message)) => {
+                    assert!(message.contains("no verified price"), "{message}")
+                }
+                other => panic!("{hint:?}: {other:?}"),
+            }
+            // On the organisation's own keys it is served: the organisation pays its
+            // provider, and the request is billed at the row it named.
+            let own = RoutingInputs {
+                hint,
+                ..RoutingInputs::default()
+            };
+            let decision = Router::new()
+                .route(
+                    &complex_naming(&guessed.model_id),
+                    &pricing,
+                    &healthy(),
+                    &own,
+                )
+                .unwrap();
+            assert_eq!(decision.served_model, guessed.model_id, "{hint:?}");
+        }
+
+        // A verified model is still served on the pool by name.
+        let pooled = RoutingInputs {
+            hint: RoutingHint::Passthrough,
+            pooled_keys: true,
+            ..RoutingInputs::default()
+        };
+        let decision = Router::new()
+            .route(
+                &complex_naming("openai/gpt-5.4"),
+                &pricing,
+                &healthy(),
+                &pooled,
+            )
+            .unwrap();
+        assert_eq!(decision.served_model, "openai/gpt-5.4");
     }
 
     #[test]
@@ -3149,7 +3269,11 @@ mod tests {
         for (down, model) in cases {
             let health = circuit_open(down);
             let requested = table.get(model).unwrap();
-            for hint in [RoutingHint::Auto, RoutingHint::Balanced, RoutingHint::Quality] {
+            for hint in [
+                RoutingHint::Auto,
+                RoutingHint::Balanced,
+                RoutingHint::Quality,
+            ] {
                 let inputs = RoutingInputs {
                     hint,
                     ..RoutingInputs::default()
@@ -3158,9 +3282,19 @@ mod tests {
                     .route(&complex_naming(model), &table, &health, &inputs)
                     .unwrap();
                 let served = table.get(&decision.served_model).unwrap();
-                assert_eq!(decision.reason, RoutingReason::ProviderUnavailable, "{model}");
-                assert_ne!(served.provider, down, "{model} served on the downed provider");
-                assert!(served.tier >= requested.tier, "{model}: never weaker: {served:?}");
+                assert_eq!(
+                    decision.reason,
+                    RoutingReason::ProviderUnavailable,
+                    "{model}"
+                );
+                assert_ne!(
+                    served.provider, down,
+                    "{model} served on the downed provider"
+                );
+                assert!(
+                    served.tier >= requested.tier,
+                    "{model}: never weaker: {served:?}"
+                );
                 assert!(
                     !frontier_hazards(&served.model_id),
                     "{model} ({hint:?}) routed up to {}",
@@ -3207,7 +3341,9 @@ mod tests {
                 served.model_id
             );
             let cheapest = table
-                .get(&cheapest_available_at_or_above(&table, model, &inputs, &health))
+                .get(&cheapest_available_at_or_above(
+                    &table, model, &inputs, &health,
+                ))
                 .unwrap();
             assert!(
                 served.blended_per_mtok() <= cheapest.blended_per_mtok(),
