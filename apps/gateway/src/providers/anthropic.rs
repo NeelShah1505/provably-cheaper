@@ -281,6 +281,7 @@ pub fn parse_stream_chunk(data: &str) -> Result<Option<StreamChunk>> {
                 id: None,
                 name: None,
                 arguments_fragment: fragment.to_string(),
+                extra_content: None,
             });
 
             Ok(Some(StreamChunk {
@@ -318,6 +319,7 @@ pub fn parse_stream_chunk(data: &str) -> Result<Option<StreamChunk>> {
                         .and_then(|v| v.as_str())
                         .map(str::to_string),
                     arguments_fragment: String::new(),
+                    extra_content: None,
                 }),
             }))
         }

@@ -3369,6 +3369,7 @@ mod tests {
                 id: Some("call_1".to_string()),
                 name: Some("get_weather".to_string()),
                 arguments_fragment: "{\"city\":".to_string(),
+                extra_content: None,
             }),
             ..Default::default()
         };
@@ -3400,6 +3401,7 @@ mod tests {
                 id: None,
                 name: None,
                 arguments_fragment: "\"Paris\"}".to_string(),
+                extra_content: None,
             }),
             ..Default::default()
         };

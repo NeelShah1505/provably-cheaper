@@ -4,9 +4,48 @@
 //! [`NormalizedRequest`] at pipeline stage [4], and every provider response is normalised
 //! back into [`NormalizedResponse`] at stage [8]. Adapters translate at the edges; the
 //! engine only ever sees these types.
+//!
+//! # The canonical form: OpenAI-shaped
+//!
+//! Live QA (2026-10-25) found each adapter speaking its own dialect inside the engine:
+//! Gemini `functionCall` objects and Anthropic `tool_use` blocks reached OpenAI clients
+//! verbatim, and assistant tool calls and tool results were flattened to text on the way
+//! to Anthropic and Gemini, so a tool loop broke whenever the router picked a provider the
+//! client did not speak. Everything inside the gateway is now one shape:
+//!
+//! * An **assistant turn** carries its text in `content` (absent when it only called tools)
+//!   and its calls in `tool_calls`: `[{id, type: "function", function: {name, arguments}}]`,
+//!   `arguments` a JSON *string*, exactly as OpenAI sends it.
+//! * Each **tool result** is its own [`Role::Tool`] message with `tool_call_id`; its content
+//!   is text, or parts when it carries images. A failed tool's text starts with
+//!   [`TOOL_ERROR_MARKER`] (Anthropic's `is_error`, which OpenAI cannot express).
+//! * A **user image** is an OpenAI `image_url` part; inline bytes are a `data:` URL.
+//!   A PDF is an OpenAI `file` part with a `data:` URL.
+//! * **Response tool calls** ([`NormalizedResponse::tool_calls`]) use the same shape, and
+//!   `finish_reason` uses OpenAI's vocabulary (`tool_calls` whenever calls are present).
+//!
+//! Provider-specific data a lossless round trip needs travels beside that shape without
+//! leaking to other providers:
+//!
+//! * A Gemini **thought signature** rides on its tool call as
+//!   `extra_content.google.thought_signature`, the field Google's own OpenAI-compatible API
+//!   uses. Only the Gemini adapters read it; the OpenAI-family builder strips it.
+//! * A `/v1/messages` request keeps the **blocks the client sent** in
+//!   [`NormalizedRequest::anthropic`], never serialised, so a Claude-served request goes
+//!   upstream exactly as the client sent it — thinking blocks and their signatures,
+//!   `cache_control`, documents — while any other provider gets the canonical form.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+
+/// Prefix on a canonical tool result's text when the tool failed.
+///
+/// Anthropic marks a failed tool with `is_error: true` on its `tool_result` block; OpenAI's
+/// `tool` message has no such field, and dropping the flag would let a model treat an error
+/// message as data. The Anthropic adapter turns the marker back into `is_error` and removes
+/// it; the Gemini adapter sends the text under `error` instead of `output`.
+pub const TOOL_ERROR_MARKER: &str = "[tool error] ";
 
 /// Who produced a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +113,24 @@ impl Content {
     pub fn text_len(&self) -> usize {
         self.as_text().len()
     }
+
+    /// True when this content carries anything a provider would read: non-whitespace text,
+    /// or any part that is not text (an image, audio, a file). LQ-040: a whitespace-only
+    /// message was accepted and billed.
+    pub fn has_substance(&self) -> bool {
+        match self {
+            Content::Text(text) => !text.trim().is_empty(),
+            Content::Parts(parts) => parts.iter().any(|part| {
+                match part.get("type").and_then(|t| t.as_str()) {
+                    Some("text") => part
+                        .get("text")
+                        .and_then(|t| t.as_str())
+                        .is_some_and(|t| !t.trim().is_empty()),
+                    _ => true,
+                }
+            }),
+        }
+    }
 }
 
 /// One message in a conversation.
@@ -109,6 +166,100 @@ impl Message {
             .map(|c| c.as_text())
             .unwrap_or_default()
     }
+
+    /// The canonical tool calls of an assistant turn, as an array (empty when none).
+    pub fn tool_call_list(&self) -> &[serde_json::Value] {
+        self.tool_calls
+            .as_ref()
+            .and_then(|calls| calls.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// A digest of everything a provider would see in this message.
+    ///
+    /// Recorded when a `/v1/messages` request is normalised, beside the blocks the client
+    /// sent, and compared when the request is built for Anthropic: equal means nothing
+    /// (compression, PII redaction) changed the message since, so the client's own blocks
+    /// can go upstream verbatim; different means the canonical form is what has to be sent,
+    /// or a redaction would be undone.
+    pub fn digest(&self) -> String {
+        let encoded = serde_json::to_vec(self).unwrap_or_default();
+        Sha256::digest(&encoded)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+}
+
+/// The blocks a `/v1/messages` client sent for one canonical message (or for the system
+/// prompt, or the tool list), with the digest of the canonical form they became.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OriginalBlocks {
+    pub digest: String,
+    pub blocks: Vec<serde_json::Value>,
+}
+
+/// What a `/v1/messages` request carried that the canonical form cannot hold.
+///
+/// Never serialised: not to the OpenAI-family wire format (whose builder serialises
+/// messages directly), not into a cache entry, and never accepted from a client, so an
+/// OpenAI-shaped request cannot smuggle Anthropic blocks past redaction. A request that is
+/// serialised and read back simply loses it and is rendered from the canonical form.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AnthropicOriginal {
+    /// One entry per canonical message that came from a block array, in message order.
+    /// Matched by digest, so a message removed, inserted or changed by compression simply
+    /// stops matching and is rebuilt from its canonical form.
+    pub messages: Vec<OriginalBlocks>,
+    /// The `system` blocks as sent (with their `cache_control`), keyed by the digest of the
+    /// system text they flattened to.
+    pub system: Option<OriginalBlocks>,
+    /// The tool definitions as sent (server tools, `cache_control`, `strict`), keyed by the
+    /// digest of the canonical tool list.
+    pub tools: Option<OriginalBlocks>,
+    /// Request parameters only Anthropic understands — `thinking`, `top_k`,
+    /// `output_config`, `service_tier`, … — sent only when Claude serves the request.
+    pub params: BTreeMap<String, serde_json::Value>,
+}
+
+impl AnthropicOriginal {
+    /// Whether the client configured extended thinking itself (LQ-035: then its own
+    /// `max_tokens` already covers the thinking, and no allowance is added).
+    pub fn configures_thinking(&self) -> bool {
+        self.params.contains_key("thinking")
+    }
+
+    /// Whether any block the client sent carries a prompt-cache breakpoint. Anthropic
+    /// accepts at most four, so the gateway adds none of its own when the client placed any.
+    pub fn has_cache_control(&self) -> bool {
+        let blocks = self
+            .messages
+            .iter()
+            .chain(self.system.iter())
+            .chain(self.tools.iter())
+            .flat_map(|original| original.blocks.iter());
+        blocks.into_iter().any(contains_cache_control)
+    }
+}
+
+fn contains_cache_control(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.contains_key("cache_control") || map.values().any(contains_cache_control)
+        }
+        serde_json::Value::Array(items) => items.iter().any(contains_cache_control),
+        _ => false,
+    }
+}
+
+/// Digest of a list of JSON values (the canonical tool list, the system text).
+pub fn digest_values(values: &[serde_json::Value]) -> String {
+    let encoded = serde_json::to_vec(values).unwrap_or_default();
+    Sha256::digest(&encoded)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// A normalised request, the single form the engine operates on.
@@ -140,6 +291,10 @@ pub struct NormalizedRequest {
     /// survive the round trip.
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,
+    /// What a `/v1/messages` client sent beyond the canonical form. `None` for every
+    /// OpenAI-shaped request; see [`AnthropicOriginal`].
+    #[serde(skip)]
+    pub anthropic: Option<Box<AnthropicOriginal>>,
 }
 
 impl NormalizedRequest {
@@ -158,7 +313,36 @@ impl NormalizedRequest {
             response_format: None,
             user: None,
             extra: BTreeMap::new(),
+            anthropic: None,
         }
+    }
+
+    /// The original block of `message` if it is untouched since a `/v1/messages` client
+    /// sent it — see [`AnthropicOriginal`]. `cursor` walks the recorded entries in order so
+    /// two identical canonical messages each get their own original.
+    pub fn original_blocks_for(
+        &self,
+        message: &Message,
+        cursor: &mut usize,
+    ) -> Option<&[serde_json::Value]> {
+        let original = self.anthropic.as_ref()?;
+        let digest = message.digest();
+        let position = original.messages[(*cursor).min(original.messages.len())..]
+            .iter()
+            .position(|entry| entry.digest == digest)?;
+        let index = *cursor + position;
+        *cursor = index + 1;
+        Some(&original.messages[index].blocks)
+    }
+
+    /// Whether the caller asked for a final usage chunk on a streamed response
+    /// (`stream_options.include_usage`, LQ-034).
+    pub fn wants_stream_usage(&self) -> bool {
+        self.extra
+            .get("stream_options")
+            .and_then(|options| options.get("include_usage"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
     }
 
     /// Concatenated text of every message. Used for classification and estimation.
@@ -296,8 +480,13 @@ pub struct NormalizedResponse {
     /// The model that actually served the request, as reported by the provider.
     pub model: String,
     pub content: String,
+    /// OpenAI's vocabulary (`stop`, `length`, `tool_calls`, `content_filter`), whichever
+    /// provider answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<String>,
+    /// Canonical (OpenAI-shaped) tool calls — see the module docs. Never a provider's own
+    /// objects: live QA found Gemini `functionCall` and Anthropic `tool_use` objects in
+    /// OpenAI clients' `message.tool_calls`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<serde_json::Value>,
     pub usage: TokenUsage,
@@ -352,6 +541,29 @@ pub struct ToolCallDelta {
     /// argument text exists yet.
     #[serde(default)]
     pub arguments_fragment: String,
+    /// Provider data the call must carry back on the next turn — a Gemini thought
+    /// signature as `{"google": {"thought_signature": …}}` (see the module docs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<serde_json::Value>,
+}
+
+/// One event of a streamed Anthropic thinking block (`thinking` or `redacted_thinking`).
+///
+/// Claude models that think by default stream thinking blocks — often with empty text,
+/// always with a signature — and a `/v1/messages` client must get them back unchanged to
+/// replay them on the next turn: a thinking block missing from the middle of a replayed
+/// history is a 400 on accounts the preserved-thinking check enforces. The OpenAI-shaped
+/// surface ignores these, so thinking never leaks into OpenAI `content`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThinkingDelta {
+    /// The upstream block index, the same for every event of one block.
+    pub index: u32,
+    /// On the event that opens the block: the `content_block` as announced, verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<serde_json::Value>,
+    /// On a later event: the `delta` object (`thinking_delta` / `signature_delta`), verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<serde_json::Value>,
 }
 
 /// One chunk of a streaming response.
@@ -375,6 +587,9 @@ pub struct StreamChunk {
     /// Present when this chunk is (also) carrying a fragment of a tool/function call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call: Option<ToolCallDelta>,
+    /// Present when this chunk is an event of a streamed thinking block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<ThinkingDelta>,
 }
 
 /// Capability tier of a model. Ordered: `Cheap < Mid < Premium < Frontier`.

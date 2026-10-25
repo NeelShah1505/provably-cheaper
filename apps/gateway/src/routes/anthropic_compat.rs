@@ -1149,6 +1149,7 @@ mod tests {
                     id: id.map(str::to_string),
                     name: name.map(str::to_string),
                     arguments_fragment: args.to_string(),
+                    extra_content: None,
                 }),
                 ..Default::default()
             }

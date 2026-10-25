@@ -24,6 +24,10 @@ struct AccumulatedToolCall {
     id: Option<String>,
     name: Option<String>,
     arguments: String,
+    /// A Gemini thought signature (`extra_content.google.thought_signature`) the call has to
+    /// carry back on the next turn; dropping it here made a cached Gemini 3 tool call a 400
+    /// on replay.
+    extra_content: Option<serde_json::Value>,
 }
 
 /// Accumulates streaming chunks into a complete [`NormalizedResponse`].
@@ -78,6 +82,7 @@ impl StreamAccumulator {
                     id: tc.id.clone(),
                     name: tc.name.clone(),
                     arguments: String::new(),
+                    extra_content: None,
                 });
 
             if tc.id.is_some() && acc.id.is_none() {
@@ -87,6 +92,9 @@ impl StreamAccumulator {
                 acc.name = tc.name.clone();
             }
             acc.arguments.push_str(&tc.arguments_fragment);
+            if tc.extra_content.is_some() && acc.extra_content.is_none() {
+                acc.extra_content = tc.extra_content.clone();
+            }
         }
     }
 
@@ -102,14 +110,18 @@ impl StreamAccumulator {
                 .tool_calls
                 .into_values()
                 .map(|tc| {
-                    serde_json::json!({
+                    let mut call = serde_json::json!({
                         "id": tc.id.unwrap_or_else(|| format!("call_{}", tc.index)),
                         "type": "function",
                         "function": {
                             "name": tc.name.unwrap_or_default(),
                             "arguments": tc.arguments,
                         }
-                    })
+                    });
+                    if let Some(extra) = tc.extra_content {
+                        call["extra_content"] = extra;
+                    }
+                    call
                 })
                 .collect();
             Some(serde_json::Value::Array(calls))
@@ -165,6 +177,18 @@ impl StreamReplayer {
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
 
+                let mut entry = serde_json::json!({
+                    "index": idx as u32,
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": fn_name,
+                        "arguments": fn_args
+                    }
+                });
+                if let Some(extra) = call.get("extra_content") {
+                    entry["extra_content"] = extra.clone();
+                }
                 let payload = serde_json::json!({
                     "id": format!("chatcmpl-{request_id}"),
                     "object": "chat.completion.chunk",
@@ -173,15 +197,7 @@ impl StreamReplayer {
                     "choices": [{
                         "index": 0,
                         "delta": {
-                            "tool_calls": [{
-                                "index": idx as u32,
-                                "id": call_id,
-                                "type": "function",
-                                "function": {
-                                    "name": fn_name,
-                                    "arguments": fn_args
-                                }
-                            }]
+                            "tool_calls": [entry]
                         },
                         "finish_reason": null
                     }]
@@ -443,7 +459,9 @@ impl StreamReplayer {
                         id: call_id,
                         name: fn_name,
                         arguments_fragment: fn_args,
+                        extra_content: call.get("extra_content").cloned(),
                     }),
+                    thinking: None,
                 });
             }
         }
@@ -456,6 +474,7 @@ impl StreamReplayer {
                 raw: None,
                 source_shape: Some(WireShape::OpenAiCompatible),
                 tool_call: None,
+                thinking: None,
             });
         }
 
@@ -469,6 +488,7 @@ impl StreamReplayer {
             raw: None,
             source_shape: Some(WireShape::OpenAiCompatible),
             tool_call: None,
+            thinking: None,
         });
 
         chunks
@@ -513,6 +533,7 @@ mod tests {
                 id: Some("call_abc".into()),
                 name: Some("get_weather".into()),
                 arguments_fragment: "{\"loc".into(),
+                extra_content: None,
             }),
             ..Default::default()
         });
@@ -522,6 +543,7 @@ mod tests {
                 id: None,
                 name: None,
                 arguments_fragment: "ation\": \"London\"}".into(),
+                extra_content: None,
             }),
             finish_reason: Some("tool_calls".into()),
             ..Default::default()
