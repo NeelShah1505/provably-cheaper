@@ -101,17 +101,40 @@ pub struct RecordedCall {
 }
 
 /// Scriptable in-process provider.
-#[derive(Default)]
 pub struct MockProvider {
+    /// The provider id it registers under: `mock` unless built with
+    /// [`MockProvider::serving`], which lets one mock stand in for a real provider so a
+    /// test can route over the real catalogue's model ids without any network call.
+    id: &'static str,
     behavior: Mutex<MockBehavior>,
     calls: Mutex<Vec<RecordedCall>>,
     call_count: AtomicU64,
+}
+
+impl Default for MockProvider {
+    fn default() -> Self {
+        MockProvider {
+            id: "mock",
+            behavior: Mutex::new(MockBehavior::default()),
+            calls: Mutex::new(Vec::new()),
+            call_count: AtomicU64::new(0),
+        }
+    }
 }
 
 impl MockProvider {
     /// A mock that succeeds with default content.
     pub fn new() -> MockProvider {
         MockProvider::default()
+    }
+
+    /// A mock registered under a real provider's id (`openai`, `anthropic`, `google`):
+    /// every `<provider>/<model>` the router picks for that provider is answered here.
+    pub fn serving(provider_id: &'static str) -> MockProvider {
+        MockProvider {
+            id: provider_id,
+            ..MockProvider::default()
+        }
     }
 
     /// A mock that returns `content`.
@@ -248,7 +271,7 @@ const MOCK_MODELS: &[&str] = &["mock-model", "mock-cheap", "mock-premium"];
 #[async_trait]
 impl Provider for MockProvider {
     fn id(&self) -> &'static str {
-        "mock"
+        self.id
     }
 
     fn supported_models(&self) -> &[&'static str] {

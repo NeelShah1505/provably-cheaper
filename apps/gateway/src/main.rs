@@ -97,6 +97,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         "starting aegis gateway"
     );
 
+    // ---- Routing v2 ------------------------------------------------------------
+    // Loaded before anything connects, so an invalid AEGIS_MODEL_PROFILES_PATH stops the
+    // process with the file and the reason rather than surfacing as nonsense routing.
+    let routing_v2 = Arc::new(
+        engine::routing::RoutingEngine::load()
+            .map_err(|e| format!("routing v2 model profiles: {e}"))?,
+    );
+    tracing::info!(
+        strategy = %config.routing_strategy.as_label(),
+        registry = %routing_v2.registry.version,
+        "routing strategy"
+    );
+
     // ---- Store -----------------------------------------------------------------
     let store: Arc<dyn KvStore> = match &config.redis_url {
         Some(url) => {
@@ -288,6 +301,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             config.l1_cache_max_entry_bytes,
         )),
         regret_detector: Arc::new(engine::regret::RegretDetector::default()),
+        routing_v2,
         started_at: Instant::now(),
     };
 

@@ -214,20 +214,55 @@ impl NormalizedRequest {
     ///
     /// Deliberately an estimate: running a real tokenizer for every candidate model on
     /// the hot path would blow the sub-millisecond budget, and this figure is used only
-    /// for routing and pre-flight budget projection. Actual billing always uses the token
-    /// counts the provider reports. Four characters per token is the long-standing
-    /// approximation for English text and code; message framing adds a few tokens each.
+    /// for routing, context-window fitting and pre-flight budget projection. Actual billing
+    /// always uses the token counts the provider reports. Four characters per token is the
+    /// long-standing approximation for English text and code; message framing adds a few
+    /// tokens each.
+    ///
+    /// Everything a provider bills as input counts (audit A-049): assistant `tool_calls`,
+    /// Anthropic `tool_use` / `tool_result` blocks and documents (by their JSON), and
+    /// images at a flat [`IMAGE_INPUT_TOKENS`] each. The previous version counted only
+    /// `text` fields, so a tool-heavy Claude Code conversation estimated about a third of
+    /// its real size: under-reserved budgets, and routing to models whose window it did
+    /// not fit. Routing v2's profile (`engine::routing::profile::estimate_input_tokens`)
+    /// delegates here, so the router, the budget projection and compression agree.
     pub fn estimated_input_tokens(&self) -> u64 {
-        let text_tokens = self.all_text().chars().count() as u64 / 4;
-        let framing = self.messages.len() as u64 * 4;
-        let tool_tokens = self
+        let mut chars: u64 = 0;
+        let mut images: u64 = 0;
+        for m in &self.messages {
+            match &m.content {
+                Some(Content::Text(t)) => chars += t.chars().count() as u64,
+                Some(Content::Parts(parts)) => {
+                    for p in parts {
+                        let kind = p.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                        if kind.contains("image") {
+                            images += 1;
+                        } else if let Some(t) = p.get("text").and_then(|t| t.as_str()) {
+                            chars += t.chars().count() as u64;
+                        } else {
+                            // tool_use input, tool_result content, documents: their JSON.
+                            chars += p.to_string().chars().count() as u64;
+                        }
+                    }
+                }
+                None => {}
+            }
+            if let Some(calls) = &m.tool_calls {
+                chars += calls.to_string().chars().count() as u64;
+            }
+        }
+        let tools: u64 = self
             .tools
             .iter()
-            .map(|t| t.to_string().chars().count() as u64 / 4)
-            .sum::<u64>();
-        text_tokens + framing + tool_tokens
+            .map(|t| t.to_string().chars().count() as u64)
+            .sum();
+        (chars + tools) / 4 + self.messages.len() as u64 * 4 + images * IMAGE_INPUT_TOKENS
     }
 }
+
+/// Estimated input tokens per image: roughly what a one-megapixel image costs on OpenAI and
+/// Anthropic. Used by [`NormalizedRequest::estimated_input_tokens`].
+pub const IMAGE_INPUT_TOKENS: u64 = 1_200;
 
 /// Token counts for one request.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -623,6 +658,40 @@ impl RoutingHint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a049_the_input_estimate_counts_tool_calls_tool_blocks_and_images() {
+        // Before A-049 only `text` fields counted, so each of these estimated as framing
+        // alone (4 tokens per message) and a tool-heavy conversation looked tiny.
+        let framing_only = |r: &NormalizedRequest| r.messages.len() as u64 * 4;
+
+        let mut tool_call = NormalizedRequest::simple("auto", "");
+        tool_call.messages[0].role = Role::Assistant;
+        tool_call.messages[0].content = None;
+        tool_call.messages[0].tool_calls = Some(serde_json::json!([{
+            "id": "call_1", "type": "function",
+            "function": {"name": "read_file", "arguments": "x".repeat(400)}
+        }]));
+        assert!(tool_call.estimated_input_tokens() >= framing_only(&tool_call) + 100);
+
+        let mut blocks = NormalizedRequest::simple("auto", "");
+        blocks.messages[0].content = Some(Content::Parts(vec![
+            serde_json::json!({"type": "tool_use", "id": "t1", "name": "grep",
+                "input": {"pattern": "y".repeat(400)}}),
+            serde_json::json!({"type": "tool_result", "tool_use_id": "t1",
+                "content": "z".repeat(4_000)}),
+        ]));
+        assert!(blocks.estimated_input_tokens() >= framing_only(&blocks) + 1_100);
+
+        let mut image = NormalizedRequest::simple("auto", "");
+        image.messages[0].content = Some(Content::Parts(vec![serde_json::json!({
+            "type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}
+        })]));
+        assert_eq!(
+            image.estimated_input_tokens(),
+            framing_only(&image) + IMAGE_INPUT_TOKENS
+        );
+    }
 
     #[test]
     fn complexity_bands_match_the_specified_thresholds() {

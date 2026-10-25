@@ -24,6 +24,28 @@ use std::collections::HashMap;
 
 const EMBEDDED: &str = include_str!("model_profiles.json");
 
+/// Profiled models the code seed does not price: production learned them from provider
+/// model discovery and prices them from the database catalogue (migrations 0023 and 0027).
+/// Live keys call them (docs/qa/2026-10-25-live), so without a profile they would route on
+/// a tier default. Their prices still come only from the live `PricingTable`; a profile
+/// never carries a price.
+pub const CATALOGUE_ONLY_PROFILES: &[&str] = &[
+    "anthropic/claude-haiku-5-5",
+    "anthropic/claude-opus-5-5",
+    "anthropic/claude-sonnet-5-5",
+    "openai/gpt-6-astra",
+    "openai/gpt-6",
+    "openai/gpt-5.2",
+    "openai/gpt-5.1",
+    "openai/gpt-5.4-mini",
+    "openai/gpt-5.4-nano",
+    "google/gemini-4-argon",
+    "google/gemini-pro-latest",
+    "google/gemini-flash-latest",
+    "google/gemini-3.5-flash-lite",
+    "google/gemini-3.1-flash-lite",
+];
+
 /// Below this many input tokens, no long-context penalty applies.
 const LONG_CONTEXT_START: f64 = 32_000.0;
 
@@ -269,13 +291,58 @@ mod tests {
     }
 
     #[test]
-    fn every_profiled_model_exists_in_the_seed_price_table() {
+    fn every_profiled_model_exists_in_the_seed_or_the_database_catalogue() {
         // A profile for a model the price table does not know is dead weight that hides a
-        // renamed model: the renamed one silently falls back to its tier default.
+        // renamed model: the renamed one silently falls back to its tier default. Models
+        // only the database catalogue prices are listed explicitly, so a typo in either
+        // place still fails here.
         let pricing = PricingTable::with_seed_data();
         let registry = Registry::embedded();
         for id in registry.models.keys() {
-            assert!(pricing.get(id).is_some(), "{id} has a profile but no price");
+            assert!(
+                pricing.get(id).is_some() || CATALOGUE_ONLY_PROFILES.contains(&id.as_str()),
+                "{id} has a profile but no price"
+            );
+        }
+        for id in CATALOGUE_ONLY_PROFILES {
+            assert!(registry.profile(id).is_some(), "{id} is listed but not profiled");
+        }
+    }
+
+    #[test]
+    fn every_model_the_live_qa_key_could_call_is_profiled() {
+        // The live key's catalogue (docs/qa/2026-10-25-live): none of it may route on a
+        // tier default.
+        let registry = Registry::embedded();
+        for id in crate::testing::LIVE_KEY_MODELS {
+            assert!(registry.profile(id).is_some(), "{id} has no profile");
+        }
+    }
+
+    #[test]
+    fn a_successor_is_profiled_at_least_as_able_as_its_predecessor() {
+        // ASSUMPTION (docs: the decisions list for the lead): with no published evaluation
+        // of a successor, its prior is held at or above the model it replaces.
+        let registry = Registry::embedded();
+        let quality = |id: &str| registry.profile(id).expect(id).quality;
+        for (successor, predecessor) in [
+            ("anthropic/claude-haiku-5-5", "anthropic/claude-haiku-4-5"),
+            ("anthropic/claude-opus-5-5", "anthropic/claude-opus-5"),
+            ("anthropic/claude-sonnet-5-5", "anthropic/claude-sonnet-5"),
+            ("openai/gpt-5.1", "openai/gpt-5"),
+            ("openai/gpt-5.2", "openai/gpt-5.1"),
+            ("openai/gpt-6-astra", "openai/gpt-5.2"),
+            ("openai/gpt-5.4-mini", "openai/gpt-5-mini"),
+            ("openai/gpt-5.4-nano", "openai/gpt-5-nano"),
+            ("google/gemini-pro-latest", "google/gemini-3.1-pro-preview"),
+            ("google/gemini-flash-latest", "google/gemini-3.8-flash"),
+            ("google/gemini-3.1-flash-lite", "google/gemini-2.5-flash-lite"),
+            ("google/gemini-3.5-flash-lite", "google/gemini-3.1-flash-lite"),
+        ] {
+            assert!(
+                quality(successor) >= quality(predecessor),
+                "{successor} below {predecessor}"
+            );
         }
     }
 

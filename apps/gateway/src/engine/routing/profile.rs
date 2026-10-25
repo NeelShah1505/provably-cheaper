@@ -1261,41 +1261,12 @@ fn capped(hits: usize, cap: usize) -> f64 {
     hits.min(cap) as f64 / cap as f64
 }
 
-/// Input tokens, counting what the legacy estimator ignores (audit A-049): tool calls,
-/// `tool_use` / `tool_result` blocks, and images (a flat 1,200 tokens each — roughly what a
-/// 1-megapixel image costs on OpenAI and Anthropic).
+/// Input tokens, counting tool calls, `tool_use` / `tool_result` blocks and images
+/// (audit A-049). One estimator for the whole gateway: this delegates to
+/// [`NormalizedRequest::estimated_input_tokens`], so the profile, the budget projection,
+/// the legacy router and compression all size a request the same way.
 pub fn estimate_input_tokens(request: &NormalizedRequest) -> u64 {
-    const IMAGE_TOKENS: u64 = 1_200;
-    let mut chars: u64 = 0;
-    let mut images: u64 = 0;
-    for m in &request.messages {
-        match &m.content {
-            Some(Content::Text(t)) => chars += t.chars().count() as u64,
-            Some(Content::Parts(parts)) => {
-                for p in parts {
-                    let kind = p.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                    if kind.contains("image") {
-                        images += 1;
-                    } else if let Some(t) = p.get("text").and_then(|t| t.as_str()) {
-                        chars += t.chars().count() as u64;
-                    } else {
-                        // tool_use input, tool_result content, documents: count their JSON.
-                        chars += p.to_string().chars().count() as u64;
-                    }
-                }
-            }
-            None => {}
-        }
-        if let Some(calls) = &m.tool_calls {
-            chars += calls.to_string().chars().count() as u64;
-        }
-    }
-    let tools: u64 = request
-        .tools
-        .iter()
-        .map(|t| t.to_string().chars().count() as u64)
-        .sum();
-    (chars + tools) / 4 + request.messages.len() as u64 * 4 + images * IMAGE_TOKENS
+    request.estimated_input_tokens()
 }
 
 /// Request shapes that look short and plain to the lexical regression but that small
@@ -1940,9 +1911,9 @@ mod tests {
         });
         let estimate = estimate_input_tokens(&request);
         assert!(estimate >= 1_000 + 1_200, "got {estimate}");
-        assert!(
-            request.estimated_input_tokens() < 100,
-            "legacy estimate for contrast"
-        );
+        // This used to assert the request-level estimate stayed under 100 tokens, for
+        // contrast. It now counts the same blocks, so the budget projection, the legacy
+        // router and the profile agree.
+        assert_eq!(request.estimated_input_tokens(), estimate);
     }
 }

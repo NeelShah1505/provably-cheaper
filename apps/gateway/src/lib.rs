@@ -97,6 +97,9 @@ pub struct AppState {
     pub l1_cache: Arc<cache::l1::L1MemoryCache>,
     /// Regret detector for routing quality closed-loop bandit feedback.
     pub regret_detector: Arc<engine::regret::RegretDetector>,
+    /// Routing v2: registry, difficulty model, per-credential health and per-org feedback
+    /// (`engine::routing`). Read on every request the v2 strategy serves or shadows.
+    pub routing_v2: Arc<engine::routing::RoutingEngine>,
     /// Process start time, for uptime reporting.
     pub started_at: Instant,
 }
@@ -191,6 +194,7 @@ impl AppState {
             embedder: Arc::new(cache::embed::NullEmbedder),
             l1_cache: Arc::new(cache::l1::L1MemoryCache::default()),
             regret_detector: Arc::new(engine::regret::RegretDetector::default()),
+            routing_v2: Arc::new(engine::routing::RoutingEngine::embedded()),
             started_at: Instant::now(),
         }
     }
