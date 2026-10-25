@@ -5,6 +5,9 @@ exactly what to do and what it unblocks. Ordered by urgency.
 
 | ID | Urgency | Action | Unblocks |
 |----|---------|--------|----------|
+| FA-017 | **URGENT, before the demo** | Purge and turn off the nginx proxy cache for aegis.aitglobalindia.com (still serving the old build's `/`, `/keys`, `/providers` at 14:10 IST on 2026-10-25) | Home, Keys and Providers load in every browser |
+| FA-019 | High, before the demo | Remove provider-retired models from the QA member key's allowed list (gemini-2.5-pro, gemini-2.5-flash, gemini-2.5-flash-lite, gpt-4-turbo); after the pricing release, consider adding the current ones (claude-sonnet-5-5, claude-opus-5-5, gpt-6-luna, gpt-6.1-sol) | No 404/410 errors on the demo key |
+| FA-020 | High, after testing | Change the member and owner dashboard passwords and revoke the QA API key that were shared for live testing | Credentials shared in chat stop working |
 | FA-002 | **URGENT, today** | Disable the 10 demo accounts on every deployed instance (see below) | Closes a live account-takeover hole |
 | FA-005 | **URGENT, today** | Rotate every production secret printed into GitLab CI job logs; erase those logs | Closes a credential leak |
 | FA-006 | High | Run the new CI checks once on the office runner before merging this branch | A deploy gate you can trust |
@@ -197,6 +200,12 @@ that no longer exist, so the pages render blank (Keys, Providers) or stale (home
 affects requests whose `Accept-Encoding` is exactly what Chrome sends
 (`gzip, deflate, br, zstd`), which is why a quick `curl` looks fine.
 
+**Re-checked 2026-10-25 14:10 IST:** still broken. With `Accept-Encoding: gzip, deflate, br, zstd`,
+`/`, `/keys` and `/providers` return HTML whose chunk files 404 (2–3 of the first six); with
+`Accept-Encoding: identity` the same URLs return the current build with
+`cache-control: private, no-cache, no-store, max-age=0, must-revalidate`. Nothing in the code can
+evict entries the proxy already holds; only the purge can.
+
 Fix (on the office host, a few minutes):
 
 1. aaPanel → Websites → `aegis.aitglobalindia.com` → Reverse proxy → open the proxy entry →
@@ -283,3 +292,23 @@ explicitly in its env file. **Confirm this matches how the office server should 
 
 Commit `0909d6f` gitignored them; this branch tracks them again (decision D-002). If the
 company GitLab must not receive docs, re-add the ignore rule on the branch you push.
+
+## FA-019 — Clean up the QA member key's model list
+
+The member key used for live QA allows four models their providers no longer serve:
+`google/gemini-2.5-pro`, `google/gemini-2.5-flash`, `google/gemini-2.5-flash-lite` (404 "no
+longer available") and `openai/gpt-4-turbo` (404 "has been deprecated", shut down 2026-10-23).
+Requests naming them fail (live QA LQ-036; after the next release they fail fast with 410
+`model_retired` and no upstream call). In the dashboard: Keys → the member's key → Allowed
+models → remove those four. After the pricing release (track Q) the catalogue also offers the
+current models; for the demo, Claude Sonnet 5.5 / Opus 5.5, GPT-6 Luna / 6.1 Sol and Gemini 4
+Argon are good additions (prices in `docs/pricing/official-prices-2026-10-25.md`).
+
+## FA-020 — Rotate the credentials shared for live testing
+
+For the live QA you shared the member login, the owner (manager) login and a member API key.
+They were kept only in 0600 files in the session's scratch directory and never written to the
+repository, logs or the request log, but they did pass through the chat. When testing is over:
+change both passwords, revoke the QA key (Keys → revoke) and issue a new one if the member still
+needs it. Every change the QA made as the owner is listed in
+`docs/qa/2026-10-25-live/04-owner-changes.jsonl`, all of them temporary and already removed.

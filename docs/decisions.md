@@ -183,3 +183,26 @@ Next 15 pins `postcss` 8.4.31, whose remaining advisories are build-time only; a
 `overrides` entry moves Next's copy to 8.5.26 (no major Next upgrade). Lint, typecheck, unit
 tests, build, header check and the Playwright smoke suite pass; `npm audit`: 0
 vulnerabilities. Recorded as audit A-059.
+
+## D-020 · 2026-10-25 · ASSUMPTION — A named model is a quality anchor, not a contract; passthrough is the contract
+
+Live QA (LQ-038) showed that a request naming a model without a routing hint can be served by a
+cheaper model (e.g. `claude-haiku-5-5` on `/v1/messages` served by gpt-4o-mini, named gpt-5 served
+by gpt-4o-mini for a simple prompt). This is the product's documented behaviour and the source of
+its savings, so it stays the default: the named model is the quality bar and the savings
+baseline; the router may serve a cheaper model only when it judges the task safely within that
+model's reach, never below it for a complex or critical task without `x-aegis-degraded`
+(routing v2, track R). `x-aegis-routing-hint: passthrough` (or a policy pin) gives exactly the
+named model, never another one (LQ-002). Every response says what happened
+(`x-aegis-requested-model`, `x-aegis-model`, `x-aegis-routing`, `x-aegis-routing-explanation`).
+**Founder to confirm**, or to choose the alternative: named models exact by default, smart
+routing only for `auto`/virtual names or orgs that opt in. The demo script shows both.
+
+## D-021 · 2026-10-25 · decided — Routing v2 ships behind a strategy switch with legacy as the kill switch
+
+Routing v2, compression v2 and cache v2 go into the request path (track R) behind
+`AEGIS_ROUTING_STRATEGY` = `v2` (default) | `legacy` | `shadow` | `ab:<0-100>`. They beat legacy
+on every offline eval (docs/evals/HISTORY.md) and live QA found the legacy failures they fix
+(LQ-032, LQ-033, LQ-039, LQ-043, complex prompts downgraded). If anything misbehaves in
+production, setting `AEGIS_ROUTING_STRATEGY=legacy` and restarting the gateway restores today's
+behaviour without a deploy.

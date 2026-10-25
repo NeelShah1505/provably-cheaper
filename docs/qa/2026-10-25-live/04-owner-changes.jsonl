@@ -18,3 +18,7 @@
 {"ts_utc":"2026-10-25T07:13:25.197Z","actor":"owner (QA)","action":"cleanup_revoke_key","id":"55a8d12f-06dd-4337-b915-ee99b3202f5e","status":200}
 {"ts_utc":"2026-10-25T07:13:46.338Z","actor":"owner (QA)","action":"create_key","id":"1c43f44d-f9e3-4c8b-ac33-a6d904a61d0e","name":"QA-TEMP budget test on gemini-pro","monthly_budget_mc":1000}
 {"ts_utc":"2026-10-25T07:13:47.671Z","actor":"owner (QA)","action":"cleanup_revoke_key","id":"1c43f44d-f9e3-4c8b-ac33-a6d904a61d0e","status":200}
+{"ts_utc":"2026-10-25T08:26:57.108Z","actor":"owner (QA)","action":"create_policy","id":"bd41e862-8e42-4ec1-aefc-2b2332e4f59d","name":"QA-TEMP scoped pii rule for another user, recheck (Claude)","rules":[{"when":{"user":"nobody-qa@example.invalid"},"then":{"redact_pii":true}}]}
+{"ts_utc":"2026-10-25T08:27:01.928Z","actor":"owner (QA)","action":"delete_policy","id":"bd41e862-8e42-4ec1-aefc-2b2332e4f59d","status":200}
+{"ts_utc":"2026-10-25T08:27:07.859Z","actor":"owner (QA)","action":"create_policy","id":"e960a45a-58b1-4073-babb-494347f2aecd","name":"QA-TEMP pii redaction recheck (Claude)","rules":[{"when":{},"then":{"redact_pii":true}}]}
+{"ts_utc":"2026-10-25T08:27:29.724Z","actor":"owner (QA)","action":"delete_policy","id":"e960a45a-58b1-4073-babb-494347f2aecd","status":200}
