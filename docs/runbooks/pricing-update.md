@@ -54,10 +54,18 @@ Every OpenAI, Anthropic and Google model was re-read against the providers' own 
 Model discovery (the provider-credential test, `POST /api/providers/:id/test`) records
 availability, never a price. The ids the provider's `/models` listed for that key go into
 `provider_model_discovery` (migration 0029, per organisation and provider), and from then
-on a model of that provider is offered and routed to that organisation only if the listing
-has it (`engine::reachability`). The listing is recorded only for the key requests for
-that provider go out on (the organisation's oldest key for it); testing a second key for
-the same provider records nothing. For pricing, an id the table already prices — itself,
+on a model of that provider is offered to that organisation (`/api/models`, `/v1/models`)
+and chosen by the router only if the listing has it (`engine::reachability`). A request
+that *names* a model the listing lacks is still sent to it: if the provider answers "no
+such model", that answer marks it unavailable for 24 hours and later requests naming it
+are served by the cheapest reachable model at its tier or above. The listing is recorded
+only for the key requests for that provider go out on (the organisation's oldest key for
+it); testing a second key for the same provider records nothing. The provider-health
+sweep (every `AEGIS_PROVIDER_HEALTH_INTERVAL_HOURS`, 6 by default) refreshes a recorded
+listing from the dispatch key, so a model you price, or one the provider grants the key
+later, appears without anyone pressing Test again; it never creates a listing for an
+organisation that has not tested its key. A listing not refreshed for 7 days
+(`LISTING_MAX_AGE_DAYS`) restricts nothing. For pricing, an id the table already prices — itself,
 an alias, or a dated snapshot of a verified model (`gpt-5.4-mini-2026-03-17`,
 `claude-haiku-4-5-20251001`) — gets no row: billing prices a snapshot with no row of its
 own as its model, so a later price change to the model reaches the snapshot too. An
@@ -65,7 +73,10 @@ OpenAI fine-tune (`ft:…`) gets no row either: it belongs to the organisation, 
 `model_pricing` is shared. Any other id gets an inactive `$0` row whose source starts with
 `discovered, unpriced`, for every provider. The gateway never loads such a row, so nothing
 routes, lists or bills it at a guess; an explicit request for it is treated like any
-unknown model. Discovery never changes an existing row (PQ-015).
+unknown model: on an organisation's own key it is passed through and metered at $0 (with
+a warning, PQ-006), and on the platform's pooled keys it is refused with
+`model_not_allowed` ("no price on this platform yet") until you price it, because the
+platform would pay the provider for it. Discovery never changes an existing row (PQ-015).
 
 A dated-snapshot row an earlier discovery wrote (production has them; migration 0028
 repriced them as their model) is billed at its own row, not its model's. When a model's
