@@ -151,66 +151,74 @@ pub async fn routing_intelligence(State(state): State<AppState>, headers: Header
 /// without a database session. Also the staleness banner's data source: `loaded_at` is
 /// when *this table* was last read into memory (from the database, or — if
 /// `source: "seed_fallback"` — the hardcoded development bootstrap in `pricing.rs`), and
-/// `unverified_count` is how many rows still carry the `UNVERIFIED` marker
+/// `unverified_count` is how many *active* rows still carry the `UNVERIFIED` marker
 /// `docs/runbooks/pricing-update.md` looks for. Neither of those is "how old is this
 /// price relative to what the provider actually charges" — nothing can answer that
 /// without a human reading the provider's page, which is the whole point of the runbook.
+///
+/// Inactive rows are listed too, flagged `is_active: false`. They are never offered or
+/// routed, but a request that names one explicitly is billed at its price (audit PQ-003),
+/// so the console has to show that price; it used to list active rows only.
 pub async fn pricing_table(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    match async {
-        require_admin(&state, &headers).await?;
-
-        let snapshot = state.pricing_snapshot();
-        let mut models: Vec<serde_json::Value> = snapshot
-            .table
-            .all()
-            .map(|m| {
-                serde_json::json!({
-                    "model_id": m.model_id,
-                    "display_name": m.display_name,
-                    "provider": m.provider,
-                    "tier": m.tier.as_str(),
-                    "input_per_mtok_mc": m.input_per_mtok.as_i64(),
-                    "output_per_mtok_mc": m.output_per_mtok.as_i64(),
-                    // The audit surface shows every rate that bills, not two of them
-                    // (pricing audit PQ-007).
-                    "cached_input_per_mtok_mc": m.cached_input_per_mtok().as_i64(),
-                    "cache_write_per_mtok_mc": m.cache_write_per_mtok().as_i64(),
-                    "long_context": m.price_fields()["long_context"],
-                    "blended_per_mtok_mc": m.blended_per_mtok().as_i64(),
-                    "context_window": m.context_window,
-                    "source": m.source,
-                    "unverified": m.source.contains(crate::metering::pricing::UNVERIFIED),
-                })
-            })
-            .collect();
-        models.sort_by(|a, b| {
-            a["model_id"]
-                .as_str()
-                .unwrap_or_default()
-                .cmp(b["model_id"].as_str().unwrap_or_default())
-        });
-
-        let unverified_count = models
-            .iter()
-            .filter(|m| m["unverified"].as_bool().unwrap_or(false))
-            .count();
-        let count = models.len();
-        Ok::<_, AegisError>(
-            Json(serde_json::json!({
-                "models": models,
-                "count": count,
-                "unverified_count": unverified_count,
-                "loaded_at": snapshot.loaded_at.to_rfc3339(),
-                "loaded_from": snapshot.source.as_str(),
-            }))
-            .into_response(),
-        )
-    }
-    .await
-    {
-        Ok(response) => response,
+    match require_admin(&state, &headers).await {
+        Ok(_) => Json(pricing_table_json(&state.pricing_snapshot())).into_response(),
         Err(e) => e.into_response(),
     }
+}
+
+/// The body of [`pricing_table`]: every row the table can bill, sorted by id.
+fn pricing_table_json(snapshot: &crate::metering::pricing::PricingSnapshot) -> serde_json::Value {
+    let mut models: Vec<serde_json::Value> = snapshot
+        .table
+        .all_including_inactive()
+        .map(|m| {
+            serde_json::json!({
+                "model_id": m.model_id,
+                "display_name": m.display_name,
+                "provider": m.provider,
+                "is_active": m.is_active,
+                "tier": m.tier.as_str(),
+                "input_per_mtok_mc": m.input_per_mtok.as_i64(),
+                "output_per_mtok_mc": m.output_per_mtok.as_i64(),
+                // The audit surface shows every rate that bills, not two of them
+                // (pricing audit PQ-007).
+                "cached_input_per_mtok_mc": m.cached_input_per_mtok().as_i64(),
+                "cache_write_per_mtok_mc": m.cache_write_per_mtok().as_i64(),
+                "long_context": m.price_fields()["long_context"],
+                "blended_per_mtok_mc": m.blended_per_mtok().as_i64(),
+                "context_window": m.context_window,
+                "source": m.source,
+                "unverified": m.source.contains(crate::metering::pricing::UNVERIFIED),
+            })
+        })
+        .collect();
+    models.sort_by(|a, b| {
+        a["model_id"]
+            .as_str()
+            .unwrap_or_default()
+            .cmp(b["model_id"].as_str().unwrap_or_default())
+    });
+
+    // What matters for billing is an unverified price the router can choose; an inactive
+    // unverified row is listed, but not counted here.
+    let unverified_count = models
+        .iter()
+        .filter(|m| m["unverified"].as_bool().unwrap_or(false))
+        .filter(|m| m["is_active"].as_bool().unwrap_or(false))
+        .count();
+    let active_count = models
+        .iter()
+        .filter(|m| m["is_active"].as_bool().unwrap_or(false))
+        .count();
+    let count = models.len();
+    serde_json::json!({
+        "models": models,
+        "count": count,
+        "active_count": active_count,
+        "unverified_count": unverified_count,
+        "loaded_at": snapshot.loaded_at.to_rfc3339(),
+        "loaded_from": snapshot.source.as_str(),
+    })
 }
 
 /// `POST /api/admin/pricing/reload` — re-read `model_pricing` from the database now,
@@ -665,6 +673,27 @@ pub async fn update_org(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pq003_the_admin_pricing_table_shows_inactive_rows_at_the_price_they_bill() {
+        // An inactive model is never routed, but a request naming it is billed at its
+        // price; the console listed active rows only, so an admin could not see that price.
+        let body = pricing_table_json(&crate::metering::pricing::PricingSnapshot::seed());
+        let models = body["models"].as_array().unwrap();
+        let row = |id: &str| models.iter().find(|m| m["model_id"] == id).cloned();
+        let turbo = row("openai/gpt-4-turbo").expect("a retired model is listed");
+        assert_eq!(turbo["is_active"], false);
+        assert_eq!(turbo["input_per_mtok_mc"], 10_000_000);
+        assert_eq!(turbo["output_per_mtok_mc"], 30_000_000);
+        let alias = row("google/gemini-pro-latest").expect("a price alias is listed");
+        assert_eq!(alias["is_active"], false);
+        assert_eq!(alias["input_per_mtok_mc"], 2_000_000);
+        assert_eq!(row("openai/gpt-6-astra").unwrap()["is_active"], true);
+        assert_eq!(body["count"].as_u64().unwrap() as usize, models.len());
+        let active = models.iter().filter(|m| m["is_active"] == true).count();
+        assert_eq!(body["active_count"].as_u64().unwrap() as usize, active);
+        assert!(active < models.len());
+    }
 
     #[tokio::test]
     async fn admin_endpoints_reject_unauthenticated_callers() {

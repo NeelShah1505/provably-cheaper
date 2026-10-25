@@ -327,6 +327,44 @@ pub fn merge_stream_usage(total: &mut TokenUsage, reported: &TokenUsage) {
     total.estimated |= reported.estimated;
 }
 
+/// What a finished stream is metered at: every token class the provider reported, with
+/// each class it did not report estimated, and the record flagged as an estimate.
+///
+/// `reported` is the stream's merged usage ([`merge_stream_usage`]; all zeros when no
+/// chunk carried any). The prompt counts as reported when any input class is non-zero —
+/// a fully cached prompt can report `input_tokens: 0`, and estimating the whole prompt on
+/// top of its reported cache reads would bill it twice. Output is estimated from the
+/// characters streamed (four per token) when the provider reported none: a stream cut off
+/// before its final usage frame, or one whose usage blocks were all zeros.
+///
+/// `/v1/chat/completions` used to meter whatever arrived as-is: a stream whose usage
+/// blocks were all zeros was billed at $0, and one that reported its prompt but not its
+/// answer was billed for the prompt alone — both recorded as exact (pricing audit PQ-006).
+/// `/v1/messages` already estimated per class; both now share this.
+pub fn stream_usage_or_estimate(
+    reported: &TokenUsage,
+    estimated_input_tokens: u64,
+    output_chars: u64,
+) -> TokenUsage {
+    let input_reported = reported.total_input() > 0;
+    let output_reported = reported.output_tokens > 0;
+    TokenUsage {
+        input_tokens: if input_reported {
+            reported.input_tokens
+        } else {
+            estimated_input_tokens
+        },
+        output_tokens: if output_reported {
+            reported.output_tokens
+        } else {
+            (output_chars / 4).max(1)
+        },
+        cached_input_tokens: reported.cached_input_tokens,
+        cache_write_tokens: reported.cache_write_tokens,
+        estimated: reported.estimated || !input_reported || !output_reported,
+    }
+}
+
 /// Redis key for an org's monthly spend counter, in micro-cents.
 pub fn org_spend_key(org_id: Uuid, at: DateTime<Utc>) -> String {
     format!("aegis:org:{}:spend:{}{:02}", org_id, at.year(), at.month())
@@ -736,6 +774,51 @@ mod tests {
         assert_eq!(total.cached_input_tokens, 1_000);
         assert_eq!(total.total_input(), 2_000);
         assert!(!total.estimated);
+    }
+
+    #[test]
+    fn pq006_a_stream_whose_usage_is_all_zeros_is_metered_as_a_flagged_estimate() {
+        // Usage chunks arrived but every count was zero: metered at $0, as exact, before.
+        let metered = stream_usage_or_estimate(&TokenUsage::default(), 120, 400);
+        assert_eq!(
+            metered,
+            TokenUsage {
+                input_tokens: 120,
+                output_tokens: 100,
+                estimated: true,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn pq006_a_stream_that_reports_only_its_prompt_estimates_the_answer() {
+        // The prompt arrived on the first frame; the stream ended before the frame with
+        // the output count. Billing the prompt alone under-bills the whole answer.
+        let reported = TokenUsage {
+            input_tokens: 2_000,
+            cached_input_tokens: 500,
+            ..Default::default()
+        };
+        let metered = stream_usage_or_estimate(&reported, 9_999, 80);
+        assert_eq!(metered.input_tokens, 2_000, "the reported prompt is kept");
+        assert_eq!(metered.cached_input_tokens, 500);
+        assert_eq!(metered.output_tokens, 20);
+        assert!(metered.estimated);
+    }
+
+    #[test]
+    fn pq006_a_fully_reported_stream_is_metered_exactly_as_reported() {
+        // A fully cached prompt can report zero uncached input; that is still a reported
+        // prompt and must not be estimated on top of its cache reads.
+        let reported = TokenUsage {
+            input_tokens: 0,
+            cached_input_tokens: 8_000,
+            cache_write_tokens: 0,
+            output_tokens: 300,
+            estimated: false,
+        };
+        assert_eq!(stream_usage_or_estimate(&reported, 9_999, 4), reported);
     }
 
     #[test]

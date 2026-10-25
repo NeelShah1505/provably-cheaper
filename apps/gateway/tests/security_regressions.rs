@@ -2028,6 +2028,17 @@ async fn org_with_byok_endpoint(
     label: &str,
     base_url: &str,
 ) -> (Fixture, String) {
+    org_with_byok_provider_endpoint(pool, state, label, "openai", base_url).await
+}
+
+/// [`org_with_byok_endpoint`] for any provider's adapter.
+async fn org_with_byok_provider_endpoint(
+    pool: &PgPool,
+    state: &AppState,
+    label: &str,
+    provider: &str,
+    base_url: &str,
+) -> (Fixture, String) {
     let fixture = create_org(pool, label).await;
     let (key, _) = create_key(pool, &fixture, label).await;
     let encrypted = aegis_gateway::crypto::encrypt(
@@ -2038,7 +2049,7 @@ async fn org_with_byok_endpoint(
     repo::create_credential(
         pool,
         fixture.org_id,
-        "openai",
+        provider,
         &encrypted,
         Some("...-key"),
         Some(base_url),
@@ -2301,6 +2312,55 @@ async fn pq001_after_migration_0027_every_official_model_carries_its_official_pr
     }
 }
 
+/// A transaction for replaying migration 0027 on simulated production rows, rolled back
+/// by the caller. The tests that do this run in parallel and rewrite the same rows, so
+/// each holds a transaction-scoped advisory lock: without it, two replays deadlock on the
+/// current-row unique index.
+async fn pq_migration_tx(pool: &PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('pq001-migration-0027-replay'))")
+        .execute(&mut *tx)
+        .await
+        .expect("advisory lock");
+    tx
+}
+
+/// Put a live-catalogue row in place of whatever current row `model_id` has, as model
+/// discovery or migrations 0022/0023 left it in production.
+async fn pq_insert_live_row(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    model_id: &str,
+    provider: &str,
+    input: i64,
+    output: i64,
+    active: bool,
+    source: &str,
+) {
+    sqlx::query(
+        "UPDATE model_pricing SET effective_to = NOW()
+         WHERE model_id = $1 AND effective_to IS NULL",
+    )
+    .bind(model_id)
+    .execute(&mut **tx)
+    .await
+    .expect("close the current row");
+    sqlx::query(
+        "INSERT INTO model_pricing
+            (model_id, provider, display_name, tier, input_cost_per_mtok_mc,
+             output_cost_per_mtok_mc, context_window, is_active, source)
+         VALUES ($1, $2, 'stale', 'cheap', $3, $4, 128000, $5, $6)",
+    )
+    .bind(model_id)
+    .bind(provider)
+    .bind(input)
+    .bind(output)
+    .bind(active)
+    .bind(source)
+    .execute(&mut **tx)
+    .await
+    .expect("live row");
+}
+
 #[tokio::test]
 async fn pq001_migration_0027_corrects_the_live_catalogue_and_is_safe_to_rerun() {
     let Some(pool) = common::test_pool().await else {
@@ -2308,7 +2368,7 @@ async fn pq001_migration_0027_corrects_the_live_catalogue_and_is_safe_to_rerun()
     };
     // Everything below runs in one transaction that is rolled back: the shared test
     // database ends exactly as it started.
-    let mut tx = pool.begin().await.expect("begin");
+    let mut tx = pq_migration_tx(&pool).await;
 
     // The live catalogue's state on 2026-10-25 (docs/qa/2026-10-25-live): GPT-6 Astra
     // discovered at a placeholder price and name, a bare-name duplicate row at a stale
@@ -2337,22 +2397,113 @@ async fn pq001_migration_0027_corrects_the_live_catalogue_and_is_safe_to_rerun()
         ("gpt-4o-mini", "openai", 150_000_i64, 600_000_i64),
         ("google/gemini-flash-latest", "google", 100_000, 400_000),
     ] {
-        sqlx::query(
-            "INSERT INTO model_pricing
-                (model_id, provider, display_name, tier, input_cost_per_mtok_mc,
-                 output_cost_per_mtok_mc, context_window, is_active, source)
-             SELECT $1, $2, 'stale', 'cheap', $3, $4, 128000, true, 'stale'
-             WHERE NOT EXISTS (SELECT 1 FROM model_pricing
-                               WHERE model_id = $1 AND effective_to IS NULL)",
+        pq_insert_live_row(
+            &mut tx,
+            model_id,
+            provider,
+            input + 1,
+            output,
+            true,
+            "stale",
         )
-        .bind(model_id)
-        .bind(provider)
-        .bind(input + 1)
-        .bind(output)
-        .execute(&mut *tx)
-        .await
-        .expect("stale row");
+        .await;
     }
+    // Rows model discovery and 0022/0023 left in production that no exact sheet id names
+    // (2026-10-25 review): dated snapshots, which `resolve()` matches before the dateless
+    // model, and variants, previews, non-chat models and floating names 0023 priced by
+    // pattern. Plus rows the migration must leave alone: an aggregator's copy of a
+    // direct id, and another provider's model.
+    let discovered = "Discovered via live /models endpoint 2026-10-24 — UNVERIFIED";
+    for (model_id, provider, input, output, source) in [
+        (
+            "openai/gpt-5.4-mini-2026-03-17",
+            "openai",
+            400_000_i64,
+            1_600_000_i64,
+            discovered,
+        ),
+        (
+            "anthropic/claude-haiku-4-5-20251001",
+            "anthropic",
+            800_000,
+            4_000_000,
+            discovered,
+        ),
+        (
+            "anthropic/claude-opus-4-5@20251101",
+            "anthropic",
+            5_000_000,
+            25_000_000,
+            discovered,
+        ),
+        (
+            "openai/o4-mini-2025-04-16",
+            "openai",
+            400_000,
+            1_600_000,
+            discovered,
+        ),
+        (
+            "google/gemini-3.1-pro-preview-customtools",
+            "google",
+            1_250_000,
+            10_000_000,
+            discovered,
+        ),
+        (
+            "google/gemini-pro-latest",
+            "google",
+            1_250_000,
+            10_000_000,
+            discovered,
+        ),
+        (
+            "gemini-flash-latest",
+            "google",
+            100_000,
+            400_000,
+            discovered,
+        ),
+        (
+            "google/gemini-flash-lite-latest",
+            "google",
+            100_000,
+            400_000,
+            discovered,
+        ),
+        (
+            "google/gemma-4-31b-it",
+            "google",
+            2_500_000,
+            10_000_000,
+            discovered,
+        ),
+        ("google/lyria-3-preview", "google", 1_500_000, 0, discovered),
+        (
+            "openai/chat-latest",
+            "openai",
+            2_500_000,
+            10_000_000,
+            "operator — 2026-09-01",
+        ),
+        (
+            "openrouter/openai/gpt-4-turbo",
+            "openrouter",
+            2_500_000,
+            10_000_000,
+            discovered,
+        ),
+        ("zai/pq001-probe", "zai", 1_000_000, 2_000_000, discovered),
+    ] {
+        pq_insert_live_row(&mut tx, model_id, provider, input, output, true, source).await;
+    }
+    sqlx::query(
+        "UPDATE model_pricing SET supports_chat = false
+         WHERE model_id = 'google/lyria-3-preview' AND effective_to IS NULL",
+    )
+    .execute(&mut *tx)
+    .await
+    .expect("lyria is not a chat model");
     let rows_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM model_pricing")
         .fetch_one(&mut *tx)
         .await
@@ -2394,6 +2545,114 @@ async fn pq001_migration_0027_corrects_the_live_catalogue_and_is_safe_to_rerun()
             "{retired} must no longer be offered"
         );
     }
+    // A dated snapshot is re-priced as its model, whichever date spelling it carries.
+    for (snapshot, model, active) in [
+        (
+            "openai/gpt-5.4-mini-2026-03-17",
+            "openai/gpt-5.4-mini",
+            true,
+        ),
+        (
+            "anthropic/claude-haiku-4-5-20251001",
+            "anthropic/claude-haiku-4-5",
+            true,
+        ),
+        (
+            "anthropic/claude-opus-4-5@20251101",
+            "anthropic/claude-opus-4-5",
+            true,
+        ),
+        ("openai/o4-mini-2025-04-16", "openai/o4-mini", false),
+    ] {
+        let row = pq_current_row(&mut *tx, snapshot).await.unwrap();
+        let sheet = official(model);
+        assert_eq!(
+            (
+                row.input_cost_per_mtok_mc,
+                row.output_cost_per_mtok_mc,
+                row.cache_read_bp,
+                row.cache_write_bp,
+                row.context_window as i64,
+            ),
+            (
+                sheet["input"].as_i64().unwrap(),
+                sheet["output"].as_i64().unwrap(),
+                pq_bp(&sheet["cached_input"], sheet["input"].as_i64().unwrap()),
+                pq_bp(&sheet["cache_write"], sheet["input"].as_i64().unwrap()),
+                sheet["context_window"].as_i64().unwrap(),
+            ),
+            "{snapshot} bills as {model}"
+        );
+        assert_eq!(row.is_active, active, "{snapshot}");
+        assert!(
+            row.display_name.contains("(snapshot "),
+            "{}",
+            row.display_name
+        );
+    }
+    // The price aliases bill as their target in both spellings, and are never offered.
+    for (alias, target) in [
+        ("google/gemini-pro-latest", "google/gemini-3.1-pro-preview"),
+        ("gemini-flash-latest", "google/gemini-3.6-flash"),
+        (
+            "google/gemini-flash-lite-latest",
+            "google/gemini-3.5-flash-lite",
+        ),
+        ("google/gemini-3.5-flash", "google/gemini-3.6-flash"),
+    ] {
+        let row = pq_current_row(&mut *tx, alias)
+            .await
+            .unwrap_or_else(|| panic!("{alias} has a row"));
+        let sheet = official(target);
+        assert_eq!(
+            (
+                row.input_cost_per_mtok_mc,
+                row.output_cost_per_mtok_mc,
+                row.long_context_threshold_tokens
+            ),
+            (
+                sheet["input"].as_i64().unwrap(),
+                sheet["output"].as_i64().unwrap(),
+                sheet["long_context"]["over_tokens"].as_i64()
+            ),
+            "{alias} bills as {target}"
+        );
+        assert!(!row.is_active, "{alias} is never offered");
+    }
+    // Everything else of the three providers is unverified: inactive, never deleted, its
+    // stored price kept for a human to correct. Whatever the row's source said.
+    for residue in [
+        "google/gemini-3.1-pro-preview-customtools",
+        "google/gemma-4-31b-it",
+        "google/lyria-3-preview",
+        "openai/chat-latest",
+    ] {
+        let row = pq_current_row(&mut *tx, residue).await.unwrap();
+        assert!(!row.is_active, "{residue} must not be offered or routed");
+    }
+    // Other providers' rows and aggregator rows are not this migration's business.
+    for (untouched, input) in [
+        ("openrouter/openai/gpt-4-turbo", 2_500_000),
+        ("zai/pq001-probe", 1_000_000),
+    ] {
+        let row = pq_current_row(&mut *tx, untouched).await.unwrap();
+        assert!(row.is_active, "{untouched}");
+        assert_eq!(
+            row.input_cost_per_mtok_mc, input,
+            "{untouched} keeps its price"
+        );
+    }
+    // No current row of the three providers is active unless it carries a sheet price.
+    let unverified_active: Vec<String> = sqlx::query_scalar(
+        "SELECT model_id FROM model_pricing
+         WHERE effective_to IS NULL AND is_active
+           AND provider IN ('openai', 'anthropic', 'google')
+           AND source NOT LIKE '%verified 2026-10-25%'",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    assert!(unverified_active.is_empty(), "{unverified_active:?}");
     let rows_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM model_pricing")
         .fetch_one(&mut *tx)
         .await
@@ -2405,10 +2664,13 @@ async fn pq001_migration_0027_corrects_the_live_catalogue_and_is_safe_to_rerun()
 
     // A second run changes nothing. (Its temp tables are dropped at commit; inside this
     // one transaction they are dropped by hand first.)
-    sqlx::raw_sql("DROP TABLE official_prices_0027, price_targets_0027, superseded_0027")
-        .execute(&mut *tx)
-        .await
-        .unwrap();
+    sqlx::raw_sql(
+        "DROP TABLE official_prices_0027, price_aliases_0027, alias_targets_0027, retired_0027,
+                    price_targets_0027, superseded_0027, grok_thresholds_0027",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
     let fingerprint = "SELECT COUNT(*)::TEXT || ':' || COALESCE(SUM(id), 0)::TEXT || ':' ||
                               COALESCE(SUM(CASE WHEN is_active THEN 1 ELSE 0 END), 0)::TEXT
                        FROM model_pricing WHERE effective_to IS NULL";
@@ -2430,6 +2692,504 @@ async fn pq001_migration_0027_corrects_the_live_catalogue_and_is_safe_to_rerun()
         .await
         .unwrap();
     assert_eq!(rows_after_rerun, rows_after);
+
+    tx.rollback().await.expect("rollback");
+}
+
+#[tokio::test]
+async fn pq001_after_migration_0027_every_provider_row_bills_its_sheet_price_or_is_inactive() {
+    let Some(pool) = common::test_pool().await else {
+        return skip(
+            "pq001_after_migration_0027_every_provider_row_bills_its_sheet_price_or_is_inactive",
+        );
+    };
+    let mut tx = pq_migration_tx(&pool).await;
+
+    // The rows the public GET /api/v1/models of the production deployment still billed
+    // wrongly on 2026-10-25 14:10 IST, after migration 0026 and the Gemini-only price
+    // correction had run (lead's brief for the pricing fix round), as discovery and
+    // 0022/0023 wrote them: (id, provider, input, output, tier, chat). Ids the brief names
+    // by family only (the antigravity, deep-research, robotics and computer-use previews,
+    // the TTS, Lyria and native-audio rows) are represented by one row each.
+    let discovered = "Discovered via live /models endpoint 2026-10-24 — UNVERIFIED";
+    let production: &[(&str, &str, i64, i64, &str, bool)] = &[
+        (
+            "google/gemini-3.1-pro-preview-customtools",
+            "google",
+            1_250_000,
+            10_000_000,
+            "premium",
+            true,
+        ),
+        (
+            "google/gemini-3.1-flash-lite-preview",
+            "google",
+            100_000,
+            400_000,
+            "cheap",
+            true,
+        ),
+        (
+            "google/gemini-flash-lite-latest",
+            "google",
+            100_000,
+            400_000,
+            "cheap",
+            true,
+        ),
+        (
+            "gemini-flash-lite-latest",
+            "google",
+            100_000,
+            400_000,
+            "cheap",
+            true,
+        ),
+        (
+            "google/gemini-omni-1.1-flash",
+            "google",
+            100_000,
+            400_000,
+            "cheap",
+            true,
+        ),
+        (
+            "google/gemini-omni-flash-preview",
+            "google",
+            100_000,
+            400_000,
+            "cheap",
+            true,
+        ),
+        (
+            "google/gemini-nano-banana-2.1",
+            "google",
+            100_000,
+            400_000,
+            "cheap",
+            true,
+        ),
+        (
+            "google/nano-banana-pro-preview",
+            "google",
+            100_000,
+            400_000,
+            "cheap",
+            true,
+        ),
+        (
+            "google/gemma-4-26b-a4b-it",
+            "google",
+            2_500_000,
+            10_000_000,
+            "frontier",
+            true,
+        ),
+        (
+            "google/gemma-4-31b-it",
+            "google",
+            2_500_000,
+            10_000_000,
+            "frontier",
+            true,
+        ),
+        (
+            "google/gemini-4-argon",
+            "google",
+            2_500_000,
+            10_000_000,
+            "frontier",
+            true,
+        ),
+        (
+            "google/antigravity-preview-10-2026",
+            "google",
+            2_500_000,
+            10_000_000,
+            "frontier",
+            true,
+        ),
+        (
+            "google/deep-research-pro-preview-12-2025",
+            "google",
+            2_500_000,
+            10_000_000,
+            "frontier",
+            true,
+        ),
+        (
+            "google/gemini-robotics-er-1.5-preview",
+            "google",
+            2_500_000,
+            10_000_000,
+            "frontier",
+            true,
+        ),
+        (
+            "google/gemini-2.5-computer-use-preview-10-2025",
+            "google",
+            2_500_000,
+            10_000_000,
+            "frontier",
+            true,
+        ),
+        (
+            "google/lyria-realtime-exp",
+            "google",
+            1_500_000,
+            0,
+            "mid",
+            false,
+        ),
+        (
+            "google/gemini-3.6-flash-preview-tts",
+            "google",
+            1_500_000,
+            0,
+            "mid",
+            false,
+        ),
+        (
+            "google/gemini-3.6-flash-native-audio-preview",
+            "google",
+            1_500_000,
+            0,
+            "mid",
+            false,
+        ),
+        (
+            "openai/gpt-4",
+            "openai",
+            2_500_000,
+            10_000_000,
+            "frontier",
+            true,
+        ),
+        (
+            "openai/chat-latest",
+            "openai",
+            2_500_000,
+            10_000_000,
+            "frontier",
+            true,
+        ),
+        (
+            "openai/gpt-3.5-turbo",
+            "openai",
+            150_000,
+            600_000,
+            "cheap",
+            true,
+        ),
+        (
+            "openai/gpt-3.5-turbo-16k",
+            "openai",
+            150_000,
+            600_000,
+            "cheap",
+            true,
+        ),
+        (
+            "openai/gpt-3.5-turbo-instruct",
+            "openai",
+            150_000,
+            600_000,
+            "cheap",
+            true,
+        ),
+        (
+            "openai/babbage-002",
+            "openai",
+            20_000,
+            20_000,
+            "cheap",
+            false,
+        ),
+        (
+            "openai/davinci-002",
+            "openai",
+            20_000,
+            20_000,
+            "cheap",
+            false,
+        ),
+        (
+            "openai/gpt-4.1",
+            "openai",
+            2_500_000,
+            10_000_000,
+            "premium",
+            true,
+        ),
+        (
+            "openai/gpt-4.1-nano",
+            "openai",
+            150_000,
+            600_000,
+            "cheap",
+            true,
+        ),
+        (
+            "openai/gpt-5-nano-2025-08-07",
+            "openai",
+            150_000,
+            600_000,
+            "cheap",
+            true,
+        ),
+        (
+            "anthropic/claude-haiku-4-5-20251001",
+            "anthropic",
+            800_000,
+            4_000_000,
+            "cheap",
+            true,
+        ),
+        (
+            "anthropic/claude-fable-5",
+            "anthropic",
+            5_000_000,
+            25_000_000,
+            "frontier",
+            true,
+        ),
+        (
+            "anthropic/claude-fable-5-1",
+            "anthropic",
+            5_000_000,
+            25_000_000,
+            "frontier",
+            true,
+        ),
+        (
+            "anthropic/claude-haiku-5-5",
+            "anthropic",
+            800_000,
+            4_000_000,
+            "cheap",
+            true,
+        ),
+        (
+            "anthropic/claude-opus-5-5",
+            "anthropic",
+            5_000_000,
+            25_000_000,
+            "frontier",
+            true,
+        ),
+        (
+            "anthropic/claude-sonnet-5",
+            "anthropic",
+            3_000_000,
+            15_000_000,
+            "premium",
+            true,
+        ),
+        (
+            "anthropic/claude-sonnet-5-5",
+            "anthropic",
+            3_000_000,
+            15_000_000,
+            "premium",
+            true,
+        ),
+        (
+            "claude-sonnet-5-5",
+            "anthropic",
+            3_000_000,
+            15_000_000,
+            "premium",
+            true,
+        ),
+    ];
+    for &(model_id, provider, input, output, tier, chat) in production {
+        pq_insert_live_row(&mut tx, model_id, provider, input, output, true, discovered).await;
+        sqlx::query(
+            "UPDATE model_pricing SET tier = $2, supports_chat = $3
+             WHERE model_id = $1 AND effective_to IS NULL",
+        )
+        .bind(model_id)
+        .bind(tier)
+        .bind(chat)
+        .execute(&mut *tx)
+        .await
+        .expect("tier and chat flag");
+    }
+    // A row the Gemini-only correction already re-priced, at the right price, but with
+    // no cache discount (the column default): Google bills cache reads at 10% of input.
+    sqlx::query(
+        "UPDATE model_pricing SET cache_read_bp = 10000,
+             source = 'https://ai.google.dev/gemini-api/docs/pricing (2026-10-22), verified 2026-10-25; migration 0027'
+         WHERE model_id = 'google/gemini-3.8-flash' AND effective_to IS NULL",
+    )
+    .execute(&mut *tx)
+    .await
+    .expect("gemini-only correction");
+
+    sqlx::raw_sql(PQ_MIGRATION_0027)
+        .execute(&mut *tx)
+        .await
+        .expect("migration 0027 runs");
+
+    // The sheet row that prices a stored id: its own, its provider-qualified spelling, or
+    // the model a dated snapshot belongs to.
+    let models = pq_official_models();
+    let sheet_row = |row: &repo::PricingRow| {
+        let qualified = if row.model_id.contains('/') {
+            row.model_id.clone()
+        } else {
+            format!("{}/{}", row.provider, row.model_id)
+        };
+        let base = aegis_gateway::metering::pricing::snapshot_base(&qualified)
+            .unwrap_or(&qualified)
+            .to_string();
+        models
+            .iter()
+            .find(|m| m["id"] == qualified.as_str() || m["id"] == base.as_str())
+            .cloned()
+    };
+    let current: Vec<repo::PricingRow> = sqlx::query_as::<_, repo::PricingRow>(
+        "SELECT model_id, provider, display_name, tier, input_cost_per_mtok_mc,
+                output_cost_per_mtok_mc, context_window, supports_tools, supports_vision,
+                supports_chat, is_active, source, cache_read_bp, cache_write_bp,
+                long_context_threshold_tokens, long_context_input_per_mtok_mc,
+                long_context_output_per_mtok_mc
+         FROM model_pricing
+         WHERE effective_to IS NULL AND provider IN ('openai', 'anthropic', 'google')",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .expect("current rows");
+    assert!(current.len() > production.len());
+
+    for row in &current {
+        let id = &row.model_id;
+        if !row.is_active {
+            // Inactive: never offered or routed. Still priced, so it must not be $0 for
+            // a chat model somebody names explicitly.
+            continue;
+        }
+        let sheet = sheet_row(row).unwrap_or_else(|| {
+            panic!("{id} is active, but no official price applies to it: {row:?}")
+        });
+        let input = sheet["input"].as_i64().unwrap();
+        assert_eq!(
+            (
+                row.input_cost_per_mtok_mc,
+                row.output_cost_per_mtok_mc,
+                row.cache_read_bp,
+                row.cache_write_bp,
+                row.long_context_threshold_tokens,
+                row.long_context_input_per_mtok_mc,
+                row.long_context_output_per_mtok_mc,
+            ),
+            (
+                input,
+                sheet["output"].as_i64().unwrap(),
+                pq_bp(&sheet["cached_input"], input),
+                pq_bp(&sheet["cache_write"], input),
+                sheet["long_context"]["over_tokens"].as_i64(),
+                sheet["long_context"]["input"].as_i64(),
+                sheet["long_context"]["output"].as_i64(),
+            ),
+            "{id} bills its official price"
+        );
+        assert_eq!(
+            row.supports_chat,
+            sheet["chat"].as_bool().unwrap_or(true),
+            "{id}: only the embedding models on the sheet are active non-chat rows"
+        );
+        assert!(sheet["in_catalogue"].as_bool().unwrap(), "{id} is retired");
+    }
+
+    // Each production row the brief names, explicitly.
+    let row = |rows: &[repo::PricingRow], id: &str| {
+        rows.iter()
+            .find(|r| r.model_id == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("{id} has a current row"))
+    };
+    let prices = |r: &repo::PricingRow| (r.input_cost_per_mtok_mc, r.output_cost_per_mtok_mc);
+    for (id, official) in [
+        ("google/gemini-4-argon", (2_000_000, 10_000_000)),
+        ("openai/gpt-4.1", (2_000_000, 8_000_000)),
+        ("openai/gpt-5-nano-2025-08-07", (50_000, 400_000)),
+        (
+            "anthropic/claude-haiku-4-5-20251001",
+            (1_000_000, 5_000_000),
+        ),
+        ("anthropic/claude-fable-5", (10_000_000, 50_000_000)),
+        ("anthropic/claude-fable-5-1", (10_000_000, 50_000_000)),
+        ("anthropic/claude-haiku-5-5", (100_000, 500_000)),
+        ("anthropic/claude-opus-5-5", (4_000_000, 20_000_000)),
+        ("anthropic/claude-sonnet-5", (2_000_000, 10_000_000)),
+        ("anthropic/claude-sonnet-5-5", (2_000_000, 10_000_000)),
+        ("claude-sonnet-5-5", (2_000_000, 10_000_000)),
+    ] {
+        let current = row(&current, id);
+        assert!(current.is_active, "{id}");
+        assert_eq!(prices(&current), official, "{id}");
+    }
+    let haiku = row(&current, "anthropic/claude-haiku-5-5");
+    assert_eq!(
+        (
+            haiku.long_context_threshold_tokens,
+            haiku.long_context_input_per_mtok_mc,
+            haiku.long_context_output_per_mtok_mc
+        ),
+        (Some(100_000), Some(500_000), Some(2_500_000)),
+        "Haiku 5.5 bills $0.50/$2.50 over 100K"
+    );
+    assert_eq!(
+        row(&current, "google/gemini-3.8-flash").cache_read_bp,
+        1_000,
+        "Google cache reads at 10% of input"
+    );
+    // Floating names bill as their target in both spellings, and are never offered.
+    for alias in [
+        "google/gemini-flash-lite-latest",
+        "gemini-flash-lite-latest",
+    ] {
+        let alias = row(&current, alias);
+        assert!(!alias.is_active);
+        assert_eq!(
+            prices(&alias),
+            (300_000, 2_500_000),
+            "priced as 3.5 Flash-Lite"
+        );
+    }
+    // Retired at the provider, or with no verified price: inactive, kept, never deleted.
+    for &(id, _, input, output, _, _) in production {
+        let current = row(&current, id);
+        if !current.is_active {
+            assert!(
+                sheet_row(&current).is_some()
+                    || aegis_gateway::metering::pricing::is_price_alias(id)
+                    || (
+                        current.input_cost_per_mtok_mc,
+                        current.output_cost_per_mtok_mc
+                    ) == (input, output),
+                "{id}: an unverified row keeps its stored price for a human to correct"
+            );
+        }
+    }
+    for inactive in [
+        "google/gemini-3.1-pro-preview-customtools",
+        "google/gemini-3.1-flash-lite-preview",
+        "google/gemini-omni-1.1-flash",
+        "google/gemini-nano-banana-2.1",
+        "google/gemma-4-31b-it",
+        "google/antigravity-preview-10-2026",
+        "google/lyria-realtime-exp",
+        "google/gemini-3.6-flash-preview-tts",
+        "openai/gpt-4",
+        "openai/chat-latest",
+        "openai/gpt-3.5-turbo-16k",
+        "openai/babbage-002",
+        "openai/gpt-4.1-nano",
+    ] {
+        assert!(!row(&current, inactive).is_active, "{inactive}");
+    }
 
     tx.rollback().await.expect("rollback");
 }
@@ -2770,6 +3530,368 @@ async fn pq006_a_response_without_usage_is_billed_as_a_flagged_estimate_never_ze
     let expected = event.input_tokens as i64 * 10 + event.output_tokens as i64 * 50;
     assert_eq!(event.actual_cost_mc, expected);
     assert!(event.actual_cost_mc > 0);
+
+    cleanup(&pool, &fixture).await;
+}
+
+#[tokio::test]
+async fn pq006_a_stream_whose_usage_is_all_zeros_is_billed_as_a_flagged_estimate() {
+    let Some(pool) = common::test_pool().await else {
+        return skip("pq006_a_stream_whose_usage_is_all_zeros_is_billed_as_a_flagged_estimate");
+    };
+    // The provider sent a usage block, but every count in it was zero. The non-streaming
+    // path already estimated such a response; the streaming one metered it at $0 and
+    // recorded the zeros as exact (2026-10-25 pricing review).
+    let zeros = serde_json::json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0});
+    let base_url = pq_fake_openai(Some(zeros)).await;
+    let state = streaming_state(pool.clone(), |_| {});
+    let (fixture, key) = org_with_byok_endpoint(&pool, &state, "pq006-zeros", &base_url).await;
+
+    for (stream, prompt) in [
+        (true, "Say ok, streamed."),
+        (false, "Say ok, in one piece."),
+    ] {
+        let (status, _, body) = pq_send(
+            &state,
+            &key,
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "openai/gpt-6-astra",
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": stream
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    let events = pq_usage_events(&state).await;
+    assert_eq!(events.len(), 2, "{events:?}");
+    for event in &events {
+        assert!(
+            event.tokens_estimated,
+            "an estimate is always flagged: {event:?}"
+        );
+        assert!(
+            event.input_tokens > 0 && event.output_tokens > 0,
+            "{event:?}"
+        );
+        // GPT-6 Astra's official $10 / $50 per Mtok: 10 and 50 micro-cents a token.
+        assert_eq!(
+            event.actual_cost_mc,
+            event.input_tokens as i64 * 10 + event.output_tokens as i64 * 50,
+            "{event:?}"
+        );
+    }
+
+    cleanup(&pool, &fixture).await;
+}
+
+/// A loopback Anthropic Messages endpoint that streams one answer the way Anthropic does:
+/// input and cache counts on `message_start`, the output count on `message_delta`.
+/// 50 uncached input tokens, 8,000 cache reads, 1,200 cache writes and 500 output tokens.
+async fn pq_fake_anthropic() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback port");
+    let address = listener.local_addr().expect("bound address");
+    let app = axum::Router::new().route(
+        "/v1/messages",
+        axum::routing::post(|Json(body): Json<serde_json::Value>| async move {
+            assert_eq!(
+                body["model"], "claude-sonnet-5-5",
+                "Anthropic is sent its own model id (LQ-001)"
+            );
+            assert_eq!(body["stream"], true, "this fake only streams");
+            let events = [
+                serde_json::json!({"type": "message_start", "message": {
+                    "id": "msg_pq005", "type": "message", "role": "assistant",
+                    "model": "claude-sonnet-5-5", "content": [],
+                    "usage": {"input_tokens": 50, "cache_read_input_tokens": 8_000,
+                              "cache_creation_input_tokens": 1_200, "output_tokens": 1}}}),
+                serde_json::json!({"type": "content_block_start", "index": 0,
+                                   "content_block": {"type": "text", "text": ""}}),
+                serde_json::json!({"type": "content_block_delta", "index": 0,
+                                   "delta": {"type": "text_delta", "text": "ok"}}),
+                serde_json::json!({"type": "content_block_stop", "index": 0}),
+                serde_json::json!({"type": "message_delta",
+                                   "delta": {"stop_reason": "end_turn"},
+                                   "usage": {"output_tokens": 500}}),
+                serde_json::json!({"type": "message_stop"}),
+            ];
+            let sse: String = events
+                .iter()
+                .map(|event| {
+                    format!(
+                        "event: {}\ndata: {event}\n\n",
+                        event["type"].as_str().unwrap()
+                    )
+                })
+                .collect();
+            axum::response::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(axum::body::Body::from(sse))
+                .expect("valid response")
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{address}/v1")
+}
+
+#[tokio::test]
+async fn pq005_a_streamed_claude_request_bills_its_cache_writes_through_the_anthropic_adapter() {
+    let Some(pool) = common::test_pool().await else {
+        return skip(
+            "pq005_a_streamed_claude_request_bills_its_cache_writes_through_the_anthropic_adapter",
+        );
+    };
+    // The case that motivated PQ-005, through the real Anthropic adapter rather than an
+    // OpenAI-shaped fake: the 1,200 cache-write tokens bill at 125% of input. Official
+    // Claude Sonnet 5.5 prices: 50 x $2 + 8,000 x $0.10 + 1,200 x $2.50 + 500 x $10 per
+    // Mtok = 100 + 800 + 3,000 + 5,000 micro-cents. Before the streaming merge kept every
+    // class, this bill was 100 + 5,000.
+    let base_url = pq_fake_anthropic().await;
+    let state = streaming_state(pool.clone(), |_| {});
+    let (fixture, key) =
+        org_with_byok_provider_endpoint(&pool, &state, "pq005-claude", "anthropic", &base_url)
+            .await;
+
+    for (path, prompt) in [
+        ("/v1/chat/completions", "Say ok over chat completions."),
+        ("/v1/messages", "Say ok over messages."),
+    ] {
+        let (status, headers, sse) = pq_send(
+            &state,
+            &key,
+            path,
+            serde_json::json!({
+                "model": "anthropic/claude-sonnet-5-5",
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": true
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{path}: {sse}");
+        assert_eq!(
+            pq_header(&headers, "x-aegis-model"),
+            "anthropic/claude-sonnet-5-5"
+        );
+        assert!(sse.contains("ok"), "{path}: {sse}");
+    }
+
+    let events = pq_usage_events(&state).await;
+    assert_eq!(events.len(), 2, "{events:?}");
+    for event in &events {
+        assert_eq!(
+            (
+                event.input_tokens,
+                event.cached_input_tokens,
+                event.cache_write_tokens,
+                event.output_tokens
+            ),
+            (50, 8_000, 1_200, 500),
+            "{event:?}"
+        );
+        assert_eq!(event.actual_cost_mc, 8_900, "{event:?}");
+        assert!(!event.tokens_estimated, "{event:?}");
+    }
+
+    cleanup(&pool, &fixture).await;
+}
+
+/// A loopback Gemini API that answers every `generateContent` call with "ok", 1,000 prompt
+/// tokens, 100 answer and 400 thinking tokens, and records each request path it was sent.
+async fn pq_fake_google() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback port");
+    let address = listener.local_addr().expect("bound address");
+    let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = paths.clone();
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        let seen = seen.clone();
+        async move {
+            seen.lock().unwrap().push(uri.path().to_string());
+            Json(serde_json::json!({
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]},
+                                "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 1_000, "candidatesTokenCount": 100,
+                                  "thoughtsTokenCount": 400, "totalTokenCount": 1_500}
+            }))
+        }
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{address}/v1beta"), paths)
+}
+
+#[tokio::test]
+async fn pq004_a_floating_gemini_name_reaches_google_as_requested_and_bills_as_its_price_target() {
+    let Some(pool) = common::test_pool().await else {
+        return skip(
+            "pq004_a_floating_gemini_name_reaches_google_as_requested_and_bills_as_its_price_target",
+        );
+    };
+    // `gemini-pro-latest` used to be an ordinary alias, so a request for it was sent to
+    // Google as gemini-3.1-pro-preview, a target Google does not document (CLAUDE.md rule
+    // 4: keep the requested model when unsure). It is a price alias now: Google is sent
+    // the name the caller used, and only the bill follows 3.1 Pro Preview — $2 / $12 per
+    // Mtok: 1,000 x $2 + (100 + 400 thinking) x $12 = 2,000 + 6,000 micro-cents.
+    let (base_url, paths) = pq_fake_google().await;
+    let state = streaming_state(pool.clone(), |_| {});
+    let (fixture, key) =
+        org_with_byok_provider_endpoint(&pool, &state, "pq004-latest", "google", &base_url).await;
+
+    for (requested, prompt) in [
+        ("google/gemini-pro-latest", "Say ok, canonically."),
+        ("gemini-pro-latest", "Say ok, bare."),
+    ] {
+        let (status, headers, body) = pq_send(
+            &state,
+            &key,
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": requested,
+                "messages": [{"role": "user", "content": prompt}]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{requested}: {body}");
+        assert_eq!(
+            pq_header(&headers, "x-aegis-model"),
+            "google/gemini-pro-latest",
+            "{requested}"
+        );
+    }
+    assert_eq!(
+        *paths.lock().unwrap(),
+        vec![
+            "/v1beta/models/gemini-pro-latest:generateContent".to_string(),
+            "/v1beta/models/gemini-pro-latest:generateContent".to_string(),
+        ],
+        "Google is sent the floating name itself, never its price target"
+    );
+
+    let events = pq_usage_events(&state).await;
+    assert_eq!(events.len(), 2, "{events:?}");
+    for event in &events {
+        assert_eq!(event.served_model, "google/gemini-pro-latest");
+        assert_eq!((event.input_tokens, event.output_tokens), (1_000, 500));
+        assert_eq!(event.actual_cost_mc, 8_000, "{event:?}");
+    }
+
+    cleanup(&pool, &fixture).await;
+}
+
+/// A loopback OpenAI `/v1/embeddings` endpoint, reporting `usage` (omitted when `None`).
+async fn pq_fake_openai_embeddings(usage: Option<serde_json::Value>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback port");
+    let address = listener.local_addr().expect("bound address");
+    let app = axum::Router::new().route(
+        "/v1/embeddings",
+        axum::routing::post(move |Json(body): Json<serde_json::Value>| {
+            let usage = usage.clone();
+            async move {
+                let mut reply = serde_json::json!({
+                    "object": "list", "model": body["model"],
+                    "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2, 0.3]}]
+                });
+                if let Some(usage) = usage {
+                    reply["usage"] = usage;
+                }
+                Json(reply)
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{address}/v1")
+}
+
+#[tokio::test]
+async fn pq018_an_embedding_request_is_metered_and_counts_against_the_budget() {
+    let Some(pool) = common::test_pool().await else {
+        return skip("pq018_an_embedding_request_is_metered_and_counts_against_the_budget");
+    };
+    // `/v1/embeddings` emitted no usage event at all: every embedding the provider billed
+    // was free to the customer and invisible to budgets (2026-10-25 pricing review).
+    let base_url = pq_fake_openai_embeddings(Some(
+        serde_json::json!({"prompt_tokens": 1_000, "total_tokens": 1_000}),
+    ))
+    .await;
+    let state = streaming_state(pool.clone(), |_| {});
+    let (fixture, key) = org_with_byok_endpoint(&pool, &state, "pq018-embed", &base_url).await;
+
+    let (status, _, body) = pq_send(
+        &state,
+        &key,
+        "/v1/embeddings",
+        serde_json::json!({"model": "text-embedding-3-small", "input": "Embed this sentence."}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let events = pq_usage_events(&state).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert_eq!(event.served_model, "openai/text-embedding-3-small");
+    assert_eq!(event.org_id, fixture.org_id);
+    assert_eq!((event.input_tokens, event.output_tokens), (1_000, 0));
+    assert!(!event.tokens_estimated);
+    // $0.02 per Mtok: 1,000 tokens are 20 micro-cents, all of it input.
+    assert_eq!(event.actual_cost_mc, 20);
+    assert_eq!(event.input_cost_mc, 20);
+    // The org's month-to-date spend counter, which budget enforcement reads, moved by it.
+    let spend = state
+        .store
+        .get(&aegis_gateway::metering::usage::org_spend_key(
+            fixture.org_id,
+            event.created_at,
+        ))
+        .await
+        .expect("store")
+        .expect("a spend counter");
+    assert_eq!(spend, "20");
+
+    cleanup(&pool, &fixture).await;
+}
+
+#[tokio::test]
+async fn pq018_an_embedding_response_without_usage_is_billed_as_a_flagged_estimate() {
+    let Some(pool) = common::test_pool().await else {
+        return skip("pq018_an_embedding_response_without_usage_is_billed_as_a_flagged_estimate");
+    };
+    let base_url = pq_fake_openai_embeddings(None).await;
+    let state = streaming_state(pool.clone(), |_| {});
+    let (fixture, key) =
+        org_with_byok_endpoint(&pool, &state, "pq018-embed-nousage", &base_url).await;
+
+    // 400 characters in two inputs: an estimated 100 tokens at four characters a token.
+    let (status, _, body) = pq_send(
+        &state,
+        &key,
+        "/v1/embeddings",
+        serde_json::json!({
+            "model": "text-embedding-3-small",
+            "input": ["a".repeat(150), "b".repeat(250)]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let events = pq_usage_events(&state).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(events[0].tokens_estimated);
+    assert_eq!(events[0].input_tokens, 100);
+    // 100 x $0.02 per Mtok is 2 micro-cents: an estimate, never $0.
+    assert_eq!(events[0].actual_cost_mc, 2);
 
     cleanup(&pool, &fixture).await;
 }

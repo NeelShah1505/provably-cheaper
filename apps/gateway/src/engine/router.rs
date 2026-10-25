@@ -289,7 +289,11 @@ impl Router {
                     return Ok(self.passthrough(requested, RoutingReason::Policy));
                 }
                 if let Some(pinned) = &action.pin_model {
-                    if let Some(model) = pricing.get(pinned) {
+                    // An inactive pin target (retired at its provider, or a floating name)
+                    // counts as unknown, exactly as it did before inactive rows were kept
+                    // in the table to stay priced: pinning to a model Google answers with a
+                    // 404 would dispatch every matching request there first.
+                    if let Some(model) = pricing.get_active(pinned) {
                         return Ok(RoutingDecision {
                             served_model: model.model_id.clone(),
                             provider: model.provider.clone(),
@@ -302,10 +306,13 @@ impl Router {
                             )],
                         });
                     }
-                    // A policy pinning a model we cannot price is a configuration error.
-                    // Passing through is the safe reading: the operator wanted control,
-                    // not a downgrade.
-                    tracing::warn!(model = %pinned, "policy pins an unknown model; passing through");
+                    // A policy pinning a model we cannot price, or one that is no longer
+                    // served, is a configuration error. Passing through is the safe
+                    // reading: the operator wanted control, not a downgrade.
+                    tracing::warn!(
+                        model = %pinned,
+                        "policy pins an unknown or retired model; passing through"
+                    );
                     return Ok(self.passthrough(requested, RoutingReason::Policy));
                 }
 
@@ -354,7 +361,9 @@ impl Router {
         // dashboard rows this product exists to prevent. The plan ceiling guard keeps
         // affinity from being the one routing path that bypasses tier gating.
         if let Some(pinned_id) = &inputs.affinity_model {
-            if let Some(pinned) = pricing.get(pinned_id) {
+            // A model retired since the conversation began is no longer a pin: its prompt
+            // cache is gone with it.
+            if let Some(pinned) = pricing.get_active(pinned_id) {
                 if classification.complexity != Complexity::Complex
                     && health.is_available(&pinned.provider)
                     && is_allowed(&pinned.model_id, inputs)
@@ -1729,6 +1738,58 @@ mod tests {
             .route(&simple_request(), &pricing(), &healthy(), &inputs_other)
             .unwrap();
         assert_ne!(decision_other.reason, RoutingReason::Policy);
+    }
+
+    /// The table a deployment serves from: the seed with every provider retirement
+    /// applied (`with_seed_data` keeps the Gemini 2.5 models active for the replayed
+    /// routing baselines).
+    fn runtime_pricing() -> PricingTable {
+        PricingTable::from_models(crate::metering::pricing::merge_with_seed(
+            Vec::new(),
+            &Default::default(),
+        ))
+    }
+
+    #[test]
+    fn pq003_a_policy_pinning_a_retired_model_passes_through_instead_of_dispatching_it() {
+        // Retired models now stay in the table so that they stay priced. A pin used to
+        // find one with `get` and dispatch every matching request to a model Google answers
+        // with a 404, to be served by a third model through fallback. Before inactive rows
+        // were kept, the pin target was unknown and the request passed through.
+        let pricing = runtime_pricing();
+        assert!(!pricing.get("google/gemini-2.5-flash").unwrap().is_active);
+        let policy = RoutingPolicy::from_json(
+            r#"[{"when": {}, "then": {"pin_model": "google/gemini-2.5-flash"}}]"#,
+        );
+        let inputs = RoutingInputs {
+            policy: Some(&policy),
+            ..Default::default()
+        };
+        let decision = Router::new()
+            .route(&simple_request(), &pricing, &healthy(), &inputs)
+            .unwrap();
+        assert_eq!(decision.served_model, "openai/gpt-4o");
+        assert_eq!(decision.reason, RoutingReason::Policy);
+    }
+
+    #[test]
+    fn pq003_conversation_affinity_to_a_retired_model_is_dropped() {
+        // GPT-4.1 nano is cheaper than the requested GPT-4o, so before it was retired the
+        // affinity pin would have held; a shut-down model's prompt cache is gone with it.
+        let pricing = runtime_pricing();
+        assert!(!pricing.get("openai/gpt-4.1-nano").unwrap().is_active);
+        let inputs = RoutingInputs {
+            affinity_model: Some("openai/gpt-4.1-nano".to_string()),
+            ..RoutingInputs::default()
+        };
+        let decision = Router::new()
+            .route(&simple_request(), &pricing, &healthy(), &inputs)
+            .unwrap();
+        assert_ne!(decision.served_model, "openai/gpt-4.1-nano");
+        assert!(decision
+            .explanation
+            .iter()
+            .all(|line| !line.contains("conversation affinity")));
     }
 
     #[test]

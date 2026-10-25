@@ -363,13 +363,16 @@ impl PricingTable {
         table
     }
 
-    /// Register default aliases for legacy identifiers, dated snapshots, and common shorthands.
+    /// Register default aliases for legacy identifiers, dated snapshots, and common shorthands,
+    /// and the price-only rows of [`PRICE_ALIASES`].
     ///
-    /// An alias may name a canonical id that also has a row of its own (the floating
-    /// `google/gemini-flash-latest`, the deprecated `google/gemini-3.7-flash`): the alias
-    /// wins, so the request is served — and priced — as the pinned model the provider
-    /// itself routes it to, never as a floating name whose price moves without notice
-    /// (audit PQ-004).
+    /// An alias here changes the model id that is *dispatched*: a request for the alias is
+    /// served as its target. That is right only for a name no provider serves under its own
+    /// id (an Aegis shorthand such as `gemini-flash`, a retired spelling such as
+    /// `claude-3-5-sonnet`) or for a snapshot id of the same model. A name the provider does
+    /// serve — a floating `-latest` alias, a deprecated id it reroutes itself — must reach
+    /// it exactly as requested (CLAUDE.md rule 4: keep the requested model when unsure), so
+    /// those are price aliases instead: they only choose which row prices the request.
     pub fn register_default_aliases(&mut self) {
         self.add_alias("gpt-4o-latest", "openai/gpt-4o");
         self.add_alias("chatgpt-4o-latest", "openai/gpt-4o");
@@ -384,24 +387,13 @@ impl PricingTable {
         // Was google/gemini-2.5-flash, which Google no longer serves to new users
         // (live QA LQ-004). 3.8 Flash is the Flash Google recommends for new work.
         self.add_alias("gemini-flash", "google/gemini-3.8-flash");
-        // Floating and deprecated Gemini names, pinned to what Google serves for them
-        // today (changelog, 2026-10-25): `gemini-flash-latest` points at
-        // gemini-3.5-flash, whose requests Google routes to gemini-3.6-flash;
-        // gemini-3.7-flash is routed to gemini-3.8-flash. `gemini-pro-latest` last
-        // pointed at gemini-3-pro-preview, shut down 2026-03-09 with
-        // gemini-3.1-pro-preview as its replacement; Google documents no newer target,
-        // so the pinned replacement is an ASSUMPTION recorded in the audit (PQ-004).
-        for (alias, target) in [
-            ("gemini-flash-latest", "google/gemini-3.6-flash"),
-            ("google/gemini-flash-latest", "google/gemini-3.6-flash"),
-            ("gemini-pro-latest", "google/gemini-3.1-pro-preview"),
-            ("google/gemini-pro-latest", "google/gemini-3.1-pro-preview"),
-            ("gemini-3.7-flash", "google/gemini-3.8-flash"),
-            ("google/gemini-3.7-flash", "google/gemini-3.8-flash"),
-            ("gemini-3.5-flash", "google/gemini-3.6-flash"),
-            ("google/gemini-3.5-flash", "google/gemini-3.6-flash"),
-        ] {
-            self.add_alias(alias, target);
+        // The floating and deprecated Gemini names (`gemini-flash-latest`,
+        // `gemini-pro-latest`, ...) used to be aliases here too, so a request for one was
+        // dispatched to Google as its pinned successor: gemini-pro-latest went out as
+        // gemini-3.1-pro-preview on an inferred chain Google does not document (2026-10-25
+        // review). They are price aliases now, sent as requested.
+        for &(name, priced_as, display_name) in PRICE_ALIASES {
+            self.add_price_alias(name, priced_as, display_name);
         }
         // Mistral retired the floating `-latest` ids; the aliases keep historical
         // request bodies pricing correctly while the active rows are version-pinned.
@@ -423,31 +415,90 @@ impl PricingTable {
         self.add_alias("deepseek-reasoner", "deepseek/deepseek-v4-pro");
     }
 
-    /// Insert or replace a model, registering its aliases.
+    /// Insert or replace a model, registering its own id and its bare name.
+    ///
+    /// Which row a name resolves to is decided by rank, never by the order rows arrive in:
+    /// the database loader feeds them sorted by id, the seed in declaration order, and a
+    /// name must resolve the same way on every replica.
+    ///
+    /// * A **provider-qualified** name (`openai/gpt-4-turbo`) belongs to the row with
+    ///   exactly that id. An aggregator row such as `openrouter/openai/gpt-4-turbo`, whose
+    ///   part after the first `/` is that id, borrows the name only while no such row
+    ///   exists. It used to take the name over whenever the direct row was inactive, so an
+    ///   explicit request for a model OpenAI had retired was priced at a discovery
+    ///   placeholder, dispatched through OpenRouter, and listed in `/v1/models` again.
+    /// * A **bare** name (`gemini-2.5-flash`) goes to an active row before an inactive one
+    ///   (retired rows stay in the table so they remain priced, and must not keep the name
+    ///   away from a provider still serving the model), then to a row whose own id it is
+    ///   (a bare-named database row) before a provider-qualified one, then to the row that
+    ///   registered first: `gpt-4o` stays on OpenAI after an aggregator that also serves it
+    ///   is added.
+    ///
+    /// Replacing a row re-registers its names but never revisits a name another row took
+    /// in the meantime; the loaders insert each id once.
     pub fn insert(&mut self, model: ModelPricing) {
         let canonical = model.model_id.clone();
         let bare = model.bare_name().to_string();
-
-        // The bare name resolves to this model unless another provider already claimed
-        // it. First registration wins, which keeps `gpt-4o` pointing at OpenAI even after
-        // an aggregator that also serves it is added — except that an active model takes
-        // the name from an inactive one. Retired rows now stay in the table so they
-        // remain priced; without this, a retired `google/gemini-2.5-flash` loaded first
-        // would keep the bare `gemini-2.5-flash` away from an active Vertex row.
-        let claimed_by_inactive = self
-            .aliases
-            .get(&bare)
-            .and_then(|owner| self.by_canonical.get(owner))
-            .is_some_and(|owner| !owner.is_active && owner.model_id != canonical);
-        if claimed_by_inactive && model.is_active {
-            self.aliases.insert(bare, canonical.clone());
-        } else {
-            self.aliases
-                .entry(bare)
-                .or_insert_with(|| canonical.clone());
+        self.by_canonical.insert(canonical.clone(), model);
+        self.claim(&canonical, &canonical);
+        if bare != canonical {
+            self.claim(&bare, &canonical);
         }
-        self.aliases.insert(canonical.clone(), canonical.clone());
-        self.by_canonical.insert(canonical, model);
+    }
+
+    /// Point `name` at the row `candidate` unless the row holding it outranks it (the
+    /// rules are on [`PricingTable::insert`]).
+    fn claim(&mut self, name: &str, candidate: &str) {
+        let takes_it = match self.aliases.get(name) {
+            None => true,
+            Some(owner) if owner == candidate => false,
+            Some(owner) => self.outranks(name, candidate, owner),
+        };
+        if takes_it {
+            self.aliases.insert(name.to_string(), candidate.to_string());
+        }
+    }
+
+    /// Whether the row `candidate` should take `name` from the row `owner`.
+    fn outranks(&self, name: &str, candidate: &str, owner: &str) -> bool {
+        if name.contains('/') {
+            // Only the row whose own id this is can take it from another row.
+            return candidate == name;
+        }
+        let rank = |id: &str| {
+            let active = self.by_canonical.get(id).is_some_and(|m| m.is_active);
+            (active, id == name)
+        };
+        rank(candidate) > rank(owner)
+    }
+
+    /// Price `name` exactly as `priced_as` without ever dispatching `priced_as` in its place.
+    ///
+    /// Inserts a row whose id is `name` and whose every price, cache rate, long-context
+    /// band, window and capability is `priced_as`'s, so the router serves (and the adapter
+    /// sends) `name` itself while the bill follows the target, including any later change
+    /// to the target's price. The row is inactive: callable by name, never offered, listed
+    /// or chosen by Aegis. It replaces a database row of the same id in memory — a stored
+    /// row for a floating name is a discovery placeholder or a copy of the target's price,
+    /// never better information — and takes the bare spelling from any other row.
+    fn add_price_alias(&mut self, name: &str, priced_as: &str, display_name: &str) {
+        let Some(target) = self.by_canonical.get(priced_as).cloned() else {
+            return;
+        };
+        let source = format!("{} (priced as {priced_as})", target.source);
+        let row = ModelPricing {
+            model_id: name.to_string(),
+            display_name: display_name.to_string(),
+            is_active: false,
+            source,
+            ..target
+        };
+        let bare = row.bare_name().to_string();
+        self.by_canonical.insert(name.to_string(), row);
+        self.aliases.insert(name.to_string(), name.to_string());
+        if bare != name {
+            self.aliases.insert(bare, name.to_string());
+        }
     }
 
     /// Register an extra alias, e.g. a dated snapshot name.
@@ -483,10 +534,27 @@ impl PricingTable {
         None
     }
 
-    /// Look up pricing for any caller-supplied model name.
+    /// Look up pricing for any caller-supplied model name, inactive models included.
+    ///
+    /// What billing and the savings baseline use: a retired model a caller names
+    /// explicitly is still billed at its price. Anything the router picks *by itself*
+    /// goes through [`PricingTable::get_active`] instead.
     pub fn get(&self, requested: &str) -> Option<&ModelPricing> {
         let canonical = self.resolve(requested)?;
         self.by_canonical.get(canonical)
+    }
+
+    /// Like [`PricingTable::get`], but `None` for an inactive model: one retired at its
+    /// provider, or a floating name that is priced but never offered.
+    ///
+    /// For every model the router chooses on its own behalf rather than because the caller
+    /// named it: a policy pin, a conversation-affinity pin, the savings anchor of a virtual
+    /// model. Inactive rows used to be absent from the table altogether, so those lookups
+    /// treated them as unknown. Since inactive rows are kept so that they stay priced
+    /// (audit PQ-003), a pin to a model Google answers with a 404 would otherwise be
+    /// dispatched there first and served by a third model through fallback.
+    pub fn get_active(&self, requested: &str) -> Option<&ModelPricing> {
+        self.get(requested).filter(|m| m.is_active)
     }
 
     /// Cost of serving a request on `model`. Returns `None` for unknown models rather
@@ -500,8 +568,26 @@ impl PricingTable {
     /// The form the request path uses. [`PricingTable::cost`] remains for callers that
     /// genuinely only have two token counts — a pre-flight projection, a test — but every
     /// figure that reaches an invoice goes through this one.
+    ///
+    /// A dated snapshot the table has no row for is billed as the model it is a snapshot
+    /// of ([`snapshot_base`]: `anthropic/claude-haiku-4-5-20251001`, the Vertex spelling
+    /// `claude-opus-4-5@20251101`). [`PricingTable::resolve`] only strips OpenAI's
+    /// `-YYYY-MM-DD`, so those used to be passed through unpriced and metered at $0 while
+    /// the provider billed them. This is for the bill only: the router still sees the id
+    /// as unknown and sends it upstream exactly as requested, as it does a price alias.
     pub fn cost_of(&self, model: &str, usage: &crate::types::TokenUsage) -> Option<MicroCents> {
-        self.get(model).map(|m| m.cost_of(usage))
+        self.get(model)
+            .or_else(|| self.snapshot_price_row(model))
+            .map(|m| m.cost_of(usage))
+    }
+
+    /// The row a dated snapshot with no row of its own is billed as (see
+    /// [`PricingTable::cost_of`]).
+    fn snapshot_price_row(&self, model: &str) -> Option<&ModelPricing> {
+        let normalized = model.trim().to_ascii_lowercase();
+        let base = snapshot_base(&normalized)?;
+        let canonical = self.resolve(base)?;
+        self.by_canonical.get(canonical)
     }
 
     /// What a request actually served by `served_model` is metered at.
@@ -509,21 +595,28 @@ impl PricingTable {
     /// [`PricingTable::cost_of`] for a model the table can price. A model it cannot price —
     /// an unknown id the router passed straight through, a self-hosted custom model — is
     /// still metered at zero, because there is no honest number to put there, but never
-    /// *silently*: each one logs an error naming the model, so an unpriced production
-    /// model is visible the first time it is served rather than in a reconciliation a
-    /// month later. Every call site used to write `.unwrap_or(MicroCents::ZERO)` with
-    /// nothing said at all (audit PQ-006).
+    /// *silently*: the first request each process serves on such a model logs a warning
+    /// naming it, so an unpriced production model is visible the first time it is served
+    /// rather than in a reconciliation a month later. Every call site used to write
+    /// `.unwrap_or(MicroCents::ZERO)` with nothing said at all (audit PQ-006).
+    ///
+    /// Once per model per process, and a warning rather than an error: a self-hosted
+    /// install serving its own custom model has no price for it by design, and an error on
+    /// every request (as the first version of this logged) would drown its alerting
+    /// (2026-10-25 pricing review).
     pub fn metered_cost(&self, served_model: &str, usage: &crate::types::TokenUsage) -> MicroCents {
         match self.cost_of(served_model, usage) {
             Some(cost) => cost,
             None => {
-                tracing::error!(
-                    model = %served_model,
-                    tokens = usage.total(),
-                    "served model has no price in the pricing table; this request is \
-                     metered at $0 — add the model to model_pricing \
-                     (docs/runbooks/pricing-update.md)"
-                );
+                if first_report_of_unpriced(served_model) {
+                    tracing::warn!(
+                        model = %served_model,
+                        tokens = usage.total(),
+                        "served model has no price in the pricing table; its requests are \
+                         metered at $0 — add the model to model_pricing \
+                         (docs/runbooks/pricing-update.md). Logged once per model per process."
+                    );
+                }
                 MicroCents::ZERO
             }
         }
@@ -563,10 +656,14 @@ impl PricingTable {
 
     /// Returns the anchor model pricing for a given requested model identifier.
     ///
-    /// If `requested` is a concrete model (e.g. `openai/gpt-4o`), it returns its pricing.
+    /// If `requested` is a concrete model (e.g. `openai/gpt-4o`), it returns its pricing,
+    /// inactive or not: the baseline of a request for a named model is that model's price.
     /// If `requested` is a routing mode or virtual identifier (e.g. `auto`, `balanced`, `quality`, `economy`),
     /// it resolves to the configured anchor model (`AEGIS_AUTO_ANCHOR_MODEL`, defaulting to `openai/gpt-4o`
-    /// or the highest available frontier model within `plan_ceiling`).
+    /// or the highest available frontier model within `plan_ceiling`). Those defaults must
+    /// be *active*: once OpenAI shuts GPT-4o down (2027-01-14) and it is retired here, the
+    /// savings of every `auto` request would otherwise stay anchored on a model nobody can
+    /// be served any more.
     pub fn anchor_model_for(
         &self,
         requested: &str,
@@ -584,16 +681,16 @@ impl PricingTable {
             || norm == "cheap"
         {
             if let Ok(env_anchor) = std::env::var("AEGIS_AUTO_ANCHOR_MODEL") {
-                if let Some(m) = self.get(&env_anchor) {
+                if let Some(m) = self.get_active(&env_anchor) {
                     return Some(m);
                 }
             }
-            if let Some(m) = self.get("openai/gpt-4o") {
+            if let Some(m) = self.get_active("openai/gpt-4o") {
                 if plan_ceiling.is_none_or(|c| m.tier <= c) {
                     return Some(m);
                 }
             }
-            if let Some(m) = self.get("openai/gpt-5") {
+            if let Some(m) = self.get_active("openai/gpt-5") {
                 if plan_ceiling.is_none_or(|c| m.tier <= c) {
                     return Some(m);
                 }
@@ -733,12 +830,24 @@ impl PricingTable {
             .min_by_key(|m| m.input_per_mtok)
     }
 
-    /// Development seed data.
+    /// Development seed data, as a table.
     ///
     /// **Verify before billing.** See the module documentation and
     /// `docs/runbooks/pricing-update.md`. Prices are USD per million tokens as published
     /// on the stated date; providers change them without notice.
     pub fn with_seed_data() -> PricingTable {
+        PricingTable::from_models(PricingTable::seed_models())
+    }
+
+    /// The seed rows in declaration order, cache and long-context rates attached and the
+    /// seed's own retirements applied.
+    ///
+    /// The order matters to anything built from them: when two active rows share a bare
+    /// name (`claude-sonnet-4-6` on Anthropic and on Bedrock), the one declared first — the
+    /// model's own provider — owns it. [`merge_with_seed`] used to append seed models in
+    /// `HashMap` order, so which provider a bare name reached changed from one process to
+    /// the next, and a dev request could route to an unconfigured Bedrock or Vertex.
+    pub fn seed_models() -> Vec<ModelPricing> {
         let s =
             |provider: &str, date: &str| format!("{provider} published pricing — verified {date}");
 
@@ -1339,7 +1448,8 @@ impl PricingTable {
                 s("Google", "2026-10-25"),
             ),
             // Deprecated 2026-10-08: Google routes its requests to gemini-3.8-flash and
-            // bills them at that model's rates, and the alias above does the same here.
+            // bills them at that model's rates, which this row also carries. A request for
+            // it is still sent to Google as gemini-3.7-flash, for Google to reroute.
             // Retired in the pass below.
             m(
                 "google/gemini-3.7-flash",
@@ -2447,9 +2557,11 @@ impl PricingTable {
         // Each of these keeps its last-public price with a dated source so a
         // historical usage record can still be priced, but the router must never
         // select one: the model is free-tier (a $0 row would win every price sort),
-        // enterprise-only, delisted, discontinued or shut down. Mirrored in the database
-        // by the same-flavoured UPDATE in scripts/seed.sql and, for the OpenAI,
-        // Anthropic and Google rows, by migration 0027.
+        // enterprise-only, delisted, discontinued or shut down. For the OpenAI, Anthropic
+        // and Google rows, migration 0027 deactivates the same models in the database;
+        // every runtime loader also applies RETIRED_MODEL_IDS. (scripts/seed.sql no longer
+        // writes prices at all: run after the migrations, it used to put the
+        // 2026-09-21 rows back.)
         const RETIRED_SEED_IDS: &[&str] = &[
             // Z.ai free-tier models: $0 list prices. Active they would win every
             // cheapness sort and route real traffic onto rate-limited free endpoints,
@@ -2502,9 +2614,7 @@ impl PricingTable {
                 model.is_active = false;
             }
         }
-
-        // `from_models` also registers the aliases callers actually send.
-        PricingTable::from_models(models)
+        models
     }
 }
 
@@ -2531,6 +2641,63 @@ impl PricingSource {
     }
 }
 
+/// Names the provider serves under a target it does not name, priced as that target
+/// but always sent upstream exactly as requested: `(name, priced_as, display_name)`.
+///
+/// [`PricingTable::register_default_aliases`] turns each into an inactive row carrying
+/// every price of `priced_as` ([`PricingTable::add_price_alias`]). An ordinary alias would
+/// change the model *dispatched*: a request for `gemini-pro-latest` went to Google as
+/// gemini-3.1-pro-preview, although Google documents no current target for that name and
+/// may serve another model under it (2026-10-25 pricing review; CLAUDE.md rule 4). Read
+/// on Google's changelog and models page, 2026-10-25 (`docs/pricing/official-prices-
+/// 2026-10-25.json`, `price_aliases`):
+///
+/// * `gemini-flash-latest` points at gemini-3.5-flash (2026-05-19), whose requests
+///   Google routes to gemini-3.6-flash (2026-10-08). Priced as 3.6 Flash.
+/// * `gemini-pro-latest` last pointed at gemini-3-pro-preview (2026-01-21), which "now
+///   points to gemini-3.1-pro-preview" (2026-03-09). Priced as 3.1 Pro Preview, its
+///   long-context band (over 200k) included: at or above every current Gemini Pro-class
+///   price until Gemini 4 Argon's 2026-12-01 increase (ASSUMPTION, PQ-004).
+/// * `gemini-flash-lite-latest` is documented nowhere. Priced as 3.5 Flash-Lite, the
+///   dearer of the two current Flash-Lite models, so it is never under-billed; model
+///   discovery had priced it at $0.10/$0.40, the cheapest Google row.
+/// * `gemini-3.5-flash` is deprecated and rerouted by Google to gemini-3.6-flash; it is
+///   not on the price sheet any more. Priced as 3.6 Flash.
+///
+/// Each is also in [`RETIRED_MODEL_IDS`], so a database row for one is never offered.
+pub const PRICE_ALIASES: &[(&str, &str, &str)] = &[
+    (
+        "google/gemini-flash-latest",
+        "google/gemini-3.6-flash",
+        "Gemini Flash latest (floating alias)",
+    ),
+    (
+        "google/gemini-pro-latest",
+        "google/gemini-3.1-pro-preview",
+        "Gemini Pro latest (floating alias)",
+    ),
+    (
+        "google/gemini-flash-lite-latest",
+        "google/gemini-3.5-flash-lite",
+        "Gemini Flash-Lite latest (floating alias)",
+    ),
+    (
+        "google/gemini-3.5-flash",
+        "google/gemini-3.6-flash",
+        "Gemini 3.5 Flash (deprecated)",
+    ),
+];
+
+/// Whether `model_id` (canonical or bare) is one of [`PRICE_ALIASES`].
+pub fn is_price_alias(model_id: &str) -> bool {
+    PRICE_ALIASES.iter().any(|(name, _, _)| {
+        *name == model_id
+            || name
+                .split_once('/')
+                .is_some_and(|(_, bare)| bare == model_id)
+    })
+}
+
 /// Models the provider no longer serves (or no longer serves to new users), in every
 /// spelling a row for one may carry — canonical and bare.
 ///
@@ -2542,12 +2709,12 @@ impl PricingSource {
 ///
 /// The 2026-10-25 pricing audit extended it to everything OpenAI, Anthropic and Google
 /// have shut down that a database could still hold an active row for — seeded, inserted
-/// by an old migration, or written by the credential test's model discovery, which
-/// re-activates any row it finds on conflict (`repo::batch_upsert_discovered_models`),
-/// so a deactivation in the database alone does not stick. It also holds the floating
-/// and deprecated Gemini names that `PricingTable::register_default_aliases` pins to a
-/// successor, so none of them is offered under its own name. Migration 0027 deactivates
-/// the same ids in the database.
+/// by an old migration, or written by the credential test's model discovery, which until
+/// that audit re-activated any row it found on conflict
+/// (`repo::batch_upsert_discovered_models`, PQ-015), so a deactivation in the database
+/// alone did not stick. It also holds the deprecated and floating Gemini names, so none of
+/// them is offered under its own name. Migration 0027 deactivates the same ids in the
+/// database. A dated snapshot of a listed model is retired with it ([`is_retired`]).
 ///
 /// Every runtime loader applies it — [`merge_with_seed`] and [`PricingSnapshot::seed`] —
 /// by marking a row inactive, never by dropping it: a retired model stays priced, so an
@@ -2579,7 +2746,9 @@ pub const RETIRED_MODEL_IDS: &[&str] = &[
     "google/gemini-3.1-flash-lite-preview",
     "gemini-3.1-flash-lite-preview",
     // Google: deprecated with requests routed to a successor, a legacy preview, and the
-    // floating aliases — each pinned to its successor by an alias.
+    // floating `-latest` names. All stay callable by name and are sent to Google as
+    // requested; the floating ones and 3.5 Flash are priced through PRICE_ALIASES. None is
+    // ever offered or chosen by Aegis.
     "google/gemini-3.7-flash",
     "gemini-3.7-flash",
     "google/gemini-3.5-flash",
@@ -2590,6 +2759,8 @@ pub const RETIRED_MODEL_IDS: &[&str] = &[
     "gemini-flash-latest",
     "google/gemini-pro-latest",
     "gemini-pro-latest",
+    "google/gemini-flash-lite-latest",
+    "gemini-flash-lite-latest",
     // OpenAI: shut down 2026-10-23 (deprecations page, "Legacy GPT model snapshots").
     "openai/gpt-4.1-nano",
     "gpt-4.1-nano",
@@ -2687,9 +2858,15 @@ pub const RETIRED_MODEL_IDS: &[&str] = &[
     "claude-3-opus-20240229",
 ];
 
-/// Whether `model_id` is retired at its provider (see [`RETIRED_MODEL_IDS`]).
+/// Whether `model_id` is retired at its provider (see [`RETIRED_MODEL_IDS`]), including a
+/// dated snapshot of a retired model.
+///
+/// Model discovery writes a row for every id a provider's `/models` lists, dated snapshots
+/// included (`openai/o4-mini-2025-04-16`); listing each snapshot here as well would be a
+/// list nobody could keep complete.
 pub fn is_retired(model_id: &str) -> bool {
     RETIRED_MODEL_IDS.contains(&model_id)
+        || snapshot_base(model_id).is_some_and(|base| RETIRED_MODEL_IDS.contains(&base))
 }
 
 /// The live table's models: the database's, plus seed models the database has never
@@ -2706,18 +2883,21 @@ pub fn is_retired(model_id: &str) -> bool {
 /// one the provider still answers was served and metered at $0 (audit PQ-003). Inactive
 /// models never reach the router's candidate set or the catalogue — both read
 /// [`PricingTable::all`] — but they still price.
+///
+/// Seed models are appended in declaration order ([`PricingTable::seed_models`]), after
+/// the database's rows, so the table built from the result is the same on every replica.
 pub fn merge_with_seed(
     mut models: Vec<ModelPricing>,
     known_ids: &std::collections::HashSet<String>,
 ) -> Vec<ModelPricing> {
     let present: std::collections::HashSet<String> =
         models.iter().map(|m| m.model_id.clone()).collect();
-    for seed_model in PricingTable::with_seed_data().all_including_inactive() {
+    for seed_model in PricingTable::seed_models() {
         let id = seed_model.model_id.as_str();
         if known_ids.contains(id) || present.contains(id) {
             continue;
         }
-        models.push(seed_model.clone());
+        models.push(seed_model);
     }
     for model in &mut models {
         if is_retired(&model.model_id) {
@@ -2881,8 +3061,9 @@ fn with_long_context(
 /// correct behaviour for a model with no cache and the conservative default for one
 /// whose rates we have not verified.
 ///
-/// When a provider changes its cache policy, change the arm here and the mirroring
-/// `cache_read_bp` / `cache_write_bp` columns in `scripts/seed.sql` together.
+/// When a provider changes its cache policy, change the arm here and, in a new migration,
+/// the `cache_read_bp` / `cache_write_bp` columns of the affected rows
+/// (`docs/runbooks/pricing-update.md`).
 fn cache_rates_for(model: &ModelPricing) -> CachePricing {
     let bare = model
         .model_id
@@ -3134,10 +3315,56 @@ pub fn overdue_price_changes(table: &PricingTable, today: chrono::NaiveDate) -> 
         .collect()
 }
 
+/// Unpriced models this process has already reported (see [`PricingTable::metered_cost`]).
+static UNPRICED_REPORTED: once_cell::sync::Lazy<dashmap::DashSet<String>> =
+    once_cell::sync::Lazy::new(dashmap::DashSet::new);
+
+/// True the first time this process meters a request on `model` without a price.
+fn first_report_of_unpriced(model: &str) -> bool {
+    UNPRICED_REPORTED.insert(model.to_string())
+}
+
+/// The model a dated snapshot id belongs to: `openai/o4-mini-2025-04-16` →
+/// `openai/o4-mini`, `claude-opus-4-1-20250805` → `claude-opus-4-1`,
+/// `claude-opus-4-5@20251101` → `claude-opus-4-5`. `None` when `name` carries no
+/// `-YYYY-MM-DD` (OpenAI), `-YYYYMMDD` (Anthropic) or `@YYYYMMDD` / `@YYYY-MM-DD` (the
+/// Vertex spelling) suffix. Migration 0027 strips the same three shapes.
+///
+/// Used to decide retirement — a snapshot of a retired model is retired with it — and to
+/// price a discovered snapshot as its model, deliberately *not* by
+/// [`PricingTable::resolve`], whose compact-date rule is stricter (see
+/// `date_suffix_stripping_is_precise`).
+pub fn snapshot_base(name: &str) -> Option<&str> {
+    // A calendar date, `YYYYMMDD` or `YYYY-MM-DD`, starting `20`.
+    let is_date = |date: &str| {
+        let digits: String = match date.as_bytes() {
+            [_, _, _, _, b'-', _, _, b'-', _, _] => date.replace('-', ""),
+            bytes if bytes.len() == 8 => date.to_string(),
+            _ => return false,
+        };
+        digits.len() == 8
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && digits.starts_with("20")
+            && (1..=12).contains(&digits[4..6].parse::<u32>().unwrap_or(0))
+            && (1..=31).contains(&digits[6..8].parse::<u32>().unwrap_or(0))
+    };
+    [11, 9].into_iter().find_map(|suffix_len| {
+        let at = name.len().checked_sub(suffix_len)?;
+        if at == 0 || !name.is_char_boundary(at) {
+            return None;
+        }
+        let (base, suffix) = name.split_at(at);
+        let date = suffix.strip_prefix(['-', '@'])?;
+        is_date(date).then_some(base)
+    })
+}
+
 /// Strip a trailing `-YYYY-MM-DD` snapshot suffix, if present.
 fn strip_date_suffix(name: &str) -> Option<&str> {
     let bytes = name.as_bytes();
-    if bytes.len() < 11 {
+    // A caller-supplied model name can hold any UTF-8; splitting inside a character would
+    // panic the request.
+    if bytes.len() < 11 || !name.is_char_boundary(bytes.len() - 11) {
         return None;
     }
     let (base, suffix) = name.split_at(bytes.len() - 11);
@@ -3312,6 +3539,329 @@ mod tests {
             table.resolve("gemini-2.5-flash"),
             Some("vertex/gemini-2.5-flash")
         );
+    }
+
+    #[test]
+    fn pq002_an_aggregator_row_never_takes_over_a_retired_models_canonical_id() {
+        // `openrouter/openai/gpt-4-turbo` (written by model discovery) has OpenAI's
+        // canonical id as its part after the first `/`. With the direct row retired it used
+        // to take that id over, in whichever order the rows arrived: an explicit request for
+        // the retired model was priced at the aggregator's placeholder and dispatched
+        // through OpenRouter.
+        let mut direct = table_row("openai/gpt-4-turbo");
+        direct.is_active = false;
+        direct.input_per_mtok = MicroCents::from_usd_per_mtok(10.0);
+        let mut aggregator = table_row("openrouter/openai/gpt-4-turbo");
+        aggregator.input_per_mtok = MicroCents::from_usd_per_mtok(2.5);
+        for rows in [
+            vec![direct.clone(), aggregator.clone()],
+            vec![aggregator.clone(), direct.clone()],
+        ] {
+            let table = PricingTable::from_models(rows);
+            assert_eq!(
+                table.resolve("openai/gpt-4-turbo"),
+                Some("openai/gpt-4-turbo")
+            );
+            assert_eq!(
+                table.cost("openai/gpt-4-turbo", 1_000_000, 0),
+                Some(MicroCents(10_000_000))
+            );
+            assert_eq!(
+                table.resolve("openrouter/openai/gpt-4-turbo"),
+                Some("openrouter/openai/gpt-4-turbo")
+            );
+        }
+
+        // With no direct row at all, the aggregator may still serve the name, as before.
+        let table = PricingTable::from_models(vec![aggregator]);
+        assert_eq!(
+            table.resolve("openai/gpt-4-turbo"),
+            Some("openrouter/openai/gpt-4-turbo")
+        );
+    }
+
+    #[test]
+    fn pq003_an_inactive_bare_named_row_never_takes_a_bare_name_from_an_active_model() {
+        // A database can hold a bare-named row (`claude-sonnet-4-6`). Inserting an
+        // inactive one used to point the bare name at it unconditionally, away from the
+        // active `anthropic/claude-sonnet-4-6`.
+        let mut bare = table_row("claude-sonnet-4-6");
+        bare.is_active = false;
+        let canonical = table_row("anthropic/claude-sonnet-4-6");
+        for rows in [
+            vec![bare.clone(), canonical.clone()],
+            vec![canonical.clone(), bare.clone()],
+        ] {
+            let table = PricingTable::from_models(rows);
+            assert_eq!(
+                table.resolve("claude-sonnet-4-6"),
+                Some("anthropic/claude-sonnet-4-6")
+            );
+            assert!(
+                table.get_exact("claude-sonnet-4-6").is_some(),
+                "still priced"
+            );
+        }
+
+        // An *active* bare-named row keeps its own name, in either order, as it always did.
+        let mut active_bare = bare.clone();
+        active_bare.is_active = true;
+        for rows in [
+            vec![active_bare.clone(), canonical.clone()],
+            vec![canonical.clone(), active_bare.clone()],
+        ] {
+            let table = PricingTable::from_models(rows);
+            assert_eq!(
+                table.resolve("claude-sonnet-4-6"),
+                Some("claude-sonnet-4-6")
+            );
+        }
+    }
+
+    #[test]
+    fn bare_names_shared_by_two_providers_reach_the_models_own_provider_in_every_process() {
+        // The seed fallback (no DATABASE_URL, and `AppState::for_tests`) used to append
+        // seed models in `HashMap` order, so which of two active rows owned a shared bare
+        // name changed from one process — and one table — to the next.
+        for _ in 0..16 {
+            let table = PricingSnapshot::seed().table;
+            assert_eq!(
+                table.resolve("claude-sonnet-4-6"),
+                Some("anthropic/claude-sonnet-4-6")
+            );
+            assert_eq!(
+                table.resolve("claude-haiku-4-5"),
+                Some("anthropic/claude-haiku-4-5")
+            );
+            assert_eq!(
+                table.resolve("gemini-3.6-flash"),
+                Some("google/gemini-3.6-flash")
+            );
+            assert_eq!(
+                table.resolve("gemini-3.1-pro-preview"),
+                Some("google/gemini-3.1-pro-preview")
+            );
+        }
+        let merged = merge_with_seed(Vec::new(), &Default::default());
+        let position = |id: &str| merged.iter().position(|m| m.model_id == id).unwrap();
+        assert!(position("anthropic/claude-sonnet-4-6") < position("bedrock/claude-sonnet-4-6"));
+        assert!(position("google/gemini-3.6-flash") < position("vertex/gemini-3.6-flash"));
+    }
+
+    #[test]
+    fn pq004_a_price_alias_is_dispatched_as_requested_and_billed_as_its_target() {
+        // `gemini-pro-latest` and `gemini-flash-latest` used to be ordinary aliases, so a
+        // request for one was *dispatched* to Google as gemini-3.1-pro-preview or
+        // gemini-3.6-flash: a model the caller did not name, on a chain Google does not
+        // document for the first (CLAUDE.md rule 4). Every spelling now resolves to a row
+        // of its own id, which the router serves and the adapter sends as is, carrying
+        // every price of its target, the >200k band included.
+        let table = PricingTable::from_models(merge_with_seed(Vec::new(), &Default::default()));
+        let short = crate::types::TokenUsage {
+            input_tokens: 10_001,
+            cached_input_tokens: 3_003,
+            output_tokens: 777,
+            ..Default::default()
+        };
+        let long = crate::types::TokenUsage {
+            input_tokens: 250_001,
+            ..short
+        };
+        assert_eq!(
+            PRICE_ALIASES.len(),
+            4,
+            "the four names the price sheet lists"
+        );
+        for &(name, target, display_name) in PRICE_ALIASES {
+            let bare = name.split_once('/').unwrap().1;
+            for spelling in [name, bare] {
+                assert_eq!(table.resolve(spelling), Some(name), "{spelling}");
+                assert!(is_price_alias(spelling));
+                for usage in [short, long] {
+                    assert_eq!(
+                        table.cost_of(spelling, &usage),
+                        table.cost_of(target, &usage),
+                        "{spelling} bills as {target}"
+                    );
+                }
+            }
+            let row = table.get_exact(name).unwrap();
+            assert_eq!(row.display_name, display_name);
+            assert!(!row.is_active, "{name} is never offered or routed");
+            assert!(table.get_active(name).is_none());
+            assert!(!table.all().any(|m| m.model_id == name));
+            assert!(row.source.contains(target), "{}", row.source);
+        }
+        assert!(!is_price_alias("google/gemini-3.6-flash"));
+    }
+
+    #[test]
+    fn pq004_a_price_alias_replaces_a_stale_database_row_and_follows_its_targets_price() {
+        // The live database holds `google/gemini-flash-latest` at discovery's $0.10/$0.40
+        // and a bare `gemini-pro-latest` row; neither may bill. And when Google raises 3.6
+        // Flash on 2027-01-01, the floating name must follow without its own migration.
+        let mut stale = table_row("google/gemini-flash-latest");
+        stale.input_per_mtok = MicroCents::from_usd_per_mtok(0.10);
+        stale.is_active = true;
+        let mut bare = table_row("gemini-pro-latest");
+        bare.provider = "google".into();
+        bare.is_active = true;
+        let mut models = merge_with_seed(vec![stale, bare], &Default::default());
+        for model in &mut models {
+            if model.model_id == "google/gemini-3.6-flash" {
+                model.input_per_mtok = MicroCents::from_usd_per_mtok(1.50);
+            }
+        }
+        let table = PricingTable::from_models(models);
+        let flash = table.get("gemini-flash-latest").unwrap();
+        assert_eq!(flash.model_id, "google/gemini-flash-latest");
+        assert_eq!(flash.input_per_mtok, MicroCents::from_usd_per_mtok(1.50));
+        assert!(!flash.is_active);
+        assert_eq!(
+            table.resolve("gemini-pro-latest"),
+            Some("google/gemini-pro-latest")
+        );
+        assert!(!table.all().any(|m| m.model_id.contains("-latest")));
+    }
+
+    #[test]
+    fn pq002_a_dated_snapshot_of_a_retired_model_is_retired_with_it() {
+        assert_eq!(
+            snapshot_base("openai/o4-mini-2025-04-16"),
+            Some("openai/o4-mini")
+        );
+        assert_eq!(
+            snapshot_base("anthropic/claude-opus-4-1-20250805"),
+            Some("anthropic/claude-opus-4-1")
+        );
+        assert_eq!(snapshot_base("gpt-4o"), None);
+        assert_eq!(snapshot_base("mistral/mistral-large-2512"), None);
+        assert_eq!(snapshot_base("model-12345678"), None, "not a date");
+        assert_eq!(snapshot_base("model-20251399"), None, "no 13th month");
+        assert_eq!(
+            snapshot_base("anthropic/claude-opus-4-5@20251101"),
+            Some("anthropic/claude-opus-4-5")
+        );
+        assert_eq!(
+            snapshot_base("openai/gpt-5.4-mini@2026-03-17"),
+            Some("openai/gpt-5.4-mini")
+        );
+        assert_eq!(snapshot_base("gemini-2.0-flash-001"), None);
+        assert_eq!(snapshot_base("gpt-4o-mini-tts"), None);
+        assert_eq!(snapshot_base("o4-mini-2025-04"), None, "no day");
+        assert_eq!(snapshot_base("-20251101"), None, "no model");
+        // Multi-byte names never panic, here or in `resolve`.
+        assert_eq!(snapshot_base("modèle-ééééé"), None);
+        assert_eq!(
+            PricingTable::with_seed_data().resolve("ééééééééééééé"),
+            None
+        );
+
+        assert!(is_retired("openai/o4-mini-2025-04-16"));
+        assert!(is_retired("openai/gpt-4.1-nano-2025-04-14"));
+        assert!(is_retired("anthropic/claude-3-5-haiku-20241022"));
+        assert!(
+            !is_retired("openai/gpt-4o-2024-08-06"),
+            "gpt-4o is still served"
+        );
+        assert!(!is_retired("anthropic/claude-haiku-4-5-20251001"));
+
+        let mut snapshot = table_row("openai/o4-mini-2025-04-16");
+        snapshot.is_active = true;
+        let merged = merge_with_seed(vec![snapshot], &Default::default());
+        assert!(
+            !merged
+                .iter()
+                .any(|m| m.model_id == "openai/o4-mini-2025-04-16" && m.is_active),
+            "a discovered snapshot of a shut-down model is never routable"
+        );
+    }
+
+    #[test]
+    fn pq003_a_virtual_model_never_anchors_its_savings_on_a_retired_model() {
+        // OpenAI shuts GPT-4o down on 2027-01-14. Once it is retired, `auto` must anchor on
+        // a model that can still be served, not on the inactive row now kept for pricing.
+        let mut models = merge_with_seed(Vec::new(), &Default::default());
+        for model in &mut models {
+            if model.model_id == "openai/gpt-4o" {
+                model.is_active = false;
+            }
+        }
+        let table = PricingTable::from_models(models.clone());
+        let anchor = table.anchor_model_for("auto", None).unwrap();
+        assert_eq!(anchor.model_id, "openai/gpt-5");
+
+        for model in &mut models {
+            if model.model_id == "openai/gpt-5" {
+                model.is_active = false;
+            }
+        }
+        let table = PricingTable::from_models(models);
+        let anchor = table.anchor_model_for("auto", None).unwrap();
+        assert!(anchor.is_active, "{}", anchor.model_id);
+        // A request that names the retired model is still its own baseline.
+        assert_eq!(
+            table
+                .anchor_model_for("openai/gpt-4o", None)
+                .unwrap()
+                .model_id,
+            "openai/gpt-4o"
+        );
+    }
+
+    #[test]
+    fn pq006_a_dated_snapshot_with_no_row_is_billed_as_its_model_and_sent_as_requested() {
+        // Anthropic's `-YYYYMMDD` and Vertex's `@date` snapshot ids are not stripped by
+        // `resolve()`, so a provider-qualified one with no row of its own was passed
+        // through unpriced and metered at $0 while Anthropic billed it.
+        let table = PricingTable::from_models(merge_with_seed(Vec::new(), &Default::default()));
+        let usage = crate::types::TokenUsage {
+            input_tokens: 10_000,
+            cached_input_tokens: 2_000,
+            output_tokens: 1_000,
+            ..Default::default()
+        };
+        for (snapshot, model) in [
+            (
+                "anthropic/claude-haiku-4-5-20251001",
+                "anthropic/claude-haiku-4-5",
+            ),
+            (
+                "anthropic/claude-opus-4-5@20251101",
+                "anthropic/claude-opus-4-5",
+            ),
+            (
+                "anthropic/claude-opus-4-1-20250805",
+                "anthropic/claude-opus-4-1",
+            ),
+        ] {
+            assert_eq!(
+                table.resolve(snapshot),
+                None,
+                "{snapshot}: the router sees it as unknown, so it is sent upstream unchanged"
+            );
+            assert_eq!(
+                table.cost_of(snapshot, &usage),
+                table.cost_of(model, &usage),
+                "{snapshot} bills as {model}"
+            );
+            assert!(table.metered_cost(snapshot, &usage) > MicroCents::ZERO);
+            assert_eq!(
+                table.baseline_of(snapshot, &usage, MicroCents::ZERO),
+                table.metered_cost(snapshot, &usage),
+                "a request for the snapshot is its own baseline"
+            );
+        }
+        // Not a snapshot: still no invented price.
+        assert_eq!(table.cost_of("anthropic/claude-haiku-9-9", &usage), None);
+    }
+
+    #[test]
+    fn pq006_an_unpriced_model_is_reported_once_per_process_not_per_request() {
+        let model = format!("custom/pq006-{}", std::process::id());
+        assert!(first_report_of_unpriced(&model));
+        assert!(!first_report_of_unpriced(&model));
+        assert!(!first_report_of_unpriced(&model));
     }
 
     fn table_row(id: &str) -> ModelPricing {
@@ -3971,6 +4521,30 @@ mod official_prices {
     use serde_json::Value;
 
     const OFFICIAL: &str = include_str!("../../../../docs/pricing/official-prices-2026-10-25.json");
+    const MIGRATION: &str =
+        include_str!("../../migrations/0027_correct_provider_prices_2026_10_25.sql");
+
+    /// The quoted tuples of the migration's `INSERT INTO <table> VALUES ... ;` statement.
+    fn migration_rows(table: &str) -> Vec<Vec<String>> {
+        let start = MIGRATION
+            .find(&format!("INSERT INTO {table} VALUES"))
+            .unwrap_or_else(|| panic!("the migration fills {table}"));
+        let values = &MIGRATION[start..];
+        let values = &values[..values.find(';').unwrap()];
+        // The quoted strings of each parenthesised tuple; parentheses inside a quoted
+        // display name ("(floating alias)") are text, not tuple boundaries.
+        let (mut rows, mut tuple, mut text) = (Vec::new(), Vec::new(), None::<String>);
+        for c in values.chars() {
+            match (&mut text, c) {
+                (Some(_), '\'') => tuple.push(text.take().unwrap()),
+                (Some(t), c) => t.push(c),
+                (None, '\'') => text = Some(String::new()),
+                (None, ')') => rows.push(std::mem::take(&mut tuple)),
+                _ => {}
+            }
+        }
+        rows
+    }
 
     fn official_models() -> Vec<Value> {
         let sheet: Value = serde_json::from_str(OFFICIAL).expect("the official sheet parses");
@@ -4384,6 +4958,101 @@ mod official_prices {
     }
 
     #[test]
+    fn pq001_migration_0027_retires_and_price_aliases_exactly_what_the_code_does() {
+        // The migration deactivates in the database what the loaders retire in memory, and
+        // re-prices the rows of the names the code prices through PRICE_ALIASES. A name
+        // added to one list and not the other would be offered by one and not the other.
+        let mut retired: Vec<String> = migration_rows("retired_0027")
+            .into_iter()
+            .map(|tuple| tuple[0].clone())
+            .collect();
+        let mut code: Vec<String> = RETIRED_MODEL_IDS.iter().map(|id| id.to_string()).collect();
+        retired.sort();
+        code.sort();
+        assert_eq!(retired, code);
+
+        let aliases: Vec<(String, String, String)> = migration_rows("price_aliases_0027")
+            .into_iter()
+            .map(|t| (t[0].clone(), t[1].clone(), t[2].clone()))
+            .collect();
+        let code: Vec<(String, String, String)> = PRICE_ALIASES
+            .iter()
+            .map(|&(a, b, c)| (a.to_string(), b.to_string(), c.to_string()))
+            .collect();
+        assert_eq!(aliases, code);
+
+        // Every sheet model is in the migration, at the sheet's prices.
+        let official = migration_rows("official_prices_0027");
+        for model in official_models() {
+            let id = model["id"].as_str().unwrap();
+            assert!(
+                official.iter().any(|tuple| tuple[0] == id),
+                "{id} is on the sheet but not in the migration"
+            );
+        }
+        assert_eq!(official.len(), official_models().len());
+    }
+
+    #[test]
+    fn pq004_every_price_alias_on_the_sheet_is_seeded_and_priced_as_its_target() {
+        let sheet: Value = serde_json::from_str(OFFICIAL).unwrap();
+        let table = runtime_table();
+        let listed = sheet["price_aliases"]
+            .as_array()
+            .expect("a price_aliases section");
+        assert_eq!(
+            listed.len(),
+            PRICE_ALIASES.len(),
+            "the sheet and the code agree"
+        );
+        for entry in listed {
+            let id = entry["id"].as_str().unwrap();
+            let target = entry["priced_as"].as_str().unwrap();
+            assert!(
+                PRICE_ALIASES
+                    .iter()
+                    .any(|&(name, priced_as, display_name)| name == id
+                        && priced_as == target
+                        && display_name == entry["display_name"].as_str().unwrap()),
+                "{id} is not in PRICE_ALIASES as the sheet records it"
+            );
+            let row = table.get_exact(id).unwrap();
+            let priced_as = table.get_exact(target).unwrap();
+            assert!(priced_as.is_active, "{target} must be a current model");
+            assert_eq!(
+                table.resolve(id),
+                Some(id),
+                "{id} is dispatched as requested"
+            );
+            assert_eq!(
+                (
+                    row.input_per_mtok,
+                    row.output_per_mtok,
+                    row.cache,
+                    row.long_context,
+                    row.context_window,
+                    row.tier,
+                    row.supports_tools,
+                    row.supports_vision,
+                    row.supports_chat,
+                ),
+                (
+                    priced_as.input_per_mtok,
+                    priced_as.output_per_mtok,
+                    priced_as.cache,
+                    priced_as.long_context,
+                    priced_as.context_window,
+                    priced_as.tier,
+                    priced_as.supports_tools,
+                    priced_as.supports_vision,
+                    priced_as.supports_chat,
+                ),
+                "{id} bills every price of {target}"
+            );
+        }
+    }
+
+    #[test]
     fn pq002_the_live_catalogue_offers_no_model_its_provider_has_retired() {
         // The 2026-10-25 live catalogue offered gpt-4-turbo (shut down 2026-10-23), the
         // three Gemini 2.5 models (404 for new users) and two floating Gemini aliases.
@@ -4455,7 +5124,7 @@ mod official_prices {
     #[test]
     fn pq006_an_unpriced_served_model_is_metered_at_zero_and_logged() {
         // There is no honest price for a model the table does not know: `metered_cost`
-        // returns zero and logs an error naming the model, instead of the bare
+        // returns zero and warns once naming the model, instead of the bare
         // `unwrap_or(ZERO)` every call site used to write.
         let table = runtime_table();
         let usage = usage(1_000, 1_000);

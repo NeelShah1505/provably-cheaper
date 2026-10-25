@@ -5,7 +5,8 @@
     "Money: integer micro-dollars per million tokens (the gateway's MicroCents: 1 USD = 1,000,000). $2.50 / MTok = 2500000. Standard (non-batch, non-priority, global-region) rates.",
     "cached_input: the cache-read price; null when the provider lists none (cached tokens bill at the full input rate). cache_write: the price of writing the default-lifetime cache (Anthropic 5 minutes, OpenAI 30 minutes); null when the provider makes no separate write charge. cache_write_long: Anthropic's 1-hour / OpenAI's 12-hour write, recorded for reference; the gateway cannot incur it (see the audit, PQ-008).",
     "long_context: rates for the WHOLE request once its total prompt (uncached + cache reads + cache writes) is strictly over over_tokens.",
-    "status: the provider's lifecycle word. in_catalogue: whether Aegis offers and routes to the model after migration 0027; false rows stay priced so an explicit request or a historical record still bills correctly."
+    "status: the provider's lifecycle word. in_catalogue: whether Aegis offers and routes to the model after migration 0027; false rows stay priced so an explicit request or a historical record still bills correctly.",
+    "aliases: names no provider serves under that id (an Aegis shorthand, a retired spelling) or snapshot ids of the same model; Aegis serves each AS its target, which is dispatched and billed. price_aliases: names the provider serves itself under a target it does not document or reroutes (floating -latest names, deprecated ids); each is sent upstream exactly as requested, never offered or routed by Aegis, and bills every price of its priced_as model (metering::pricing::PRICE_ALIASES)."
   ],
   "read_on": "2026-10-25",
   "sources": {
@@ -255,18 +256,20 @@
      "reasoning": "output price includes thinking tokens", "notes": "since 2026-09-18 served only to users who used it before; text/image/video price, audio $0.30"}
   ],
   "aliases": [
-    {"alias": "gemini-flash-latest", "target": "google/gemini-3.6-flash", "why": "Google's changelog: gemini-flash-latest points at gemini-3.5-flash (2026-05-19), whose requests Google routes to gemini-3.6-flash (2026-10-08)"},
-    {"alias": "google/gemini-flash-latest", "target": "google/gemini-3.6-flash", "why": "same, provider-qualified spelling"},
-    {"alias": "gemini-pro-latest", "target": "google/gemini-3.1-pro-preview", "why": "last documented target gemini-3-pro-preview (2026-01-21) was shut down 2026-03-09 with gemini-3.1-pro-preview as its replacement; Google documents no newer target (ASSUMPTION)"},
-    {"alias": "google/gemini-pro-latest", "target": "google/gemini-3.1-pro-preview", "why": "same, provider-qualified spelling"},
-    {"alias": "gemini-flash", "target": "google/gemini-3.8-flash", "why": "was google/gemini-2.5-flash, which new users can no longer call; 3.8 Flash is Google's recommended Flash"},
-    {"alias": "gemini-3.7-flash", "target": "google/gemini-3.8-flash", "why": "Google routes gemini-3.7-flash to gemini-3.8-flash"},
-    {"alias": "google/gemini-3.7-flash", "target": "google/gemini-3.8-flash", "why": "same, provider-qualified spelling"},
-    {"alias": "gemini-3.5-flash", "target": "google/gemini-3.6-flash", "why": "Google routes gemini-3.5-flash to gemini-3.6-flash"},
-    {"alias": "google/gemini-3.5-flash", "target": "google/gemini-3.6-flash", "why": "same, provider-qualified spelling"},
+    {"alias": "gemini-flash", "target": "google/gemini-3.8-flash", "why": "an Aegis shorthand, not a Google model id; was google/gemini-2.5-flash, which new users can no longer call; 3.8 Flash is Google's recommended Flash"},
     {"alias": "claude-opus-4-5-20251101", "target": "anthropic/claude-opus-4-5", "why": "Anthropic snapshot id"},
     {"alias": "claude-sonnet-4-5-20250929", "target": "anthropic/claude-sonnet-4-5", "why": "Anthropic snapshot id"},
     {"alias": "claude-haiku-4-5-20251001", "target": "anthropic/claude-haiku-4-5", "why": "Anthropic snapshot id"},
     {"alias": "claude-3-5-sonnet", "target": "anthropic/claude-sonnet-4-5", "why": "retired 2025-10-28; kept on Sonnet 4.5, itself retiring 2026-11-30 — repoint to anthropic/claude-sonnet-5-5 before then (audit PQ-013)"}
+  ],
+  "price_aliases": [
+    {"id": "google/gemini-flash-latest", "display_name": "Gemini Flash latest (floating alias)", "priced_as": "google/gemini-3.6-flash",
+     "why": "changelog 2026-05-19: gemini-flash-latest points at gemini-3.5-flash; 2026-10-08: Google routes gemini-3.5-flash requests to gemini-3.6-flash. Sent to Google as requested."},
+    {"id": "google/gemini-pro-latest", "display_name": "Gemini Pro latest (floating alias)", "priced_as": "google/gemini-3.1-pro-preview",
+     "why": "changelog 2026-01-21: gemini-pro-latest switched to gemini-3-pro-preview; 2026-03-09: gemini-3-pro-preview now points to gemini-3.1-pro-preview. The models page says a -latest alias is hot-swapped with each new release of a model variation, so its current target is not documented (ASSUMPTION). Sent to Google as requested (never re-dispatched), priced at the documented target, which is also at or above Gemini 4 Argon until Argon's 2026-12-01 increase."},
+    {"id": "google/gemini-flash-lite-latest", "display_name": "Gemini Flash-Lite latest (floating alias)", "priced_as": "google/gemini-3.5-flash-lite",
+     "why": "not mentioned in the changelog or on the models page. Sent to Google as requested, priced at the more expensive of the two current Flash-Lite models (3.5 at $0.30/$2.50, 3.1 at $0.25/$1.50) so that it is never under-billed; model discovery had priced it at $0.10/$0.40."},
+    {"id": "google/gemini-3.5-flash", "display_name": "Gemini 3.5 Flash (deprecated)", "priced_as": "google/gemini-3.6-flash",
+     "why": "deprecated 2026-10-08; Google routes its requests to gemini-3.6-flash and no longer lists its own price. Sent to Google as requested."}
   ]
 }

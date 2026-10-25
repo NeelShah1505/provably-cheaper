@@ -187,9 +187,11 @@ You should see all 5 containers in **healthy** / **running** state:
 
 ---
 
-## Step 6: Seed Database & Pricing Tables
+## Step 6: Seed Database (development data only)
 
-The database migrations run automatically on gateway startup. Now populate model pricing and bootstrap data:
+The database migrations run automatically on gateway startup, and they write the model
+pricing table (migration 0027 carries the providers' 2026-10-25 prices). Nothing else is
+needed for pricing. To add development bootstrap data:
 
 ```bash
 docker exec -i $(docker compose -f infra/docker-compose.self-hosted.yml ps -q postgres) \
@@ -199,8 +201,12 @@ docker exec -i $(docker compose -f infra/docker-compose.self-hosted.yml ps -q po
 This creates:
 - **Default Organization**: `Development Org`
 - **Initial Admin User**: `dev@aegis.local` / `aegis-development-password`
-- **Pre-configured Test Key**: `aegis_sk_dev_test_key_00000000000000000000000000000000000000000000`
-- **Model Pricing Table**: Exact micro-cent pricing for 30+ models (OpenAI, Anthropic, Gemini, DeepSeek, etc.).
+- **Pre-configured Test Key**: `aegis_sk_devdevdevdevdevdevdevdevdevdevdevdevdev` (the key `scripts/seed.sql` actually creates)
+
+These credentials are published in the file: skip this step on any server real users can
+reach. The script no longer touches prices. It used to rewrite the pricing table, and run
+after the migrations it put the 2026-09-21 prices back and re-activated models their
+providers have shut down.
 
 ---
 

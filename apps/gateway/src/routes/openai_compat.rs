@@ -2586,12 +2586,13 @@ async fn stream_chat(
 
         // Meter after the stream closes. This runs even when the client has already
         // disconnected, because the provider tokens were produced and are billable.
-        let tokens = final_usage.unwrap_or(TokenUsage {
-            input_tokens: estimated_input,
-            output_tokens: (output_chars / 4).max(1),
-            estimated: true,
-            ..Default::default()
-        });
+        // Whatever the provider did not report is estimated and flagged — a stream whose
+        // usage was all zeros used to be metered at $0 as exact (pricing audit PQ-006).
+        let tokens = usage::stream_usage_or_estimate(
+            &final_usage.unwrap_or_default(),
+            estimated_input,
+            output_chars,
+        );
 
         let actual_cost = state_for_stream
             .pricing()
@@ -3026,64 +3027,7 @@ pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> R
 
     let now = chrono::Utc::now().timestamp();
     let mut seen_ids = std::collections::HashSet::new();
-    let mut models: Vec<serde_json::Value> = Vec::new();
-    let pricing = state.pricing();
-
-    for m in pricing
-        .all()
-        .filter(|m| ceiling.is_none_or(|ceiling| m.tier <= ceiling))
-        .filter(|m| match &allowlist {
-            None => true,
-            Some(allowed) => allowed.iter().any(|a| {
-                let a = a.trim();
-                a == "*"
-                    || a == m.model_id
-                    || a == m.bare_name()
-                    || a == m.provider
-                    || a == format!("{}/*", m.provider)
-                    || (a.ends_with("/*") && m.model_id.starts_with(&a[..a.len() - 1]))
-            }),
-        })
-    {
-        // Every price the invoice uses — cached input, cache writes, the long-context band
-        // — not just the two headline rates (pricing audit PQ-007).
-        let mut aegis = serde_json::Map::new();
-        aegis.insert("tier".into(), m.tier.as_str().into());
-        aegis.insert("display_name".into(), m.display_name.clone().into());
-        aegis.insert("context_window".into(), m.context_window.into());
-        aegis.insert("supports_tools".into(), m.supports_tools.into());
-        aegis.insert("supports_vision".into(), m.supports_vision.into());
-        aegis.extend(m.price_fields());
-        let aegis = serde_json::Value::Object(aegis);
-
-        if seen_ids.insert(m.model_id.clone()) {
-            models.push(serde_json::json!({
-                "id": m.model_id,
-                "object": "model",
-                "owned_by": m.provider,
-                "created": now,
-                "aegis": aegis,
-            }));
-        }
-
-        // Also expose bare names (e.g. "gpt-4o", "claude-3-5-sonnet") so tools like Cline
-        // that query without provider prefixes see and autocomplete them directly. Only
-        // when the bare name actually resolves to this model: a bare name another row
-        // owns would list one model's price under a name that bills another's.
-        let bare = m.bare_name().to_string();
-        if bare != m.model_id
-            && pricing.resolve(&bare) == Some(m.model_id.as_str())
-            && seen_ids.insert(bare.clone())
-        {
-            models.push(serde_json::json!({
-                "id": bare,
-                "object": "model",
-                "owned_by": m.provider,
-                "created": now,
-                "aegis": aegis,
-            }));
-        }
-    }
+    let mut models = catalogue_models(&state.pricing(), ceiling, allowlist, now, &mut seen_ids);
 
     // Virtual routing tier models
     let virtual_models = [
@@ -3140,12 +3084,99 @@ pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> R
     Json(serde_json::json!({"object": "list", "data": models})).into_response()
 }
 
+/// The priced models of `GET /v1/models` a caller may use: active, within the plan's tier
+/// `ceiling`, and on the key's `allowlist` (`None`: unrestricted), plus any price alias the
+/// allowlist names itself. Ids it lists are added to `seen_ids`.
+fn catalogue_models(
+    pricing: &crate::metering::pricing::PricingTable,
+    ceiling: Option<crate::types::ModelTier>,
+    allowlist: Option<Vec<String>>,
+    now: i64,
+    seen_ids: &mut std::collections::HashSet<String>,
+) -> Vec<serde_json::Value> {
+    let mut models: Vec<serde_json::Value> = Vec::new();
+    // The allowlist is read exactly as the router enforces it, aliases resolved
+    // (`is_allowed_model`). A literal match here listed nothing for a key allowed
+    // `claude-3-5-sonnet` while its requests routed.
+    let allowlist_inputs = crate::engine::router::RoutingInputs {
+        allowed_models: allowlist,
+        ..Default::default()
+    };
+    // A price alias (`gemini-flash-latest`) is never offered, but a key whose allowlist
+    // names one is served it, so that key is shown it, with the prices it bills. The QA
+    // member's key allows `gemini-flash-latest` and `gemini-pro-latest`; once both were
+    // inactive its catalogue showed neither while its requests for them still worked
+    // (2026-10-25 review).
+    let named_by_allowlist = |m: &crate::metering::pricing::ModelPricing| {
+        crate::metering::pricing::is_price_alias(&m.model_id)
+            && allowlist_inputs
+                .allowed_models
+                .as_ref()
+                .is_some_and(|allowed| {
+                    allowed.iter().any(|a| {
+                        let a = a.trim();
+                        a == m.model_id || a == m.bare_name()
+                    })
+                })
+    };
+
+    for m in pricing
+        .all_including_inactive()
+        .filter(|m| m.is_active || named_by_allowlist(m))
+        .filter(|m| ceiling.is_none_or(|ceiling| m.tier <= ceiling))
+        .filter(|m| {
+            crate::engine::router::is_allowed_model(&m.model_id, &allowlist_inputs, Some(pricing))
+        })
+    {
+        // Every price the invoice uses — cached input, cache writes, the long-context band
+        // — not just the two headline rates (pricing audit PQ-007).
+        let mut aegis = serde_json::Map::new();
+        aegis.insert("tier".into(), m.tier.as_str().into());
+        aegis.insert("display_name".into(), m.display_name.clone().into());
+        aegis.insert("context_window".into(), m.context_window.into());
+        aegis.insert("supports_tools".into(), m.supports_tools.into());
+        aegis.insert("supports_vision".into(), m.supports_vision.into());
+        aegis.extend(m.price_fields());
+        let aegis = serde_json::Value::Object(aegis);
+
+        if seen_ids.insert(m.model_id.clone()) {
+            models.push(serde_json::json!({
+                "id": m.model_id,
+                "object": "model",
+                "owned_by": m.provider,
+                "created": now,
+                "aegis": aegis,
+            }));
+        }
+
+        // Also expose bare names (e.g. "gpt-4o", "claude-3-5-sonnet") so tools like Cline
+        // that query without provider prefixes see and autocomplete them directly. Only
+        // when the bare name actually resolves to this model: a bare name another row
+        // owns would list one model's price under a name that bills another's.
+        let bare = m.bare_name().to_string();
+        if bare != m.model_id
+            && pricing.resolve(&bare) == Some(m.model_id.as_str())
+            && seen_ids.insert(bare.clone())
+        {
+            models.push(serde_json::json!({
+                "id": bare,
+                "object": "model",
+                "owned_by": m.provider,
+                "created": now,
+                "aegis": aegis,
+            }));
+        }
+    }
+    models
+}
+
 /// `POST /v1/embeddings` — routed to the cheapest embedding model.
 pub async fn embeddings(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    let started = Instant::now();
     let token = match auth::extract_bearer(&headers) {
         Some(token) => token,
         None => return AegisError::Unauthorized("missing API key".into()).into_response(),
@@ -3207,13 +3238,43 @@ pub async fn embeddings(
         builder = builder.header(name, value);
     }
 
+    let provider_started = Instant::now();
     match builder.send().await {
         Ok(upstream) => {
             let status =
                 StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             let text = upstream.text().await.unwrap_or_default();
+            let provider_ms = provider_started.elapsed().as_secs_f64() * 1000.0;
             match serde_json::from_str::<serde_json::Value>(&text) {
-                Ok(json) => (status, Json(json)).into_response(),
+                Ok(json) => {
+                    // The provider billed this call, so it is metered like a chat
+                    // completion. `/v1/embeddings` used to emit no usage event at all:
+                    // every embedding was free to the customer and invisible to budgets
+                    // (2026-10-25 pricing review).
+                    if status.is_success() {
+                        let event = embedding_usage_event(
+                            &state,
+                            &auth_context,
+                            &request,
+                            &json,
+                            &model,
+                            provider.id(),
+                            started.elapsed().as_secs_f64() * 1000.0,
+                            provider_ms,
+                        );
+                        match usage::emit(state.store.as_ref(), &event).await {
+                            Ok(_) => state.metrics.record_usage_event(),
+                            Err(e) => tracing::error!(
+                                request_id = %event.request_id,
+                                org_id = %auth_context.org_id,
+                                error = %e,
+                                "usage event lost: an embedding request was served and is \
+                                 billable, but could not be persisted"
+                            ),
+                        }
+                    }
+                    (status, Json(json)).into_response()
+                }
                 Err(_) => AegisError::Provider {
                     provider: provider.id().to_string(),
                     status: 502,
@@ -3228,6 +3289,78 @@ pub async fn embeddings(
             message: e.to_string(),
         }
         .into_response(),
+    }
+}
+
+/// The usage event for one served embedding request.
+///
+/// Tokens are the provider's `usage.prompt_tokens` (OpenAI's and Mistral's shape). A
+/// response without them is billed as an estimate from the input text, flagged as one,
+/// exactly as a chat completion without usage is: never $0. Embeddings bill input only.
+///
+/// The endpoint serves the cheapest embedding model whatever the caller named, so the
+/// savings baseline is the served model's own cost: claiming the difference as savings,
+/// and a fee on it, for a substitution the caller never chose would bill them for it
+/// (ASSUMPTION, recorded for the lead).
+#[allow(clippy::too_many_arguments)]
+fn embedding_usage_event(
+    state: &AppState,
+    auth: &AuthContext,
+    request: &serde_json::Value,
+    response: &serde_json::Value,
+    served_model: &str,
+    provider: &str,
+    total_ms: f64,
+    provider_ms: f64,
+) -> UsageEvent {
+    let reported = response
+        .pointer("/usage/prompt_tokens")
+        .or_else(|| response.pointer("/usage/total_tokens"))
+        .and_then(|v| v.as_u64())
+        .filter(|&tokens| tokens > 0);
+    let tokens = TokenUsage {
+        input_tokens: reported
+            .unwrap_or_else(|| embedding_input_chars(&request["input"]) / 4)
+            .max(1),
+        estimated: reported.is_none(),
+        ..Default::default()
+    };
+    let cost = state.pricing().metered_cost(served_model, &tokens);
+    let requested_model = request["model"]
+        .as_str()
+        .unwrap_or(served_model)
+        .to_string();
+    let mut event = UsageEvent::new(
+        Uuid::new_v4(),
+        auth.org_id,
+        auth.api_key_id,
+        auth.team_id,
+        requested_model,
+        served_model.to_string(),
+        provider.to_string(),
+        tokens,
+        SavingsBreakdown::passthrough(cost),
+        total_ms.round() as u32,
+        (total_ms - provider_ms).max(0.0),
+        CacheOutcome::Skipped,
+        RoutingReason::Passthrough,
+        None,
+        200,
+    );
+    event.input_cost_mc = cost.as_i64();
+    event.region = Some(state.config.region.clone());
+    event.user_id = auth.user_id;
+    event
+}
+
+/// Characters of text in an embeddings `input`: a string or an array of strings. A token-id
+/// array counts four characters, so one estimated token, per id.
+fn embedding_input_chars(input: &serde_json::Value) -> u64 {
+    match input {
+        serde_json::Value::String(text) => text.chars().count() as u64,
+        serde_json::Value::Array(items) => items.iter().map(embedding_input_chars).sum(),
+        serde_json::Value::Number(_) => 4,
+        _ => 0,
     }
 }
 
@@ -5272,5 +5405,124 @@ mod tests {
             opened_models(&mock),
             ["mock/mock-cheap", "mock/mock-premium"]
         );
+    }
+
+    // ---------------------------------------------------------------------------------
+    // The model catalogue (pricing audit, 2026-10-25, review findings).
+    // ---------------------------------------------------------------------------------
+
+    fn runtime_pricing() -> crate::metering::pricing::PricingTable {
+        crate::metering::pricing::PricingTable::from_models(
+            crate::metering::pricing::merge_with_seed(Vec::new(), &Default::default()),
+        )
+    }
+
+    fn catalogue_ids(
+        pricing: &crate::metering::pricing::PricingTable,
+        allowlist: Option<Vec<String>>,
+    ) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        catalogue_models(pricing, None, allowlist, 0, &mut seen)
+            .into_iter()
+            .map(|m| m["id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn pq002_an_aggregator_row_never_relists_a_model_its_provider_retired() {
+        // Model discovery writes `openrouter/openai/gpt-4-turbo` for every id OpenRouter
+        // lists. Its part after the first `/` is OpenAI's own canonical id, and with the
+        // direct row retired it used to take that id over: the retired model was listed
+        // again and an explicit request for it went through OpenRouter at a placeholder.
+        let seed = runtime_pricing();
+        let direct = seed.get_exact("openai/gpt-4-turbo").unwrap().clone();
+        assert!(!direct.is_active, "retired by the pricing audit");
+        let aggregator = crate::metering::pricing::ModelPricing {
+            model_id: "openrouter/openai/gpt-4-turbo".into(),
+            provider: "openrouter".into(),
+            display_name: "OPENROUTER (openai/gpt-4-turbo)".into(),
+            input_per_mtok: MicroCents(2_500_000),
+            output_per_mtok: MicroCents(10_000_000),
+            is_active: true,
+            ..direct.clone()
+        };
+        for rows in [
+            vec![direct.clone(), aggregator.clone()],
+            vec![aggregator.clone(), direct.clone()],
+        ] {
+            let table = crate::metering::pricing::PricingTable::from_models(rows);
+            assert_eq!(
+                table.resolve("openai/gpt-4-turbo"),
+                Some("openai/gpt-4-turbo"),
+                "a canonical id always resolves to its own row"
+            );
+            assert_eq!(
+                table.cost("openai/gpt-4-turbo", 1_000, 1_000),
+                Some(MicroCents(40_000)),
+                "and bills its own price: $10/$30, not the aggregator's placeholder"
+            );
+            let ids = catalogue_ids(&table, None);
+            assert!(!ids.contains(&"openai/gpt-4-turbo".to_string()), "{ids:?}");
+            assert!(!ids.contains(&"gpt-4-turbo".to_string()), "{ids:?}");
+            assert!(ids.contains(&"openrouter/openai/gpt-4-turbo".to_string()));
+        }
+    }
+
+    #[test]
+    fn pq004_a_key_allowed_a_price_alias_is_shown_that_name_at_the_price_it_bills() {
+        // The live QA key allows `gemini-flash-latest` and `gemini-pro-latest`. Both are
+        // inactive price aliases now; the catalogue matched only active rows, so the key
+        // was shown neither while its requests for them still routed.
+        let pricing = runtime_pricing();
+        let mut seen = std::collections::HashSet::new();
+        let entries = catalogue_models(
+            &pricing,
+            None,
+            Some(vec![
+                "gemini-flash-latest".into(),
+                "google/gemini-pro-latest".into(),
+                "gpt-4-turbo".into(),
+                "claude-haiku-5-5".into(),
+            ]),
+            0,
+            &mut seen,
+        );
+        let ids: Vec<&str> = entries.iter().map(|m| m["id"].as_str().unwrap()).collect();
+        for listed in [
+            "google/gemini-flash-latest",
+            "gemini-flash-latest",
+            "google/gemini-pro-latest",
+            "gemini-pro-latest",
+            "anthropic/claude-haiku-5-5",
+            "claude-haiku-5-5",
+        ] {
+            assert!(ids.contains(&listed), "{listed} missing: {ids:?}");
+        }
+        // Shown with the price that name bills: Gemini 3.6 Flash's.
+        let flash = entries
+            .iter()
+            .find(|m| m["id"] == "gemini-flash-latest")
+            .unwrap();
+        assert_eq!(flash["aegis"]["input_cost_per_mtok_micro_cents"], 750_000);
+        assert_eq!(
+            flash["aegis"]["output_cost_per_mtok_micro_cents"],
+            3_750_000
+        );
+        // Retired, or a model the key was not allowed (3.6 Flash is what the name is priced
+        // as, not what it is dispatched as).
+        for unlisted in [
+            "openai/gpt-4-turbo",
+            "gpt-4-turbo",
+            "google/gemini-3.6-flash",
+            "gemini-3.6-flash",
+            "vertex/gemini-3.6-flash",
+        ] {
+            assert!(!ids.contains(&unlisted), "{unlisted} listed: {ids:?}");
+        }
+        assert_eq!(ids.len(), 6, "nothing outside the allowlist: {ids:?}");
+
+        // A key without an allowlist is offered no price alias: they are never offered.
+        let ids = catalogue_ids(&pricing, None);
+        assert!(!ids.iter().any(|id| id.contains("-latest")), "{ids:?}");
     }
 }

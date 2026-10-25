@@ -2705,6 +2705,96 @@ fn infer_model_pricing_row(provider: &str, raw_id: &str) -> repo::PricingRow {
     }
 }
 
+/// The `model_pricing` row model discovery writes for an id a provider's `/models` listed.
+///
+/// * The table already prices the model from a verified source — the id itself, a dated
+///   snapshot of it (`gpt-5.4-mini-2026-03-17`, `claude-haiku-4-5-20251001`) or an alias
+///   the gateway serves as it — and from the same provider: the row carries that model's
+///   verified prices, cache rates, long-context band, context window, capabilities and
+///   activity. It is the same model. Discovery used to write
+///   [`infer_model_pricing_row`]'s placeholder for it instead, and because `resolve()`
+///   matches an exact row before the dateless model, the snapshot billed that placeholder
+///   (GPT-5.4 mini at $0.40/$1.60 against $0.75/$4.50).
+/// * Otherwise, the placeholder, flagged UNVERIFIED. For OpenAI, Anthropic and Google,
+///   whose price sheets this platform verifies, it is written **inactive**: callable by
+///   name and priced, but never offered or routed until someone prices it
+///   (`docs/runbooks/pricing-update.md`). The "frontier" placeholder of $2.50/$10 is no
+///   ceiling — GPT-6 Astra is $10/$50 — so an active placeholder let the router choose a
+///   model at a fraction of what it costs (pricing audit PQ-015). ASSUMPTION: other
+///   providers keep the earlier behaviour (active, listed for clients such as Cline),
+///   because their models were not re-verified and self-hosted installs rely on it.
+/// * A model retired at its provider is written inactive either way.
+fn discovered_model_row(
+    pricing: &crate::metering::pricing::PricingTable,
+    provider: &str,
+    raw_id: &str,
+) -> repo::PricingRow {
+    use crate::metering::pricing::{is_retired, snapshot_base, UNVERIFIED};
+
+    let mut row = infer_model_pricing_row(provider, raw_id);
+    let canonical = row.model_id.clone();
+    let verified = |m: &&crate::metering::pricing::ModelPricing| {
+        m.provider == provider && !m.source.contains(UNVERIFIED) && !m.source.contains("Discovered")
+    };
+    // `get` already follows aliases and `-YYYY-MM-DD` snapshots; Anthropic's
+    // `-YYYYMMDD` snapshots need `snapshot_base`.
+    let known = pricing.get(&canonical).filter(verified).or_else(|| {
+        snapshot_base(&canonical)
+            .and_then(|base| pricing.get(base))
+            .filter(verified)
+    });
+
+    match known {
+        Some(model) => {
+            let display_name = if model.model_id == canonical {
+                model.display_name.clone()
+            } else if let Some(base) = snapshot_base(&canonical) {
+                format!(
+                    "{} (snapshot {})",
+                    model.display_name,
+                    &canonical[base.len() + 1..]
+                )
+            } else {
+                format!("{raw_id} (served as {})", model.display_name)
+            };
+            row = repo::PricingRow {
+                model_id: canonical.clone(),
+                provider: provider.to_string(),
+                display_name,
+                tier: model.tier.as_str().to_string(),
+                input_cost_per_mtok_mc: model.input_per_mtok.as_i64(),
+                output_cost_per_mtok_mc: model.output_per_mtok.as_i64(),
+                context_window: i32::try_from(model.context_window).unwrap_or(i32::MAX),
+                supports_tools: model.supports_tools,
+                supports_vision: model.supports_vision,
+                supports_chat: model.supports_chat,
+                is_active: model.is_active,
+                source: model.source.clone(),
+                cache_read_bp: model.cache.read_bp as i32,
+                cache_write_bp: model.cache.write_bp as i32,
+                long_context_threshold_tokens: model
+                    .long_context
+                    .map(|tier| tier.threshold_tokens as i64),
+                long_context_input_per_mtok_mc: model
+                    .long_context
+                    .map(|tier| tier.input_per_mtok.as_i64()),
+                long_context_output_per_mtok_mc: model
+                    .long_context
+                    .map(|tier| tier.output_per_mtok.as_i64()),
+            };
+        }
+        None => {
+            if matches!(provider, "openai" | "anthropic" | "google") {
+                row.is_active = false;
+            }
+        }
+    }
+    if is_retired(&canonical) {
+        row.is_active = false;
+    }
+    row
+}
+
 /// `POST /api/providers/:id/test`
 ///
 /// Sends a one-token completion to confirm the stored key actually works. Customers
@@ -2835,12 +2925,15 @@ pub async fn test_provider(
             }
         }
 
-        // 3. Batch upsert all discovered models into model_pricing so they are immediately
-        // reachable, listed on the dashboard, and returned by /v1/models to clients like Cline
+        // 3. Record every discovered model in model_pricing so it is reachable by name. A
+        // model the table already prices is recorded at its verified price; an unknown one
+        // gets a flagged placeholder, and is offered only where `discovered_model_row` says
+        // so. Existing rows are never touched (pricing audit PQ-015).
         if !candidates.is_empty() {
+            let pricing = state.pricing();
             let rows: Vec<repo::PricingRow> = candidates
                 .iter()
-                .map(|id| infer_model_pricing_row(&credential.provider, id))
+                .map(|id| discovered_model_row(&pricing, &credential.provider, id))
                 .collect();
             let _ = repo::batch_upsert_discovered_models(pool, &rows).await;
             let _ = crate::workers::pricing_refresh::refresh_once(&state).await;
@@ -5128,6 +5221,69 @@ mod tests {
 
         assert_eq!(flagship.tier, "frontier");
         assert!(flagship.supports_chat);
+    }
+
+    fn runtime_pricing() -> crate::metering::pricing::PricingTable {
+        crate::metering::pricing::PricingTable::from_models(
+            crate::metering::pricing::merge_with_seed(Vec::new(), &Default::default()),
+        )
+    }
+
+    #[test]
+    fn pq015_a_discovered_snapshot_of_a_verified_model_carries_its_verified_price() {
+        // Discovery wrote `openai/gpt-5.4-mini-2026-03-17` at the $0.60/$2.40 placeholder
+        // (0023 later made it $0.40/$1.60); the model bills $0.75/$4.50, and an exact row
+        // wins over the dateless model in `resolve()`.
+        let pricing = runtime_pricing();
+        let row = discovered_model_row(&pricing, "openai", "gpt-5.4-mini-2026-03-17");
+        assert_eq!(row.model_id, "openai/gpt-5.4-mini-2026-03-17");
+        assert_eq!(
+            (row.input_cost_per_mtok_mc, row.output_cost_per_mtok_mc),
+            (750_000, 4_500_000)
+        );
+        assert_eq!(row.cache_read_bp, 1_000, "10% cache reads, as the model");
+        assert_eq!(row.context_window, 400_000);
+        assert_eq!(row.display_name, "GPT-5.4 mini (snapshot 2026-03-17)");
+        assert!(row.is_active);
+        assert!(!row.source.contains(crate::metering::pricing::UNVERIFIED));
+
+        // Anthropic's compact dates, and the long-context band travels with the price.
+        let haiku = discovered_model_row(&pricing, "anthropic", "claude-haiku-4-5-20251001");
+        assert_eq!(
+            (haiku.input_cost_per_mtok_mc, haiku.output_cost_per_mtok_mc),
+            (1_000_000, 5_000_000)
+        );
+        assert_eq!(haiku.cache_write_bp, 12_500);
+        let astra = discovered_model_row(&pricing, "openai", "gpt-6-astra-2026-09-30");
+        assert_eq!(astra.long_context_threshold_tokens, Some(272_000));
+        assert_eq!(astra.long_context_input_per_mtok_mc, Some(20_000_000));
+    }
+
+    #[test]
+    fn pq015_an_unknown_model_from_a_verified_provider_is_recorded_inactive() {
+        // No verified price exists, and the placeholder is far below a frontier model's
+        // real price: callable by name, flagged, never offered or routed.
+        let pricing = runtime_pricing();
+        let row = discovered_model_row(&pricing, "openai", "gpt-7-preview");
+        assert!(!row.is_active);
+        assert!(row.source.contains(crate::metering::pricing::UNVERIFIED));
+
+        // A model shut down at its provider is recorded inactive too, snapshot or not.
+        for (provider, id) in [
+            ("openai", "o4-mini-2025-04-16"),
+            ("openai", "gpt-4-turbo"),
+            ("google", "gemini-2.5-flash"),
+            ("anthropic", "claude-3-5-haiku-20241022"),
+        ] {
+            assert!(
+                !discovered_model_row(&pricing, provider, id).is_active,
+                "{provider}/{id}"
+            );
+        }
+
+        // Providers this platform does not verify keep the earlier behaviour (ASSUMPTION):
+        // listed for clients that autocomplete from /v1/models.
+        assert!(discovered_model_row(&pricing, "zai", "glm-9-preview").is_active);
     }
 
     #[tokio::test]

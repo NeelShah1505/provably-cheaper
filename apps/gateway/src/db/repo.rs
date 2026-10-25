@@ -3154,24 +3154,37 @@ pub async fn upsert_pricing(pool: &PgPool, row: &PricingRow) -> Result<()> {
     tx.commit().await.map_err(AegisError::Database)
 }
 
-/// Batch upsert discovered models into model_pricing, ensuring new models are persisted and active.
+/// Insert the models a credential test discovered; returns how many rows were new.
+///
+/// A model that already has a current row is left exactly as it is. On conflict this used
+/// to set `is_active = true` and overwrite the capability flags with
+/// `management::infer_model_pricing_row`'s guesses from the model's name, so every
+/// credential test re-activated rows a migration had retired (0026's Gemini 2.5, 0027's
+/// shut-down OpenAI models) and undid verified flags — vision off on GPT-4.1, Claude Haiku
+/// 5.5 and Fable 5.1, tools off on GPT-5 nano — after which vision and tool requests could
+/// no longer route to those models (pricing audit PQ-015). An existing row records a
+/// decision a migration, an operator or a price sheet made; a model's name is not better
+/// information.
+///
+/// Every pricing column is written, cache rates and the long-context band included: a new
+/// row for a dated snapshot carries its model's verified rates
+/// (`management::discovered_model_row`), and an `INSERT` naming fewer columns would reset
+/// them to "no discount, no band".
 pub async fn batch_upsert_discovered_models(pool: &PgPool, models: &[PricingRow]) -> Result<usize> {
     if models.is_empty() {
         return Ok(0);
     }
-    let mut count = 0;
+    let mut inserted = 0;
     for row in models {
         let res = sqlx::query(
             "INSERT INTO model_pricing
                 (model_id, provider, display_name, tier, input_cost_per_mtok_mc,
                  output_cost_per_mtok_mc, context_window, supports_tools, supports_vision,
-                 supports_chat, is_active, source)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-             ON CONFLICT (model_id) WHERE effective_to IS NULL DO UPDATE SET
-                 is_active = true,
-                 supports_chat = EXCLUDED.supports_chat,
-                 supports_tools = EXCLUDED.supports_tools,
-                 supports_vision = EXCLUDED.supports_vision",
+                 supports_chat, is_active, source, cache_read_bp, cache_write_bp,
+                 long_context_threshold_tokens, long_context_input_per_mtok_mc,
+                 long_context_output_per_mtok_mc)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+             ON CONFLICT (model_id) WHERE effective_to IS NULL DO NOTHING",
         )
         .bind(&row.model_id)
         .bind(&row.provider)
@@ -3185,14 +3198,25 @@ pub async fn batch_upsert_discovered_models(pool: &PgPool, models: &[PricingRow]
         .bind(row.supports_chat)
         .bind(row.is_active)
         .bind(&row.source)
+        .bind(row.cache_read_bp)
+        .bind(row.cache_write_bp)
+        .bind(row.long_context_threshold_tokens)
+        .bind(row.long_context_input_per_mtok_mc)
+        .bind(row.long_context_output_per_mtok_mc)
         .execute(pool)
         .await;
 
-        if res.is_ok() {
-            count += 1;
+        match res {
+            Ok(done) => inserted += done.rows_affected() as usize,
+            // One bad row (a CHECK constraint, an over-long id) must not stop the others.
+            Err(e) => tracing::warn!(
+                model = %row.model_id,
+                error = %e,
+                "a discovered model could not be recorded in model_pricing"
+            ),
         }
     }
-    Ok(count)
+    Ok(inserted)
 }
 
 /// Replace the entire `openrouter_pricing_reference` snapshot with `rows`.

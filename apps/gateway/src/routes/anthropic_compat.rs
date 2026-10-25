@@ -864,11 +864,10 @@ async fn stream_messages(
             }
         }
 
-        let final_output = if stream_usage.output_tokens > 0 {
-            stream_usage.output_tokens
-        } else {
-            (output_chars / 4).max(1)
-        };
+        // What this stream is metered at, estimating whatever the provider did not report
+        // (pricing audit PQ-006); the closing `message_delta` reports the same output count.
+        let tokens = usage::stream_usage_or_estimate(&stream_usage, estimated_input, output_chars);
+        let final_output = tokens.output_tokens;
 
         // A stream that failed partway ends on its `error` event, as Anthropic's own API
         // ends one. It gets no closing `message_delta`, whose `end_turn` would claim the
@@ -897,23 +896,8 @@ async fn stream_messages(
             )));
         }
 
-        // Meter after the stream closes. This runs even if the client disconnected: the
-        // provider produced those tokens and they are billable.
-        // A reported prompt is one with any input at all — uncached, cache reads or cache
-        // writes. A fully cached prompt can report `input_tokens: 0`, and estimating the
-        // whole prompt on top of its 8,000 reported cache reads would bill it twice.
-        let input_reported = stream_usage.total_input() > 0;
-        let tokens = TokenUsage {
-            input_tokens: if input_reported {
-                stream_usage.input_tokens
-            } else {
-                estimated_input
-            },
-            output_tokens: final_output,
-            cached_input_tokens: stream_usage.cached_input_tokens,
-            cache_write_tokens: stream_usage.cache_write_tokens,
-            estimated: !input_reported || stream_usage.output_tokens == 0,
-        };
+        // Metered after the stream closes (`tokens`, above). This runs even if the client
+        // disconnected: the provider produced those tokens and they are billable.
 
         // Cache the assembled streaming response if the stream completed cleanly
         let cache_outcome = if stream_error.is_none() {
