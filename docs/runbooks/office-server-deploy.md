@@ -194,10 +194,11 @@ pricing table (migration 0028 carries the providers' 2026-10-25 prices). Nothing
 needed for pricing. **Do not run `scripts/seed.sql` on a server.** It no longer touches
 prices: it used to rewrite the pricing table, and run after the migrations it put the
 2026-09-21 prices back and re-activated models their providers have shut down. All it still
-does is create a development organisation, user and API key, and only when run with
-`-v i_am_local_dev=yes`, because their credentials are published in this repository: on a
-server they would be a platform-admin login anyone can read (decision D-022). Never pass
-`-v i_am_local_dev=yes` on a server.
+does is create a development organisation, user and API key, whose credentials are published
+in this repository: on a server they would be a platform-admin login anyone can read
+(decision D-022). It refuses to run without `-v i_am_local_dev=yes` or on a database not
+named like a local one (`aegis_dev`, `aegis_test*`, ...). Never pass `-v i_am_local_dev=yes`
+on a server.
 
 Instead, create the first owner:
 

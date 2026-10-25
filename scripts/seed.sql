@@ -1,8 +1,26 @@
--- Development seed data.
+-- Development seed data — LOCAL DEV/TEST DATABASES ONLY; it refuses to run anywhere else.
 --
---   psql "$DATABASE_URL" -f scripts/seed.sql
+--   createdb aegis_dev     # once; point the gateway's DATABASE_URL at it and start it
+--   psql "postgres://<user>@localhost:5432/aegis_dev" -v i_am_local_dev=yes -f scripts/seed.sql
 --
--- Creates one organisation, one owner and one API key, for local development.
+-- Creates one organisation, one owner and one API key, for local development. The owner,
+-- dev@aegis.local, is a PLATFORM ADMIN whose password is printed in this file, and the key's
+-- plaintext is printed too. Both are on every remote, so on any database other people can
+-- reach they let anyone in, the account as a platform admin (D-022, FA-021). Migration 0030
+-- revokes the key and disables the account where they already exist, but it runs once, at
+-- the first gateway start, and the deploy runbooks used to run this script after that, so
+-- the guard has to live here too.
+--
+-- It refuses to run — with a non-zero exit, before it writes anything — unless BOTH hold,
+-- exactly like scripts/dev-demo-accounts.sql (audit A-001):
+--   1. you confirm on the command line that the target is local (`-v i_am_local_dev=yes`);
+--   2. the target database is named like a local dev or test one: `aegis_dev`,
+--      `aegis_local`, `aegis_e2e*` or `aegis_test*`.
+--
+-- Plain `aegis` is refused on purpose. It is the name the deploy runbooks give the
+-- PRODUCTION database (docs/runbooks/deploy.md, office-server-deploy.md), so a name check
+-- that admitted it would admit production; and locally it is the development database
+-- that holds real data, which scripts never write to (docs/decisions.md D-004).
 --
 -- # No prices here
 --
@@ -25,23 +43,26 @@
 -- made the model_pricing INSERT fail, and the script still exited 0.
 \set ON_ERROR_STOP on
 
-BEGIN;
-
 -- ============================================================================
 -- DEVELOPMENT ORGANISATION (local development databases only)
 -- ============================================================================
 --
--- The account below is a PLATFORM ADMIN whose password is printed in this file, and the
--- key's plaintext is printed too. Both are on every remote, so on any database other people
--- can reach they let anyone in, the account as a platform admin (D-022, FA-021). Migration
--- 0030 revokes the key and disables the account where they already exist, but it runs once,
--- at the first gateway start, and the deploy runbooks ran this script after that, so the
--- guard has to live here: without `-v i_am_local_dev=yes` this section is skipped and only
--- the rest of the script runs, exactly like scripts/dev-demo-accounts.sql.
---
---   psql "$DATABASE_URL" -v i_am_local_dev=yes -f scripts/seed.sql
+-- The two refusals described in the header. Each raises a SQL error: under ON_ERROR_STOP
+-- that stops psql with exit status 3 before anything is written, where `\quit` alone
+-- would exit 0 and look like success to a calling script.
 \if :{?i_am_local_dev}
 SELECT CASE WHEN :'i_am_local_dev' = 'yes' THEN 1 ELSE 1 / 0 END AS confirmed_local_dev;
+
+-- The flag says the operator believes the target is local; the name catches the case
+-- where they are wrong (audit A-001 class).
+DO $$
+BEGIN
+    IF NOT current_database() ~ '^aegis_(dev|local|e2e[a-z0-9_]*|test[a-z0-9_]*)$' THEN
+        RAISE EXCEPTION 'scripts/seed.sql: refusing to seed %, which is not named like a local development or test database (aegis_dev, aegis_local, aegis_e2e*, aegis_test*)', current_database();
+    END IF;
+END $$;
+
+BEGIN;
 
 -- Idempotent: re-running the seed must not create a second copy of everything.
 INSERT INTO users (id, email, name, password_hash, email_verified_at, is_admin)
@@ -99,12 +120,12 @@ VALUES (
     600
 )
 ON CONFLICT (id) DO NOTHING;
-\echo 'Local development data: Development Org, its owner dev@aegis.local (platform admin) and the development API key.'
-\else
-\echo 'Skipped the development organisation, user and API key: their credentials are published in this file. On a local development database only, pass -v i_am_local_dev=yes.'
-\endif
-
 COMMIT;
+\echo 'Local development data: Development Org, its owner (platform admin) and the development API key.'
+\else
+\echo 'Refusing to run: scripts/seed.sql is for LOCAL development databases only (see its header). If this really is one, pass -v i_am_local_dev=yes.'
+DO $$ BEGIN RAISE EXCEPTION 'scripts/seed.sql: target not confirmed as a local database (-v i_am_local_dev=yes)'; END $$;
+\endif
 
 -- A visible reminder, printed at the end of the run.
 DO $$

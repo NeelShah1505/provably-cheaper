@@ -759,7 +759,8 @@ mod tests {
     /// admin came back, for good, on every fresh server. Everything that creates an account,
     /// an organisation, a membership or a key must
     /// therefore sit inside the `\if :{?i_am_local_dev}` guard, behind the explicit `= 'yes'`
-    /// confirmation, so that a run on a server loads only the rest of the script.
+    /// confirmation (and the database-name check), so that a run on a server writes none of
+    /// it: without the flag the script refuses to run.
     #[test]
     fn seed_sql_creates_credentials_only_behind_the_local_dev_guard() {
         let seed_sql_path =

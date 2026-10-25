@@ -116,8 +116,10 @@ may carry `UNVERIFIED`; price or retire any that does before customer traffic re
 #### The first owner signs up
 
 No account exists yet, and none is seeded: `scripts/seed.sql` creates its development
-organisation, user and API key only when run with `-v i_am_local_dev=yes`, because their
-credentials are published in this repository (decision D-022). Never pass that flag here.
+organisation, user and API key only on a local development database, because their
+credentials are published in this repository (decision D-022). It refuses to run without
+`-v i_am_local_dev=yes` or on a database not named like a local one (`aegis_dev`,
+`aegis_test*`, ...). Never pass that flag here.
 Instead, the first owner signs up through the dashboard (`/signup`), which creates their
 account and an organisation they own. Platform admin (`/api/admin/*`, every organisation's
 data) is never granted through the API; grant it to that one account in the database:

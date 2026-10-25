@@ -3429,14 +3429,6 @@ async fn a016_a_stalled_byok_stream_is_cut_with_an_error_and_never_cached() {
 // A-001 class — SQL seeds that create logins with passwords published in this repository
 // ---------------------------------------------------------------------------------------
 
-/// SQL scripts that track Q (pricing) owned when this check was written, so their guard
-/// could not land with it. Each entry must be removed once its guard lands — the check
-/// fails while a guarded script is still listed, so the exemption cannot outlive the fix.
-/// `scripts/seed.sql` needs the same guard as `scripts/dev-demo-accounts.sql`: the header
-/// warning, the `-v i_am_local_dev` flag and the `current_database()` name check, all
-/// before its first write (or its dev account and key move out of it).
-const A001_GUARD_PENDING_IN_ANOTHER_TRACK: &[&str] = &["seed.sql"];
-
 /// `scripts/seed.sql` creates a platform admin (`is_admin`, cross-tenant access to
 /// `/api/admin`) and an API key, and `scripts/dev-demo-accounts.sql` re-enables ten demo
 /// accounts — every credential written into this repository, the hole migration 0019
@@ -3450,7 +3442,6 @@ fn a001_sql_seeds_with_published_credentials_refuse_to_run_outside_local_databas
     let scripts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
     let name_check = regex::Regex::new(r"current_database\(\)\s*~\s*'([^']+)'").unwrap();
     let mut checked = Vec::new();
-    let mut pending_but_guarded = Vec::new();
     for entry in std::fs::read_dir(&scripts).expect("scripts/ directory") {
         let path = entry.expect("directory entry").path();
         if path.extension().and_then(|e| e.to_str()) != Some("sql") {
@@ -3491,16 +3482,6 @@ fn a001_sql_seeds_with_published_credentials_refuse_to_run_outside_local_databas
             let at = c.get(0).unwrap().start();
             (at, c[1].to_string())
         });
-        let guarded = matches!(flag, Some(at) if at < first_write)
-            && matches!(&name_pattern, Some((at, _)) if *at < first_write);
-
-        if A001_GUARD_PENDING_IN_ANOTHER_TRACK.contains(&name.as_str()) {
-            if guarded {
-                pending_but_guarded.push(name);
-            }
-            continue;
-        }
-
         let header: String = text
             .lines()
             .take_while(|line| line.trim_start().starts_with("--") || line.trim().is_empty())
@@ -3563,16 +3544,13 @@ fn a001_sql_seeds_with_published_credentials_refuse_to_run_outside_local_databas
         }
         checked.push(name);
     }
-    assert!(
-        pending_but_guarded.is_empty(),
-        "{pending_but_guarded:?} now carry their local-only guards: remove them from \
-         A001_GUARD_PENDING_IN_ANOTHER_TRACK so this check covers them"
-    );
-    assert!(
-        checked.iter().any(|name| name == "dev-demo-accounts.sql"),
-        "scripts/dev-demo-accounts.sql carries a published password and must be covered \
-         here; checked: {checked:?}"
-    );
+    for covered in ["dev-demo-accounts.sql", "seed.sql"] {
+        assert!(
+            checked.iter().any(|name| name == covered),
+            "scripts/{covered} carries a published credential and must be covered here; \
+             checked: {checked:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------
