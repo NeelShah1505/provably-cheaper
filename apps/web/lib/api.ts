@@ -13,11 +13,27 @@
  * "Request failed with status 402".
  */
 
+/**
+ * `NEXT_PUBLIC_AEGIS_API_URL` without trailing slashes, or `undefined` when it is unset or
+ * empty.
+ *
+ * Every caller appends a path that starts with `/`, so `https://api.example.com/` would
+ * send every call to `//api/...`, which the gateway's router does not match, and the
+ * dashboard would look logged out (ST11 review). A trailing slash is an easy thing to
+ * paste and harmless once dropped, so it is normalised here rather than refused; values
+ * that cannot be repaired (whitespace, a query string, an IPv6 host) fail the build in
+ * `gatewayUrlProblem()` (lib/security-headers.ts).
+ */
+function configuredApiUrl(): string | undefined {
+  return process.env.NEXT_PUBLIC_AEGIS_API_URL?.replace(/\/+$/, "") || undefined;
+}
+
 /** Base URL of the gateway. */
 export function getApiUrl(): string {
   if (typeof window !== "undefined") {
-    if (process.env.NEXT_PUBLIC_AEGIS_API_URL) {
-      return process.env.NEXT_PUBLIC_AEGIS_API_URL;
+    const configured = configuredApiUrl();
+    if (configured) {
+      return configured;
     }
     const hostname = window.location.hostname;
     const protocol = window.location.protocol;
@@ -25,11 +41,10 @@ export function getApiUrl(): string {
     // This ensures requests remain same-site so SameSite=Lax session cookies are preserved.
     return `${protocol}//${hostname}:8080`;
   }
-  return process.env.NEXT_PUBLIC_AEGIS_API_URL ?? "http://localhost:8080";
+  return configuredApiUrl() ?? "http://localhost:8080";
 }
 
-export const API_URL =
-  process.env.NEXT_PUBLIC_AEGIS_API_URL ?? "http://localhost:8080";
+export const API_URL = configuredApiUrl() ?? "http://localhost:8080";
 
 /** The gateway error envelope, per MASTER_BUILD.md Part 12. */
 export interface ApiErrorBody {

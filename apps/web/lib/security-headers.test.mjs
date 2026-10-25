@@ -216,10 +216,22 @@ test("a035 a gateway URL the policy cannot express is a build error that says wh
     "http://10.0.0.5:7006",
     "http://localhost:8080",
     "https://aegis.example.com/some/prefix",
+    // getApiUrl() drops a trailing slash, so neither of these sends calls to `//api/...`.
+    "https://api.aegis.example.com/",
+    "https://aegis.example.com/some/prefix/",
   ]) {
     assert.equal(gatewayUrlProblem(ok), null, String(ok));
   }
   const problems = {
+    // new URL() would trim these and the policy would look right, while fetch gets the raw
+    // value and throws on every call (ST11 review).
+    "https://api.aegis.example.com ": /whitespace/,
+    " https://api.aegis.example.com": /whitespace/,
+    "https://api.aegis.example.com\n": /whitespace/,
+    "https://api.aegis\t.example.com": /whitespace/,
+    "https://api.aegis.example.com?region=eu": /query string or a fragment/,
+    "https://api.aegis.example.com#gateway": /query string or a fragment/,
+    "https://api.aegis.example.com/?": /query string or a fragment/,
     "http://[::1]:8080": /IPv6 literal/,
     "https://[2001:db8::5]": /IPv6 literal/,
     "api.aegis.example.com": /not an absolute URL/,
@@ -254,6 +266,9 @@ test("a035 next.config.ts refuses to load with a gateway URL the policy cannot e
       encoding: "utf8",
     });
   assert.match(run("http://[2001:db8::5]:8080"), /REFUSED NEXT_PUBLIC_AEGIS_API_URL cannot be.*IPv6 literal/);
+  // A CI variable pasted with a trailing space used to load, and ship a dashboard whose
+  // every gateway call threw in the browser.
+  assert.match(run("https://api.aegis.example.com "), /REFUSED NEXT_PUBLIC_AEGIS_API_URL cannot be.*whitespace/);
   assert.match(run("https://api.aegis.example.com"), /LOADED/);
 });
 

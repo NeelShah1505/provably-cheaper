@@ -119,6 +119,20 @@ export function gatewayUrlProblem(apiUrl: string | undefined): string | null {
   } catch {
     return "it is not an absolute URL (expected something like https://api.example.com)";
   }
+  // Checked on the raw string: `new URL()` strips leading and trailing spaces, and tabs
+  // and newlines anywhere, so the policy would come out right while `getApiUrl()` hands
+  // the raw value to fetch, which then throws on every call. A variable pasted with a
+  // trailing space would ship exactly the silent failure this check exists to stop
+  // (ST11 review).
+  if (/\s/.test(apiUrl)) {
+    return "it contains whitespace (a space, tab or newline, often from a pasted CI variable)";
+  }
+  // Every caller appends a path (`${getApiUrl()}/api/...`), which would land inside a
+  // query string or fragment and never reach the gateway's routes. Also on the raw
+  // string: a bare `?` or `#` parses to an empty `search` or `hash`.
+  if (/[?#]/.test(apiUrl)) {
+    return "it has a query string or a fragment, and every path the dashboard appends would land inside it";
+  }
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     return `it uses ${url.protocol}, and the dashboard reaches the gateway over http or https only`;
   }
