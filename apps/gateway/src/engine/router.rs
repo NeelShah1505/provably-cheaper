@@ -533,8 +533,11 @@ impl Router {
         }
     }
 
-    /// Passthrough, unless the org's plan forbids the requested model outright — in which
-    /// case fall to the best model the plan does allow rather than returning an error.
+    /// Passthrough, unless the requested model cannot be served as asked. When only the
+    /// organisation's credentials cannot reach it (`credential_gap`), the cheapest
+    /// reachable model at its tier or above serves it; when the plan forbids it outright,
+    /// the key's allow-list excludes it or its provider's circuit is open, the best model
+    /// that is allowed — rather than returning an error.
     #[allow(clippy::too_many_arguments)]
     fn passthrough_capped(
         &self,
@@ -587,21 +590,48 @@ impl Router {
         }
 
         let ceiling = inputs.plan_tier_ceiling.unwrap_or(ModelTier::Frontier);
-        let fallback = pricing
-            .all()
-            .filter(|m| m.tier <= ceiling)
-            .filter(|m| PricingTable::satisfies(m, requirements))
-            .filter(|m| is_allowed_model(&m.model_id, inputs, Some(pricing)))
-            .filter(|m| is_reachable(m, pricing, inputs))
-            .filter(|m| health.is_available(&m.provider))
-            // Best available, not cheapest: the caller asked for something they cannot
-            // have, so give them the closest thing rather than the weakest.
-            .max_by(|a, b| {
+        let permitted = || {
+            pricing
+                .all()
+                .filter(move |m| m.tier <= ceiling)
+                .filter(move |m| PricingTable::satisfies(m, requirements))
+                .filter(move |m| is_allowed_model(&m.model_id, inputs, Some(pricing)))
+                .filter(move |m| is_reachable(m, pricing, inputs))
+                .filter(move |m| health.is_available(&m.provider))
+        };
+        // The plan, the key's allow-list and the provider's health all permit the model;
+        // only the organisation's credentials cannot reach it (no key for its provider, the
+        // key's listing lacks it, or the provider answered "no such model" for it). Serve
+        // the cheapest reachable model at its tier or above — the rule the fallback chain's
+        // alternates follow (`openai_compat::alternates_for`): never weaker than what was
+        // asked for, and never dearer than it needs to be. The "best available" rule below
+        // served such a request on the most expensive model the org could reach — a
+        // $0.30 / $2.50 Flash request billed at $10 / $50 for a day after one 404, for every
+        // pooled org at once under the `pool` scope, past a budget reservation projected
+        // on the requested model (fix round 2 review; "never route up", above).
+        let like_for_like = if allowed_by_plan && allowed_by_list && provider_up {
+            permitted()
+                .filter(|m| m.tier >= requested.tier)
+                .min_by(|a, b| {
+                    a.blended_per_mtok()
+                        .cmp(&b.blended_per_mtok())
+                        .then_with(|| a.model_id.cmp(&b.model_id))
+                })
+        } else {
+            None
+        };
+        // Otherwise — above the plan's tier, outside the allow-list, a provider whose
+        // circuit is open, or nothing reachable at the requested tier — the best available
+        // model, not the cheapest: the caller asked for something they cannot have, so give
+        // them the closest thing rather than the weakest.
+        let fallback = like_for_like.or_else(|| {
+            permitted().max_by(|a, b| {
                 a.tier
                     .cmp(&b.tier)
                     .then_with(|| a.blended_per_mtok().cmp(&b.blended_per_mtok()))
                     .then_with(|| b.model_id.cmp(&a.model_id))
-            });
+            })
+        });
 
         match fallback {
             Some(model) => Ok(RoutingDecision {
@@ -927,27 +957,38 @@ fn substitution_explanation(
             requested.model_id, requested.provider, served.model_id
         );
     }
+    // Within the plan and the allow-list, a credential gap is served by the cheapest
+    // reachable model at the requested tier or above (`passthrough_capped`); the wording
+    // says which rule chose it.
+    let chosen = if allowed_by_plan && allowed_by_list && served.tier >= requested.tier {
+        format!(
+            "the cheapest model your keys can reach at its tier or above, {}",
+            served.model_id
+        )
+    } else {
+        format!("the best model your keys can reach, {}", served.model_id)
+    };
     match credential_gap {
         Some(Unreachable::NotListedByProvider) => {
             return format!(
                 "{} is not in the model list {} returns for your organisation's key, so this \
-                 request was served by the best model your keys can reach, {}.",
-                requested.model_id, requested.provider, served.model_id
+                 request was served by {chosen}.",
+                requested.model_id, requested.provider
             );
         }
         Some(Unreachable::Unavailable) => {
             return format!(
                 "{} answered in the last 24 hours that {} does not exist for your \
-                 organisation's key, so this request was served by the best model your keys \
-                 can reach, {}. Send X-Aegis-Routing-Hint: passthrough to ask {} anyway.",
-                requested.provider, requested.model_id, served.model_id, requested.provider
+                 organisation's key, so this request was served by {chosen}. Send \
+                 X-Aegis-Routing-Hint: passthrough to ask {} anyway.",
+                requested.provider, requested.model_id, requested.provider
             );
         }
         Some(_) => {
             return format!(
                 "{} provider ({}) has no credentials configured for your organisation, so \
-                 this request was served by the best configured model, {}.",
-                requested.model_id, requested.provider, served.model_id
+                 this request was served by {chosen}.",
+                requested.model_id, requested.provider
             );
         }
         None => {}
@@ -2638,5 +2679,161 @@ mod tests {
             .unwrap();
         assert_eq!(decision.served_model, "openai/gpt-4o");
         assert!(decision.exact);
+    }
+
+    // ---- A named model the org's keys cannot reach: like for like, never routed up ----
+
+    fn three_providers() -> std::collections::HashSet<String> {
+        ["openai", "anthropic", "google"]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    }
+
+    /// A request naming `model` that the router will not downgrade (complex), so only the
+    /// substitution rule can move it.
+    fn complex_naming(model: &str) -> NormalizedRequest {
+        NormalizedRequest {
+            model: model.to_string(),
+            ..complex_request()
+        }
+    }
+
+    /// The model `passthrough_capped` must choose for a credential gap: the cheapest
+    /// model these inputs can reach at `requested`'s tier or above (`alternates_for`'s rule).
+    fn cheapest_reachable_at_or_above(
+        table: &PricingTable,
+        requested: &str,
+        inputs: &RoutingInputs<'_>,
+    ) -> String {
+        let requested = table.get(requested).unwrap();
+        table
+            .all()
+            .filter(|m| m.tier >= requested.tier)
+            .filter(|m| m.supports_chat)
+            .filter(|m| is_reachable(m, table, inputs))
+            .min_by(|a, b| {
+                a.blended_per_mtok()
+                    .cmp(&b.blended_per_mtok())
+                    .then_with(|| a.model_id.cmp(&b.model_id))
+            })
+            .unwrap()
+            .model_id
+            .clone()
+    }
+
+    #[test]
+    fn a_named_model_learned_unavailable_is_served_like_for_like_never_by_a_frontier_model() {
+        // Fix round 2 review: one 404 sent every non-exact request naming a Mid model to
+        // the most expensive model the org could reach — Fable 5.1 or GPT-6 Astra at
+        // $10 / $50 — for 24 h. It is served by the cheapest reachable model at its tier.
+        let table = pricing();
+        let requested = table.get("google/gemini-3.6-flash").unwrap().clone();
+        let mut evidence = crate::engine::reachability::Evidence::default();
+        evidence.unavailable.insert(requested.model_id.clone());
+        let inputs = RoutingInputs {
+            configured_providers: Some(three_providers()),
+            evidence: Some(&evidence),
+            ..RoutingInputs::default()
+        };
+        // The frontier models are reachable: the old rule would have chosen one.
+        for frontier in ["anthropic/claude-fable-5-1", "openai/gpt-6-astra"] {
+            assert!(is_reachable(table.get(frontier).unwrap(), &table, &inputs));
+        }
+
+        let decision = Router::new()
+            .route(
+                &complex_naming(&requested.model_id),
+                &table,
+                &healthy(),
+                &inputs,
+            )
+            .unwrap();
+        let served = table.get(&decision.served_model).unwrap();
+        assert_ne!(served.model_id, requested.model_id);
+        assert!(!decision.exact);
+        assert!(served.tier >= requested.tier, "never weaker: {served:?}");
+        assert!(served.tier < ModelTier::Frontier, "{}", served.model_id);
+        assert_eq!(
+            served.model_id,
+            cheapest_reachable_at_or_above(&table, &requested.model_id, &inputs)
+        );
+        let explanation = decision.explanation.join(" ");
+        assert!(
+            explanation.contains("does not exist for your organisation's key")
+                && explanation.contains("cheapest model your keys can reach at its tier"),
+            "{explanation}"
+        );
+    }
+
+    #[test]
+    fn a_named_model_the_keys_listing_lacks_is_served_no_dearer_than_needed() {
+        let table = pricing();
+        let requested = table.get("google/gemini-3.6-flash").unwrap().clone();
+        let mut evidence = crate::engine::reachability::Evidence::default();
+        evidence.add_listing(
+            "google",
+            [
+                "gemini-3.8-flash".to_string(),
+                "gemini-3.1-pro-preview".to_string(),
+            ],
+        );
+        let inputs = RoutingInputs {
+            configured_providers: Some(three_providers()),
+            evidence: Some(&evidence),
+            ..RoutingInputs::default()
+        };
+        let decision = Router::new()
+            .route(
+                &complex_naming(&requested.model_id),
+                &table,
+                &healthy(),
+                &inputs,
+            )
+            .unwrap();
+        let served = table.get(&decision.served_model).unwrap();
+        let cheapest = cheapest_reachable_at_or_above(&table, &requested.model_id, &inputs);
+        assert_eq!(served.model_id, cheapest);
+        assert!(
+            served.blended_per_mtok()
+                <= table
+                    .get("google/gemini-3.1-pro-preview")
+                    .unwrap()
+                    .blended_per_mtok(),
+            "{} is dearer than the listed Pro preview",
+            served.model_id
+        );
+        assert!(decision
+            .explanation
+            .join(" ")
+            .contains("not in the model list google returns"));
+    }
+
+    #[test]
+    fn a_named_model_above_the_plan_still_gets_the_best_the_plan_allows() {
+        // The plan-ceiling case keeps the "best available" rule: the caller asked for more
+        // than the plan routes to, so they get the closest thing, not the weakest.
+        let table = pricing();
+        let inputs = RoutingInputs {
+            plan_tier_ceiling: Some(ModelTier::Mid),
+            ..RoutingInputs::default()
+        };
+        let decision = Router::new()
+            .route(
+                &complex_naming("anthropic/claude-fable-5-1"),
+                &table,
+                &healthy(),
+                &inputs,
+            )
+            .unwrap();
+        let served = table.get(&decision.served_model).unwrap();
+        assert_eq!(served.tier, ModelTier::Mid);
+        let best_mid = table
+            .all()
+            .filter(|m| m.tier == ModelTier::Mid && m.supports_chat)
+            .map(|m| m.blended_per_mtok())
+            .max()
+            .unwrap();
+        assert_eq!(served.blended_per_mtok(), best_mid);
     }
 }
