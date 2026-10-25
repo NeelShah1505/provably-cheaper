@@ -21,7 +21,7 @@ saying what changed and where (audit A-048); its body is left as written.
 | [003](0003-deployment-topology.md) | Single-server Hetzner topology | Accepted — **superseded in part** 2026-10-25, see the record's status line | No — confirms Part 10 |
 | [004](0004-runtime-checked-sql.md) | Runtime-checked SQL instead of `query!` macros | Accepted | **Yes** — Part 2 and Part 12 |
 | [005](0005-store-abstraction.md) | Key-value store behind a trait | Accepted | **Yes** — extends Part 2 |
-| [006](0006-classifier-versioning.md) | Classifier versions and sign-constrained training | Accepted | Partial — reframes P5.3 |
+| [006](0006-classifier-versioning.md) | Classifier versions and sign-constrained training | Accepted — **superseded in part** 2026-10-25, see the record's status line | Partial — reframes P5.3 |
 | [007](0007-vertex-ai-jwt-signing.md) | `jsonwebtoken` for Vertex AI service-account auth | Accepted — **superseded in part** 2026-10-25, see the record's status line | **Yes** — new dependency outside Part 2 |
 | [008](0008-tiered-durable-cache.md) | A durable, encrypted cache tier + wiring the semantic cache | Accepted — **superseded in part** 2026-10-25, see the record's status line | **Yes** — Part 5 specs two cache tiers, this adds a third |
 | [009](0009-local-onnx-embeddings.md) | Local ONNX embeddings for the semantic cache | Proposed — not yet verified, see the ADR — **superseded in part** 2026-10-25, see the record's status line | **Yes** — new native-binary dependency outside Part 2 |
