@@ -1435,4 +1435,371 @@ mod tests {
         assert!(tools.is_array());
         assert_eq!(tools[0]["cache_control"]["type"], "ephemeral");
     }
+    // -----------------------------------------------------------------------------------
+    // Canonical tool loops (live QA 2026-10-25: tool calls and results were flattened to
+    // text, so a tool loop routed to Claude failed)
+    // -----------------------------------------------------------------------------------
+
+    fn call(id: &str, name: &str, arguments: &str) -> serde_json::Value {
+        crate::types::canonical_tool_call(id, name, arguments)
+    }
+
+    fn tool_result(id: &str, content: Content) -> Message {
+        Message {
+            role: Role::Tool,
+            content: Some(content),
+            name: None,
+            tool_calls: None,
+            tool_call_id: Some(id.to_string()),
+        }
+    }
+
+    fn assistant_calling(calls: Vec<serde_json::Value>) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: None,
+            name: None,
+            tool_calls: Some(serde_json::Value::Array(calls)),
+            tool_call_id: None,
+        }
+    }
+
+    /// System, user, an assistant tool call, its result, and a follow-up: the 4-turn loop.
+    fn tool_loop(user: Content, result: Content) -> NormalizedRequest {
+        NormalizedRequest {
+            messages: vec![
+                Message::text(Role::System, "You are a coding agent."),
+                Message {
+                    role: Role::User,
+                    content: Some(user),
+                    name: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                },
+                assistant_calling(vec![call("call_1", "read_file", "{\"path\":\"a.py\"}")]),
+                tool_result("call_1", result),
+                Message::text(Role::User, "Now fix it."),
+            ],
+            tools: vec![serde_json::json!({"type": "function", "function": {
+                "name": "read_file", "parameters": {"type": "object"}}})],
+            ..NormalizedRequest::simple("anthropic/claude-sonnet-4-6", "")
+        }
+    }
+
+    #[test]
+    fn a_four_turn_tool_loop_becomes_tool_use_and_tool_result_blocks() {
+        let request = tool_loop(
+            Content::Text("What does a.py do?".into()),
+            Content::Text("def f():\n    return 1\n".into()),
+        );
+        let body = AnthropicProvider.build_body(&request, "anthropic/claude-sonnet-4-6");
+        assert_eq!(body["system"], "You are a coding agent.");
+        assert_eq!(
+            body["messages"],
+            serde_json::json!([
+                {"role": "user", "content": [{"type": "text", "text": "What does a.py do?"}]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "call_1", "name": "read_file", "input": {"path": "a.py"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "call_1", "content": "def f():\n    return 1\n"},
+                    {"type": "text", "text": "Now fix it."}
+                ]}
+            ])
+        );
+    }
+
+    #[test]
+    fn images_become_image_blocks_in_user_turns_and_tool_results() {
+        let request = tool_loop(
+            Content::Parts(vec![
+                serde_json::json!({"type": "text", "text": "Compare these."}),
+                serde_json::json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}),
+                serde_json::json!({"type": "image_url", "image_url": {"url": "https://example.com/b.jpg"}}),
+            ]),
+            Content::Parts(vec![
+                serde_json::json!({"type": "text", "text": "screenshot taken"}),
+                serde_json::json!({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,BBBB"}}),
+            ]),
+        );
+        let body = build_body(&request, "claude-sonnet-4-6");
+        assert_eq!(
+            body["messages"][0]["content"],
+            serde_json::json!([
+                {"type": "text", "text": "Compare these."},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+                {"type": "image", "source": {"type": "url", "url": "https://example.com/b.jpg"}}
+            ])
+        );
+        assert_eq!(
+            body["messages"][2]["content"][0],
+            serde_json::json!({"type": "tool_result", "tool_use_id": "call_1", "content": [
+                {"type": "text", "text": "screenshot taken"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "BBBB"}}
+            ]})
+        );
+    }
+
+    #[test]
+    fn a_failed_tool_is_sent_back_with_is_error_and_the_marker_removed() {
+        let request = tool_loop(
+            Content::Text("Run it".into()),
+            Content::Text(format!("{}command not found", crate::types::TOOL_ERROR_MARKER)),
+        );
+        let block = &build_body(&request, "claude-sonnet-4-6")["messages"][2]["content"][0];
+        assert_eq!(block["is_error"], true);
+        assert_eq!(block["content"], "command not found");
+    }
+
+    #[test]
+    fn parallel_tool_results_share_one_user_turn_in_order() {
+        let request = NormalizedRequest {
+            messages: vec![
+                Message::text(Role::User, "Read both"),
+                assistant_calling(vec![call("a", "read", "{}"), call("b", "read", "{}")]),
+                tool_result("a", Content::Text("A".into())),
+                tool_result("b", Content::Text("B".into())),
+            ],
+            ..NormalizedRequest::simple("claude-sonnet-4-6", "")
+        };
+        let body = build_body(&request, "claude-sonnet-4-6");
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        let ids: Vec<&str> = messages[2]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["tool_use_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["a", "b"]);
+    }
+
+    #[test]
+    fn a14_a_tool_result_whose_call_was_truncated_away_goes_as_text_not_a_400() {
+        let request = NormalizedRequest {
+            messages: vec![
+                Message::text(Role::User, "continue"),
+                tool_result("call_gone", Content::Text("old output".into())),
+            ],
+            ..NormalizedRequest::simple("claude-sonnet-4-6", "")
+        };
+        let body = build_body(&request, "claude-sonnet-4-6");
+        let wire = body["messages"].to_string();
+        assert!(!wire.contains("tool_result"), "{wire}");
+        assert!(wire.contains("old output"), "the model still sees it: {wire}");
+    }
+
+    #[test]
+    fn no_empty_or_whitespace_only_text_block_is_ever_sent() {
+        // Anthropic rejects both; an assistant turn that only called tools used to go out
+        // as `"content": ""`.
+        let request = NormalizedRequest {
+            messages: vec![
+                Message::text(Role::User, "go"),
+                Message {
+                    content: Some(Content::Text("   ".into())),
+                    ..assistant_calling(vec![call("c", "run", "{}")])
+                },
+                tool_result("c", Content::Text(String::new())),
+                Message::text(Role::Assistant, ""),
+                Message::text(Role::User, "and?"),
+            ],
+            ..NormalizedRequest::simple("claude-sonnet-4-6", "")
+        };
+        let body = build_body(&request, "claude-sonnet-4-6");
+        for message in body["messages"].as_array().unwrap() {
+            let blocks = message["content"].as_array().unwrap();
+            assert!(!blocks.is_empty(), "{message}");
+            for block in blocks {
+                if block["type"] == "text" {
+                    assert!(!block["text"].as_str().unwrap().trim().is_empty(), "{block}");
+                }
+            }
+        }
+        assert_eq!(body["messages"][1]["content"][0]["type"], "tool_use");
+    }
+
+    #[test]
+    fn a_forced_tool_choice_is_translated_and_downgraded_only_where_claude_rejects_it() {
+        let mut request = tool_loop(Content::Text("q".into()), Content::Text("r".into()));
+        request.tool_choice = Some(serde_json::json!({"type": "function", "function": {"name": "read_file"}}));
+        let body = AnthropicProvider.build_body(&request, "anthropic/claude-sonnet-4-6");
+        assert_eq!(body["tool_choice"], serde_json::json!({"type": "tool", "name": "read_file"}));
+
+        request.tool_choice = Some(serde_json::json!("required"));
+        request
+            .extra
+            .insert("parallel_tool_calls".into(), serde_json::json!(false));
+        let body = AnthropicProvider.build_body(&request, "anthropic/claude-sonnet-4-6");
+        assert_eq!(
+            body["tool_choice"],
+            serde_json::json!({"type": "any", "disable_parallel_tool_use": true})
+        );
+        // Opus 5.5, Sonnet 5.5 and Fable 5.1 answer 400 to a forced choice.
+        for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"] {
+            let body = AnthropicProvider.build_body(&request, model);
+            assert_eq!(
+                body["tool_choice"],
+                serde_json::json!({"type": "auto", "disable_parallel_tool_use": true}),
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn lq035_claude_5_models_get_room_to_think_on_top_of_the_answer_budget() {
+        // Live QA request 269: claude-haiku-5-5 at max_tokens 300 spent all 300 thinking
+        // and answered with nothing.
+        let request = NormalizedRequest {
+            max_tokens: Some(300),
+            ..NormalizedRequest::simple("anthropic/claude-haiku-5-5", "Answer briefly.")
+        };
+        for model in [
+            "anthropic/claude-haiku-5-5",
+            "claude-sonnet-5",
+            "claude-sonnet-5-5",
+            "claude-opus-5",
+            "claude-opus-5-5",
+            "claude-fable-5",
+            "claude-fable-5-1",
+        ] {
+            let body = AnthropicProvider.build_body(&request, model);
+            assert_eq!(
+                body["max_tokens"],
+                300 + super::super::REASONING_ALLOWANCE_TOKENS,
+                "{model}"
+            );
+            // Thinking is never configured on the client's behalf: `disabled` and
+            // `budget_tokens` are 400s on several of these models.
+            assert!(body.get("thinking").is_none(), "{model}");
+        }
+        for model in ["claude-opus-4-8", "claude-opus-4-7", "claude-sonnet-4-6", "claude-haiku-4-5"] {
+            assert_eq!(AnthropicProvider.build_body(&request, model)["max_tokens"], 300, "{model}");
+        }
+        // Capped at the 128K maximum output.
+        let big = NormalizedRequest {
+            max_tokens: Some(127_000),
+            ..request.clone()
+        };
+        assert_eq!(
+            AnthropicProvider.build_body(&big, "claude-haiku-5-5")["max_tokens"],
+            CLAUDE_MAX_OUTPUT_TOKENS
+        );
+        // A /v1/messages client that configured thinking sized max_tokens for it.
+        let configured = NormalizedRequest {
+            anthropic: Some(Box::new(AnthropicOriginal {
+                params: [("thinking".to_string(), serde_json::json!({"type": "adaptive"}))]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            })),
+            ..request
+        };
+        let body = AnthropicProvider.build_body(&configured, "claude-haiku-5-5");
+        assert_eq!(body["max_tokens"], 300);
+        assert_eq!(body["thinking"]["type"], "adaptive");
+    }
+
+    #[test]
+    fn top_k_is_stripped_with_temperature_and_top_p_on_claude_4_7_and_later() {
+        let request = NormalizedRequest {
+            anthropic: Some(Box::new(AnthropicOriginal {
+                params: [("top_k".to_string(), serde_json::json!(40))].into_iter().collect(),
+                ..Default::default()
+            })),
+            ..NormalizedRequest::simple("claude-haiku-5-5", "hi")
+        };
+        assert!(AnthropicProvider
+            .build_body(&request, "claude-haiku-5-5")
+            .get("top_k")
+            .is_none());
+        assert_eq!(
+            AnthropicProvider.build_body(&request, "claude-sonnet-4-6")["top_k"],
+            40
+        );
+    }
+
+    #[test]
+    fn claude_model_capabilities_are_read_from_the_id() {
+        assert!(thinks_by_default("claude-haiku-5-5"));
+        assert!(thinks_by_default("claude-sonnet-5-20260301"));
+        assert!(!thinks_by_default("claude-opus-4-8"));
+        assert!(!thinks_by_default("claude-3-5-sonnet-20241022"));
+        assert!(rejects_forced_tool_choice("claude-opus-5-5"));
+        assert!(rejects_forced_tool_choice("claude-fable-5-1"));
+        assert!(!rejects_forced_tool_choice("claude-fable-5"));
+        assert!(!rejects_forced_tool_choice("claude-opus-5"));
+        assert!(!rejects_forced_tool_choice("claude-haiku-5-5"));
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Responses and streams
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn a_refusal_is_content_filter_in_openai_vocabulary() {
+        let body = serde_json::json!({
+            "id": "m", "model": "claude-fable-5-1", "type": "message",
+            "content": [], "stop_reason": "refusal",
+            "usage": {"input_tokens": 3, "output_tokens": 0}
+        });
+        assert_eq!(
+            parse_response(&body).unwrap().finish_reason.as_deref(),
+            Some("content_filter")
+        );
+        assert_eq!(finish_reason_for("model_context_window_exceeded"), "length");
+        assert_eq!(finish_reason_for("pause_turn"), "stop");
+    }
+
+    #[test]
+    fn streamed_thinking_blocks_and_signatures_are_kept_for_anthropic_clients() {
+        let start = parse_stream_chunk(
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+        )
+        .unwrap()
+        .expect("a thinking block-start is kept");
+        let thinking = start.thinking.expect("as a thinking event");
+        assert_eq!(thinking.index, 0);
+        assert_eq!(thinking.start.unwrap()["type"], "thinking");
+        assert_eq!(start.delta, "", "thinking is never answer text");
+
+        for delta in [
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}"#,
+        ] {
+            let chunk = parse_stream_chunk(delta).unwrap().unwrap();
+            assert_eq!(chunk.delta, "");
+            assert!(chunk.thinking.unwrap().delta.is_some());
+        }
+        let redacted = parse_stream_chunk(
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"enc"}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(redacted.thinking.unwrap().start.unwrap()["data"], "enc");
+    }
+
+    #[tokio::test]
+    async fn streamed_tool_calls_are_numbered_from_zero_whatever_their_block_index() {
+        use futures::StreamExt;
+        let events = [
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"a","name":"f","input":{}}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}"#,
+            r#"{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"b","name":"f","input":{}}}"#,
+        ];
+        let chunks: Vec<crate::error::Result<StreamChunk>> = events
+            .iter()
+            .filter_map(|e| parse_stream_chunk(e).transpose())
+            .collect();
+        let sequenced: Vec<StreamChunk> = sequence_tool_calls(Box::pin(futures::stream::iter(chunks)))
+            .map(|c| c.unwrap())
+            .collect()
+            .await;
+        let indices: Vec<u32> = sequenced
+            .iter()
+            .filter_map(|c| c.tool_call.as_ref().map(|t| t.index))
+            .collect();
+        assert_eq!(indices, [0, 0, 1]);
+    }
 }

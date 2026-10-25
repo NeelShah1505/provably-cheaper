@@ -1243,4 +1243,80 @@ mod tests {
         assert!(!CacheOutcome::Miss.is_hit());
         assert!(!CacheOutcome::Skipped.is_hit());
     }
+    #[test]
+    fn lq040_a_request_with_nothing_to_read_is_invalid() {
+        let blank = NormalizedRequest::simple("gpt-4o", " \n\t ");
+        assert!(blank.validate().unwrap_err().contains("no content"));
+        let blank_parts = NormalizedRequest {
+            messages: vec![Message {
+                role: Role::User,
+                content: Some(Content::Parts(vec![serde_json::json!({"type": "text", "text": "  "})])),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            ..NormalizedRequest::simple("gpt-4o", "")
+        };
+        assert!(blank_parts.validate().is_err());
+        // An image alone, or a system prompt with a real question, is content.
+        let image_only = NormalizedRequest {
+            messages: vec![Message {
+                role: Role::User,
+                content: Some(Content::Parts(vec![serde_json::json!({"type": "image_url", "image_url": {"url": "https://x/y.png"}})])),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            ..NormalizedRequest::simple("gpt-4o", "")
+        };
+        assert!(image_only.validate().is_ok());
+        assert!(NormalizedRequest::simple("gpt-4o", "hi").validate().is_ok());
+    }
+
+    #[test]
+    fn lq040_tool_definitions_must_have_a_valid_name_and_object_parameters() {
+        let with_tool = |tool: serde_json::Value| NormalizedRequest {
+            tools: vec![tool],
+            ..NormalizedRequest::simple("gpt-4o", "hi")
+        };
+        for bad in [
+            serde_json::json!({"type": "function", "function": {"name": 42}}),
+            serde_json::json!({"type": "function", "function": {"name": ""}}),
+            serde_json::json!({"type": "function", "function": {"name": "a".repeat(65)}}),
+            serde_json::json!({"type": "function", "function": {"name": "has space"}}),
+            serde_json::json!({"type": "function", "function": {}}),
+            serde_json::json!({"type": "function", "function": {"name": "ok", "parameters": []}}),
+            serde_json::json!({"name": 7, "input_schema": {"type": "object"}}),
+            serde_json::json!({"name": "ok", "input_schema": "object"}),
+        ] {
+            assert!(with_tool(bad.clone()).validate().is_err(), "{bad}");
+        }
+        for good in [
+            serde_json::json!({"type": "function", "function": {"name": "get_weather-v2", "parameters": {"type": "object"}}}),
+            serde_json::json!({"type": "function", "function": {"name": "a".repeat(64)}}),
+            serde_json::json!({"name": "Read", "input_schema": {"type": "object"}}),
+            // An Anthropic server tool, named by Anthropic.
+            serde_json::json!({"type": "web_search_20250305", "name": "web_search"}),
+        ] {
+            assert!(with_tool(good.clone()).validate().is_ok(), "{good}");
+        }
+    }
+
+    #[test]
+    fn canonical_helpers_read_tool_calls_and_data_urls() {
+        let call = canonical_tool_call("c", "f", "{\"a\":1}");
+        assert_eq!(tool_call_id(&call), Some("c"));
+        assert_eq!(tool_call_name(&call), Some("f"));
+        assert_eq!(tool_call_arguments(&call), serde_json::json!({"a": 1}));
+        assert_eq!(
+            tool_call_arguments(&canonical_tool_call("c", "f", "not json")),
+            serde_json::json!({})
+        );
+        assert_eq!(
+            parse_data_url("data:image/png;base64,AAAA"),
+            Some(("image/png", "AAAA"))
+        );
+        assert_eq!(parse_data_url("https://example.com/a.png"), None);
+        assert_eq!(strip_tool_error_marker("[tool error] boom"), ("boom", true));
+    }
 }

@@ -4742,6 +4742,89 @@ mod tests {
         assert_eq!(body["choices"][0]["message"]["content"], "4");
         assert_eq!(body["usage"]["total_tokens"], 11);
         assert!(body["id"].as_str().unwrap().starts_with("chatcmpl-"));
+
+        // A turn that only calls tools: content null, canonical calls (a Gemini call keeps
+        // its signature for the client to send back), finish_reason tool_calls whatever
+        // the provider said.
+        let mut tools_only = outcome.clone();
+        tools_only.response.content = String::new();
+        tools_only.response.raw = Some(serde_json::json!({"candidates": []}));
+        tools_only.response.tool_calls = Some(serde_json::json!([{
+            "id": "call_1", "type": "function",
+            "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"},
+            "extra_content": {"google": {"thought_signature": "EpYC"}}
+        }]));
+        let body = to_openai_response(&tools_only);
+        let choice = &body["choices"][0];
+        assert_eq!(choice["message"]["content"], serde_json::Value::Null);
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        assert_eq!(
+            choice["message"]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            "EpYC"
+        );
+        assert!(body.get("candidates").is_none());
+
+        // OpenAI's prompt_tokens includes cached tokens, reported again under details.
+        let mut cached = outcome.clone();
+        cached.tokens.cached_input_tokens = 90;
+        let usage = &to_openai_response(&cached)["usage"];
+        assert_eq!(usage["prompt_tokens"], 100);
+        assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 90);
+        assert_eq!(usage["total_tokens"], 101);
+    }
+
+    #[test]
+    fn lq034_an_openai_shaped_usage_chunk_reaches_only_a_client_that_asked() {
+        let request_id = Uuid::new_v4();
+        let usage_only = crate::types::StreamChunk {
+            usage: Some(TokenUsage {
+                input_tokens: 5,
+                output_tokens: 2,
+                ..Default::default()
+            }),
+            raw: Some(r#"{"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2}}"#.into()),
+            source_shape: Some(crate::types::WireShape::OpenAiCompatible),
+            ..Default::default()
+        };
+        assert!(openai_stream_payload(&request_id, "m", &usage_only, true).is_some());
+        assert!(openai_stream_payload(&request_id, "m", &usage_only, false).is_none());
+
+        // A provider that puts usage on its finishing chunk: the finish survives, the
+        // usage goes.
+        let finishing = crate::types::StreamChunk {
+            raw: Some(
+                r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5}}"#
+                    .into(),
+            ),
+            finish_reason: Some("stop".into()),
+            ..usage_only.clone()
+        };
+        let payload = openai_stream_payload(&request_id, "m", &finishing, false).unwrap();
+        assert!(payload.contains("\"finish_reason\":\"stop\"") && !payload.contains("usage"), "{payload}");
+
+        // Another provider's usage or thinking event has nothing to say in OpenAI's shape.
+        let anthropic_usage = crate::types::StreamChunk {
+            source_shape: Some(crate::types::WireShape::Anthropic),
+            raw: Some("{}".into()),
+            ..usage_only
+        };
+        assert!(openai_stream_payload(&request_id, "m", &anthropic_usage, true).is_none());
+
+        let chunk = openai_usage_chunk(
+            &request_id,
+            "anthropic/claude-haiku-5-5",
+            &TokenUsage {
+                input_tokens: 10,
+                cached_input_tokens: 30,
+                output_tokens: 7,
+                ..Default::default()
+            },
+        );
+        assert_eq!(chunk["choices"], serde_json::json!([]));
+        assert_eq!(chunk["usage"]["prompt_tokens"], 40);
+        assert_eq!(chunk["usage"]["completion_tokens"], 7);
+        assert_eq!(chunk["usage"]["total_tokens"], 47);
+        assert_eq!(chunk["usage"]["prompt_tokens_details"]["cached_tokens"], 30);
     }
 
     #[test]

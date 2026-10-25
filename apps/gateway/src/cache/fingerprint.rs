@@ -461,4 +461,108 @@ mod tests {
         }
         assert_eq!(seen.len(), 2_000);
     }
+    // -----------------------------------------------------------------------------------
+    // A-005: everything that changes the answer changes the key
+    // -----------------------------------------------------------------------------------
+
+    fn with_user_parts(parts: Vec<serde_json::Value>) -> NormalizedRequest {
+        NormalizedRequest {
+            messages: vec![Message {
+                role: Role::User,
+                content: Some(crate::types::Content::Parts(parts)),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            ..NormalizedRequest::simple("gpt-4o", "")
+        }
+    }
+
+    #[test]
+    fn a005_requests_differing_only_in_an_image_get_different_keys() {
+        let ask = |url: &str| {
+            with_user_parts(vec![
+                serde_json::json!({"type": "text", "text": "What does this show?"}),
+                serde_json::json!({"type": "image_url", "image_url": {"url": url}}),
+            ])
+        };
+        assert_ne!(
+            compute(&ask("data:image/png;base64,AAAA"), org()),
+            compute(&ask("data:image/png;base64,BBBB"), org())
+        );
+        assert_ne!(
+            compute(&ask("https://example.com/a.png"), org()),
+            compute(&ask("https://example.com/b.png"), org())
+        );
+        assert_eq!(
+            compute(&ask("https://example.com/a.png"), org()),
+            compute(&ask("https://example.com/a.png"), org())
+        );
+    }
+
+    #[test]
+    fn a005_requests_differing_only_in_a_tool_result_or_call_get_different_keys() {
+        let turn = |output: &str, arguments: &str| NormalizedRequest {
+            messages: vec![
+                Message::text(Role::User, "summarize the file"),
+                Message {
+                    role: Role::Assistant,
+                    content: None,
+                    name: None,
+                    tool_calls: Some(serde_json::json!([{"id": "c", "type": "function",
+                        "function": {"name": "read", "arguments": arguments}}])),
+                    tool_call_id: None,
+                },
+                Message {
+                    role: Role::Tool,
+                    content: Some(crate::types::Content::Text(output.into())),
+                    name: None,
+                    tool_calls: None,
+                    tool_call_id: Some("c".into()),
+                },
+            ],
+            ..NormalizedRequest::simple("gpt-4o", "")
+        };
+        let base = compute(&turn("alpha", "{\"p\":\"a\"}"), org());
+        assert_ne!(base, compute(&turn("beta", "{\"p\":\"a\"}"), org()));
+        assert_ne!(base, compute(&turn("alpha", "{\"p\":\"b\"}"), org()));
+        // An Anthropic tool_result block kept as a part (a request built from blocks).
+        let block = |output: &str| {
+            with_user_parts(vec![serde_json::json!({"type": "tool_result", "tool_use_id": "t", "content": output})])
+        };
+        assert_ne!(compute(&block("one"), org()), compute(&block("two"), org()));
+    }
+
+    #[test]
+    fn a005_field_boundaries_are_unambiguous() {
+        // Version 1 separated fields with bytes that can appear in content.
+        let split = |a: &str, b: &str| with_user_parts(vec![
+            serde_json::json!({"type": "text", "text": a}),
+            serde_json::json!({"type": "text", "text": b}),
+        ]);
+        assert_ne!(compute(&split("ab", "c"), org()), compute(&split("a", "bc"), org()));
+        let mut chose = NormalizedRequest::simple("gpt-4o", "hi");
+        chose.tool_choice = Some(serde_json::json!("required"));
+        assert_ne!(compute(&chose, org()), compute(&NormalizedRequest::simple("gpt-4o", "hi"), org()));
+        let mut formatted = NormalizedRequest::simple("gpt-4o", "hi");
+        formatted.response_format = Some(serde_json::json!({"type": "json_object"}));
+        assert_ne!(compute(&formatted, org()), compute(&NormalizedRequest::simple("gpt-4o", "hi"), org()));
+    }
+
+    #[test]
+    fn a005_anthropic_only_parameters_and_thinking_blocks_change_the_key() {
+        let original = |top_k: u32| crate::types::AnthropicOriginal {
+            params: [("top_k".to_string(), serde_json::json!(top_k))].into_iter().collect(),
+            ..Default::default()
+        };
+        let a = NormalizedRequest {
+            anthropic: Some(Box::new(original(10))),
+            ..NormalizedRequest::simple("claude-sonnet-4-6", "hi")
+        };
+        let b = NormalizedRequest {
+            anthropic: Some(Box::new(original(40))),
+            ..a.clone()
+        };
+        assert_ne!(compute(&a, org()), compute(&b, org()));
+    }
 }

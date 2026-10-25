@@ -2170,4 +2170,190 @@ mod tests {
         let err = handle_messages(&state, &headers, body).await.unwrap_err();
         assert_eq!(err.status(), axum::http::StatusCode::FORBIDDEN);
     }
+    // -----------------------------------------------------------------------------------
+    // The canonical form (live QA 2026-10-25: blocks were kept raw, so Claude got them
+    // flattened to text and OpenAI-family providers got blocks they cannot parse)
+    // -----------------------------------------------------------------------------------
+
+    fn claude_code_turn() -> serde_json::Value {
+        serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 2048,
+            "thinking": {"type": "adaptive"},
+            "top_k": 20,
+            "context_management": {"edits": []},
+            "tool_choice": {"type": "auto", "disable_parallel_tool_use": true},
+            "system": [{"type": "text", "text": "You are Claude Code.", "cache_control": {"type": "ephemeral"}}],
+            "tools": [
+                {"name": "Read", "description": "Read a file", "input_schema": {"type": "object"}},
+                {"type": "web_search_20250305", "name": "web_search"}
+            ],
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "Why does this fail?"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "", "signature": "sig-1"},
+                    {"type": "text", "text": "Let me look."},
+                    {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "a.py"}},
+                    {"type": "tool_use", "id": "toolu_2", "name": "Read", "input": {"file_path": "b.py"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "print(1)"},
+                    {"type": "tool_result", "tool_use_id": "toolu_2", "is_error": true,
+                     "content": [{"type": "text", "text": "No such file"}]},
+                    {"type": "text", "text": "Keep going."}
+                ]}
+            ]
+        })
+    }
+
+    #[test]
+    fn a_claude_code_turn_normalizes_into_the_canonical_form() {
+        let request = parse(claude_code_turn());
+        let roles: Vec<Role> = request.messages.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            [Role::System, Role::User, Role::Assistant, Role::Tool, Role::Tool, Role::User]
+        );
+        assert_eq!(request.system_text(), "You are Claude Code.");
+        assert_eq!(
+            request.messages[1].content,
+            Some(Content::Parts(vec![
+                serde_json::json!({"type": "text", "text": "Why does this fail?"}),
+                serde_json::json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}),
+            ]))
+        );
+        let assistant = &request.messages[2];
+        assert_eq!(assistant.text_content(), "Let me look.");
+        assert_eq!(
+            assistant.tool_calls,
+            Some(serde_json::json!([
+                {"id": "toolu_1", "type": "function", "function": {"name": "Read", "arguments": "{\"file_path\":\"a.py\"}"}},
+                {"id": "toolu_2", "type": "function", "function": {"name": "Read", "arguments": "{\"file_path\":\"b.py\"}"}}
+            ]))
+        );
+        assert_eq!(request.messages[3].tool_call_id.as_deref(), Some("toolu_1"));
+        assert_eq!(request.messages[3].text_content(), "print(1)");
+        assert_eq!(
+            request.messages[4].text_content(),
+            format!("{TOOL_ERROR_MARKER}No such file"),
+            "is_error survives as the marker"
+        );
+        assert_eq!(request.messages[5].text_content(), "Keep going.");
+        // No Anthropic block survives into the canonical messages.
+        let canonical = serde_json::to_string(&request.messages).unwrap();
+        for anthropic_only in ["tool_use", "tool_result", "thinking", "signature", "cache_control"] {
+            assert!(!canonical.contains(anthropic_only), "{anthropic_only}: {canonical}");
+        }
+
+        // Custom tools become OpenAI functions; the server tool lives only in the original.
+        assert_eq!(
+            request.tools,
+            vec![serde_json::json!({"type": "function", "function": {
+                "name": "Read", "description": "Read a file", "parameters": {"type": "object"}}})]
+        );
+        assert_eq!(request.tool_choice, Some(serde_json::json!("auto")));
+        assert_eq!(request.extra.get("parallel_tool_calls"), Some(&serde_json::json!(false)));
+
+        let original = request.anthropic.as_ref().expect("the original rides along");
+        assert_eq!(original.messages.len(), 3);
+        assert_eq!(original.messages[2].digests.len(), 3, "one user turn, three canonical messages");
+        assert!(original.configures_thinking());
+        assert_eq!(original.params["top_k"], 20);
+        assert!(
+            !original.params.contains_key("context_management"),
+            "a beta parameter needs a header the gateway does not forward"
+        );
+        assert!(original.has_cache_control());
+    }
+
+    #[test]
+    fn claude_gets_the_request_as_sent_and_loses_thinking_only_after_a_change() {
+        use crate::providers::Provider;
+        let sent = claude_code_turn();
+        let request = parse(sent.clone());
+        let body = crate::providers::anthropic::AnthropicProvider
+            .build_body(&request, "anthropic/claude-sonnet-4-6");
+        assert_eq!(body["messages"], sent["messages"]);
+        assert_eq!(body["system"], sent["system"]);
+        assert_eq!(body["tools"], sent["tools"]);
+        assert_eq!(body["tool_choice"], sent["tool_choice"]);
+        assert_eq!(body["thinking"], sent["thinking"]);
+        assert_eq!(body["top_k"], 20, "Sonnet 4.6 still accepts top_k");
+
+        // A redaction (or compression) changes the first user message: it goes out in
+        // canonical form, and the later thinking block is dropped, because Anthropic's
+        // history-editing check rejects a replayed block after an earlier edit.
+        let mut redacted = request.clone();
+        redacted.messages[1].content = Some(Content::Text("Why does this fail? [EMAIL]".into()));
+        let body = crate::providers::anthropic::AnthropicProvider
+            .build_body(&redacted, "anthropic/claude-sonnet-4-6");
+        assert_eq!(body["messages"][0]["content"][0]["text"], "Why does this fail? [EMAIL]");
+        let assistant = body["messages"][1]["content"].as_array().unwrap();
+        assert!(assistant.iter().all(|b| b["type"] != "thinking"), "{assistant:?}");
+        assert_eq!(assistant[1]["id"], "toolu_1", "the rest of the turn is still as sent");
+        assert_eq!(body["messages"][2], sent["messages"][2]);
+    }
+
+    #[test]
+    fn canonical_calls_from_any_provider_render_as_tool_use_blocks() {
+        // A Gemini-served answer, canonical with its thought signature.
+        let mut outcome = outcome_with("", Some("stop"));
+        outcome.response.tool_calls = Some(serde_json::json!([{
+            "id": "call_1503061", "type": "function",
+            "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"},
+            "extra_content": {"google": {"thought_signature": "EpYC"}}
+        }]));
+        outcome.response.raw = Some(serde_json::json!({"candidates": []}));
+        let body = to_anthropic_response(&outcome);
+        assert_eq!(
+            body["content"],
+            serde_json::json!([{"type": "tool_use", "id": "call_1503061", "name": "get_weather",
+                                "input": {"city": "Paris"}}])
+        );
+        assert_eq!(body["stop_reason"], "tool_use", "Gemini says STOP; the client must run the tool");
+    }
+
+    #[test]
+    fn a_streamed_thinking_block_reaches_an_anthropic_client_unchanged() {
+        use crate::types::{StreamChunk, ThinkingDelta};
+        let request_id = Uuid::new_v4();
+        let mut tracker = BlockTracker::default();
+        let start = tracker.events_for(
+            &StreamChunk {
+                thinking: Some(ThinkingDelta {
+                    index: 0,
+                    start: Some(serde_json::json!({"type": "thinking", "thinking": "", "signature": ""})),
+                    delta: None,
+                }),
+                ..Default::default()
+            },
+            &request_id,
+        );
+        assert_eq!(start[0].1["content_block"]["type"], "thinking");
+        let delta = tracker.events_for(
+            &StreamChunk {
+                thinking: Some(ThinkingDelta {
+                    index: 0,
+                    start: None,
+                    delta: Some(serde_json::json!({"type": "signature_delta", "signature": "sig"})),
+                }),
+                ..Default::default()
+            },
+            &request_id,
+        );
+        assert_eq!(delta[0].1["delta"]["signature"], "sig");
+        assert_eq!(delta[0].1["index"], 0);
+        let text = tracker.events_for(
+            &StreamChunk {
+                delta: "Answer".into(),
+                ..Default::default()
+            },
+            &request_id,
+        );
+        assert_eq!(text[0].0, "content_block_stop", "the thinking block closes first");
+        assert_eq!(text[1].1["index"], 1);
+    }
 }

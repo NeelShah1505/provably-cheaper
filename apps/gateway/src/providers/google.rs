@@ -1140,4 +1140,258 @@ mod tests {
             .get("exclusiveMinimum")
             .is_none());
     }
+    // -----------------------------------------------------------------------------------
+    // Canonical tool loops (live QA 2026-10-25: a Cline loop on gemini-3.8-flash came back
+    // empty because calls and results went up as plain text, and Gemini's own parts
+    // reached OpenAI clients as `tool_calls`)
+    // -----------------------------------------------------------------------------------
+
+    fn signed_call(id: &str, signature: Option<&str>) -> serde_json::Value {
+        let mut call = crate::types::canonical_tool_call(id, "read_file", "{\"path\":\"a.py\"}");
+        if let Some(signature) = signature {
+            call["extra_content"] = serde_json::json!({"google": {"thought_signature": signature}});
+        }
+        call
+    }
+
+    fn tool_loop(call: serde_json::Value, result: Content) -> NormalizedRequest {
+        NormalizedRequest {
+            messages: vec![
+                Message::text(Role::System, "You are a coding agent."),
+                Message::text(Role::User, "What does a.py do?"),
+                Message {
+                    role: Role::Assistant,
+                    content: None,
+                    name: None,
+                    tool_calls: Some(serde_json::json!([call])),
+                    tool_call_id: None,
+                },
+                Message {
+                    role: Role::Tool,
+                    content: Some(result),
+                    name: None,
+                    tool_calls: None,
+                    tool_call_id: Some("call_1".into()),
+                },
+                Message::text(Role::User, "Now fix it."),
+            ],
+            tools: vec![serde_json::json!({"type": "function", "function": {
+                "name": "read_file", "description": "Read", "strict": true,
+                "parameters": {"type": "object", "additionalProperties": false}}})],
+            ..NormalizedRequest::simple("google/gemini-3.8-flash", "")
+        }
+    }
+
+    #[test]
+    fn a_four_turn_tool_loop_becomes_function_call_and_function_response_parts() {
+        let request = tool_loop(
+            signed_call("call_1", Some("EpYCsig")),
+            Content::Text("def f():\n    return 1".into()),
+        );
+        let body = build_body(&request, "google/gemini-3.8-flash");
+        assert_eq!(
+            body["contents"],
+            serde_json::json!([
+                {"role": "user", "parts": [{"text": "What does a.py do?"}]},
+                {"role": "model", "parts": [{
+                    "functionCall": {"name": "read_file", "args": {"path": "a.py"}, "id": "call_1"},
+                    "thoughtSignature": "EpYCsig"
+                }]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"name": "read_file", "id": "call_1",
+                        "response": {"output": "def f():\n    return 1"}}},
+                    {"text": "Now fix it."}
+                ]}
+            ])
+        );
+        assert_eq!(body["systemInstruction"]["parts"][0]["text"], "You are a coding agent.");
+        // Gemini rejects fields it does not know, such as OpenAI's `strict`.
+        assert_eq!(
+            body["tools"][0]["functionDeclarations"][0],
+            serde_json::json!({"name": "read_file", "description": "Read", "parameters": {"type": "object"}})
+        );
+    }
+
+    #[test]
+    fn a_call_made_by_another_model_gets_the_stand_in_signature_only_on_gemini_3() {
+        let request = tool_loop(signed_call("call_1", None), Content::Text("ok".into()));
+        let body = build_body(&request, "google/gemini-3.8-flash");
+        assert_eq!(body["contents"][1]["parts"][0]["thoughtSignature"], DUMMY_THOUGHT_SIGNATURE);
+        // Older models neither need a signature nor know call ids.
+        let body = build_body(&request, "gemini-2.0-flash");
+        let part = &body["contents"][1]["parts"][0];
+        assert!(part.get("thoughtSignature").is_none(), "{part}");
+        assert!(part["functionCall"].get("id").is_none(), "{part}");
+        assert!(body["contents"][2]["parts"][0]["functionResponse"].get("id").is_none());
+    }
+
+    #[test]
+    fn a_thought_signature_survives_the_round_trip_to_the_next_request() {
+        // Live QA's gemini-3.8-flash answer, exactly as it came back.
+        let response = parse_response(&serde_json::json!({
+            "candidates": [{"content": {"role": "model", "parts": [{
+                "functionCall": {"args": {"city": "Paris"}, "id": "call_1503061", "name": "get_weather"},
+                "thoughtSignature": "EpYCsigFromGoogle"
+            }]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 20, "candidatesTokenCount": 5},
+            "responseId": "r1"
+        }))
+        .unwrap();
+        assert_eq!(response.finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(response.content, "");
+        let calls = response.tool_calls.clone().unwrap();
+        assert_eq!(
+            calls,
+            serde_json::json!([{
+                "id": "call_1503061", "type": "function",
+                "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"},
+                "extra_content": {"google": {"thought_signature": "EpYCsigFromGoogle"}}
+            }])
+        );
+
+        // The client sends the call back as the assistant turn; the signature goes with it.
+        let next = NormalizedRequest {
+            messages: vec![
+                Message::text(Role::User, "Weather in Paris?"),
+                Message {
+                    role: Role::Assistant,
+                    content: None,
+                    name: None,
+                    tool_calls: Some(calls),
+                    tool_call_id: None,
+                },
+                Message {
+                    role: Role::Tool,
+                    content: Some(Content::Text("18C".into())),
+                    name: None,
+                    tool_calls: None,
+                    tool_call_id: Some("call_1503061".into()),
+                },
+            ],
+            ..NormalizedRequest::simple("google/gemini-3.8-flash", "")
+        };
+        let body = build_body(&next, "google/gemini-3.8-flash");
+        assert_eq!(body["contents"][1]["parts"][0]["thoughtSignature"], "EpYCsigFromGoogle");
+        assert_eq!(
+            body["contents"][2]["parts"][0]["functionResponse"],
+            serde_json::json!({"name": "get_weather", "id": "call_1503061", "response": {"output": "18C"}})
+        );
+    }
+
+    #[test]
+    fn images_become_inline_data_or_file_data_and_tool_result_images_ride_in_the_response() {
+        let mut request = tool_loop(
+            signed_call("call_1", Some("s")),
+            Content::Parts(vec![
+                serde_json::json!({"type": "text", "text": "screenshot"}),
+                serde_json::json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}),
+            ]),
+        );
+        request.messages[1].content = Some(Content::Parts(vec![
+            serde_json::json!({"type": "text", "text": "Compare"}),
+            serde_json::json!({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,BBBB"}}),
+            serde_json::json!({"type": "image_url", "image_url": {"url": "https://example.com/c.webp?x=1"}}),
+            // An Anthropic-native block from /v1/messages that Gemini has no form for.
+            serde_json::json!({"type": "search_result", "source": "x", "title": "t", "content": []}),
+        ]));
+        let body = build_body(&request, "google/gemini-3.8-flash");
+        assert_eq!(
+            body["contents"][0]["parts"],
+            serde_json::json!([
+                {"text": "Compare"},
+                {"inlineData": {"mimeType": "image/jpeg", "data": "BBBB"}},
+                {"fileData": {"fileUri": "https://example.com/c.webp?x=1", "mimeType": "image/webp"}}
+            ])
+        );
+        assert_eq!(
+            body["contents"][2]["parts"][0]["functionResponse"],
+            serde_json::json!({"name": "read_file", "id": "call_1",
+                "response": {"output": "screenshot"},
+                "parts": [{"inlineData": {"mimeType": "image/png", "data": "AAAA"}}]})
+        );
+    }
+
+    #[test]
+    fn a_failed_tool_reports_under_error_and_an_unknown_call_goes_as_text() {
+        let request = tool_loop(
+            signed_call("call_1", Some("s")),
+            Content::Text(format!("{}permission denied", crate::types::TOOL_ERROR_MARKER)),
+        );
+        let body = build_body(&request, "google/gemini-3.8-flash");
+        assert_eq!(
+            body["contents"][2]["parts"][0]["functionResponse"]["response"],
+            serde_json::json!({"error": "permission denied"})
+        );
+
+        let mut orphan = request.clone();
+        orphan.messages.remove(2);
+        let body = build_body(&orphan, "google/gemini-3.8-flash");
+        let wire = body["contents"].to_string();
+        assert!(!wire.contains("functionResponse"), "{wire}");
+        assert!(wire.contains("permission denied"));
+    }
+
+    #[test]
+    fn tool_choice_becomes_function_calling_config() {
+        let mut request = tool_loop(signed_call("call_1", Some("s")), Content::Text("r".into()));
+        for (choice, expected) in [
+            (serde_json::json!("auto"), serde_json::json!({"mode": "AUTO"})),
+            (serde_json::json!("required"), serde_json::json!({"mode": "ANY"})),
+            (serde_json::json!("none"), serde_json::json!({"mode": "NONE"})),
+            (
+                serde_json::json!({"type": "function", "function": {"name": "read_file"}}),
+                serde_json::json!({"mode": "ANY", "allowedFunctionNames": ["read_file"]}),
+            ),
+        ] {
+            request.tool_choice = Some(choice);
+            assert_eq!(
+                build_body(&request, "gemini-3.8-flash")["toolConfig"]["functionCallingConfig"],
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn a_call_without_an_id_gets_a_stable_synthesized_one_and_thought_text_is_not_answer() {
+        let body = serde_json::json!({
+            "candidates": [{"content": {"parts": [
+                {"text": "thinking about it", "thought": true},
+                {"text": "Checking."},
+                {"functionCall": {"name": "f", "args": {}}},
+                {"functionCall": {"name": "g", "args": {"x": 1}}}
+            ]}, "finishReason": "STOP"}],
+            "responseId": "resp-9"
+        });
+        let first = parse_response(&body).unwrap();
+        let second = parse_response(&body).unwrap();
+        assert_eq!(first.content, "Checking.");
+        assert_eq!(first.tool_calls, second.tool_calls, "stable for the same response");
+        let calls = first.tool_calls.unwrap();
+        assert_ne!(calls[0]["id"], calls[1]["id"]);
+        assert!(calls[0]["id"].as_str().unwrap().starts_with("call_"));
+        assert!(calls[0].get("extra_content").is_none());
+    }
+
+    #[test]
+    fn a_stream_numbers_calls_across_payloads_and_splits_parallel_ones() {
+        let mut stream = GeminiStream::default();
+        let first = stream.chunks_for(
+            r#"{"responseId":"r","candidates":[{"content":{"parts":[{"text":"On it."},{"functionCall":{"name":"a","args":{}},"thoughtSignature":"sig"},{"functionCall":{"name":"b","args":{"k":2}}}]}}]}"#,
+        );
+        assert_eq!(first.len(), 2, "two calls in one payload, two chunks");
+        assert_eq!(first[0].delta, "On it.");
+        let a = first[0].tool_call.as_ref().unwrap();
+        let b = first[1].tool_call.as_ref().unwrap();
+        assert_eq!((a.index, b.index), (0, 1));
+        assert_eq!(a.extra_content.as_ref().unwrap()["google"]["thought_signature"], "sig");
+        assert_eq!(b.arguments_fragment, "{\"k\":2}");
+
+        let last = stream.chunks_for(
+            r#"{"responseId":"r","candidates":[{"content":{"parts":[{"functionCall":{"name":"c","args":{}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1}}"#,
+        );
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].tool_call.as_ref().unwrap().index, 2, "never index 0 again");
+        assert_eq!(last[0].finish_reason.as_deref(), Some("tool_calls"));
+        assert!(last[0].usage.is_some());
+    }
 }

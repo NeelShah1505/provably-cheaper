@@ -1243,4 +1243,178 @@ mod tests {
         assert_eq!(result.tools_minified, 1);
         assert!(request.tools[0]["function"].get("description").is_none());
     }
+    // -----------------------------------------------------------------------------------
+    // Multi-part content and tool turns (audit A-012, A-013, A-014)
+    // -----------------------------------------------------------------------------------
+
+    fn parts(items: Vec<serde_json::Value>) -> Content {
+        Content::Parts(items)
+    }
+
+    #[test]
+    fn a012_multi_part_content_keeps_every_part_while_its_text_is_compressed() {
+        let image = serde_json::json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}});
+        let pretty = serde_json::to_string_pretty(&serde_json::json!({"rows": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]})).unwrap();
+        let mut request = NormalizedRequest {
+            messages: vec![Message {
+                role: Role::User,
+                content: Some(parts(vec![
+                    serde_json::json!({"type": "text", "text": "What    does   this   show?"}),
+                    image.clone(),
+                    serde_json::json!({"type": "text", "text": pretty}),
+                ])),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            ..NormalizedRequest::simple("gpt-4o", "")
+        };
+        let result = compress(&mut request, &CompressorConfig::default());
+        let Some(Content::Parts(after)) = &request.messages[0].content else {
+            panic!("multi-part content was flattened: {:?}", request.messages[0].content);
+        };
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[0]["text"], "What does this show?");
+        assert_eq!(after[1], image, "the image survives untouched");
+        assert_eq!(after[2]["text"], "{\"rows\":[1,2,3,4,5,6,7,8,9,10]}");
+        assert!(result.whitespace_chars_removed > 0 && result.json_blocks_minified == 1);
+    }
+
+    #[test]
+    fn a012_tool_calls_tool_messages_and_tool_result_images_are_never_dropped() {
+        let calls = serde_json::json!([{"id": "c1", "type": "function",
+            "function": {"name": "screenshot", "arguments": "{}"}}]);
+        let shot = serde_json::json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,BBBB"}});
+        let mut messages = vec![
+            message(Role::User, "take a screenshot"),
+            Message {
+                role: Role::Assistant,
+                content: Some(Content::Text("Taking   it   now.".into())),
+                name: None,
+                tool_calls: Some(calls.clone()),
+                tool_call_id: None,
+            },
+            Message {
+                role: Role::Tool,
+                content: Some(parts(vec![
+                    serde_json::json!({"type": "text", "text": format!("\x1b[32mok\x1b[0m {}", "x".repeat(2_000))}),
+                    shot.clone(),
+                ])),
+                name: None,
+                tool_calls: None,
+                tool_call_id: Some("c1".into()),
+            },
+        ];
+        for i in 0..8 {
+            messages.push(message(Role::User, &format!("follow-up {i}")));
+        }
+        let mut request = NormalizedRequest {
+            messages,
+            ..NormalizedRequest::simple("gpt-4o", "")
+        };
+        compress(&mut request, &CompressorConfig::default());
+        assert_eq!(request.messages[1].tool_calls, Some(calls));
+        assert_eq!(request.messages[2].tool_call_id.as_deref(), Some("c1"));
+        let Some(Content::Parts(result)) = &request.messages[2].content else {
+            panic!("tool result flattened");
+        };
+        assert_eq!(result[1], shot);
+        let text = result[0]["text"].as_str().unwrap();
+        assert!(!text.contains('\x1b'), "ANSI stripped inside the text part");
+        assert!(text.contains("omitted to save context"), "stale result trimmed in place");
+    }
+
+    #[test]
+    fn a013_tool_output_and_unfenced_code_keep_their_indentation() {
+        let source = "def average(xs):\n    if not xs:\n        return 0\n    return sum(xs)  /  len(xs)\n";
+        let mut request = NormalizedRequest {
+            messages: vec![
+                message(Role::User, "Here is my code:\ndef f():\n    return   1"),
+                Message {
+                    role: Role::Tool,
+                    content: Some(Content::Text(source.into())),
+                    name: None,
+                    tool_calls: None,
+                    tool_call_id: Some("read".into()),
+                },
+            ],
+            ..NormalizedRequest::simple("gpt-4o", "")
+        };
+        compress(&mut request, &CompressorConfig::default());
+        assert_eq!(request.messages[1].text_content(), source, "tool output is data");
+        assert_eq!(
+            request.messages[0].text_content(),
+            "Here is my code:\ndef f():\n    return 1",
+            "leading indentation kept, internal runs collapsed"
+        );
+    }
+
+    #[test]
+    fn a014_truncation_never_leaves_a_tool_result_without_its_call() {
+        let mut messages = vec![message(Role::System, "agent")];
+        for i in 0..30 {
+            messages.push(Message {
+                role: Role::Assistant,
+                content: None,
+                name: None,
+                tool_calls: Some(serde_json::json!([{"id": format!("c{i}"), "type": "function",
+                    "function": {"name": "step", "arguments": "{}"}}])),
+                tool_call_id: None,
+            });
+            messages.push(Message {
+                role: Role::Tool,
+                content: Some(Content::Text(format!("result {i}"))),
+                name: None,
+                tool_calls: None,
+                tool_call_id: Some(format!("c{i}")),
+            });
+        }
+        // 61 messages: truncation keeps 20 of the 60 conversation messages, whose window
+        // would otherwise start on a tool result.
+        let mut request = NormalizedRequest {
+            messages,
+            ..NormalizedRequest::simple("gpt-4o", "")
+        };
+        let config = CompressorConfig {
+            keep_recent: 21,
+            ..CompressorConfig::default()
+        };
+        let result = compress(&mut request, &config);
+        assert!(result.messages_truncated > 0);
+        let first_turn = request
+            .messages
+            .iter()
+            .find(|m| !matches!(m.role, Role::System))
+            .unwrap();
+        assert_eq!(first_turn.role, Role::Assistant, "the window starts on the call");
+        let calls: std::collections::HashSet<String> = request
+            .messages
+            .iter()
+            .flat_map(|m| m.tool_call_list().iter().filter_map(|c| c["id"].as_str().map(str::to_string)))
+            .collect();
+        for message in request.messages.iter().filter(|m| m.role == Role::Tool) {
+            assert!(calls.contains(message.tool_call_id.as_deref().unwrap()), "orphaned result");
+        }
+    }
+
+    #[test]
+    fn a012_two_system_messages_differing_only_in_an_image_are_both_kept() {
+        let with_image = |data: &str| Message {
+            role: Role::System,
+            content: Some(parts(vec![
+                serde_json::json!({"type": "text", "text": "Reference diagram"}),
+                serde_json::json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{data}")}}),
+            ])),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+        };
+        let mut request = NormalizedRequest {
+            messages: vec![with_image("AAAA"), with_image("BBBB"), message(Role::User, "compare")],
+            ..NormalizedRequest::simple("gpt-4o", "")
+        };
+        let result = compress(&mut request, &CompressorConfig::default());
+        assert_eq!(result.duplicate_system_messages_removed, 0);
+        assert_eq!(request.messages.len(), 3);
+    }
 }

@@ -1116,6 +1116,125 @@ mod tests {
         assert!(!provider.supports("claude-opus-4-5"));
     }
 
+    // -----------------------------------------------------------------------------------
+    // Canonical messages to the OpenAI family
+    // -----------------------------------------------------------------------------------
+
+    fn tool_loop_with_passengers() -> NormalizedRequest {
+        let mut call = crate::types::canonical_tool_call("call_1", "read_file", "{\"path\":\"a.py\"}");
+        // A Gemini thought signature from an earlier turn Gemini served.
+        call["extra_content"] = serde_json::json!({"google": {"thought_signature": "EpYC"}});
+        NormalizedRequest {
+            messages: vec![
+                Message::text(Role::System, "Be brief."),
+                Message {
+                    role: Role::User,
+                    content: Some(Content::Parts(vec![
+                        serde_json::json!({"type": "text", "text": "Look"}),
+                        serde_json::json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}),
+                        // Anthropic-native, from /v1/messages: no OpenAI equivalent.
+                        serde_json::json!({"type": "document", "source": {"type": "file", "file_id": "file_1"}}),
+                    ])),
+                    name: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                },
+                Message {
+                    role: Role::Assistant,
+                    content: None,
+                    name: None,
+                    tool_calls: Some(serde_json::json!([call])),
+                    tool_call_id: None,
+                },
+                Message {
+                    role: Role::Tool,
+                    content: Some(Content::Parts(vec![
+                        serde_json::json!({"type": "text", "text": "here"}),
+                        serde_json::json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,BB"}}),
+                    ])),
+                    name: None,
+                    tool_calls: None,
+                    tool_call_id: Some("call_1".into()),
+                },
+                Message::text(Role::User, "Fix it"),
+            ],
+            ..NormalizedRequest::simple("gpt-4o", "")
+        }
+    }
+
+    #[test]
+    fn canonical_messages_reach_openai_without_provider_native_passengers() {
+        let body = build_body(&tool_loop_with_passengers(), "gpt-4o");
+        assert_eq!(
+            body["messages"],
+            serde_json::json!([
+                {"role": "system", "content": "Be brief."},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "Look"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}
+                ]},
+                {"role": "assistant", "tool_calls": [{"id": "call_1", "type": "function",
+                    "function": {"name": "read_file", "arguments": "{\"path\":\"a.py\"}"}}]},
+                // OpenAI accepts only text in a tool message: the image follows the run of
+                // tool results as a user turn.
+                {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "here"}]},
+                {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,BB"}}]},
+                {"role": "user", "content": "Fix it"}
+            ])
+        );
+    }
+
+    #[test]
+    fn stream_options_keep_the_clients_own_and_always_ask_for_usage() {
+        let mut request = NormalizedRequest {
+            stream: true,
+            ..request()
+        };
+        request.extra.insert(
+            "stream_options".into(),
+            serde_json::json!({"include_usage": false, "include_obfuscation": false}),
+        );
+        let body = build_body(&request, "gpt-4o");
+        assert_eq!(
+            body["stream_options"],
+            serde_json::json!({"include_usage": true, "include_obfuscation": false})
+        );
+        // On a request that is not streamed, OpenAI answers stream_options with a 400.
+        request.stream = false;
+        assert!(build_body(&request, "gpt-4o").get("stream_options").is_none());
+    }
+
+    #[test]
+    fn response_tool_calls_are_brought_into_the_canonical_shape() {
+        // An OpenAI-compatible provider that sends arguments as an object and no id.
+        let body = serde_json::json!({
+            "id": "x", "model": "m",
+            "choices": [{"message": {"role": "assistant", "content": "",
+                "tool_calls": [{"function": {"name": "f", "arguments": {"a": 1}}}]},
+                "finish_reason": "stop"}]
+        });
+        let parsed = parse_response(&body).unwrap();
+        assert_eq!(
+            parsed.tool_calls,
+            Some(serde_json::json!([{"id": "call_0", "type": "function",
+                "function": {"name": "f", "arguments": "{\"a\":1}"}}]))
+        );
+        assert_eq!(parsed.finish_reason.as_deref(), Some("tool_calls"));
+    }
+
+    #[test]
+    fn a_streamed_tool_call_keeps_googles_thought_signature() {
+        let chunk = parse_stream_chunk(
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"f","arguments":""},"extra_content":{"google":{"thought_signature":"s"}}}]}}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            chunk.tool_call.unwrap().extra_content.unwrap()["google"]["thought_signature"],
+            "s"
+        );
+    }
+
     /// `open_stream` against a real HTTP exchange on a loopback port: the time limits under
     /// test (A-016) live in reqwest and in the body stream, so nothing short of a socket
     /// exercises them.
