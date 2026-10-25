@@ -10,17 +10,21 @@ deployment's own request log and audit trail).
 
 | id | sev | title | status |
 |---|---|---|---|
-| LQ-001 | P0 | Direct OpenAI and Anthropic calls send the canonical `provider/model` id upstream; both providers reject it, so neither provider works with direct keys | fix in progress (hotfix track H) |
-| LQ-002 | P1 | A `passthrough` request for `openai/gpt-4.1-mini` was served by `google/gemini-pro-latest` through fallback, without `x-aegis-degraded` | fix in progress (H) |
-| LQ-003 | P1 | Circuit breaker counts client-class errors (400/404) and is keyed per provider across all tenants: six failing requests opened all three providers for ~30 s for everyone | fix in progress (H); full per-credential health is wave 3b (A-018) |
-| LQ-004 | P1 | Catalogue offers retired Google models (`gemini-2.5-flash`, `-flash-lite`, `-pro`); prices and ids of several entries unverified against official pages | audit in progress (pricing track Q) |
-| LQ-005 | P2 | An empty fallback answer (0 completion tokens, no content) was returned as HTTP 200 and billed; thinking models return empty text at small `max_tokens` with `completion_tokens: 0` while the provider bills thinking tokens | H (acceptance) + Q (thinking-token billing) |
+| LQ-001 | P0 | Direct OpenAI and Anthropic calls send the canonical `provider/model` id upstream; both providers reject it, so neither provider works with direct keys | **fixed on branch** `3d24923`; deploy pending |
+| LQ-002 | P1 | A `passthrough` request for `openai/gpt-4.1-mini` was served by `google/gemini-pro-latest` through fallback, without `x-aegis-degraded` | **fixed on branch** `3d24923`; deploy pending |
+| LQ-003 | P1 | Circuit breaker counts client-class errors (400/404) and is keyed per provider across all tenants: six failing requests opened all three providers for ~30 s for everyone | **fixed on branch** `3d24923` (4xx no longer counts); per-credential health is wave 3b |
+| LQ-004 | P1 | Catalogue offers retired Google models (`gemini-2.5-flash`, `-flash-lite`, `-pro`); prices and ids of several entries unverified against official pages | **fixed on branch** `3d24923` (2.5 models retired, migration 0026); full catalogue audit in progress |
+| LQ-005 | **P1 (billing)** | Gemini thinking tokens are not billed (request 29: `finish_reason: length` at `max_tokens: 64`, `completion_tokens: 0`, cost for 0 output tokens). Also: an empty fallback answer (0 completion tokens, no content) was returned as HTTP 200 and billed; thinking models return empty text at small `max_tokens` with `completion_tokens: 0` while the provider bills thinking tokens | **fixed on branch** `3d24923` (thoughtsTokenCount billed as output); deploy pending |
 | LQ-006 | P2 | Upstream 400/404 are relayed as 400/404 `provider_error` to the client although the catalogue offered the model | H |
 | LQ-007 | P2 | The gateway is not reachable on `:8080` from outside the office network; the working public base URL is `https://aegis.aitglobalindia.com/api/v1` (nginx). Customer-facing docs and SDK snippets must say so, or the port must be opened | founder decision (FA-014) |
 | LQ-008 | P3 | Two `Strict-Transport-Security` headers on dashboard responses (nginx `max-age=31536000` and the app's `max-age=63072000; includeSubDomains`); browsers honour the first | founder: remove the nginx header or make them identical |
 | LQ-009 | P3 | Auto-generated catalogue display names such as `OPENAI (gpt-5.1)`, `ANTHROPIC (claude-haiku-5-5)` | Q |
 | LQ-010 | P3 | `GET /api/v1/models` answers without authentication (generic catalogue with prices). Prices are public information; noted for the security review | open |
 | LQ-011 | P3 | A model that does not exist (`nosuch/model-x`) is reported as "not permitted by this API key's allowed scope" (403) instead of "unknown model"; the scope check runs before existence. Harmless, but misleading when debugging | open |
+| LQ-013 | **P0 (demo)** | A proxy cache in front of the dashboard serves year-old HTML of `/`, `/keys` and `/providers` from the previous build to every browser (keyed on Chrome's `Accept-Encoding`); Keys and Providers render blank, the home page is stale | founder: purge + disable the nginx proxy cache (FA-017) |
+| LQ-014 | P2 | As a member, `/security` calls `GET /api/audit-log` and `/team` calls `GET /api/org/settings/email`; both answer 403 and the browser console shows errors. Member views should not call admin-only APIs (or should render the permission state quietly) | P track (page states) |
+| LQ-015 | P3 | No dashboard page has an `<h1>`; screen readers get no page title heading | P track |
+| LQ-016 | PASS | Cost header equals usage × catalogue price to the micro-dollar for gemini-flash-latest, gemini-pro-latest, gemini-3.8-flash (requests 26–28); exact-repeat cache hit served at $0 (requests 30–31) | — |
 | LQ-012 | info | `x-api-key: <aegis key>` is accepted as authentication on the OpenAI-shaped endpoint (Anthropic SDK compatibility); worth stating in the API docs | open |
 
 Phase 1 authentication and validation checks (no spend, requests 17–25): missing key → 401

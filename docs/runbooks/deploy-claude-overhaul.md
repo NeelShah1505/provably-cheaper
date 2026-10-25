@@ -118,6 +118,15 @@ is what makes the rollback below safe.
 
 ## 5. Verify (about 5 minutes)
 
+First, make sure no proxy in front of the dashboard serves pages from an older build (live QA
+found the aaPanel nginx cache doing exactly that, FA-017):
+
+```bash
+curl -sI --compressed -H 'accept-encoding: gzip, deflate, br, zstd' https://aegis.aitglobalindia.com/keys \
+  | grep -i cache-control    # must be "private, no-cache, no-store, …", never "s-maxage=…"
+```
+
+
 ```bash
 curl -sI https://aegis.aitglobalindia.com/login | grep -iE 'content-security-policy|strict-transport-security|x-frame-options'
 API="<the value of PROD_AEGIS_API_PUBLIC_URL>"
