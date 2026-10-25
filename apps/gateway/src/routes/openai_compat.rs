@@ -647,6 +647,9 @@ pub async fn execute_with_headroom(
         }
     }
 
+    // ---- [5] PII redaction, before any cache tier sees the request ------------------
+    let policy = apply_pii_policy(state, auth, &mut request, hint).await;
+
     // ---- [5a] Exact cache: tiered lookup (L1 in-process → L2 Redis → L3 durable) ----
     // Semantic caching (and the durable tier's promotion) is a Pro/Enterprise feature —
     // MASTER_BUILD.md lists it under the Pro plan, and free-tier traffic already runs on
@@ -857,17 +860,6 @@ pub async fn execute_with_headroom(
     };
 
     let configured_providers = get_configured_providers(state, auth.org_id).await;
-    let policy = load_policy(state, auth).await;
-
-    // ---- [6d] Enterprise PII & Privacy Redaction Shield --------------------------
-    let should_redact_pii = policy
-        .as_ref()
-        .and_then(|p| p.rules.iter().find_map(|r| r.action.redact_pii))
-        .unwrap_or(false);
-
-    if should_redact_pii {
-        crate::engine::pii::redact_request_pii(&mut request);
-    }
     // Lift the free-tier model ceiling only when the org has BYOK credentials stored in
     // the database. Shared pooled keys (config-sourced) do NOT qualify — those are Aegis
     // platform keys and the ceiling still protects platform economics on the free plan.
@@ -1920,6 +1912,37 @@ fn resolve_usage(response: &NormalizedResponse, request: &NormalizedRequest) -> 
 }
 
 /// Load and parse the organisation's active routing policy.
+/// Load the organisation's policy and apply the PII redaction its matching rules ask for.
+///
+/// Runs before every cache tier. Redacting after the lookup (as the pipeline did) hashed
+/// raw PII into cache keys and sent it to the embedding API, and after redaction was
+/// switched on an answer cached from the unredacted request was still served — live QA
+/// got a raw email back from the exact cache with redaction on (LQ-023). Only rules whose
+/// conditions match this request apply (LQ-024; audit A-031 for both).
+pub(crate) async fn apply_pii_policy(
+    state: &AppState,
+    auth: &AuthContext,
+    request: &mut NormalizedRequest,
+    hint: RoutingHint,
+) -> Option<RoutingPolicy> {
+    let policy = load_policy(state, auth).await;
+    if let Some(policy) = policy.as_ref() {
+        let context = crate::engine::policy::PolicyContext {
+            complexity: None,
+            model_requested: request.model.clone(),
+            team: auth.team_name.clone(),
+            user: auth.user_email.clone(),
+            routing_mode: Some(hint.as_str().to_string()),
+            requires_tools: request.requires_tools(),
+            estimated_input_tokens: request.estimated_input_tokens(),
+        };
+        if policy.redacts_pii_for(&context) {
+            crate::engine::pii::redact_request_pii(request);
+        }
+    }
+    policy
+}
+
 pub(crate) async fn load_policy(state: &AppState, auth: &AuthContext) -> Option<RoutingPolicy> {
     let cache_key = format!("aegis:policy:{}", auth.org_id);
 
@@ -2220,7 +2243,10 @@ async fn stream_chat(
         }
     }
 
-    // ---- [5-Streaming] Exact cache: tiered lookup, replayed as SSE -----------------
+    // ---- [5-Streaming] PII redaction, before any cache tier sees the request -------
+    let policy = apply_pii_policy(state, auth_context, &mut request, hint).await;
+
+    // ---- [5a-Streaming] Exact cache: tiered lookup, replayed as SSE -----------------
     // Over 80% of agent and IDE traffic is streaming; before this, streaming requests
     // were structurally excluded from every cache tier. A hit is replayed as a valid
     // SSE stream with sub-millisecond time-to-first-token — and, unlike the first cut
@@ -2432,17 +2458,6 @@ async fn stream_chat(
     }
 
     let configured_providers = get_configured_providers(state, auth_context.org_id).await;
-    let policy = load_policy(state, auth_context).await;
-
-    // ---- [6d-Streaming] Enterprise PII & Privacy Redaction Shield -----------------
-    let should_redact_pii = policy
-        .as_ref()
-        .and_then(|p| p.rules.iter().find_map(|r| r.action.redact_pii))
-        .unwrap_or(false);
-
-    if should_redact_pii {
-        crate::engine::pii::redact_request_pii(&mut request);
-    }
     let byok_configured = has_byok_credentials(state, auth_context.org_id).await;
     let plan_ceiling = if byok_configured {
         None
@@ -3666,6 +3681,79 @@ mod tests {
         assert!(
             !routed.exact,
             "a model the router chose itself may fail over"
+        );
+    }
+
+    /// Put a policy where `load_policy` reads it first, the per-org policy cache.
+    async fn set_policy(state: &AppState, auth: &AuthContext, rules: &str) {
+        state
+            .store
+            .set_ex(
+                &format!("aegis:policy:{}", auth.org_id),
+                rules,
+                std::time::Duration::from_secs(300),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn lq023_redaction_happens_before_the_cache_and_the_provider() {
+        let mock = Arc::new(MockProvider::returning("noted"));
+        let state = test_state(Arc::clone(&mock));
+        let auth = auth_context("pro");
+        let request = NormalizedRequest::simple(
+            "mock/mock-premium",
+            "My email is priya.kulkarni@fernwood.example, please confirm.",
+        );
+
+        // Seeded before any policy exists: the provider sees the raw email and the
+        // answer is cached under the unredacted request.
+        execute(&state, &auth, request.clone(), RoutingHint::Passthrough)
+            .await
+            .unwrap();
+        assert!(mock.calls()[0]
+            .sent_text
+            .contains("priya.kulkarni@fernwood.example"));
+
+        // Redaction switched on: the same request must neither hit the entry cached from
+        // the raw text (live QA got the raw email back from the exact cache, LQ-023) nor
+        // send the email upstream.
+        set_policy(
+            &state,
+            &auth,
+            r#"[{"when": {}, "then": {"redact_pii": true}}]"#,
+        )
+        .await;
+        let redacted = execute(&state, &auth, request.clone(), RoutingHint::Passthrough)
+            .await
+            .unwrap();
+        assert_eq!(
+            redacted.cache,
+            CacheOutcome::Miss,
+            "no pre-redaction cache hit"
+        );
+        assert_eq!(mock.call_count(), 2);
+        let sent = &mock.calls()[1].sent_text;
+        assert!(
+            !sent.contains("priya.kulkarni@fernwood.example"),
+            "sent: {sent}"
+        );
+
+        // A rule written for someone else leaves this caller's request alone (LQ-024).
+        set_policy(
+            &state,
+            &auth,
+            r#"[{"when": {"user": "someone-else@example.com"}, "then": {"redact_pii": true}}]"#,
+        )
+        .await;
+        let unscoped = execute(&state, &auth, request, RoutingHint::Passthrough)
+            .await
+            .unwrap();
+        assert_eq!(
+            unscoped.cache,
+            CacheOutcome::Exact,
+            "unredacted again, so it matches the entry cached from the raw request"
         );
     }
 

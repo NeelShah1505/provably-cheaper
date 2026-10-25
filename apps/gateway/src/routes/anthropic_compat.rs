@@ -597,8 +597,14 @@ async fn stream_messages(
         }
     }
 
-    // Context compression: eliminate identical system instructions and whitespace
+    // PII redaction first, before compression and before any cache tier sees the
+    // request (LQ-023/LQ-024, A-031).
     let mut request = request;
+    let policy =
+        crate::routes::openai_compat::apply_pii_policy(state, auth_context, &mut request, hint)
+            .await;
+
+    // Context compression: eliminate identical system instructions and whitespace
     let compressor_config = if auth_context.zero_retention {
         crate::engine::compressor::CompressorConfig::disabled()
     } else {
@@ -713,17 +719,7 @@ async fn stream_messages(
     // format, with no error or warning anywhere: `/v1/messages` traffic simply never
     // consulted it, while the identical policy fully applied to the same org's traffic on
     // `/v1/chat/completions`. Found wiring `team`/`user` conditions into this same call.
-    let policy = crate::routes::openai_compat::load_policy(state, auth_context).await;
 
-    // ---- [6d] Enterprise PII & Privacy Redaction Shield --------------------------
-    let should_redact_pii = policy
-        .as_ref()
-        .and_then(|p| p.rules.iter().find_map(|r| r.action.redact_pii))
-        .unwrap_or(false);
-
-    if should_redact_pii {
-        crate::engine::pii::redact_request_pii(&mut request);
-    }
     let byok_configured =
         crate::routes::openai_compat::has_byok_credentials(state, auth_context.org_id).await;
     let plan_ceiling = if byok_configured {

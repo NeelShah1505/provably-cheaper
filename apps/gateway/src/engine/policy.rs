@@ -142,6 +142,24 @@ impl RoutingPolicy {
             .find(|rule| rule.condition.matches(context))
             .map(|rule| &rule.action)
     }
+
+    /// Whether any rule that applies to this request asks for PII redaction.
+    ///
+    /// The request path used "the first rule with `redact_pii`" whatever its `when`
+    /// clause, so a rule written for one user redacted everyone's traffic (live QA,
+    /// LQ-024; audit A-031). Every *matching* rule counts, not only the first, so an
+    /// earlier routing rule cannot switch redaction off. Redaction runs before the
+    /// classifier, so a complexity condition cannot be evaluated yet: it is treated as
+    /// matching, because the safe reading of "maybe" is to redact.
+    pub fn redacts_pii_for(&self, context: &PolicyContext) -> bool {
+        self.rules.iter().any(|rule| {
+            rule.action.redact_pii == Some(true) && {
+                let mut condition = rule.condition.clone();
+                condition.complexity = None;
+                condition.matches(context)
+            }
+        })
+    }
 }
 
 impl Condition {
@@ -256,6 +274,34 @@ mod tests {
     #[test]
     fn empty_conditions_match_everything() {
         assert!(Condition::default().matches(&context()));
+    }
+
+    #[test]
+    fn lq024_only_rules_that_match_the_request_redact() {
+        let redaction_for = |when: &str| {
+            RoutingPolicy::from_json(&format!(
+                r#"[{{"when": {when}, "then": {{"redact_pii": true}}}}]"#
+            ))
+        };
+        let context = PolicyContext {
+            complexity: None, // redaction runs before the classifier
+            ..context()
+        };
+        // Live QA: a rule written for another user redacted this user's traffic.
+        assert!(!redaction_for(r#"{"user": "someone-else@example.com"}"#).redacts_pii_for(&context));
+        assert!(redaction_for(r#"{"user": "dana@example.com"}"#).redacts_pii_for(&context));
+        assert!(redaction_for(r#"{}"#).redacts_pii_for(&context));
+        // An unknown complexity cannot rule a rule out: redact when unsure.
+        assert!(redaction_for(r#"{"complexity": "complex"}"#).redacts_pii_for(&context));
+        // Any matching rule counts, not only the first one.
+        let pin_then_redact = RoutingPolicy::from_json(
+            r#"[{"when": {}, "then": {"pin_model": "openai/gpt-4o"}},
+                {"when": {"team": "engineering"}, "then": {"redact_pii": true}}]"#,
+        );
+        assert!(pin_then_redact.redacts_pii_for(&context));
+        let explicitly_off =
+            RoutingPolicy::from_json(r#"[{"when": {}, "then": {"redact_pii": false}}]"#);
+        assert!(!explicitly_off.redacts_pii_for(&context));
     }
 
     #[test]
