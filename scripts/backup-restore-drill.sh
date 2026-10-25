@@ -33,7 +33,11 @@ cleanup() {
   if [ -n "${SCRATCH_CREATED:-}" ]; then
     dropdb --if-exists "$SCRATCH_DB" 2>/dev/null && ok "scratch database dropped"
   fi
-  rm -f "${PLAIN_DUMP:-}" 2>/dev/null
+  # Only the decompressed copy is ours to delete; a plain .sql backup is the original.
+  if [ -n "${PLAIN_DUMP:-}" ] && [ "${PLAIN_DUMP}" != "${BACKUP:-}" ]; then
+    rm -f "$PLAIN_DUMP" 2>/dev/null
+  fi
+  rm -f "${RESTORE_LOG:-}" 2>/dev/null
 }
 trap cleanup EXIT
 
@@ -83,9 +87,12 @@ case "$BACKUP" in
     ;;
 esac
 
-if ! psql -q -d "$SCRATCH_DB" -f "$PLAIN_DUMP" > /tmp/restore-drill.log 2>&1; then
+# A private temp file, not a fixed /tmp path: the log can quote rows of a production
+# backup (emails, hashes) and a shared fixed name is readable or pre-creatable by others.
+RESTORE_LOG=$(mktemp)
+if ! psql -q -d "$SCRATCH_DB" -f "$PLAIN_DUMP" > "$RESTORE_LOG" 2>&1; then
   bad "Restore reported errors. Last 20 lines:"
-  tail -20 /tmp/restore-drill.log | sed 's/^/      /'
+  tail -20 "$RESTORE_LOG" | sed 's/^/      /'
   exit 1
 fi
 ok "restore completed without errors"
