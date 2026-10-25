@@ -206,3 +206,13 @@ on every offline eval (docs/evals/HISTORY.md) and live QA found the legacy failu
 (LQ-032, LQ-033, LQ-039, LQ-043, complex prompts downgraded). If anything misbehaves in
 production, setting `AEGIS_ROUTING_STRATEGY=legacy` and restarting the gateway restores today's
 behaviour without a deploy.
+
+## D-022 · 2026-10-25 · decided — Any API key whose plaintext was ever committed is revoked by migration
+
+A key is compromised the moment its plaintext is readable by anyone who can read the
+repository, whatever it was used for. Migration 0030 revokes, by stored SHA-256 hash, every
+`aegis_sk_` token found in the full git history (nine; computed locally, never committed), and
+disables the seed.sql platform admin while its password is still the published one — the same
+non-destructive pattern as 0024 (no deletes; `revoked_at` can be cleared by an operator). The
+alternative, asking the founder to find and revoke them by hand, leaves them live until someone
+remembers. FA-021 covers the follow-up (new keys for anything that used them, usage check).
