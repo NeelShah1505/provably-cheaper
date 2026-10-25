@@ -1,5 +1,7 @@
 # ADR 0011 — L1 in-process cache tier, streaming-response caching, and tool-request caching
 
+Status: superseded in part (2026-10-25) — the temperature cut-off is 0.85, not 0.7 (`cache/fingerprint.rs` `CACHE_TEMPERATURE_CEILING`, raised in `7e56b24`; A-048), and Anthropic-surface streaming (`/v1/messages`) now consults the exact tiers and replays Anthropic named events (`routes/anthropic_compat.rs`, `StreamReplayer::to_anthropic_sse_chunks`). The semantic threshold that A-048 lists against this record is recorded on ADR-0008.
+
 Status: Accepted (code reviewed and hardened in the same session it was found; see below)
 Date: 2026-09-09
 Deviates from: **`MASTER_BUILD.md` Part 5** (cache rules), extends **ADR-008** (tier model)
