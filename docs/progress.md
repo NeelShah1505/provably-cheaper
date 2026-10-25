@@ -19,7 +19,7 @@ Resume protocol: read `CLAUDE.md`, this file, and `docs/roadmap.md`, then contin
   Approved, waiting to merge after Q: **S** (`track-s`: migration 0030 revokes keys published in git
   history, disables the seed admin; D-022, FA-021). Still in review: **Q** (pricing at official prices +
   model reachability, migrations 0028/0029; final isolation fix in workflow run `wf_3f76232d-197`,
-  script `scratchpad/wave7q.js`) and **H** (PII hardening, run `wf_13f729af-7d6`, script
+  script `scratchpad/wave7q.js`) and **H** (PII hardening; final fix run `wf_ccac255d-ec0`, script `scratchpad/wave7h.js`; earlier run `wf_13f729af-7d6`, script
   `scratchpad/wave7.js`). Release 2b: **X** (tools, worktree `wf_ec75c059-18b-1`) and **R** (pillars v2,
   worktree `wf_5f297119-5b2-1`) are paused at WIP commits until 2a ships.
 - A recurring watchdog (every 30 min) resumes workflows the session limit stops; `caffeinate` keeps
