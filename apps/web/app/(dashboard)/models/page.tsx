@@ -2,17 +2,22 @@
 
 export const dynamic = "force-dynamic";
 
+import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
-import { api, ApiError, type ModelPrice } from "@/lib/api";
+import { api, type ModelPrice } from "@/lib/api";
 import {
   Badge,
+  Button,
   Card,
-  ErrorState,
+  EmptyState,
+  LoadFailureState,
+  LoadingState,
   SectionHeader,
   TableShell,
   Td,
   Th,
 } from "@/components/ui";
+import { describeLoadFailure, type LoadFailure } from "@/lib/load-failure";
 import { SmartRoutingGuideModal } from "@/components/smart-routing-guide";
 import { ModelModalityBadge } from "@/components/model-modality-badge";
 import { copyToClipboard as universalCopy } from "@/lib/clipboard";
@@ -48,7 +53,9 @@ export default function ModelsPage() {
   const [plan, setPlan] = useState<string>("free");
   const [planTierCeiling, setPlanTierCeiling] = useState<Tier | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [failure, setFailure] = useState<LoadFailure | null>(null);
+  // Bumped by "Try again": re-runs the load without a full page reload.
+  const [attempt, setAttempt] = useState(0);
   const [tier, setTier] = useState<Tier>("all");
   const [showRetired, setShowRetired] = useState(false);
   const [reachableOnly, setReachableOnly] = useState(false);
@@ -64,6 +71,8 @@ export default function ModelsPage() {
 
   useEffect(() => {
     let cancelled = false;
+    setLoading(true);
+    setFailure(null);
     api
       .models()
       .then((response) => {
@@ -80,11 +89,7 @@ export default function ModelsPage() {
       })
       .catch((caught: unknown) => {
         if (!cancelled) {
-          setError(
-            caught instanceof ApiError
-              ? caught.message
-              : "Could not load the model catalogue.",
-          );
+          setFailure(describeLoadFailure(caught, "Could not load the model catalogue."));
         }
       })
       .finally(() => {
@@ -93,7 +98,7 @@ export default function ModelsPage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [attempt]);
 
   const visible = useMemo(
     () =>
@@ -155,9 +160,9 @@ export default function ModelsPage() {
         />
       )}
 
-      {error && (
+      {failure && (
         <div className="mb-6">
-          <ErrorState message={error} />
+          <LoadFailureState failure={failure} onRetry={() => setAttempt((n) => n + 1)} />
         </div>
       )}
 
@@ -337,9 +342,40 @@ export default function ModelsPage() {
       </Card>
 
       {loading ? (
-        <Card className="p-10 text-center text-xs font-bold text-[var(--color-muted-light)]">
-          Loading catalogue…
-        </Card>
+        <LoadingState label="Loading catalogue…" rows={6} />
+      ) : failure ? null : visible.length === 0 ? (
+        <EmptyState
+          title={models.length === 0 ? "The catalogue is empty" : "No models match these filters"}
+          description={
+            models.length === 0
+              ? "The gateway's pricing table has no models yet. Once it loads, every model Aegis can route to is listed here with its price."
+              : reachableOnly && configuredProviders.length > 0
+                ? "Nothing reachable with your current provider keys matches. Include unreachable models, or add a key for another provider."
+                : "Try a different tier, include retired models, or clear the search."
+          }
+          action={
+            models.length === 0 ? (
+              <Link
+                href="/providers"
+                className="inline-flex items-center justify-center rounded-xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-ink)] px-5 py-2.5 text-xs font-bold text-[var(--color-surface)]"
+              >
+                Go to Providers
+              </Link>
+            ) : (
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  setTier("all");
+                  setSearchQuery("");
+                  setReachableOnly(false);
+                  setShowRetired(true);
+                }}
+              >
+                Clear filters
+              </Button>
+            )
+          }
+        />
       ) : (
         <TableShell>
           <thead>

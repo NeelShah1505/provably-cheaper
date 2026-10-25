@@ -4,7 +4,6 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import {
   api,
-  ApiError,
   type OrgResponse,
   type UsageSummaryResponse,
   type ProviderCredential,
@@ -14,10 +13,12 @@ import {
   Badge,
   Card,
   EmptyState,
-  ErrorState,
+  LoadFailureState,
+  LoadingState,
   SectionHeader,
   Stat,
 } from "@/components/ui";
+import { describeLoadFailure, type LoadFailure } from "@/lib/load-failure";
 import {
   formatCount,
   formatPercent,
@@ -43,11 +44,15 @@ export default function DashboardPage() {
   const [models, setModels] = useState<ModelPrice[]>([]);
   const [copiedModelId, setCopiedModelId] = useState<string | null>(null);
   const [showRoutingGuide, setShowRoutingGuide] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [failure, setFailure] = useState<LoadFailure | null>(null);
   const [loading, setLoading] = useState(true);
+  // Bumped by "Try again": re-runs the load without a full page reload.
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
+    setLoading(true);
+    setFailure(null);
 
     Promise.all([
       api.org(),
@@ -65,16 +70,14 @@ export default function DashboardPage() {
       })
       .catch((caught: unknown) => {
         if (cancelled) return;
-        setError(
-          caught instanceof ApiError ? caught.message : "Could not load your usage.",
-        );
+        setFailure(describeLoadFailure(caught, "Could not load your overview."));
         setLoading(false);
       });
 
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [attempt]);
 
   async function handleCopy(id: string) {
     await copyToClipboard(id);
@@ -83,11 +86,16 @@ export default function DashboardPage() {
   }
 
   if (loading) {
-    return <p className="text-sm text-[var(--color-muted-on-desk)]">Loading…</p>;
+    return <LoadingState label="Loading overview…" rows={4} />;
   }
 
-  if (error) {
-    return <ErrorState message={error} />;
+  if (failure) {
+    return (
+      <>
+        <SectionHeader title="Overview" />
+        <LoadFailureState failure={failure} onRetry={() => setAttempt((n) => n + 1)} />
+      </>
+    );
   }
 
   const summary = usage?.summary;

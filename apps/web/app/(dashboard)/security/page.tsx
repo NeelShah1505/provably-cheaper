@@ -12,8 +12,11 @@ import {
   Badge,
   Button,
   Card,
+  EmptyState,
   ErrorState,
   Field,
+  LoadFailureState,
+  LoadingState,
   SectionHeader,
   TableShell,
   Td,
@@ -22,6 +25,7 @@ import {
 } from "@/components/ui";
 import { formatRelative } from "@/lib/format";
 import { useAuth } from "@/lib/auth-context";
+import { describeLoadFailure, type LoadFailure } from "@/lib/load-failure";
 
 /**
  * Security & Compliance - the Enterprise administration surface.
@@ -45,6 +49,8 @@ export default function SecurityPage() {
   const [tokens, setTokens] = useState<ScimToken[]>([]);
   const [entries, setEntries] = useState<AuditEntry[]>([]);
   const [loading, setLoading] = useState(true);
+  // A failed *load* replaces the page (`failure`); a failed *action* is a banner (`error`).
+  const [failure, setFailure] = useState<LoadFailure | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   // SSO form
@@ -61,6 +67,7 @@ export default function SecurityPage() {
   const [copied, setCopied] = useState(false);
 
   async function load() {
+    setFailure(null);
     try {
       const [ssoResponse, tokenResponse, auditResponse] = await Promise.all([
         api.ssoConnection(),
@@ -78,11 +85,8 @@ export default function SecurityPage() {
           : tokenResponse?.tokens ?? [],
       );
       setEntries(auditResponse?.entries ?? []);
-      setError(null);
     } catch (caught) {
-      setError(
-        caught instanceof ApiError ? caught.message : "Could not load security settings.",
-      );
+      setFailure(describeLoadFailure(caught, "Could not load security settings."));
     } finally {
       setLoading(false);
     }
@@ -196,6 +200,27 @@ export default function SecurityPage() {
           description="Single sign-on, SCIM provisioning, an exportable audit log, and data residency - everything a compliance review asks for."
         />
         <UpgradeRequired feature="Security & Compliance" requiredPlan="Enterprise" />
+      </>
+    );
+  }
+
+  if (failure) {
+    return (
+      <>
+        <SectionHeader
+          eyebrow="Governance"
+          title="Security & Compliance"
+          description="Single sign-on, SCIM provisioning, an exportable audit log, and data residency - everything a compliance review asks for."
+        />
+        <LoadFailureState
+          failure={failure}
+          onRetry={() => {
+            setLoading(true);
+            void load();
+          }}
+          feature="Security & Compliance"
+          requiredPlan="Enterprise"
+        />
       </>
     );
   }
@@ -472,13 +497,16 @@ export default function SecurityPage() {
         </div>
 
         {loading ? (
-          <p className="mt-4 text-xs font-medium text-[var(--color-muted-light)]">
-            Loading…
-          </p>
+          <div className="mt-4">
+            <LoadingState bare label="Loading recent audit entries…" rows={2} />
+          </div>
         ) : entries.length === 0 ? (
-          <p className="mt-4 text-xs font-medium text-[var(--color-muted-light)]">
-            Nothing recorded yet.
-          </p>
+          <div className="mt-4">
+            <EmptyState
+              title="Nothing recorded yet"
+              description="Every administrative change - an SSO connection saved, a SCIM token issued, a member added - is recorded here the moment it happens. Connecting your identity provider above is usually the first entry."
+            />
+          </div>
         ) : (
           <div className="mt-4">
             <TableShell>

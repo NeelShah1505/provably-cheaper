@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import {
   Bar,
@@ -13,7 +14,6 @@ import {
 } from "recharts";
 import {
   api,
-  ApiError,
   type MemberUsageRow,
   type RequestLogRow,
   type UsageSummaryResponse,
@@ -21,7 +21,8 @@ import {
 import {
   Card,
   EmptyState,
-  ErrorState,
+  LoadFailureState,
+  LoadingState,
   SavingsBreakdownBar,
   SectionHeader,
   Stat,
@@ -30,6 +31,7 @@ import {
   Th,
   UpgradeRequired,
 } from "@/components/ui";
+import { describeLoadFailure, type LoadFailure } from "@/lib/load-failure";
 import {
   bareModelName,
   formatPercent,
@@ -71,7 +73,9 @@ export default function SavingsPage() {
   // rather than showing an error for a permission they were never offered.
   const [members, setMembers] = useState<MemberUsageRow[] | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [failure, setFailure] = useState<LoadFailure | null>(null);
+  // Bumped by "Try again": re-runs the load without a full page reload.
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     if (!hasSavings) {
@@ -79,6 +83,8 @@ export default function SavingsPage() {
       return;
     }
     let cancelled = false;
+    setLoading(true);
+    setFailure(null);
 
     Promise.all([api.usageSummary(), api.requests(500)])
       .then(([usageResponse, requestsResponse]) => {
@@ -89,9 +95,7 @@ export default function SavingsPage() {
       })
       .catch((caught: unknown) => {
         if (cancelled) return;
-        setError(
-          caught instanceof ApiError ? caught.message : "Could not load savings data.",
-        );
+        setFailure(describeLoadFailure(caught, "Could not load savings data."));
         setLoading(false);
       });
 
@@ -111,7 +115,7 @@ export default function SavingsPage() {
     return () => {
       cancelled = true;
     };
-  }, [hasSavings, canWrite]);
+  }, [hasSavings, canWrite, attempt]);
 
   /** Savings grouped by the model that actually served each request. */
   const byModel = useMemo(() => {
@@ -145,12 +149,6 @@ export default function SavingsPage() {
       }));
   }, [rows]);
 
-  if (loading) {
-    return <p className="text-sm text-[var(--color-muted-on-desk)]">Loading…</p>;
-  }
-  if (error) {
-    return <ErrorState message={error} />;
-  }
   if (!hasSavings) {
     return (
       <>
@@ -159,6 +157,22 @@ export default function SavingsPage() {
           description="A live breakdown of what Aegis is saving you, by lever."
         />
         <UpgradeRequired feature="Savings & ROI" requiredPlan="Pro" />
+      </>
+    );
+  }
+  if (loading) {
+    return <LoadingState label="Loading savings…" rows={4} />;
+  }
+  if (failure) {
+    return (
+      <>
+        <SectionHeader title="Savings" />
+        <LoadFailureState
+          failure={failure}
+          onRetry={() => setAttempt((n) => n + 1)}
+          feature="Savings & ROI"
+          requiredPlan="Pro"
+        />
       </>
     );
   }
@@ -187,6 +201,14 @@ export default function SavingsPage() {
           <EmptyState
             title="Nothing to report yet"
             description="Once requests flow through the gateway, this page itemises exactly what each one saved and what we charged for it."
+            action={
+              <Link
+                href="/keys"
+                className="inline-flex items-center justify-center rounded-xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-ink)] px-5 py-2.5 text-xs font-bold text-[var(--color-surface)]"
+              >
+                Create an API key
+              </Link>
+            }
           />
         </Card>
       ) : (

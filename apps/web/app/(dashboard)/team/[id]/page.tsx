@@ -22,6 +22,8 @@ import {
   EmptyState,
   ErrorState,
   Field,
+  LoadFailureState,
+  LoadingState,
   SectionHeader,
   Stat,
   TableShell,
@@ -32,6 +34,7 @@ import { AllocationMeters } from "@/components/allocation-meters";
 import { formatRelative, formatTokens, formatUsd } from "@/lib/format";
 import { useAuth } from "@/lib/auth-context";
 import { copyToClipboard } from "@/lib/clipboard";
+import { describeLoadFailure, type LoadFailure } from "@/lib/load-failure";
 
 /**
  * One project: its lead, its members, their allocations, and what it spent.
@@ -62,6 +65,8 @@ export default function ProjectPage() {
   // endpoint of its own, since the visibility rule already lives in one place.
   const [projectKeys, setProjectKeys] = useState<ApiKey[] | null>(null);
   const [loading, setLoading] = useState(true);
+  // A failed *load* replaces the page (`failure`); a failed *action* is a banner (`error`).
+  const [failure, setFailure] = useState<LoadFailure | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notFound, setNotFound] = useState(false);
 
@@ -94,6 +99,7 @@ export default function ProjectPage() {
 
   const load = useCallback(async () => {
     setLoading(true);
+    setFailure(null);
     try {
       // The project itself comes from the org's project list rather than a dedicated
       // endpoint: the gateway has no GET /api/org/teams/{id}, and inventing one here
@@ -110,14 +116,13 @@ export default function ProjectPage() {
       }
       setTeam(found);
       setRoster(rosterResponse.members);
-      setError(null);
     } catch (caught) {
       // A 404 here is the honest answer for a caller with no standing in this project,
       // not an error state - say so plainly rather than showing a scary failure.
       if (caught instanceof ApiError && caught.status === 404) {
         setNotFound(true);
       } else {
-        setError(getErrorMessage(caught, "Could not load this project."));
+        setFailure(describeLoadFailure(caught, "Could not load this project."));
       }
     }
     setLoading(false);
@@ -354,20 +359,36 @@ export default function ProjectPage() {
           title="Project not found"
           description="Either this project does not exist, or you have not been added to it yet. Ask an organisation admin or owner to add you to this project."
         />
-        <Card>
-          <EmptyState
-            title="Nothing to show"
-            description="Ask an organisation admin or owner to add you to this project, or select a project you belong to."
-          />
-        </Card>
-        <div className="mt-4">
+        <EmptyState
+          icon="lock"
+          title="Nothing to show"
+          description="Ask an organisation admin or owner to add you to this project, or select a project you belong to."
+          action={
+            <Link
+              href="/team"
+              className="inline-flex items-center justify-center rounded-xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-ink)] px-5 py-2.5 text-xs font-bold text-[var(--color-surface)]"
+            >
+              Back to Projects &amp; People
+            </Link>
+          }
+        />
+      </>
+    );
+  }
+
+  if (failure) {
+    return (
+      <>
+        <div className="mb-2">
           <Link
             href="/team"
-            className="text-xs font-bold text-[var(--color-accent)] hover:underline"
+            className="text-xs font-bold text-[var(--color-muted)] hover:text-[var(--color-accent)] hover:underline"
           >
-            ← Back to Projects &amp; People
+            ← Projects &amp; People
           </Link>
         </div>
+        <SectionHeader title={team?.name ?? "Project"} />
+        <LoadFailureState failure={failure} onRetry={() => void load()} />
       </>
     );
   }
@@ -485,11 +506,7 @@ export default function ProjectPage() {
       )}
 
       {loading ? (
-        <Card>
-          <p className="px-6 py-10 text-center text-sm text-[var(--color-muted-light)]">
-            Loading…
-          </p>
-        </Card>
+        <LoadingState label="Loading project…" rows={4} />
       ) : (
         <>
           {usage && (

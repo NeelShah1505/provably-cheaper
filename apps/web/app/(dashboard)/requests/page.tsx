@@ -1,9 +1,9 @@
 "use client";
 
+import Link from "next/link";
 import { Fragment, useEffect, useState } from "react";
 import {
   api,
-  ApiError,
   type MemberUsageRow,
   type ModelPrice,
   type ProjectUsageResponse,
@@ -14,9 +14,11 @@ import {
 import {
   AttributionChip,
   Badge,
+  Button,
   Card,
   EmptyState,
-  ErrorState,
+  LoadFailureState,
+  LoadingState,
   ProjectTabs,
   SectionHeader,
   Stamp,
@@ -25,6 +27,7 @@ import {
   Th,
   type StampTone,
 } from "@/components/ui";
+import { describeLoadFailure, type LoadFailure } from "@/lib/load-failure";
 import {
   bareModelName,
   formatLatency,
@@ -59,7 +62,9 @@ export default function RequestsPage() {
   // so "pick a project" answers "what has it actually been doing" without a page switch.
   const [projectUsage, setProjectUsage] = useState<ProjectUsageResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [failure, setFailure] = useState<LoadFailure | null>(null);
+  // Bumped by "Try again": re-runs the load without a full page reload.
+  const [attempt, setAttempt] = useState(0);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [showScoreModal, setShowScoreModal] = useState(false);
   const [models, setModels] = useState<ModelPrice[]>([]);
@@ -122,6 +127,7 @@ export default function RequestsPage() {
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
+    setFailure(null);
 
     api
       .requests(200, teamId || undefined, userId || undefined)
@@ -132,16 +138,14 @@ export default function RequestsPage() {
       })
       .catch((caught: unknown) => {
         if (cancelled) return;
-        setError(
-          caught instanceof ApiError ? caught.message : "Could not load the request log.",
-        );
+        setFailure(describeLoadFailure(caught, "Could not load the request log."));
         setLoading(false);
       });
 
     return () => {
       cancelled = true;
     };
-  }, [teamId, userId]);
+  }, [teamId, userId, attempt]);
 
   const projectName = (id?: string | null) =>
     id ? (teams.find((t) => t.id === id)?.name ?? "-") : "-";
@@ -314,14 +318,12 @@ export default function RequestsPage() {
         </Card>
       )}
 
-      {error ? (
-        <ErrorState message={error} />
+      {failure ? (
+        <LoadFailureState failure={failure} onRetry={() => setAttempt((n) => n + 1)} />
       ) : (
         <Card>
           {loading ? (
-            <p className="px-6 py-10 text-center text-sm text-[var(--color-muted-light)]">
-              Loading…
-            </p>
+            <LoadingState bare label="Loading requests…" rows={5} />
           ) : rows.length === 0 ? (
             <EmptyState
               title="No requests in this period"
@@ -331,6 +333,24 @@ export default function RequestsPage() {
                   : teamId
                     ? "No requests attributed to this project yet. Try “All projects,” or check back once traffic flows through it."
                     : "Once traffic flows through the gateway, every request appears here with its routing decision and cost."
+              }
+              action={
+                userId ? (
+                  <Button variant="secondary" onClick={() => setUserId("")}>
+                    Show all members
+                  </Button>
+                ) : teamId ? (
+                  <Button variant="secondary" onClick={() => setTeamId("")}>
+                    Show all projects
+                  </Button>
+                ) : (
+                  <Link
+                    href="/keys"
+                    className="inline-flex items-center justify-center rounded-xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-ink)] px-5 py-2.5 text-xs font-bold text-[var(--color-surface)]"
+                  >
+                    Create an API key
+                  </Link>
+                )
               }
             />
           ) : (

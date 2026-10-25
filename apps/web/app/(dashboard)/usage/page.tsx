@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import {
   Area,
@@ -13,7 +14,6 @@ import {
 } from "recharts";
 import {
   api,
-  ApiError,
   type Budget,
   type CreditsResponse,
   type DailyUsageRow,
@@ -21,7 +21,16 @@ import {
   type Team,
   type UsageSummaryResponse,
 } from "@/lib/api";
-import { Card, EmptyState, ErrorState, ProjectTabs, SectionHeader } from "@/components/ui";
+import {
+  Button,
+  Card,
+  EmptyState,
+  LoadFailureState,
+  LoadingState,
+  ProjectTabs,
+  SectionHeader,
+} from "@/components/ui";
+import { describeLoadFailure, type LoadFailure } from "@/lib/load-failure";
 import { UsageMatrix } from "@/components/usage-matrix";
 import {
   formatCount,
@@ -58,7 +67,9 @@ export default function UsagePage() {
   const [teamId, setTeamId] = useState("");
   const [teams, setTeams] = useState<Team[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [failure, setFailure] = useState<LoadFailure | null>(null);
+  // Bumped by "Try again": re-runs the load without a full page reload.
+  const [attempt, setAttempt] = useState(0);
 
   // The whole tenant's daily series, independent of the project filter below - "per
   // tenant" usage and tokens, always visible regardless of which project's breakdown is
@@ -106,20 +117,18 @@ export default function UsagePage() {
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
+    setFailure(null);
 
     api
       .analyticsDaily(teamId || undefined)
       .then((response) => {
         if (cancelled) return;
         setDays(response.days);
-        setError(null);
         setLoading(false);
       })
       .catch((caught: unknown) => {
         if (cancelled) return;
-        setError(
-          caught instanceof ApiError ? caught.message : "Could not load usage data.",
-        );
+        setFailure(describeLoadFailure(caught, "Could not load usage data."));
         setLoading(false);
       });
 
@@ -143,7 +152,7 @@ export default function UsagePage() {
     return () => {
       cancelled = true;
     };
-  }, [teamId]);
+  }, [teamId, attempt]);
 
   /** Daily points, oldest first, in the shape the chart and table read. */
   const daily = useMemo(
@@ -258,10 +267,15 @@ export default function UsagePage() {
   }
 
   if (loading) {
-    return <p className="text-sm text-[var(--color-muted-on-desk)]">Loading…</p>;
+    return <LoadingState label="Loading usage…" rows={4} />;
   }
-  if (error) {
-    return <ErrorState message={error} />;
+  if (failure) {
+    return (
+      <>
+        <SectionHeader title="Usage & Tokens" />
+        <LoadFailureState failure={failure} onRetry={() => setAttempt((n) => n + 1)} />
+      </>
+    );
   }
 
   return (
@@ -359,6 +373,20 @@ export default function UsagePage() {
               selectedProjectName
                 ? `No recorded traffic for ${selectedProjectName} in the last 30 days. Switch to All projects to see everything.`
                 : "Send a request through the gateway and this chart fills in from the first day."
+            }
+            action={
+              selectedProjectName ? (
+                <Button variant="secondary" onClick={() => setTeamId("")}>
+                  Show all projects
+                </Button>
+              ) : (
+                <Link
+                  href="/keys"
+                  className="inline-flex items-center justify-center rounded-xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-ink)] px-5 py-2.5 text-xs font-bold text-[var(--color-surface)]"
+                >
+                  Create an API key
+                </Link>
+              )
             }
           />
         </Card>

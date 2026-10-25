@@ -21,12 +21,16 @@ import {
   EmptyState,
   ErrorState,
   Field,
+  LoadFailureState,
+  LoadingState,
   SectionHeader,
   UpgradeRequired,
+  focusField,
 } from "@/components/ui";
 import { formatRelative } from "@/lib/format";
 import { copyToClipboard as universalCopy } from "@/lib/clipboard";
 import { useAuth } from "@/lib/auth-context";
+import { describeLoadFailure, type LoadFailure } from "@/lib/load-failure";
 import { SmartRoutingGuideModal } from "@/components/smart-routing-guide";
 import { ModelModalityBadge } from "@/components/model-modality-badge";
 
@@ -106,6 +110,8 @@ export default function ProvidersPage() {
   const [credentials, setCredentials] = useState<ProviderCredential[]>([]);
   const [models, setModels] = useState<ModelPrice[]>([]);
   const [loading, setLoading] = useState(true);
+  // A failed *load* replaces the page (`failure`); a failed *action* is a banner (`error`).
+  const [failure, setFailure] = useState<LoadFailure | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [testing, setTesting] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<Record<string, string>>({});
@@ -134,6 +140,7 @@ export default function ProvidersPage() {
   }
 
   async function load() {
+    setFailure(null);
     try {
       const [response, modelsRes] = await Promise.all([
         api.listProviders(),
@@ -146,11 +153,8 @@ export default function ProvidersPage() {
       // Best-effort: the health sweep is a nicety on top of the list, so a failure here
       // must not take the page down with it.
       api.providerHealth().then(setHealth).catch(() => setHealth(null));
-      setError(null);
     } catch (caught) {
-      setError(
-        caught instanceof ApiError ? caught.message : "Could not load provider keys.",
-      );
+      setFailure(describeLoadFailure(caught, "Could not load provider keys."));
     } finally {
       setLoading(false);
     }
@@ -235,6 +239,26 @@ export default function ProvidersPage() {
           description="Bring your own keys and settle directly with each provider - we never mark up their pricing."
         />
         <UpgradeRequired feature="Provider keys (BYOK)" requiredPlan="Pro" />
+      </>
+    );
+  }
+
+  if (failure) {
+    return (
+      <>
+        <SectionHeader
+          title="Provider keys"
+          description="Bring your own keys and settle directly with each provider - we never mark up their pricing."
+        />
+        <LoadFailureState
+          failure={failure}
+          onRetry={() => {
+            setLoading(true);
+            void load();
+          }}
+          feature="Provider keys (BYOK)"
+          requiredPlan="Pro"
+        />
       </>
     );
   }
@@ -576,13 +600,20 @@ export default function ProvidersPage() {
         </div>
 
         {loading ? (
-          <p className="px-6 py-10 text-center text-sm text-[var(--color-muted-light)]">
-            Loading…
-          </p>
+          <LoadingState bare label="Loading provider keys…" />
         ) : credentials.length === 0 ? (
           <EmptyState
             title="No provider keys"
-            description="Without your own keys, free-tier requests run on our shared models. Add a key to use the full model range and settle directly with the provider."
+            description={
+              canWrite
+                ? "Without your own keys, free-tier requests run on our shared models. Add a key to use the full model range and settle directly with the provider."
+                : "Without your own keys, free-tier requests run on our shared models. An owner or admin can add a key to use the full model range and settle directly with the provider."
+            }
+            action={
+              canWrite ? (
+                <Button onClick={() => focusField("api-key")}>Add a provider key</Button>
+              ) : undefined
+            }
           />
         ) : (
           <ul className="divide-y divide-[var(--color-line)]">

@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useState } from "react";
 import {
   api,
@@ -15,6 +16,8 @@ import {
   Card,
   EmptyState,
   ErrorState,
+  LoadFailureState,
+  LoadingState,
   SectionHeader,
   Stat,
   TableShell,
@@ -23,6 +26,7 @@ import {
 } from "@/components/ui";
 import { formatCount, formatPercent, formatUsd } from "@/lib/format";
 import { useAuth } from "@/lib/auth-context";
+import { describeLoadFailure, type LoadFailure } from "@/lib/load-failure";
 
 /**
  * Billing, credits and chargeback.
@@ -39,7 +43,7 @@ export default function BillingPage() {
   const [credits, setCredits] = useState<CreditsResponse | null>(null);
   const [chargeback, setChargeback] = useState<ChargebackReport | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [failure, setFailure] = useState<LoadFailure | null>(null);
 
   const [referralCode, setReferralCode] = useState("");
   const [claiming, setClaiming] = useState(false);
@@ -47,6 +51,7 @@ export default function BillingPage() {
   const [copied, setCopied] = useState(false);
 
   async function load() {
+    setFailure(null);
     try {
       const [planResponse, usageResponse] = await Promise.all([
         api.billingPlan(),
@@ -54,7 +59,6 @@ export default function BillingPage() {
       ]);
       setPlan(planResponse);
       setUsage(usageResponse);
-      setError(null);
 
       // Credits and chargeback are supplementary. A failure in either should not blank
       // out the plan and usage figures, which are the reason someone opened this page.
@@ -66,9 +70,7 @@ export default function BillingPage() {
       if (chargebackResult.status === "fulfilled")
         setChargeback(chargebackResult.value);
     } catch (caught) {
-      setError(
-        caught instanceof ApiError ? caught.message : "Could not load billing.",
-      );
+      setFailure(describeLoadFailure(caught, "Could not load billing."));
     } finally {
       setLoading(false);
     }
@@ -125,9 +127,22 @@ export default function BillingPage() {
     return (
       <>
         <SectionHeader eyebrow="Account" title="Billing" />
-        <Card className="p-10 text-center text-xs font-bold text-[var(--color-muted-light)]">
-          Loading billing…
-        </Card>
+        <LoadingState label="Loading billing…" rows={4} />
+      </>
+    );
+  }
+
+  if (failure) {
+    return (
+      <>
+        <SectionHeader eyebrow="Account" title="Billing" />
+        <LoadFailureState
+          failure={failure}
+          onRetry={() => {
+            setLoading(true);
+            void load();
+          }}
+        />
       </>
     );
   }
@@ -142,12 +157,6 @@ export default function BillingPage() {
         title="Billing and credits"
         description="Aegis charges a share of the savings it produced, and nothing when it produced none. Provider costs are billed to you directly by each provider under BYOK - they never pass through us."
       />
-
-      {error && (
-        <div className="mb-6">
-          <ErrorState message={error} />
-        </div>
-      )}
 
       {checkoutResult === "success" && (
         <Card className="mb-6 p-4 text-xs font-bold text-[var(--color-ink)]">
@@ -335,7 +344,15 @@ export default function BillingPage() {
       {!chargeback || chargeback.lines.length === 0 ? (
         <EmptyState
           title="Nothing to attribute yet"
-          description="Spend is attributed through the team an API key belongs to. Create teams and assign keys to them to get a breakdown here."
+          description="Spend is attributed through the project an API key belongs to. Create projects and assign keys to them to get a breakdown here."
+          action={
+            <Link
+              href="/team"
+              className="inline-flex items-center justify-center rounded-xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-ink)] px-5 py-2.5 text-xs font-bold text-[var(--color-surface)]"
+            >
+              Go to Projects &amp; People
+            </Link>
+          }
         />
       ) : (
         <>

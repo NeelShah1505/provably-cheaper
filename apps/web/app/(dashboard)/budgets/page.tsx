@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useState } from "react";
 import {
   api,
@@ -17,14 +18,18 @@ import {
   DisclosureMeter,
   EmptyState,
   ErrorState,
+  LoadFailureState,
+  LoadingState,
   SectionHeader,
   TableShell,
   Td,
   Th,
   UpgradeRequired,
+  focusField,
 } from "@/components/ui";
 import { formatTokens, formatUsd } from "@/lib/format";
 import { useAuth } from "@/lib/auth-context";
+import { describeLoadFailure, type LoadFailure } from "@/lib/load-failure";
 
 // "weekly" is deliberately absent: the gateway only recognises daily and monthly, so
 // offering it here was a form that could only ever fail on submit.
@@ -72,6 +77,9 @@ export default function BudgetsPage() {
   const [rosters, setRosters] = useState<Record<string, TeamMember[] | null>>({});
   const [anomaly, setAnomaly] = useState<AnomalyReport | null>(null);
   const [loading, setLoading] = useState(true);
+  // A failed *load* (the list could not be fetched) is a different thing from a failed
+  // *action* below (`error`): the first replaces the list, the second sits above it.
+  const [failure, setFailure] = useState<LoadFailure | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -84,6 +92,7 @@ export default function BudgetsPage() {
   const [hardLimit, setHardLimit] = useState(true);
 
   async function load() {
+    setFailure(null);
     try {
       // The anomaly report is advisory: if it fails, the budgets still matter and the
       // page should still render. So it is settled separately rather than rejecting the
@@ -123,9 +132,7 @@ export default function BudgetsPage() {
         setAnomaly(null);
       }
     } catch (caught) {
-      setError(
-        caught instanceof ApiError ? caught.message : "Could not load budgets.",
-      );
+      setFailure(describeLoadFailure(caught, "Could not load budgets."));
     } finally {
       setLoading(false);
     }
@@ -426,7 +433,7 @@ export default function BudgetsPage() {
         </Card>
       )}
 
-      {canWrite ? (
+      {failure ? null : canWrite ? (
         <Card className="mb-8 p-5">
           <form onSubmit={handleCreate} className="space-y-4">
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -561,13 +568,37 @@ export default function BudgetsPage() {
       )}
 
       {loading ? (
-        <Card className="p-10 text-center text-xs font-bold text-[var(--color-muted-light)]">
-          Loading budgets…
-        </Card>
+        <LoadingState label="Loading budgets…" rows={4} />
+      ) : failure ? (
+        <LoadFailureState
+          failure={failure}
+          onRetry={() => {
+            setLoading(true);
+            void load();
+          }}
+          feature="Budgets"
+          requiredPlan="Team"
+        />
       ) : budgets.length === 0 ? (
         <EmptyState
           title="No budgets set"
-          description="Spend is currently uncapped. A monthly organisation budget is the single cheapest piece of protection you can add - it costs nothing to enforce and turns an unbounded bill into a bounded one."
+          description={
+            canWrite
+              ? "Spend is currently uncapped. A monthly organisation budget is the single cheapest piece of protection you can add - it costs nothing to enforce and turns an unbounded bill into a bounded one."
+              : "Spend is currently uncapped. An owner or admin can add a monthly organisation budget - it costs nothing to enforce and turns an unbounded bill into a bounded one."
+          }
+          action={
+            canWrite ? (
+              <Button onClick={() => focusField("limit")}>Set a monthly budget</Button>
+            ) : (
+              <Link
+                href="/team"
+                className="inline-flex items-center justify-center rounded-xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] px-5 py-2.5 text-xs font-bold text-[var(--color-ink)]"
+              >
+                See who can
+              </Link>
+            )
+          }
         />
       ) : (
         <div className="space-y-10">

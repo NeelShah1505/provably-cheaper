@@ -563,6 +563,15 @@ export function EmptyState({
 }
 
 /**
+ * The next step from an empty state when the thing that creates the first item is a form
+ * on the same page: put the person in its first field rather than making them find it.
+ * `focus()` scrolls the field into view on its own.
+ */
+export function focusField(id: string) {
+  document.getElementById(id)?.focus();
+}
+
+/**
  * Shown in place of a page's real content when the org's plan doesn't include the
  * feature - defense in depth for a direct URL visit, since the sidebar already hides the
  * nav entry that would normally lead here. `feature`/`requiredPlan` should read as plain

@@ -21,15 +21,19 @@ import {
   EmptyState,
   ErrorState,
   Field,
+  LoadFailureState,
+  LoadingState,
   SectionHeader,
   TableShell,
   Td,
   Th,
   UpgradeRequired,
+  focusField,
 } from "@/components/ui";
 import { formatRelative, formatUsd } from "@/lib/format";
 import { useAuth } from "@/lib/auth-context";
 import { copyToClipboard } from "@/lib/clipboard";
+import { describeLoadFailure, type LoadFailure } from "@/lib/load-failure";
 
 const ROUTING_MODE_LABEL: Record<RoutingMode, string> = {
   auto: "Auto",
@@ -72,6 +76,8 @@ export default function TeamPage() {
   const [teams, setTeams] = useState<Team[]>([]);
   const [teamRosters, setTeamRosters] = useState<Record<string, TeamMember[]>>({});
   const [loading, setLoading] = useState(true);
+  // A failed *load* replaces the page (`failure`); a failed *action* is a banner (`error`).
+  const [failure, setFailure] = useState<LoadFailure | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -111,6 +117,7 @@ export default function TeamPage() {
   const [creatingTeam, setCreatingTeam] = useState(false);
 
   async function load() {
+    setFailure(null);
     try {
       const [memberResponse, teamResponse, emailResponse] = await Promise.all([
         api.listMembers(),
@@ -134,9 +141,8 @@ export default function TeamPage() {
         }),
       );
       setTeamRosters(rosters);
-      setError(null);
     } catch (caught) {
-      setError(getErrorMessage(caught, "Could not load teams."));
+      setFailure(describeLoadFailure(caught, "Could not load people and projects."));
     } finally {
       setLoading(false);
     }
@@ -463,6 +469,27 @@ export default function TeamPage() {
     );
   }
 
+  if (failure) {
+    return (
+      <>
+        <SectionHeader
+          eyebrow="Organisation"
+          title="Projects & People"
+          description="Full access control and cost attribution. Add colleagues, manage organisation roles, and assign team members to specific projects."
+        />
+        <LoadFailureState
+          failure={failure}
+          onRetry={() => {
+            setLoading(true);
+            void load();
+          }}
+          feature="Projects & People"
+          requiredPlan="Team"
+        />
+      </>
+    );
+  }
+
   return (
     <>
       <SectionHeader
@@ -753,16 +780,31 @@ export default function TeamPage() {
         </div>
 
         {loading ? (
-          <Card className="p-10 text-center text-xs font-bold text-[var(--color-muted-light)]">
-            Loading organisation members…
-          </Card>
+          <LoadingState label="Loading organisation members…" rows={4} />
         ) : filteredMembers.length === 0 ? (
           <EmptyState
-            title={memberSearch ? "No matching members" : "No members found"}
+            title={memberSearch || roleFilter !== "all" ? "No matching members" : "No members found"}
             description={
-              memberSearch
-                ? "No people matched your search criteria. Try a different query or clear filters."
-                : "Invite a colleague above to collaborate on this organisation."
+              memberSearch || roleFilter !== "all"
+                ? "No people matched your search or role filter. Try a different query, or clear the filters."
+                : canWrite
+                  ? "Invite a colleague above to collaborate on this organisation."
+                  : "An owner or admin can invite colleagues to this organisation."
+            }
+            action={
+              memberSearch || roleFilter !== "all" ? (
+                <Button
+                  variant="secondary"
+                  onClick={() => {
+                    setMemberSearch("");
+                    setRoleFilter("all");
+                  }}
+                >
+                  Clear filters
+                </Button>
+              ) : canWrite ? (
+                <Button onClick={() => focusField("invite-email")}>Invite a colleague</Button>
+              ) : undefined
             }
           />
         ) : (
@@ -1274,7 +1316,16 @@ export default function TeamPage() {
         (teams.length === 0 ? (
           <EmptyState
             title="No projects yet"
-            description="Without projects, all spend lands in a single unattributed bucket. Create one per cost center to get a chargeback report finance can use directly."
+            description={
+              canWrite
+                ? "Without projects, all spend lands in a single unattributed bucket. Create one per cost center to get a chargeback report finance can use directly."
+                : "Without projects, all spend lands in a single unattributed bucket. An owner or admin can create one per cost center to get a chargeback report finance can use directly."
+            }
+            action={
+              canWrite ? (
+                <Button onClick={() => focusField("team-name")}>Create a project</Button>
+              ) : undefined
+            }
           />
         ) : (
           <TableShell>
