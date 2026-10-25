@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useMemo } from "react";
 import { Badge, Stamp } from "./ui";
-import { api, type ModelPrice } from "@/lib/api";
+import { api, UNREACHABLE_LABELS, type ModelPrice, type UnreachableReason } from "@/lib/api";
 
 export interface SmartRoutingGuideModalProps {
   onClose: () => void;
@@ -11,6 +11,7 @@ export interface SmartRoutingGuideModalProps {
     provider: string;
     tier: string | number;
     is_reachable?: boolean;
+    unreachable_reason?: UnreachableReason | null;
     is_active?: boolean;
     context_window?: number;
     blended_per_mtok_mc?: number;
@@ -596,7 +597,9 @@ export function SmartRoutingGuideModal({
                                 Live
                               </span>
                             ) : (
-                              <span className="text-[var(--color-muted-light)]">Key unconfigured</span>
+                              <span className="text-[var(--color-muted-light)]">
+                                {m.unreachable_reason ? UNREACHABLE_LABELS[m.unreachable_reason] : "Key unconfigured"}
+                              </span>
                             )}
                           </td>
                         </tr>

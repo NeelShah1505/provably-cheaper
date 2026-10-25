@@ -604,6 +604,28 @@ export interface TestEmailResponse {
   recipient: string;
 }
 
+/** Why `/api/models` says a model cannot serve this organisation's requests
+ *  (gateway `engine::reachability`). */
+export type UnreachableReason =
+  | "not_configured"
+  | "not_listed_by_provider"
+  | "retired"
+  | "unpriced"
+  | "unavailable"
+  | "above_plan_tier"
+  | "not_chat";
+
+/** A short label for each reason, for badges. */
+export const UNREACHABLE_LABELS: Record<UnreachableReason, string> = {
+  not_configured: "Key needed",
+  not_listed_by_provider: "Not on your key",
+  retired: "Retired",
+  unpriced: "Unpriced",
+  unavailable: "Unavailable (24 h)",
+  above_plan_tier: "Above your plan",
+  not_chat: "Not a chat model",
+};
+
 export interface ModelPrice {
   model_id: string;
   provider: string;
@@ -619,11 +641,13 @@ export interface ModelPrice {
   supports_chat?: boolean;
   modality?: string;
   is_active: boolean;
-  /** Whether the caller's organisation has active provider credentials to reach this model.
-   *  Independent of {@link within_plan_tier} — a Free-plan org has shared credentials for
-   *  every provider (so most models are "reachable" in this sense) but is still capped at
-   *  cheap-tier models by its plan; a model can be reachable and still above the plan. */
+  /** Whether a request from the caller's organisation can actually be served by this model:
+   *  current, priced, a chat model, its provider configured, listed by that provider for the
+   *  org's own key, not answered "no such model" in the last 24 h, and within the plan's
+   *  tier. It used to mean only "some credential reaches the provider". */
   is_reachable?: boolean;
+  /** Why not, when {@link is_reachable} is false; `null` when it is reachable. */
+  unreachable_reason?: UnreachableReason | null;
   /** Whether the caller's organisation's plan ceiling permits routing here directly. A
    *  real request to a model with this `false` is not refused — it is silently served by
    *  the best model the ceiling allows instead, the same substitution `/api/models`'s own

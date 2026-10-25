@@ -862,16 +862,13 @@ pub async fn execute_with_headroom(
         None
     };
 
-    let configured_providers = get_configured_providers(state, auth.org_id).await;
     // Lift the free-tier model ceiling only when the org has BYOK credentials stored in
     // the database. Shared pooled keys (config-sourced) do NOT qualify — those are Aegis
     // platform keys and the ceiling still protects platform economics on the free plan.
-    let byok_configured = has_byok_credentials(state, auth.org_id).await;
-    let plan_ceiling = if byok_configured {
-        None
-    } else {
-        plan_tier_ceiling(state.config.effective_plan(&auth.plan))
-    };
+    // The same load carries what the org's keys can reach (engine::reachability).
+    let reach = load_org_reach(state, auth.org_id, &auth.plan).await;
+    let configured_providers = reach.configured_providers.clone();
+    let plan_ceiling = reach.plan_ceiling;
     let inputs = RoutingInputs {
         hint,
         policy: policy.as_ref(),
@@ -887,6 +884,7 @@ pub async fn execute_with_headroom(
         bandit: Some(state.bandit.as_ref()),
         affinity_model: affinity_model.clone(),
         configured_providers: configured_providers.clone(),
+        evidence: Some(&reach.evidence),
     };
 
     let router = Router::with_classifier(Classifier::new());
@@ -911,12 +909,13 @@ pub async fn execute_with_headroom(
             &decision,
             configured_providers.as_ref(),
             auth.allowed_models.as_ref(),
+            Some(&reach.evidence),
         ),
         auth.allowed_models.as_deref(),
     );
 
     clock.enter_provider();
-    let attempt = execute_with_fallback(state, auth, &request, &chain).await;
+    let attempt = execute_with_fallback(state, auth, &request, &chain, &reach).await;
     clock.exit_provider();
 
     let (response, served_model, provider_id, used_fallback) = attempt?;
@@ -1174,6 +1173,7 @@ async fn execute_with_fallback(
     auth: &AuthContext,
     request: &NormalizedRequest,
     chain: &FallbackChain,
+    reach: &OrgReach,
 ) -> Result<(NormalizedResponse, String, String, bool)> {
     let mut last_error = None;
 
@@ -1227,6 +1227,7 @@ async fn execute_with_fallback(
         {
             Ok(response) => {
                 let elapsed_ms = attempt_started.elapsed().as_secs_f64() * 1_000.0;
+                learn_availability(state, reach, &attempt.model_id, Ok(())).await;
                 // Feeds both the graded health the router now reads and the per-provider
                 // latency series the Grafana panel always promised but could not deliver.
                 state
@@ -1251,6 +1252,7 @@ async fn execute_with_fallback(
             }
             Err(e) => {
                 record_provider_failure(state, actual_provider.id(), &e);
+                learn_availability(state, reach, &attempt.model_id, Err(&e)).await;
 
                 // Client-level 400 Bad Request will fail identically everywhere; other errors
                 // (e.g. 404 model not found, 401 unauthorized, 429 rate limited, 5xx) should
@@ -1285,55 +1287,120 @@ pub(crate) struct StreamAttempt {
     pub ttft_ms: f64,
 }
 
-/// Providers for which credentials exist for this org or in the shared pool.
-///
-/// If the organisation has configured their own BYOK credentials, ONLY their configured
-/// providers are reachable: requests must not bleed into or route to server shared keys.
-/// Only when the organisation has zero BYOK credentials configured (e.g. Free plan) does
-/// it fall back to the platform's shared provider keys.
-pub(crate) async fn get_configured_providers(
-    state: &AppState,
-    org_id: Uuid,
-) -> Option<std::collections::HashSet<String>> {
-    let mut org_providers = std::collections::HashSet::new();
-    if let Some(pool) = state.db.as_ref() {
-        if let Ok(creds) = crate::db::repo::list_credentials(pool, org_id).await {
-            for c in creds {
-                org_providers.insert(c.provider);
-            }
-        }
-    }
+/// What an organisation's credentials can reach, loaded once per request for routing and
+/// the catalogues ([`crate::engine::reachability`]).
+#[derive(Debug, Clone)]
+pub(crate) struct OrgReach {
+    /// The providers the org may use. If it has BYOK credentials, ONLY those providers:
+    /// requests must not bleed into the platform's shared keys. Only an org with none
+    /// (e.g. Free plan) falls back to the pooled keys. `None` when neither exists.
+    pub configured_providers: Option<std::collections::HashSet<String>>,
+    /// [`plan_tier_ceiling`] of the effective plan, lifted once the org has a BYOK
+    /// credential: a free org on its own keys pays for those calls, so the platform's
+    /// quality cap no longer applies. Pooled keys do NOT lift it — they are Aegis's keys,
+    /// and the ceiling protects platform economics on the free plan.
+    pub plan_ceiling: Option<crate::types::ModelTier>,
+    /// The credential scope dispatch uses: `byok:<org>` or `pool`.
+    pub scope: String,
+    /// Provider listings for the org's own keys and models learned unavailable under
+    /// `scope`.
+    pub evidence: crate::engine::reachability::Evidence,
+}
 
-    if !org_providers.is_empty() {
-        return Some(org_providers);
-    }
-
-    let mut shared = std::collections::HashSet::new();
-    for (p, keys) in &state.config.shared_provider_keys {
-        if !keys.is_empty() {
-            shared.insert(p.clone());
+impl Default for OrgReach {
+    /// Restricts nothing: no credentials known, no ceiling, the pool's scope.
+    fn default() -> OrgReach {
+        OrgReach {
+            configured_providers: None,
+            plan_ceiling: None,
+            scope: "pool".to_string(),
+            evidence: Default::default(),
         }
-    }
-    if shared.is_empty() {
-        None
-    } else {
-        Some(shared)
     }
 }
 
-/// True when the org has at least one BYOK credential stored in the database.
-///
-/// This is the correct gate for lifting the free-tier model-tier ceiling: a free user
-/// who has added their own API keys pays for those calls themselves, so the platform's
-/// quality cap no longer applies. Shared pooled keys (config-sourced) do NOT qualify —
-/// those are Aegis platform keys and the ceiling still protects platform economics.
-pub(crate) async fn has_byok_credentials(state: &AppState, org_id: Uuid) -> bool {
-    let Some(pool) = state.db.as_ref() else {
-        return false;
+/// Load [`OrgReach`] for `org_id`. One credentials query decides both which providers are
+/// configured and whether the org is BYOK (the two helpers below used to run it twice);
+/// the org's provider listings are read only when it has keys of its own, since a listing
+/// only ever speaks for those. A failed read restricts nothing rather than everything.
+pub(crate) async fn load_org_reach(state: &AppState, org_id: Uuid, plan: &str) -> OrgReach {
+    let mut org_providers = std::collections::HashSet::new();
+    let mut evidence = crate::engine::reachability::Evidence::default();
+    if let Some(pool) = state.db.as_ref() {
+        if let Ok(creds) = crate::db::repo::list_credentials(pool, org_id).await {
+            org_providers.extend(creds.into_iter().map(|c| c.provider));
+        }
+        if !org_providers.is_empty() {
+            match crate::db::repo::list_provider_model_discovery(pool, org_id).await {
+                Ok(listings) => {
+                    for (provider, ids) in listings {
+                        evidence.add_listing(&provider, ids);
+                    }
+                }
+                Err(e) => tracing::warn!(
+                    org_id = %org_id,
+                    error = %e,
+                    "provider model listings could not be read; reachability not narrowed by them"
+                ),
+            }
+        }
+    }
+    let byok = !org_providers.is_empty();
+    let configured_providers = if byok {
+        Some(org_providers)
+    } else {
+        let shared: std::collections::HashSet<String> = state
+            .config
+            .shared_provider_keys
+            .iter()
+            .filter(|(_, keys)| !keys.is_empty())
+            .map(|(provider, _)| provider.clone())
+            .collect();
+        (!shared.is_empty()).then_some(shared)
     };
-    match crate::db::repo::list_credentials(pool, org_id).await {
-        Ok(creds) => !creds.is_empty(),
-        Err(_) => false,
+    let plan_ceiling = if byok {
+        None
+    } else {
+        plan_tier_ceiling(state.config.effective_plan(plan))
+    };
+    let scope = crate::engine::reachability::credential_scope(org_id, byok);
+    evidence.unavailable =
+        crate::engine::reachability::load_unavailable(state.store.as_ref(), &scope).await;
+    OrgReach {
+        configured_providers,
+        plan_ceiling,
+        scope,
+        evidence,
+    }
+}
+
+/// After a provider call for `model_id` under `reach`'s scope: a "no such model" answer
+/// keeps the model out of routing for 24 h; a success clears an earlier one. Never a
+/// circuit event — a 4xx is the credential's business, not the provider's health (LQ-003).
+async fn learn_availability(
+    state: &AppState,
+    reach: &OrgReach,
+    model_id: &str,
+    outcome: std::result::Result<(), &AegisError>,
+) {
+    match outcome {
+        Ok(()) if reach.evidence.unavailable.contains(model_id) => {
+            crate::engine::reachability::clear_unavailable(
+                state.store.as_ref(),
+                &reach.scope,
+                model_id,
+            )
+            .await;
+        }
+        Err(e) if crate::engine::reachability::is_model_unavailable(e) => {
+            crate::engine::reachability::mark_unavailable(
+                state.store.as_ref(),
+                &reach.scope,
+                model_id,
+            )
+            .await;
+        }
+        _ => {}
     }
 }
 
@@ -1348,8 +1415,9 @@ pub(crate) async fn open_stream_for(
     request: &NormalizedRequest,
     decision: &crate::engine::router::RoutingDecision,
     requested_model: &str,
+    reach: &OrgReach,
 ) -> Result<StreamAttempt> {
-    let configured = get_configured_providers(state, auth.org_id).await;
+    let configured = reach.configured_providers.clone();
     let requested_provider = state
         .pricing()
         .get(requested_model)
@@ -1366,10 +1434,11 @@ pub(crate) async fn open_stream_for(
             decision,
             configured.as_ref(),
             auth.allowed_models.as_ref(),
+            Some(&reach.evidence),
         ),
         auth.allowed_models.as_deref(),
     );
-    open_stream_with_fallback(state, auth, request, &chain).await
+    open_stream_with_fallback(state, auth, request, &chain, reach).await
 }
 
 /// Open an upstream stream, retrying and failing over until the first byte is sent.
@@ -1392,6 +1461,7 @@ async fn open_stream_with_fallback(
     auth: &AuthContext,
     request: &NormalizedRequest,
     chain: &FallbackChain,
+    reach: &OrgReach,
 ) -> Result<StreamAttempt> {
     let mut last_error = None;
     let max_opens = chain.max_upstream_calls();
@@ -1549,6 +1619,7 @@ async fn open_stream_with_fallback(
                     state
                         .health
                         .record_success_with_latency(actual_provider.id(), elapsed_ms);
+                    learn_availability(state, reach, &attempt.model_id, Ok(())).await;
                     // For a stream, time-to-open *is* time-to-first-token from the
                     // client's point of view — the number a streaming client experiences
                     // as responsiveness, which total latency cannot express because a long
@@ -1582,6 +1653,7 @@ async fn open_stream_with_fallback(
                         continue;
                     }
                     record_provider_failure(state, actual_provider.id(), &e);
+                    learn_availability(state, reach, &attempt.model_id, Err(&e)).await;
                     // Client-level 400 Bad Request will fail identically everywhere; other errors
                     // should proceed down the fallback chain.
                     if let AegisError::Provider { status, .. } = &e {
@@ -1680,6 +1752,7 @@ fn alternates_for(
     decision: &crate::engine::router::RoutingDecision,
     configured_providers: Option<&std::collections::HashSet<String>>,
     allowed_models: Option<&Vec<String>>,
+    evidence: Option<&crate::engine::reachability::Evidence>,
 ) -> Vec<(String, String)> {
     // A passthrough hint, a policy passthrough or a policy pin names one model and no
     // other. Answering it from another provider's model turned a provider error into a
@@ -1721,6 +1794,21 @@ fn alternates_for(
             None => true,
         })
         .filter(|m| crate::metering::pricing::PricingTable::satisfies(m, requirements))
+        // The same reachability the router's candidates pass (engine::reachability): an
+        // alternate the org's key is not listed for, or that answered "no such model" a
+        // minute ago, is a guaranteed failure spent on a request already failing over.
+        // Provider configuration is the stricter filter above.
+        .filter(|m| {
+            crate::engine::reachability::reasons(
+                m,
+                &pricing,
+                None,
+                evidence,
+                None,
+                crate::engine::reachability::Surface::Chat,
+            )
+            .is_empty()
+        })
         .collect();
 
     // Cheapest first, then by id: a deterministic order means the same outage produces the
@@ -2493,13 +2581,9 @@ async fn stream_chat(
         }
     }
 
-    let configured_providers = get_configured_providers(state, auth_context.org_id).await;
-    let byok_configured = has_byok_credentials(state, auth_context.org_id).await;
-    let plan_ceiling = if byok_configured {
-        None
-    } else {
-        plan_tier_ceiling(state.config.effective_plan(&auth_context.plan))
-    };
+    let reach = load_org_reach(state, auth_context.org_id, &auth_context.plan).await;
+    let configured_providers = reach.configured_providers.clone();
+    let plan_ceiling = reach.plan_ceiling;
     let inputs = RoutingInputs {
         hint,
         policy: policy.as_ref(),
@@ -2511,6 +2595,7 @@ async fn stream_chat(
         bandit: Some(state.bandit.as_ref()),
         affinity_model,
         configured_providers: configured_providers.clone(),
+        evidence: Some(&reach.evidence),
     };
     let router = Router::with_classifier(Classifier::new());
     let decision = router.route(&request, &state.pricing(), &state.health, &inputs)?;
@@ -2531,18 +2616,20 @@ async fn stream_chat(
             &decision,
             configured_providers.as_ref(),
             auth_context.allowed_models.as_ref(),
+            Some(&reach.evidence),
         ),
         auth_context.allowed_models.as_deref(),
     );
 
-    let opened = match open_stream_with_fallback(state, auth_context, &request, &chain).await {
-        Ok(opened) => opened,
-        Err(e) => {
-            // Nothing was streamed, so nothing is billable. Give the projection back.
-            reservation.release(state.store.as_ref()).await;
-            return Err(e);
-        }
-    };
+    let opened =
+        match open_stream_with_fallback(state, auth_context, &request, &chain, &reach).await {
+            Ok(opened) => opened,
+            Err(e) => {
+                // Nothing was streamed, so nothing is billable. Give the projection back.
+                reservation.release(state.store.as_ref()).await;
+                return Err(e);
+            }
+        };
 
     let overhead_ms = started.elapsed().as_secs_f64() * 1_000.0;
 
@@ -3120,28 +3207,54 @@ fn to_openai_stream_chunk(
     })
 }
 
-/// `GET /v1/models` (and `GET /models`) — models available to the caller or the platform catalog.
-pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
+/// `GET /v1/models` (and `GET /models`) — the models a caller's requests can be served by.
+///
+/// What Cline, Continue and Cursor fetch to fill their model pickers, so a model listed
+/// here must work when chosen. With an API key: the models reachable for that key's
+/// organisation (`engine::reachability`: priced, current, its provider configured, listed
+/// for the org's own key, not learned unavailable, within the plan) that the key's
+/// allow-list permits, chat models only. Without one: the public priced catalogue of current
+/// chat models. `?all=true` adds the non-chat rows (embeddings, moderation) to either. It
+/// used to list every active row of the table, TTS, image and legacy completion rows
+/// discovery had added included, to anyone.
+pub async fn list_models(
+    State(state): State<AppState>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> Response {
     let auth_context_opt = match auth::extract_bearer(&headers) {
         Some(token) => auth::authenticate_api_key(&state, &token).await.ok(),
         None => None,
     };
-
-    let (ceiling, allowlist) = if let Some(ref auth_context) = auth_context_opt {
-        let byok_configured = has_byok_credentials(&state, auth_context.org_id).await;
-        let c = if byok_configured {
-            None
-        } else {
-            plan_tier_ceiling(state.config.effective_plan(&auth_context.plan))
-        };
-        (c, auth_context.allowed_models.clone())
+    let all = query
+        .as_deref()
+        .unwrap_or_default()
+        .split('&')
+        .any(|pair| matches!(pair, "all=true" | "all=1"));
+    let surface = if all {
+        crate::engine::reachability::Surface::Any
     } else {
-        (None, None)
+        crate::engine::reachability::Surface::Chat
+    };
+
+    let (reach, allowlist) = match &auth_context_opt {
+        Some(auth_context) => (
+            Some(load_org_reach(&state, auth_context.org_id, &auth_context.plan).await),
+            auth_context.allowed_models.clone(),
+        ),
+        None => (None, None),
     };
 
     let now = chrono::Utc::now().timestamp();
     let mut seen_ids = std::collections::HashSet::new();
-    let mut models = catalogue_models(&state.pricing(), ceiling, allowlist, now, &mut seen_ids);
+    let mut models = catalogue_models(
+        &state.pricing(),
+        reach.as_ref(),
+        allowlist,
+        surface,
+        now,
+        &mut seen_ids,
+    );
 
     // Virtual routing tier models
     let virtual_models = [
@@ -3198,13 +3311,15 @@ pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> R
     Json(serde_json::json!({"object": "list", "data": models})).into_response()
 }
 
-/// The priced models of `GET /v1/models` a caller may use: active, within the plan's tier
-/// `ceiling`, and on the key's `allowlist` (`None`: unrestricted), plus any price alias the
-/// allowlist names itself. Ids it lists are added to `seen_ids`.
+/// The models of `GET /v1/models` a caller may use: reachable on `surface` for `reach`'s
+/// organisation (`None`: the public catalogue, which only needs a model to be current,
+/// priced and of the surface's kind) and on the key's `allowlist` (`None`: unrestricted),
+/// plus any price alias the allowlist names itself. Ids it lists are added to `seen_ids`.
 fn catalogue_models(
     pricing: &crate::metering::pricing::PricingTable,
-    ceiling: Option<crate::types::ModelTier>,
+    reach: Option<&OrgReach>,
     allowlist: Option<Vec<String>>,
+    surface: crate::engine::reachability::Surface,
     now: i64,
     seen_ids: &mut std::collections::HashSet<String>,
 ) -> Vec<serde_json::Value> {
@@ -3234,10 +3349,27 @@ fn catalogue_models(
                 })
     };
 
+    let reachable = |m: &crate::metering::pricing::ModelPricing| {
+        let reasons = crate::engine::reachability::reasons(
+            m,
+            pricing,
+            reach.and_then(|r| r.configured_providers.as_ref()),
+            reach.map(|r| &r.evidence),
+            reach.and_then(|r| r.plan_ceiling),
+            surface,
+        );
+        // A price alias is never offered (so it reads as retired), but one the allow-list
+        // names is served; everything else about reaching it still has to hold.
+        reasons.is_empty()
+            || (named_by_allowlist(m)
+                && reasons
+                    .without(crate::engine::reachability::Unreachable::Retired)
+                    .is_empty())
+    };
+
     for m in pricing
         .all_including_inactive()
-        .filter(|m| m.is_active || named_by_allowlist(m))
-        .filter(|m| ceiling.is_none_or(|ceiling| m.tier <= ceiling))
+        .filter(|m| reachable(m))
         .filter(|m| {
             crate::engine::router::is_allowed_model(&m.model_id, &allowlist_inputs, Some(pricing))
         })
@@ -3734,6 +3866,7 @@ mod tests {
             &decision(RoutingReason::Passthrough, false),
             None,
             None,
+            None,
         );
         assert_eq!(
             kept,
@@ -3745,7 +3878,8 @@ mod tests {
             (RoutingReason::UserOverride, "an explicit passthrough"),
             (RoutingReason::Policy, "a policy pin or policy passthrough"),
         ] {
-            let forced = alternates_for(&state, &request, &decision(reason, true), None, None);
+            let forced =
+                alternates_for(&state, &request, &decision(reason, true), None, None, None);
             assert!(
                 forced.is_empty(),
                 "{what} must never be answered by a different model"
@@ -5325,7 +5459,13 @@ mod tests {
 
         let opened = tokio::time::timeout(
             RUNAWAY_GUARD,
-            open_stream_with_fallback(&state, &auth_context("pro"), &streaming_request(), &chain),
+            open_stream_with_fallback(
+                &state,
+                &auth_context("pro"),
+                &streaming_request(),
+                &chain,
+                &OrgReach::default(),
+            ),
         )
         .await
         .unwrap_or_else(|_| {
@@ -5371,7 +5511,13 @@ mod tests {
 
         let result = tokio::time::timeout(
             RUNAWAY_GUARD,
-            open_stream_with_fallback(&state, &auth_context("pro"), &streaming_request(), &chain),
+            open_stream_with_fallback(
+                &state,
+                &auth_context("pro"),
+                &streaming_request(),
+                &chain,
+                &OrgReach::default(),
+            ),
         )
         .await
         .unwrap_or_else(|_| {
@@ -5409,7 +5555,13 @@ mod tests {
 
         let result = tokio::time::timeout(
             RUNAWAY_GUARD,
-            open_stream_with_fallback(&state, &auth_context("pro"), &streaming_request(), &chain),
+            open_stream_with_fallback(
+                &state,
+                &auth_context("pro"),
+                &streaming_request(),
+                &chain,
+                &OrgReach::default(),
+            ),
         )
         .await
         .unwrap_or_else(|_| {
@@ -5458,7 +5610,13 @@ mod tests {
 
         let opened = tokio::time::timeout(
             RUNAWAY_GUARD,
-            open_stream_with_fallback(&state, &auth_context("pro"), &streaming_request(), &chain),
+            open_stream_with_fallback(
+                &state,
+                &auth_context("pro"),
+                &streaming_request(),
+                &chain,
+                &OrgReach::default(),
+            ),
         )
         .await
         .expect("bounded")
@@ -5477,9 +5635,14 @@ mod tests {
         let state = test_state(Arc::clone(&mock));
         let chain = mock_chain(&["mock/mock-cheap", "mock/mock-model", "mock/mock-premium"]);
 
-        let Err(error) =
-            open_stream_with_fallback(&state, &auth_context("pro"), &streaming_request(), &chain)
-                .await
+        let Err(error) = open_stream_with_fallback(
+            &state,
+            &auth_context("pro"),
+            &streaming_request(),
+            &chain,
+            &OrgReach::default(),
+        )
+        .await
         else {
             panic!("every candidate fails");
         };
@@ -5501,6 +5664,7 @@ mod tests {
             &auth_context("pro"),
             &NormalizedRequest::simple("mock/mock-premium", "hi"),
             &chain,
+            &OrgReach::default(),
         )
         .await
         .unwrap_err();
@@ -5824,10 +5988,15 @@ mod tests {
         let chain = mock_chain(&["mock/mock-cheap", "mock/mock-premium"]);
 
         let started = tokio::time::Instant::now();
-        let opened =
-            open_stream_with_fallback(&state, &auth_context("pro"), &streaming_request(), &chain)
-                .await
-                .expect("the second candidate answers");
+        let opened = open_stream_with_fallback(
+            &state,
+            &auth_context("pro"),
+            &streaming_request(),
+            &chain,
+            &OrgReach::default(),
+        )
+        .await
+        .expect("the second candidate answers");
 
         assert_eq!(started.elapsed(), state.config.provider_timeout);
         assert_eq!(opened.model_id, "mock/mock-premium");
@@ -5852,10 +6021,17 @@ mod tests {
         allowlist: Option<Vec<String>>,
     ) -> Vec<String> {
         let mut seen = std::collections::HashSet::new();
-        catalogue_models(pricing, None, allowlist, 0, &mut seen)
-            .into_iter()
-            .map(|m| m["id"].as_str().unwrap().to_string())
-            .collect()
+        catalogue_models(
+            pricing,
+            None,
+            allowlist,
+            crate::engine::reachability::Surface::Chat,
+            0,
+            &mut seen,
+        )
+        .into_iter()
+        .map(|m| m["id"].as_str().unwrap().to_string())
+        .collect()
     }
 
     #[test]
@@ -5914,6 +6090,7 @@ mod tests {
                 "gpt-4-turbo".into(),
                 "claude-haiku-5-5".into(),
             ]),
+            crate::engine::reachability::Surface::Chat,
             0,
             &mut seen,
         );

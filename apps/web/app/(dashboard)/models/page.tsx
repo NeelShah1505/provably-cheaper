@@ -3,7 +3,7 @@
 export const dynamic = "force-dynamic";
 
 import { useEffect, useMemo, useState } from "react";
-import { api, ApiError, type ModelPrice } from "@/lib/api";
+import { api, ApiError, UNREACHABLE_LABELS, type ModelPrice } from "@/lib/api";
 import {
   Badge,
   Card,
@@ -394,17 +394,20 @@ export default function ModelsPage() {
                 </Td>
                 <Td muted>{model.provider}</Td>
                 <Td>
-                  {model.is_reachable && model.within_plan_tier === false ? (
-                    <Badge tone="warn" size="sm">
-                      Above your plan
-                    </Badge>
-                  ) : model.is_reachable ? (
+                  {model.is_reachable ? (
                     <Badge tone="success" size="sm">
                       Reachable
                     </Badge>
+                  ) : model.unreachable_reason === "above_plan_tier" ||
+                    (!model.unreachable_reason && model.within_plan_tier === false) ? (
+                    <Badge tone="warn" size="sm">
+                      Above your plan
+                    </Badge>
                   ) : (
                     <Badge tone="neutral" size="sm">
-                      Key needed
+                      {model.unreachable_reason
+                        ? UNREACHABLE_LABELS[model.unreachable_reason]
+                        : "Key needed"}
                     </Badge>
                   )}
                 </Td>

@@ -119,6 +119,10 @@ pub struct RoutingInputs<'a> {
     /// Providers for which credentials exist for this organisation.
     /// When Some, candidate models will be restricted to these providers.
     pub configured_providers: Option<std::collections::HashSet<String>>,
+    /// What providers are known to serve this organisation's credentials: their own model
+    /// listings and the models they recently answered "no such model" for
+    /// ([`crate::engine::reachability`]). `None` restricts nothing.
+    pub evidence: Option<&'a crate::engine::reachability::Evidence>,
 }
 
 /// The routing engine.
@@ -193,7 +197,7 @@ impl Router {
                         .filter(|m| m.supports_chat)
                         .filter(|m| inputs.plan_tier_ceiling.is_none_or(|c| m.tier <= c))
                         .filter(|m| is_allowed_model(&m.model_id, inputs, Some(pricing)))
-                        .filter(|m| is_provider_configured(&m.provider, &m.model_id, inputs))
+                        .filter(|m| is_reachable(m, pricing, inputs))
                         .filter(|m| health.is_available(&m.provider))
                         .filter(|m| PricingTable::satisfies(m, requirements))
                         .max_by(|a, b| {
@@ -374,7 +378,7 @@ impl Router {
                 if classification.complexity != Complexity::Complex
                     && health.is_available(&pinned.provider)
                     && is_allowed(&pinned.model_id, inputs)
-                    && is_provider_configured(&pinned.provider, &pinned.model_id, inputs)
+                    && is_reachable(pinned, pricing, inputs)
                     && (!requirements.tools || (pinned.supports_tools && pinned.tier >= ModelTier::Mid))
                     && (!requirements.vision || pinned.supports_vision)
                     && pinned.context_window >= requirements.min_context
@@ -547,8 +551,11 @@ impl Router {
             .is_none_or(|ceiling| requested.tier <= ceiling);
         let allowed_by_list = is_allowed_model(&requested.model_id, inputs, Some(pricing));
         let provider_up = health.is_available(&requested.provider);
-        let provider_configured =
-            is_provider_configured(&requested.provider, &requested.model_id, inputs);
+        // Only what the credentials can reach counts here. The caller named this model, so
+        // it is served even if it is retired or unpriced (it stays priced, A-029); what
+        // substitutes it is a provider that cannot serve it to this organisation at all.
+        let credential_gap = credential_gap(requested, pricing, inputs);
+        let provider_configured = credential_gap.is_none();
 
         if allowed_by_plan && allowed_by_list && provider_up && provider_configured {
             let reason = if is_virtual {
@@ -585,7 +592,7 @@ impl Router {
             .filter(|m| m.tier <= ceiling)
             .filter(|m| PricingTable::satisfies(m, requirements))
             .filter(|m| is_allowed_model(&m.model_id, inputs, Some(pricing)))
-            .filter(|m| is_provider_configured(&m.provider, &m.model_id, inputs))
+            .filter(|m| is_reachable(m, pricing, inputs))
             .filter(|m| health.is_available(&m.provider))
             // Best available, not cheapest: the caller asked for something they cannot
             // have, so give them the closest thing rather than the weakest.
@@ -614,7 +621,7 @@ impl Router {
                     provider_up,
                     allowed_by_plan,
                     allowed_by_list,
-                    provider_configured,
+                    credential_gap,
                 )],
             }),
             // Nothing at all is available. If the model was disallowed by the key's allowed scope,
@@ -681,7 +688,7 @@ impl Router {
                 .filter(|m| m.tier <= tier)
                 .filter(|m| !requirements.tools || m.tier >= ModelTier::Mid)
                 .filter(|m| is_allowed_model(&m.model_id, inputs, Some(pricing)))
-                .filter(|m| is_provider_configured(&m.provider, &m.model_id, inputs))
+                .filter(|m| is_reachable(m, pricing, inputs))
                 .filter(|m| health.is_available(&m.provider))
                 .map(|model| {
                     let health_score = health.score(&model.provider);
@@ -695,7 +702,7 @@ impl Router {
                 .filter(|m| m.tier <= tier)
                 .filter(|m| !requirements.tools || m.tier >= ModelTier::Mid)
                 .filter(|m| is_allowed_model(&m.model_id, inputs, Some(pricing)))
-                .filter(|m| is_provider_configured(&m.provider, &m.model_id, inputs))
+                .filter(|m| is_reachable(m, pricing, inputs))
                 .filter(|m| health.is_available(&m.provider))
                 .map(|model| {
                     let health_score = health.score(&model.provider);
@@ -713,7 +720,7 @@ impl Router {
                 .filter(|m| PricingTable::satisfies(m, requirements))
                 .filter(|m| !requirements.tools || m.tier >= ModelTier::Mid)
                 .filter(|m| is_allowed_model(&m.model_id, inputs, Some(pricing)))
-                .filter(|m| is_provider_configured(&m.provider, &m.model_id, inputs))
+                .filter(|m| is_reachable(m, pricing, inputs))
                 .filter(|m| health.is_available(&m.provider))
                 .map(|model| {
                     let health_score = health.score(&model.provider);
@@ -908,8 +915,9 @@ fn substitution_explanation(
     provider_up: bool,
     allowed_by_plan: bool,
     allowed_by_list: bool,
-    provider_configured: bool,
+    credential_gap: Option<crate::engine::reachability::Unreachable>,
 ) -> String {
+    use crate::engine::reachability::Unreachable;
     if !provider_up {
         return format!(
             "{} was unavailable ({} circuit is open), so this request was served by the \
@@ -919,12 +927,30 @@ fn substitution_explanation(
             requested.model_id, requested.provider, served.model_id
         );
     }
-    if !provider_configured {
-        return format!(
-            "{} provider ({}) has no credentials configured for your organisation, so this \
-             request was served by the best configured model, {}.",
-            requested.model_id, requested.provider, served.model_id
-        );
+    match credential_gap {
+        Some(Unreachable::NotListedByProvider) => {
+            return format!(
+                "{} is not in the model list {} returns for your organisation's key, so this \
+                 request was served by the best model your keys can reach, {}.",
+                requested.model_id, requested.provider, served.model_id
+            );
+        }
+        Some(Unreachable::Unavailable) => {
+            return format!(
+                "{} answered in the last 24 hours that {} does not exist for your \
+                 organisation's key, so this request was served by the best model your keys \
+                 can reach, {}. Send X-Aegis-Routing-Hint: passthrough to ask {} anyway.",
+                requested.provider, requested.model_id, served.model_id, requested.provider
+            );
+        }
+        Some(_) => {
+            return format!(
+                "{} provider ({}) has no credentials configured for your organisation, so \
+                 this request was served by the best configured model, {}.",
+                requested.model_id, requested.provider, served.model_id
+            );
+        }
+        None => {}
     }
     if !allowed_by_plan {
         return format!(
@@ -992,12 +1018,51 @@ fn combine_ceilings(a: Option<ModelTier>, b: Option<ModelTier>) -> Option<ModelT
     }
 }
 
-/// Whether a model's provider is configured for the org.
-fn is_provider_configured(provider: &str, _model_id: &str, inputs: &RoutingInputs<'_>) -> bool {
-    match &inputs.configured_providers {
-        None => true,
-        Some(configured) => configured.contains(provider) || configured.contains("openrouter"),
-    }
+/// Whether this organisation's requests can be served by `model`: the one decision the
+/// catalogues make too ([`crate::engine::reachability::reasons`]). It used to ask only
+/// whether the model's provider had a credential, so the router chose models the org's
+/// key cannot call — a provider listing without them, or a 404 a minute ago. The plan
+/// ceiling is left to the callers, which each apply it with their own explanation.
+fn is_reachable(
+    model: &crate::metering::pricing::ModelPricing,
+    pricing: &PricingTable,
+    inputs: &RoutingInputs<'_>,
+) -> bool {
+    crate::engine::reachability::reasons(
+        model,
+        pricing,
+        inputs.configured_providers.as_ref(),
+        inputs.evidence,
+        None,
+        crate::engine::reachability::Surface::Chat,
+    )
+    .is_empty()
+}
+
+/// Why this organisation's credentials cannot serve a model it named, if they cannot:
+/// no credential for its provider, the provider's listing for its key lacks it, or the
+/// provider answered "no such model" recently. `None` when they can.
+fn credential_gap(
+    model: &crate::metering::pricing::ModelPricing,
+    pricing: &PricingTable,
+    inputs: &RoutingInputs<'_>,
+) -> Option<crate::engine::reachability::Unreachable> {
+    use crate::engine::reachability::Unreachable;
+    let reasons = crate::engine::reachability::reasons(
+        model,
+        pricing,
+        inputs.configured_providers.as_ref(),
+        inputs.evidence,
+        None,
+        crate::engine::reachability::Surface::Chat,
+    );
+    [
+        Unreachable::NotConfigured,
+        Unreachable::NotListedByProvider,
+        Unreachable::Unavailable,
+    ]
+    .into_iter()
+    .find(|reason| reasons.contains(*reason))
 }
 
 /// Whether a model is on the key / org's allowlist, optionally checking pricing table aliases.
@@ -2486,5 +2551,92 @@ mod tests {
             .unwrap();
         assert_eq!(decision_complex.served_model, "anthropic/claude-sonnet-4-5");
         assert_eq!(decision_complex.reason, RoutingReason::Complexity);
+    }
+
+    // ---- Reachability (engine::reachability): candidates the org's keys can call ------
+
+    fn openai_only() -> RoutingInputs<'static> {
+        RoutingInputs {
+            hint: RoutingHint::Economy,
+            configured_providers: Some(["openai".to_string()].into()),
+            ..RoutingInputs::default()
+        }
+    }
+
+    #[test]
+    fn a_model_learned_unavailable_is_never_a_candidate() {
+        let request = NormalizedRequest::simple("openai/gpt-4o", "What is 2+2?");
+        let first = Router::new()
+            .route(&request, &pricing(), &healthy(), &openai_only())
+            .unwrap()
+            .served_model;
+        assert_ne!(first, "openai/gpt-4o", "a cheaper candidate exists");
+
+        let mut evidence = crate::engine::reachability::Evidence::default();
+        evidence.unavailable.insert(first.clone());
+        let inputs = RoutingInputs {
+            evidence: Some(&evidence),
+            ..openai_only()
+        };
+        let next = Router::new()
+            .route(&request, &pricing(), &healthy(), &inputs)
+            .unwrap()
+            .served_model;
+        assert_ne!(
+            next, first,
+            "{first} answered 'no such model'; it is not chosen again"
+        );
+    }
+
+    #[test]
+    fn a_model_the_providers_listing_lacks_is_never_a_candidate() {
+        let table = pricing();
+        let request = NormalizedRequest::simple("openai/gpt-4o", "What is 2+2?");
+        let first = Router::new()
+            .route(&request, &table, &healthy(), &openai_only())
+            .unwrap()
+            .served_model;
+
+        // The key's listing has every OpenAI model but that one.
+        let mut evidence = crate::engine::reachability::Evidence::default();
+        evidence.add_listing(
+            "openai",
+            table
+                .all()
+                .filter(|m| m.provider == "openai" && m.model_id != first)
+                .map(|m| crate::engine::reachability::native_id(m, &table).to_string()),
+        );
+        let inputs = RoutingInputs {
+            evidence: Some(&evidence),
+            ..openai_only()
+        };
+        let next = Router::new()
+            .route(&request, &table, &healthy(), &inputs)
+            .unwrap()
+            .served_model;
+        assert_ne!(next, first);
+    }
+
+    #[test]
+    fn a_passthrough_still_reaches_a_model_learned_unavailable_and_nothing_else() {
+        // The caller named it: the provider's own answer (or its 404) is what they get,
+        // never another model's (LQ-002).
+        let mut evidence = crate::engine::reachability::Evidence::default();
+        evidence.unavailable.insert("openai/gpt-4o".to_string());
+        let inputs = RoutingInputs {
+            hint: RoutingHint::Passthrough,
+            evidence: Some(&evidence),
+            ..openai_only()
+        };
+        let decision = Router::new()
+            .route(
+                &NormalizedRequest::simple("openai/gpt-4o", "hi"),
+                &pricing(),
+                &healthy(),
+                &inputs,
+            )
+            .unwrap();
+        assert_eq!(decision.served_model, "openai/gpt-4o");
+        assert!(decision.exact);
     }
 }

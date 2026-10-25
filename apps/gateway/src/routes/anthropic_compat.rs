@@ -715,23 +715,20 @@ async fn stream_messages(
         None
     };
 
-    let configured_providers =
-        crate::routes::openai_compat::get_configured_providers(state, auth_context.org_id).await;
+    let reach = crate::routes::openai_compat::load_org_reach(
+        state,
+        auth_context.org_id,
+        &auth_context.plan,
+    )
+    .await;
+    let configured_providers = reach.configured_providers.clone();
     // Was hardcoded `policy: None` — every organisation policy (deny/pin/tier/routing_mode
     // rules) was silently unenforceable for any caller using Anthropic's native wire
     // format, with no error or warning anywhere: `/v1/messages` traffic simply never
     // consulted it, while the identical policy fully applied to the same org's traffic on
     // `/v1/chat/completions`. Found wiring `team`/`user` conditions into this same call.
 
-    let byok_configured =
-        crate::routes::openai_compat::has_byok_credentials(state, auth_context.org_id).await;
-    let plan_ceiling = if byok_configured {
-        None
-    } else {
-        crate::routes::openai_compat::plan_tier_ceiling(
-            state.config.effective_plan(&auth_context.plan),
-        )
-    };
+    let plan_ceiling = reach.plan_ceiling;
     let inputs = RoutingInputs {
         hint,
         policy: policy.as_ref(),
@@ -743,6 +740,7 @@ async fn stream_messages(
         bandit: Some(state.bandit.as_ref()),
         affinity_model,
         configured_providers,
+        evidence: Some(&reach.evidence),
     };
     let router = Router::with_classifier(Classifier::new());
     let decision = router.route(&request, &state.pricing(), &state.health, &inputs)?;
@@ -757,6 +755,7 @@ async fn stream_messages(
         &request,
         &decision,
         &requested_model,
+        &reach,
     )
     .await
     {

@@ -871,7 +871,8 @@ export function getCatalogModelsForProvider(
   // stores entries under their native providers (openai, anthropic, google, etc.).
   if (normalizedProvider === "openrouter") {
     // Return every model from the full catalog, enriched with dynamic pricing if
-    // available, and flagged as reachable (the point of this view).
+    // available. Reachability is the gateway's answer, not assumed: an OpenRouter key
+    // reaches what /api/models says it reaches, and nothing the gateway does not list.
     const dynamicMap = new Map<string, ModelPrice>();
     for (const m of dynamicModels) {
       dynamicMap.set(m.model_id, m);
@@ -884,7 +885,7 @@ export function getCatalogModelsForProvider(
         output_per_mtok_mc: dyn?.output_per_mtok_mc ?? sm.output_per_mtok_mc,
         blended_per_mtok_mc: dyn?.blended_per_mtok_mc ?? sm.blended_per_mtok_mc,
         context_window: dyn?.context_window ?? sm.context_window,
-        is_reachable: true,
+        is_reachable: dyn?.is_reachable ?? false,
       };
     });
   }
@@ -915,7 +916,10 @@ export function getCatalogModelsForProvider(
 
   // Check dynamic models for any extra ones
   for (const dm of dynamicModels) {
+    // /api/models also lists retired and unpriced rows (with the reason); this browse view
+    // only adds current ones.
     if (
+      dm.is_active &&
       dm.provider.toLowerCase() === normalizedProvider &&
       !result.some((r) => r.model_id === dm.model_id)
     ) {

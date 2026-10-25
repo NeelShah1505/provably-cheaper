@@ -1691,6 +1691,15 @@ pub async fn create_credential(
     .await
     .map_err(AegisError::Database)?;
 
+    // A provider listing speaks for the key it came from; a new key may reach other models
+    // (engine::reachability). The next credential test records the new key's listing.
+    sqlx::query("DELETE FROM provider_model_discovery WHERE org_id = $1 AND provider = $2")
+        .bind(org_id)
+        .bind(provider)
+        .execute(&mut *tx)
+        .await
+        .map_err(AegisError::Database)?;
+
     tx.commit().await.map_err(AegisError::Database)?;
     Ok(credential)
 }
@@ -1753,15 +1762,28 @@ pub async fn find_credential(
     .map_err(AegisError::Database)
 }
 
-/// Delete a credential.
+/// Delete a credential, and the provider listing recorded for its provider: the listing
+/// spoke for a key that is gone (engine::reachability).
 pub async fn delete_credential(pool: &PgPool, org_id: Uuid, credential_id: Uuid) -> Result<bool> {
-    let result = sqlx::query("DELETE FROM provider_credentials WHERE id = $1 AND org_id = $2")
-        .bind(credential_id)
-        .bind(org_id)
-        .execute(pool)
-        .await
-        .map_err(AegisError::Database)?;
-    Ok(result.rows_affected() > 0)
+    let mut tx = pool.begin().await.map_err(AegisError::Database)?;
+    let provider: Option<String> = sqlx::query_scalar(
+        "DELETE FROM provider_credentials WHERE id = $1 AND org_id = $2 RETURNING provider",
+    )
+    .bind(credential_id)
+    .bind(org_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(AegisError::Database)?;
+    if let Some(provider) = &provider {
+        sqlx::query("DELETE FROM provider_model_discovery WHERE org_id = $1 AND provider = $2")
+            .bind(org_id)
+            .bind(provider)
+            .execute(&mut *tx)
+            .await
+            .map_err(AegisError::Database)?;
+    }
+    tx.commit().await.map_err(AegisError::Database)?;
+    Ok(provider.is_some())
 }
 
 /// Every provider credential in the system, for the periodic health sweep.
@@ -3088,6 +3110,12 @@ impl Default for PricingRow {
 /// revived it. The in-memory table keeps inactive models out of every routing candidate
 /// set and out of the catalogue ([`crate::metering::pricing::PricingTable::all`] skips
 /// them); it only needs them to price.
+///
+/// A "discovered, unpriced" row is not a price at all
+/// ([`crate::engine::reachability::DISCOVERED_UNPRICED`]): it records that a provider
+/// listed an id nobody has priced, for the admin console. Loading it would make that id
+/// billable at $0 and look known to the router, so it is skipped here and the id behaves
+/// like any other unknown model until a verified price supersedes the row.
 pub async fn load_pricing(pool: &PgPool) -> Result<Vec<PricingRow>> {
     sqlx::query_as::<_, PricingRow>(concat!(
         "SELECT model_id, provider, display_name, tier, input_cost_per_mtok_mc, ",
@@ -3096,8 +3124,12 @@ pub async fn load_pricing(pool: &PgPool) -> Result<Vec<PricingRow>> {
         "       long_context_threshold_tokens, long_context_input_per_mtok_mc, ",
         "       long_context_output_per_mtok_mc ",
         "FROM model_pricing ",
-        "WHERE effective_to IS NULL ",
+        "WHERE effective_to IS NULL AND source NOT LIKE $1 ",
         "ORDER BY model_id",
+    ))
+    .bind(format!(
+        "{}%",
+        crate::engine::reachability::DISCOVERED_UNPRICED
     ))
     .fetch_all(pool)
     .await
@@ -3209,6 +3241,77 @@ pub async fn batch_upsert_discovered_models(pool: &PgPool, models: &[PricingRow]
         }
     }
     Ok(inserted)
+}
+
+/// A model a provider listed that has no price, as `GET /api/admin/pricing` shows it.
+#[derive(Debug, Clone, sqlx::FromRow, Serialize)]
+pub struct DiscoveredUnpricedModel {
+    pub model_id: String,
+    pub provider: String,
+    pub display_name: String,
+    pub supports_chat: bool,
+    pub discovered_at: DateTime<Utc>,
+}
+
+/// Every current "discovered, unpriced" row: ids a provider listed that the catalogue has
+/// no official price for, for an operator to price (`docs/runbooks/pricing-update.md`).
+///
+/// Not tenant-scoped: `model_pricing` is the platform's price list, holding no
+/// organisation data, and these rows name only a provider's model ids.
+pub async fn list_discovered_unpriced_models(
+    pool: &PgPool,
+) -> Result<Vec<DiscoveredUnpricedModel>> {
+    sqlx::query_as::<_, DiscoveredUnpricedModel>(
+        "SELECT model_id, provider, display_name, supports_chat,
+                effective_from AS discovered_at
+         FROM model_pricing
+         WHERE effective_to IS NULL AND source LIKE $1
+         ORDER BY provider, model_id",
+    )
+    .bind(format!(
+        "{}%",
+        crate::engine::reachability::DISCOVERED_UNPRICED
+    ))
+    .fetch_all(pool)
+    .await
+    .map_err(AegisError::Database)
+}
+
+/// Record what `provider`'s `/models` listed for this organisation's key, replacing the
+/// previous listing (`provider_model_discovery`, migration 0029).
+pub async fn record_provider_model_discovery(
+    pool: &PgPool,
+    org_id: Uuid,
+    provider: &str,
+    model_ids: &[String],
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO provider_model_discovery (org_id, provider, model_ids, discovered_at)
+         VALUES ($1, $2, $3, NOW())
+         ON CONFLICT (org_id, provider) DO UPDATE
+             SET model_ids = EXCLUDED.model_ids, discovered_at = EXCLUDED.discovered_at",
+    )
+    .bind(org_id)
+    .bind(provider)
+    .bind(model_ids)
+    .execute(pool)
+    .await
+    .map_err(AegisError::Database)?;
+    Ok(())
+}
+
+/// Every provider listing recorded for this organisation: (provider, native ids).
+pub async fn list_provider_model_discovery(
+    pool: &PgPool,
+    org_id: Uuid,
+) -> Result<Vec<(String, Vec<String>)>> {
+    sqlx::query_as::<_, (String, Vec<String>)>(
+        "SELECT provider, model_ids FROM provider_model_discovery WHERE org_id = $1",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(AegisError::Database)
 }
 
 /// Replace the entire `openrouter_pricing_reference` snapshot with `rows`.

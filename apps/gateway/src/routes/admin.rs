@@ -159,9 +159,28 @@ pub async fn routing_intelligence(State(state): State<AppState>, headers: Header
 /// Inactive rows are listed too, flagged `is_active: false`. They are never offered or
 /// routed, but a request that names one explicitly is billed at its price (audit PQ-003),
 /// so the console has to show that price; it used to list active rows only.
+///
+/// `discovered_unpriced` lists the ids a provider's `/models` returned that have no
+/// official price (`engine::reachability::DISCOVERED_UNPRICED`). They are not in the
+/// table at all — discovery no longer guesses a price for them — so this is where an
+/// operator finds what to price.
 pub async fn pricing_table(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match require_admin(&state, &headers).await {
-        Ok(_) => Json(pricing_table_json(&state.pricing_snapshot())).into_response(),
+        Ok(_) => {
+            let mut body = pricing_table_json(&state.pricing_snapshot());
+            let discovered = match state.db.as_ref() {
+                Some(pool) => repo::list_discovered_unpriced_models(pool)
+                    .await
+                    .unwrap_or_else(|e| {
+                        tracing::warn!(error = %e, "discovered, unpriced models could not be listed");
+                        Vec::new()
+                    }),
+                None => Vec::new(),
+            };
+            body["discovered_unpriced_count"] = discovered.len().into();
+            body["discovered_unpriced"] = serde_json::json!(discovered);
+            Json(body).into_response()
+        }
         Err(e) => e.into_response(),
     }
 }

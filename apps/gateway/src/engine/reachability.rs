@@ -1,0 +1,569 @@
+//! Which models an organisation's requests can actually be served by.
+//!
+//! The founder's request: "the platform must fetch and display as reachable only the
+//! models a request can actually be served by". "Reachable" used to mean "the model's
+//! provider has a credential": the dashboard's Models page, the overview's ready-to-route
+//! chips, the Providers page badges and `/v1/models` (what Cline, Continue and Cursor read)
+//! offered every priced model of a configured provider, including models the org's key
+//! cannot call — Gemini 2.5 answers new Google projects with `404 … no longer available to
+//! new users` (LQ-004) — and the credential test's guessed-price rows for TTS, image and
+//! legacy completion models.
+//!
+//! [`reasons`] is the one decision, used by every surface: the dashboard catalogue
+//! (`GET /api/models`), the client catalogue (`GET /v1/models`) and routing eligibility
+//! (the legacy router's candidates and the fallback chain's alternates; the v2 planner is
+//! wired to it by track R). A model is reachable when it is active, chat-capable on a chat
+//! surface, not retired, priced, its provider is configured for the organisation (its own
+//! key, or the pooled key it may use), the provider listed it for the organisation's own
+//! key when a listing has been recorded, and it was not learned unavailable.
+//!
+//! The evidence is gathered per request by the caller ([`Evidence`]): the provider
+//! listings the credential test records (`provider_model_discovery`, org-scoped) and the
+//! models a provider answered "no such model" for in the last [`UNAVAILABLE_TTL`], kept in
+//! the shared store per credential scope ([`load_unavailable`]).
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use uuid::Uuid;
+
+use crate::error::AegisError;
+use crate::metering::pricing::{ModelPricing, PricingTable};
+use crate::store::KvStore;
+use crate::types::ModelTier;
+
+/// How long a provider's "no such model" answer keeps a model out of routing and the
+/// reachable set. Long enough that a request does not rediscover a 404 every few
+/// minutes; short enough that access granted later comes back within a day even with no
+/// traffic to clear it (a success clears it at once).
+pub const UNAVAILABLE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The `source` a discovered model with no official price is recorded under.
+///
+/// Such a row is written inactive at $0 and never loaded into the pricing table
+/// (`repo::load_pricing` skips it), so routing and billing treat the id exactly like any
+/// other unknown model; it exists so `GET /api/admin/pricing` can list it for an operator
+/// to price. Model discovery used to insert a guessed price instead
+/// (`management::infer_model_pricing_row`), which is how TTS, image, music and legacy
+/// completion models became active and billable at made-up prices.
+pub const DISCOVERED_UNPRICED: &str = "discovered, unpriced";
+
+/// Why a model is not reachable. The serialised names are the API's
+/// `unreachable_reason` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Unreachable {
+    /// The organisation's own key's provider listing does not include it.
+    NotListedByProvider,
+    /// The provider answered "no such model" for it under this credential scope recently.
+    Unavailable,
+    /// No verified price: a discovery placeholder or an `UNVERIFIED` row.
+    Unpriced,
+    /// Inactive, or retired at its provider.
+    Retired,
+    /// Not a chat model, on a surface that serves chat.
+    NotChat,
+    /// No credential the organisation may use reaches its provider.
+    NotConfigured,
+    /// Above the tier the organisation's plan routes to.
+    AbovePlanTier,
+}
+
+impl Unreachable {
+    /// Every reason, in the order [`Reasons::first`] reports them: evidence about what
+    /// the provider serves this organisation first (the most specific, and true whatever
+    /// Aegis decides), then the platform's own decisions, then what the organisation can
+    /// change by adding a key or a plan.
+    pub const ORDER: [Unreachable; 7] = [
+        Unreachable::NotListedByProvider,
+        Unreachable::Unavailable,
+        Unreachable::Unpriced,
+        Unreachable::Retired,
+        Unreachable::NotChat,
+        Unreachable::NotConfigured,
+        Unreachable::AbovePlanTier,
+    ];
+
+    /// The API name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Unreachable::NotListedByProvider => "not_listed_by_provider",
+            Unreachable::Unavailable => "unavailable",
+            Unreachable::Unpriced => "unpriced",
+            Unreachable::Retired => "retired",
+            Unreachable::NotChat => "not_chat",
+            Unreachable::NotConfigured => "not_configured",
+            Unreachable::AbovePlanTier => "above_plan_tier",
+        }
+    }
+
+    fn bit(self) -> u8 {
+        1 << (self as u8)
+    }
+}
+
+/// Every reason a model is unreachable; empty when it is reachable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reasons(u8);
+
+impl Reasons {
+    /// No reason at all: reachable.
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether `reason` is among them.
+    pub fn contains(self, reason: Unreachable) -> bool {
+        self.0 & reason.bit() != 0
+    }
+
+    /// The same set without `reason`, for a caller that knowingly accepts it (an
+    /// allow-list naming a price alias accepts that the alias is never offered).
+    pub fn without(self, reason: Unreachable) -> Reasons {
+        Reasons(self.0 & !reason.bit())
+    }
+
+    /// The reason to show, in [`Unreachable::ORDER`].
+    pub fn first(self) -> Option<Unreachable> {
+        Unreachable::ORDER.into_iter().find(|r| self.contains(*r))
+    }
+
+    fn insert(&mut self, reason: Unreachable) {
+        self.0 |= reason.bit();
+    }
+}
+
+/// Which surface asks: one that serves chat completions, or a listing of every model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Surface {
+    Chat,
+    Any,
+}
+
+/// What providers are known to serve an organisation's credentials, beyond "a key
+/// exists". Empty evidence restricts nothing.
+#[derive(Debug, Clone, Default)]
+pub struct Evidence {
+    /// Per provider, the native ids its `/models` listed for the organisation's own key,
+    /// plus the dateless id of every dated snapshot listed (Anthropic lists
+    /// `claude-…-20251001`; the gateway sends the alias). A provider with no entry has no
+    /// recorded listing and is not restricted by this.
+    listed: HashMap<String, HashSet<String>>,
+    /// Canonical ids learned unavailable under the organisation's credential scope.
+    pub unavailable: HashSet<String>,
+}
+
+impl Evidence {
+    /// Record `provider`'s listing for the organisation's key. Ids are compared without
+    /// regard to case: an OpenAI-compatible provider listing `minimax-m3` serves the
+    /// catalogue's `MiniMax-M3`, and a listing must never hide a model over spelling.
+    pub fn add_listing(&mut self, provider: &str, ids: impl IntoIterator<Item = String>) {
+        let entry = self.listed.entry(provider.to_string()).or_default();
+        for id in ids {
+            let id = id.to_ascii_lowercase();
+            if let Some(base) = crate::metering::pricing::snapshot_base(&id) {
+                entry.insert(base.to_string());
+            }
+            entry.insert(id);
+        }
+    }
+
+    /// Whether a listing is recorded for `provider`.
+    pub fn has_listing(&self, provider: &str) -> bool {
+        self.listed.contains_key(provider)
+    }
+
+    fn lists(&self, provider: &str, native: &str) -> bool {
+        self.listed
+            .get(provider)
+            .is_none_or(|ids| ids.contains(&native.to_ascii_lowercase()))
+    }
+}
+
+/// The id the provider's API receives for `model`: aliases resolved by the table, then
+/// the adapter's own prefix removed (LQ-001). A price alias (`gemini-flash-latest`)
+/// resolves to itself — it is sent as requested — so it is matched as itself.
+pub fn native_id<'a>(model: &'a ModelPricing, pricing: &'a PricingTable) -> &'a str {
+    let dispatched = pricing.resolve(&model.model_id).unwrap_or(&model.model_id);
+    crate::providers::native_model_id(&model.provider, dispatched)
+}
+
+/// Every reason `model` cannot serve this organisation's requests on `surface`.
+///
+/// * `configured`: the providers the organisation may use — its own keys when it has any,
+///   otherwise the pooled ones (`openai_compat::load_org_reach`). `None`
+///   restricts nothing (no database and no pool: development and the eval harness). An
+///   OpenRouter key reaches every provider's models, as dispatch does.
+/// * `evidence`: provider listings and learned unavailability. `None` restricts nothing.
+/// * `plan_ceiling`: the plan's tier ceiling, `None` for none (and for a BYOK org). The
+///   router passes `None`: it applies the ceiling itself, with its own explanation.
+pub fn reasons(
+    model: &ModelPricing,
+    pricing: &PricingTable,
+    configured: Option<&HashSet<String>>,
+    evidence: Option<&Evidence>,
+    plan_ceiling: Option<ModelTier>,
+    surface: Surface,
+) -> Reasons {
+    let mut reasons = Reasons::default();
+    let provider_configured = configured.is_none_or(|configured| {
+        configured.contains(&model.provider) || configured.contains("openrouter")
+    });
+    if let Some(evidence) = evidence {
+        // A listing only speaks for a provider the organisation calls with its own key.
+        if provider_configured && !evidence.lists(&model.provider, native_id(model, pricing)) {
+            reasons.insert(Unreachable::NotListedByProvider);
+        }
+        if evidence.unavailable.contains(&model.model_id) {
+            reasons.insert(Unreachable::Unavailable);
+        }
+    }
+    if is_unpriced(model) {
+        reasons.insert(Unreachable::Unpriced);
+    }
+    // `is_active` already carries RETIRED_MODEL_IDS: every runtime loader forces a retired
+    // model inactive (`merge_with_seed`, `PricingSnapshot::seed`). Reading the flag alone
+    // keeps tables built otherwise — the eval world's, which replays baselines with Gemini
+    // 2.5 active — routing exactly as they did.
+    if !model.is_active {
+        reasons.insert(Unreachable::Retired);
+    }
+    if surface == Surface::Chat && !model.supports_chat {
+        reasons.insert(Unreachable::NotChat);
+    }
+    if !provider_configured {
+        reasons.insert(Unreachable::NotConfigured);
+    }
+    if plan_ceiling.is_some_and(|ceiling| model.tier > ceiling) {
+        reasons.insert(Unreachable::AbovePlanTier);
+    }
+    reasons
+}
+
+/// Whether `model`'s price is a placeholder rather than one somebody verified.
+pub fn is_unpriced(model: &ModelPricing) -> bool {
+    model.source.starts_with(DISCOVERED_UNPRICED)
+        || model.source.contains(crate::metering::pricing::UNVERIFIED)
+}
+
+/// The credential scope a learned unavailability belongs to: the organisation's own keys
+/// (`byok:<org_id>`) when it has any — exactly when dispatch uses them
+/// (`openai_compat::resolve_credential`) — otherwise the platform's pooled keys (`pool`),
+/// which every organisation without its own keys shares.
+pub fn credential_scope(org_id: Uuid, byok: bool) -> String {
+    if byok {
+        format!("byok:{org_id}")
+    } else {
+        "pool".to_string()
+    }
+}
+
+fn unavailable_key(scope: &str) -> String {
+    format!("aegis:model_unavailable:{scope}")
+}
+
+/// Whether `error` is a provider saying the model does not exist, or not for this key:
+/// OpenAI's `404 … does not exist or you do not have access to it` (code
+/// `model_not_found`), Google's `404 models/… is not found` and `… is no longer available
+/// to new users`, Anthropic's `404 model: …`. A bare 404 that names no model (a wrong
+/// base URL answering with a web server's page) is not evidence about any one model, so
+/// it marks nothing.
+pub fn is_model_unavailable(error: &AegisError) -> bool {
+    let AegisError::Provider {
+        status, message, ..
+    } = error
+    else {
+        return false;
+    };
+    let message = message.to_ascii_lowercase();
+    let named = message.contains("model_not_found")
+        || message.contains("is no longer available")
+        || message.contains("does not exist or you do not have access to it");
+    named || (*status == 404 && message.contains("model"))
+}
+
+/// The models learned unavailable under `scope` that have not expired. A store error
+/// reads as "none": an outage of the store must not take every model away.
+pub async fn load_unavailable(store: &dyn KvStore, scope: &str) -> HashSet<String> {
+    let now = chrono::Utc::now().timestamp();
+    read_marks(store, scope)
+        .await
+        .into_iter()
+        .filter(|(_, expires)| *expires > now)
+        .map(|(model, _)| model)
+        .collect()
+}
+
+/// Record that the provider answered "no such model" for `model_id` under `scope`.
+///
+/// One JSON map per scope, read, changed and written back. Two requests marking different
+/// models at the same instant can lose one mark; the next 404 records it again, which is
+/// cheaper than a store round trip per model on every request's read.
+pub async fn mark_unavailable(store: &dyn KvStore, scope: &str, model_id: &str) {
+    let now = chrono::Utc::now().timestamp();
+    let mut marks = read_marks(store, scope).await;
+    marks.retain(|_, expires| *expires > now);
+    marks.insert(model_id.to_string(), now + UNAVAILABLE_TTL.as_secs() as i64);
+    write_marks(store, scope, &marks).await;
+    tracing::info!(
+        scope = %scope,
+        model = %model_id,
+        "provider has no such model for this credential scope; kept out of routing for 24 h"
+    );
+}
+
+/// A success under `scope` for `model_id`: whatever the provider said before, it serves
+/// the model now.
+pub async fn clear_unavailable(store: &dyn KvStore, scope: &str, model_id: &str) {
+    let mut marks = read_marks(store, scope).await;
+    if marks.remove(model_id).is_some() {
+        write_marks(store, scope, &marks).await;
+    }
+}
+
+async fn read_marks(store: &dyn KvStore, scope: &str) -> HashMap<String, i64> {
+    match store.get(&unavailable_key(scope)).await {
+        Ok(Some(json)) => serde_json::from_str(&json).unwrap_or_default(),
+        _ => HashMap::new(),
+    }
+}
+
+async fn write_marks(store: &dyn KvStore, scope: &str, marks: &HashMap<String, i64>) {
+    let key = unavailable_key(scope);
+    let result = if marks.is_empty() {
+        store.del(&key).await.map(|_| ())
+    } else {
+        match serde_json::to_string(marks) {
+            Ok(json) => store.set_ex(&key, &json, UNAVAILABLE_TTL).await,
+            Err(_) => return,
+        }
+    };
+    if let Err(e) = result {
+        tracing::warn!(error = %e, "could not record model availability");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metering::pricing::merge_with_seed;
+
+    fn table() -> PricingTable {
+        PricingTable::from_models(merge_with_seed(Vec::new()))
+    }
+
+    fn configured(providers: &[&str]) -> HashSet<String> {
+        providers.iter().map(|p| p.to_string()).collect()
+    }
+
+    fn first(
+        id: &str,
+        configured: Option<&HashSet<String>>,
+        evidence: Option<&Evidence>,
+        ceiling: Option<ModelTier>,
+    ) -> Option<Unreachable> {
+        let pricing = table();
+        let model = pricing.get_exact(id).expect("seeded").clone();
+        reasons(
+            &model,
+            &pricing,
+            configured,
+            evidence,
+            ceiling,
+            Surface::Chat,
+        )
+        .first()
+    }
+
+    #[test]
+    fn a_current_priced_model_of_a_configured_provider_is_reachable() {
+        let google = configured(&["google"]);
+        assert_eq!(
+            first("google/gemini-3.8-flash", Some(&google), None, None),
+            None
+        );
+        assert_eq!(first("google/gemini-3.8-flash", None, None, None), None);
+    }
+
+    #[test]
+    fn each_condition_has_its_own_reason() {
+        let google = configured(&["google"]);
+        assert_eq!(
+            first("openai/gpt-4o-mini", Some(&google), None, None),
+            Some(Unreachable::NotConfigured)
+        );
+        assert_eq!(
+            first("google/gemini-2.5-pro", Some(&google), None, None),
+            Some(Unreachable::Retired)
+        );
+        assert_eq!(
+            first("openai/text-embedding-3-small", None, None, None),
+            Some(Unreachable::NotChat)
+        );
+        assert_eq!(
+            first(
+                "anthropic/claude-fable-5-1",
+                None,
+                None,
+                Some(ModelTier::Cheap)
+            ),
+            Some(Unreachable::AbovePlanTier)
+        );
+        let mut evidence = Evidence::default();
+        evidence
+            .unavailable
+            .insert("google/gemini-3.8-flash".into());
+        assert_eq!(
+            first(
+                "google/gemini-3.8-flash",
+                Some(&google),
+                Some(&evidence),
+                None
+            ),
+            Some(Unreachable::Unavailable)
+        );
+    }
+
+    #[test]
+    fn a_listing_restricts_only_its_own_provider_and_matches_native_ids() {
+        let both = configured(&["google", "anthropic"]);
+        let mut evidence = Evidence::default();
+        // Google's ListModels names, `models/` stripped; Anthropic lists dated ids.
+        evidence.add_listing("google", ["gemini-3.8-flash".to_string()]);
+        evidence.add_listing("anthropic", ["claude-sonnet-4-6-20260217".to_string()]);
+
+        assert_eq!(
+            first(
+                "google/gemini-3.8-flash",
+                Some(&both),
+                Some(&evidence),
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            first("google/gemini-2.5-pro", Some(&both), Some(&evidence), None),
+            Some(Unreachable::NotListedByProvider),
+            "the provider's own answer comes before the platform's retirement"
+        );
+        assert_eq!(
+            first(
+                "anthropic/claude-sonnet-4-6",
+                Some(&both),
+                Some(&evidence),
+                None
+            ),
+            None,
+            "a listed dated snapshot makes its dateless alias reachable"
+        );
+        // Case is not a reason: a listing in another case still names the model.
+        let mut shouting = Evidence::default();
+        shouting.add_listing("google", ["GEMINI-3.8-FLASH".to_string()]);
+        assert_eq!(
+            first(
+                "google/gemini-3.8-flash",
+                Some(&both),
+                Some(&shouting),
+                None
+            ),
+            None
+        );
+        // No OpenAI listing recorded: OpenAI is not restricted by it.
+        assert_eq!(
+            first("openai/gpt-4o-mini", None, Some(&evidence), None),
+            None
+        );
+    }
+
+    #[test]
+    fn unverified_and_discovered_placeholder_prices_are_unpriced() {
+        let pricing = table();
+        let mut model = pricing
+            .get_exact("google/gemini-3.8-flash")
+            .unwrap()
+            .clone();
+        model.source = format!("{DISCOVERED_UNPRICED} — listed by google /models 2026-10-25");
+        let r = reasons(&model, &pricing, None, None, None, Surface::Chat);
+        assert_eq!(r.first(), Some(Unreachable::Unpriced));
+        model.source = crate::metering::pricing::UNVERIFIED.to_string();
+        let r = reasons(&model, &pricing, None, None, None, Surface::Chat);
+        assert_eq!(r.first(), Some(Unreachable::Unpriced));
+    }
+
+    #[test]
+    fn every_reason_has_its_api_name_and_a_place_in_the_order() {
+        let names: HashSet<&str> = Unreachable::ORDER.iter().map(|r| r.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "not_configured",
+                "not_listed_by_provider",
+                "retired",
+                "unpriced",
+                "unavailable",
+                "above_plan_tier",
+                "not_chat"
+            ]
+            .into_iter()
+            .collect()
+        );
+    }
+
+    #[test]
+    fn model_not_found_answers_are_recognised_and_a_bare_404_is_not() {
+        let err = |status: u16, message: &str| AegisError::Provider {
+            provider: "openai".into(),
+            status,
+            message: message.into(),
+        };
+        assert!(is_model_unavailable(&err(
+            404,
+            "The model `gpt-4.1-nano` does not exist or you do not have access to it."
+        )));
+        assert!(is_model_unavailable(&err(
+            404,
+            "This model models/gemini-2.5-flash is no longer available to new users."
+        )));
+        assert!(is_model_unavailable(&err(
+            404,
+            "model: claude-3-opus-20240229"
+        )));
+        assert!(!is_model_unavailable(&err(404, "<html>Not Found</html>")));
+        assert!(!is_model_unavailable(&err(
+            500,
+            "upstream model overloaded"
+        )));
+        assert!(!is_model_unavailable(&AegisError::ProviderTimeout(30)));
+    }
+
+    #[tokio::test]
+    async fn a_mark_is_scoped_expires_with_its_entry_and_a_success_clears_it() {
+        let store = crate::store::MemoryStore::new();
+        let org = Uuid::new_v4();
+        let byok = credential_scope(org, true);
+        mark_unavailable(&store, &byok, "openai/gpt-4.1-nano").await;
+
+        assert!(load_unavailable(&store, &byok)
+            .await
+            .contains("openai/gpt-4.1-nano"));
+        assert!(load_unavailable(&store, "pool").await.is_empty());
+        assert!(
+            load_unavailable(&store, &credential_scope(Uuid::new_v4(), true))
+                .await
+                .is_empty()
+        );
+
+        clear_unavailable(&store, &byok, "openai/gpt-4.1-nano").await;
+        assert!(load_unavailable(&store, &byok).await.is_empty());
+
+        // An entry past its expiry reads as absent even while the key lives on.
+        store
+            .set_ex(
+                &unavailable_key("pool"),
+                r#"{"openai/gpt-5":1}"#,
+                Duration::from_secs(60),
+            )
+            .await
+            .unwrap();
+        assert!(load_unavailable(&store, "pool").await.is_empty());
+    }
+}

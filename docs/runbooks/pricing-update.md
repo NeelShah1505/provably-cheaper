@@ -51,12 +51,32 @@ Every OpenAI, Anthropic and Google model was re-read against the providers' own 
 | `apps/gateway/src/metering/pricing.rs` (`with_seed_data`, `cache_rates_for`, `long_context_tier_for`, `RETIRED_MODEL_IDS`) | What a fresh install bills, and what the database is unioned with | unit tests `metering::pricing::official_prices::*` load the JSON |
 | `model_pricing` (migration `0028_correct_provider_prices_2026_10_25.sql`) | What production bills | DB-backed tests `pq001_*` in `apps/gateway/tests/security_regressions.rs` |
 
-Model discovery (the provider-credential test) writes a row for every id a provider's
-`/models` lists that has no current row. A dated snapshot of a verified model
-(`gpt-5.4-mini-2026-03-17`, `claude-haiku-4-5-20251001`) gets that model's verified prices.
-Any other id gets a placeholder price and an `UNVERIFIED` source: inactive for OpenAI,
-Anthropic and Google (callable by name, never offered or routed), active for the other
-providers. Discovery never changes an existing row (PQ-015). Find the active ones with:
+Model discovery (the provider-credential test, `POST /api/providers/:id/test`) records
+availability, never a price. The ids the provider's `/models` listed for that key go into
+`provider_model_discovery` (migration 0029, per organisation and provider), and from then
+on a model of that provider is offered and routed to that organisation only if the listing
+has it (`engine::reachability`). For pricing, a dated snapshot of a verified model
+(`gpt-5.4-mini-2026-03-17`, `claude-haiku-4-5-20251001`) gets that model's verified
+prices. Any other id gets an inactive `$0` row whose source starts with
+`discovered, unpriced`, for every provider. The gateway never loads such a row, so nothing
+routes, lists or bills it at a guess; an explicit request for it is treated like any
+unknown model. Discovery never changes an existing row (PQ-015).
+
+Ids waiting for a price are listed under `discovered_unpriced` in `GET /api/admin/pricing`,
+or with:
+
+```bash
+psql "$DATABASE_URL" -c "SELECT model_id, provider, effective_from AS discovered_at
+  FROM model_pricing WHERE effective_to IS NULL AND source LIKE 'discovered, unpriced%'
+  ORDER BY provider, model_id;"
+```
+
+To price one, supersede its row with a full-column insert (below) carrying the official
+price and a dated source.
+
+Rows an earlier version of discovery wrote carry a placeholder price and an `UNVERIFIED`
+source. The gateway treats those as unpriced too: never offered or routed. Find any still
+active with:
 
 ```bash
 psql "$DATABASE_URL" -c "SELECT model_id, input_cost_per_mtok_mc, output_cost_per_mtok_mc
@@ -304,8 +324,8 @@ COMMIT;
 | 2027-04-01 | `gpt-5.1`, `gpt-5.4-nano` |
 | 2027-05-07 | `gemini-3.1-flash-lite` |
 
-Add each id to `RETIRED_MODEL_IDS` in the same change. Model discovery re-activates a
-deactivated row on every credential test, so a database-only deactivation does not stick.
+Add each id to `RETIRED_MODEL_IDS` in the same change: a fresh install bills from the seed,
+which the database deactivation does not reach.
 
 ---
 

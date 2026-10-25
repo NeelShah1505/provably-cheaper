@@ -83,6 +83,8 @@ impl Strategy for Legacy {
             bandit: Some(&self.bandit),
             affinity_model: None,
             configured_providers: Some(env.configured.clone()),
+            // The simulated providers serve every model they price; no listing narrows it.
+            evidence: None,
         };
         let decision = self
             .router
