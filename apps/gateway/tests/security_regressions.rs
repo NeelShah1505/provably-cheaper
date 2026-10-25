@@ -5694,3 +5694,515 @@ async fn pq015_an_unpriced_model_is_refused_on_the_pooled_keys_and_passed_throug
     cleanup(&pool, &pooled).await;
     cleanup(&pool, &byok).await;
 }
+
+// ---------------------------------------------------------------------------------------
+// Reachability, track Q review round 3 fix: on the shared `pool` scope no tenant can place
+// a mark for another. Only HTTP 404/410 opening with the provider's own not-found sentence
+// about the id it was sent counts, and under `pool` only the gateway's own probe confirms.
+// ---------------------------------------------------------------------------------------
+
+/// What [`reach_fake_scripted`] answers a chat completion with: `Some((status, message))`
+/// for an OpenAI-shaped error, `None` for a success.
+type ReachScript =
+    Arc<std::sync::Mutex<Box<dyn Fn(&serde_json::Value) -> Option<(StatusCode, String)> + Send>>>;
+
+/// A loopback OpenAI whose answer to each `/v1/chat/completions` body the test scripts.
+/// Every body received is recorded.
+async fn reach_fake_scripted() -> (
+    String,
+    ReachScript,
+    Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback port");
+    let address = listener.local_addr().expect("bound address");
+    let script: ReachScript = Arc::new(std::sync::Mutex::new(Box::new(|_| None)));
+    let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (script_in, bodies_in) = (script.clone(), bodies.clone());
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |Json(body): Json<serde_json::Value>| {
+            let (script, bodies) = (script_in.clone(), bodies_in.clone());
+            async move {
+                bodies.lock().unwrap().push(body.clone());
+                let model = body["model"].as_str().unwrap_or_default().to_string();
+                let answer = (script.lock().unwrap())(&body);
+                match answer {
+                    Some((status, message)) => axum::response::IntoResponse::into_response((
+                        status,
+                        Json(serde_json::json!({"error": {
+                            "message": message, "type": "invalid_request_error"
+                        }})),
+                    )),
+                    None => axum::response::IntoResponse::into_response(Json(serde_json::json!({
+                        "id": "chatcmpl-reach", "object": "chat.completion", "model": model,
+                        "choices": [{"index": 0,
+                                     "message": {"role": "assistant", "content": "ok"},
+                                     "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5,
+                                  "total_tokens": 15}
+                    }))),
+                }
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{address}/v1"), script, bodies)
+}
+
+/// The OpenAI adapter with its default base URL moved to a loopback fake: the pooled keys
+/// carry no base URL, so this is how a pooled request (and the gateway's confirmation
+/// probe) reaches a fake instead of the real API.
+struct ReachPooledOpenAi {
+    base_url: &'static str,
+}
+
+#[async_trait::async_trait]
+impl aegis_gateway::providers::Provider for ReachPooledOpenAi {
+    fn id(&self) -> &'static str {
+        "openai"
+    }
+    fn supported_models(&self) -> &[&'static str] {
+        &[]
+    }
+    fn default_base_url(&self) -> &'static str {
+        self.base_url
+    }
+    fn build_body(
+        &self,
+        request: &aegis_gateway::types::NormalizedRequest,
+        model: &str,
+    ) -> serde_json::Value {
+        aegis_gateway::providers::openai::OpenAiProvider.build_body(request, model)
+    }
+    fn parse_response(
+        &self,
+        body: &serde_json::Value,
+    ) -> aegis_gateway::error::Result<aegis_gateway::types::NormalizedResponse> {
+        aegis_gateway::providers::openai::OpenAiProvider.parse_response(body)
+    }
+    fn parse_stream_chunk(
+        &self,
+        data: &str,
+    ) -> aegis_gateway::error::Result<Option<aegis_gateway::types::StreamChunk>> {
+        aegis_gateway::providers::openai::OpenAiProvider.parse_stream_chunk(data)
+    }
+    fn chat_path(&self, model: &str) -> String {
+        aegis_gateway::providers::openai::OpenAiProvider.chat_path(model)
+    }
+    fn auth_headers(
+        &self,
+        credential: &aegis_gateway::providers::Credential,
+    ) -> Vec<(String, String)> {
+        aegis_gateway::providers::openai::OpenAiProvider.auth_headers(credential)
+    }
+    async fn chat_stream(
+        &self,
+        http: &reqwest::Client,
+        request: &aegis_gateway::types::NormalizedRequest,
+        model: &str,
+        credential: &aegis_gateway::providers::Credential,
+        timeouts: aegis_gateway::providers::StreamTimeouts,
+        idempotency_key: Option<&str>,
+    ) -> aegis_gateway::error::Result<aegis_gateway::providers::ChunkStream> {
+        let at_fake =
+            aegis_gateway::providers::Credential::with_base_url(credential.api_key.clone(), self.base_url);
+        aegis_gateway::providers::openai::OpenAiProvider
+            .chat_stream(http, request, model, &at_fake, timeouts, idempotency_key)
+            .await
+    }
+}
+
+/// A state whose only pooled provider is OpenAI, on one pooled key unique to this run, at
+/// `base_url`. Its own in-memory store, so no other test's `pool` marks can meet its own.
+/// Returns the state and that key's fingerprint.
+fn reach_pooled_state(pool: &PgPool, base_url: &str) -> (AppState, String) {
+    use aegis_gateway::providers::Provider as _;
+    let pooled_key = format!("sk-pool-reach-{}", uuid::Uuid::new_v4().simple());
+    let fingerprint = aegis_gateway::engine::reachability::key_fingerprint(&pooled_key);
+    let adapter = ReachPooledOpenAi {
+        base_url: Box::leak(base_url.to_string().into_boxed_str()),
+    };
+    assert_eq!(adapter.id(), "openai");
+    let mut registry = aegis_gateway::providers::ProviderRegistry::with_builtins();
+    registry.register(Arc::new(adapter));
+    let state = AppState {
+        providers: Arc::new(registry),
+        ..streaming_state(pool.clone(), |config| {
+            config.shared_provider_keys.clear();
+            config
+                .shared_provider_keys
+                .insert("openai".into(), vec![pooled_key]);
+        })
+    };
+    (state, fingerprint)
+}
+
+/// Whether a chat body is the gateway's own confirmation probe
+/// (`reachability::confirmation_probe`).
+fn reach_is_probe(body: &serde_json::Value) -> bool {
+    body["messages"][0]["content"] == "ping" && body["messages"].as_array().map(Vec::len) == Some(1)
+}
+
+#[tokio::test]
+async fn lq004_a_400_echoing_model_not_found_from_one_pooled_tenant_marks_nothing_for_another() {
+    let Some(pool) = common::test_pool().await else {
+        return skip(
+            "lq004_a_400_echoing_model_not_found_from_one_pooled_tenant_marks_nothing_for_another",
+        );
+    };
+    // Track Q review round 3 (both reviewers' must-fix): a Free-plan org on the pooled
+    // keys sent fields whose values OpenAI echoes in its 400 — an unknown top-level key
+    // (forwarded verbatim through `extra`) and a `response_format` type. The message then
+    // held `model_not_found` and the model id, which counted as "no such model" on any
+    // status, and the `pool` mark took gpt-4o-mini away from every pooled organisation for
+    // 24 h. No real provider is called: the pooled key points at a loopback fake.
+    let (base_url, script, bodies) = reach_fake_scripted().await;
+    *script.lock().unwrap() = Box::new(|body: &serde_json::Value| {
+        if body.get("model_not_found_gpt-4o-mini").is_some() {
+            return Some((
+                StatusCode::BAD_REQUEST,
+                "Unrecognized request argument supplied: model_not_found_gpt-4o-mini".into(),
+            ));
+        }
+        let format = body["response_format"]["type"].as_str()?;
+        (format != "text").then(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Invalid value: '{format}'. Supported values are: 'text', 'json_object', \
+                     and 'json_schema'."
+                ),
+            )
+        })
+    });
+    let (state, fingerprint) = reach_pooled_state(&pool, &base_url);
+    let attacker = create_org(&pool, "reach-pool-echo-a").await;
+    let (attacker_key, _) = create_key(&pool, &attacker, "reach-pool-echo-a").await;
+    let victim = create_org(&pool, "reach-pool-echo-b").await;
+    let (victim_key, _) = create_key(&pool, &victim, "reach-pool-echo-b").await;
+
+    for (i, extra) in [
+        serde_json::json!({"model_not_found_gpt-4o-mini": 1}),
+        serde_json::json!({"response_format": {"type": "model_not_found gpt-4o-mini"}}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut body = serde_json::json!({
+            "model": "openai/gpt-4o-mini",
+            "messages": [{"role": "user", "content": format!("{REACH_COMPLEX_PROMPT} ({i})")}]
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (status, _, response) =
+            pq_send(&state, &attacker_key, "/v1/chat/completions", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    }
+    let sent = bodies.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2, "both requests reached the provider: {sent:?}");
+    assert!(
+        !sent.iter().any(reach_is_probe),
+        "a 400 is not even a reason to probe"
+    );
+
+    // Nothing is marked on the pool...
+    let marks =
+        aegis_gateway::engine::reachability::load_unavailable(state.store.as_ref(), "pool").await;
+    assert!(marks.is_empty(), "{marks:?}");
+    assert!(!marks.contains(&aegis_gateway::engine::reachability::mark_entry(
+        "openai/gpt-4o-mini",
+        Some(&fingerprint)
+    )));
+    // ...so another pooled organisation still sees, lists and is served gpt-4o-mini.
+    let headers = owner_session(&pool, &victim).await;
+    let entry = reach_catalogue_entry(&state, &headers, "openai/gpt-4o-mini").await;
+    assert_eq!(entry["is_reachable"], true, "{entry}");
+    assert!(entry["unreachable_reason"].is_null(), "{entry}");
+    assert!(reach_listed_ids(&state, Some(&victim_key), "")
+        .await
+        .contains(&"openai/gpt-4o-mini".to_string()));
+    let (status, served, explanation, body) =
+        reach_send_complex(&state, &victim_key, "openai/gpt-4o-mini", false).await;
+    assert_eq!(status, StatusCode::OK, "{explanation}: {body}");
+    assert_eq!(served, "openai/gpt-4o-mini", "{explanation}");
+    assert_eq!(
+        bodies.lock().unwrap().last().unwrap()["model"],
+        "gpt-4o-mini"
+    );
+
+    cleanup(&pool, &attacker).await;
+    cleanup(&pool, &victim).await;
+}
+
+#[tokio::test]
+async fn lq004_on_the_pooled_keys_only_the_gateways_own_probe_confirms_a_model_not_found() {
+    let Some(pool) = common::test_pool().await else {
+        return skip(
+            "lq004_on_the_pooled_keys_only_the_gateways_own_probe_confirms_a_model_not_found",
+        );
+    };
+    // Track Q review round 3: under `pool` an answer to a tenant's request is shaped by what
+    // that tenant sent, and the mark it places is read by every pooled organisation. The
+    // request's not-found answer is only a reason to ask; the gateway asks the pooled key
+    // itself with a request it composes, and only that answer marks the model.
+    let (base_url, script, bodies) = reach_fake_scripted().await;
+    let (state, fingerprint) = reach_pooled_state(&pool, &base_url);
+    let first = common::create_org_on_plan(&pool, "reach-pool-probe-a", "pro").await;
+    let (first_key, _) = create_key(&pool, &first, "reach-pool-probe-a").await;
+    let other = common::create_org_on_plan(&pool, "reach-pool-probe-b", "pro").await;
+    let (other_key, _) = create_key(&pool, &other, "reach-pool-probe-b").await;
+    let other_headers = owner_session(&pool, &other).await;
+    let pool_marks = || {
+        let store = state.store.clone();
+        async move {
+            aegis_gateway::engine::reachability::load_unavailable(store.as_ref(), "pool").await
+        }
+    };
+    let entry = |model: &str| {
+        aegis_gateway::engine::reachability::mark_entry(model, Some(&fingerprint))
+    };
+    let ask = |key: String, model: &'static str, prompt: &'static str| {
+        let state = state.clone();
+        async move {
+            pq_send(
+                &state,
+                &key,
+                "/v1/chat/completions",
+                serde_json::json!({
+                    "model": model,
+                    "messages": [{"role": "user", "content": prompt}]
+                }),
+            )
+            .await
+        }
+    };
+
+    // 1. The tenant's request gets a not-found answer the pooled key does not stand by:
+    //    the probe succeeds, so nothing is marked and every pooled org keeps the model.
+    *script.lock().unwrap() = Box::new(|body: &serde_json::Value| {
+        (body["model"] == "gpt-4o-mini" && !reach_is_probe(body)).then(|| {
+            (
+                StatusCode::NOT_FOUND,
+                "The model `gpt-4o-mini` does not exist or you do not have access to it.".into(),
+            )
+        })
+    });
+    let (status, _, response) = ask(first_key.clone(), "openai/gpt-4o-mini", "Name a colour.").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
+    let sent = bodies.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2, "the request and one probe: {sent:?}");
+    assert!(reach_is_probe(&sent[1]) && sent[1]["model"] == "gpt-4o-mini");
+    assert!(
+        !reach_is_probe(&sent[0]),
+        "the probe carries nothing of the request"
+    );
+    assert!(!pool_marks().await.contains(&entry("openai/gpt-4o-mini")));
+    let mini = reach_catalogue_entry(&state, &other_headers, "openai/gpt-4o-mini").await;
+    assert_eq!(mini["is_reachable"], true, "{mini}");
+    // A repeat inside the probe interval does not probe again.
+    let (status, _, _) = ask(first_key.clone(), "openai/gpt-4o-mini", "Name a fruit.").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(bodies.lock().unwrap().len(), 3);
+
+    // 2. The pooled key genuinely cannot call gpt-4.1: the probe hears the same answer, and
+    //    the model is unavailable for every pooled organisation.
+    *script.lock().unwrap() = Box::new(|body: &serde_json::Value| {
+        (body["model"] == "gpt-4.1").then(|| {
+            (
+                StatusCode::NOT_FOUND,
+                "The model `gpt-4.1` does not exist or you do not have access to it.".into(),
+            )
+        })
+    });
+    bodies.lock().unwrap().clear();
+    let (status, _, response) = ask(first_key.clone(), "openai/gpt-4.1", "Name a city.").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
+    let sent = bodies.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(reach_is_probe(&sent[1]));
+    assert!(pool_marks().await.contains(&entry("openai/gpt-4.1")));
+    assert!(state.health.is_available("openai"), "never a circuit event");
+    let gpt_4_1 = reach_catalogue_entry(&state, &other_headers, "openai/gpt-4.1").await;
+    assert_eq!(gpt_4_1["is_reachable"], false);
+    assert_eq!(gpt_4_1["unreachable_reason"], "unavailable");
+    assert!(!reach_listed_ids(&state, Some(&other_key), "")
+        .await
+        .contains(&"openai/gpt-4.1".to_string()));
+    // Another pooled org naming it is served like for like, told whose key it was.
+    bodies.lock().unwrap().clear();
+    let (status, served, explanation, body) =
+        reach_send_complex(&state, &other_key, "openai/gpt-4.1", false).await;
+    assert_eq!(status, StatusCode::OK, "{explanation}: {body}");
+    assert_ne!(served, "openai/gpt-4.1", "{explanation}");
+    assert!(
+        explanation.contains("does not exist for the platform's shared key"),
+        "{explanation}"
+    );
+    assert!(bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|body| body["model"] != "gpt-4.1"));
+
+    // 3. Access granted: the next success on the pooled key clears the mark for everyone.
+    *script.lock().unwrap() = Box::new(|_| None);
+    let (status, _, response) = ask(first_key.clone(), "openai/gpt-4.1", "Name a river.").await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert!(!pool_marks().await.contains(&entry("openai/gpt-4.1")));
+    let gpt_4_1 = reach_catalogue_entry(&state, &other_headers, "openai/gpt-4.1").await;
+    assert_eq!(gpt_4_1["is_reachable"], true, "{gpt_4_1}");
+
+    cleanup(&pool, &first).await;
+    cleanup(&pool, &other).await;
+}
+
+#[tokio::test]
+async fn lq004_a_404_for_the_dispatched_model_on_a_tenants_own_key_marks_only_that_tenant() {
+    let Some(pool) = common::test_pool().await else {
+        return skip(
+            "lq004_a_404_for_the_dispatched_model_on_a_tenants_own_key_marks_only_that_tenant",
+        );
+    };
+    // Track Q review round 3: under an organisation's own scope the provider's not-found
+    // answer marks at once (only that organisation hears it), but only when it is about
+    // exactly the id that was sent, and never for anyone else.
+    let (base_url, script, bodies) = reach_fake_scripted().await;
+    let mut state = streaming_state(pool.clone(), |_| {});
+    if let Some(redis) = common::test_redis_store().await {
+        state.store = Arc::new(redis);
+    }
+    let (org_a, key_a) = org_with_byok_endpoint(&pool, &state, "reach-own-404-a", &base_url).await;
+    let (org_b, _key_b) = org_with_byok_endpoint(&pool, &state, "reach-own-404-b", &base_url).await;
+    let scope_a = aegis_gateway::engine::reachability::credential_scope(org_a.org_id, true);
+    let scope_b = aegis_gateway::engine::reachability::credential_scope(org_b.org_id, true);
+    let marks = |scope: String| {
+        let store = state.store.clone();
+        async move {
+            aegis_gateway::engine::reachability::load_unavailable(store.as_ref(), &scope).await
+        }
+    };
+    let pool_before = marks("pool".to_string()).await;
+    let ask = |prompt: &'static str| {
+        let (state, key) = (state.clone(), key_a.clone());
+        async move {
+            pq_send(
+                &state,
+                &key,
+                "/v1/chat/completions",
+                serde_json::json!({
+                    "model": "openai/gpt-4.1",
+                    "messages": [{"role": "user", "content": prompt}]
+                }),
+            )
+            .await
+        }
+    };
+
+    // A 404 about another model than the one sent marks nothing.
+    *script.lock().unwrap() = Box::new(|_| {
+        Some((
+            StatusCode::NOT_FOUND,
+            "The model `gpt-4.1-mini` does not exist or you do not have access to it.".into(),
+        ))
+    });
+    let (status, _, _) = ask("Name a planet.").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(marks(scope_a.clone()).await.is_empty());
+
+    // The provider's own sentence about the id it was sent marks org A's scope only, with
+    // no probe.
+    *script.lock().unwrap() = Box::new(|_| {
+        Some((
+            StatusCode::NOT_FOUND,
+            "The model `gpt-4.1` does not exist or you do not have access to it.".into(),
+        ))
+    });
+    bodies.lock().unwrap().clear();
+    let (status, _, _) = ask("Name a star.").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        marks(scope_a.clone()).await,
+        ["openai/gpt-4.1".to_string()].into_iter().collect()
+    );
+    assert!(marks(scope_b).await.is_empty());
+    assert_eq!(marks("pool".to_string()).await, pool_before);
+    assert!(!bodies.lock().unwrap().iter().any(reach_is_probe));
+
+    let _ = state
+        .store
+        .del(&format!("aegis:model_unavailable:{scope_a}"))
+        .await;
+    cleanup(&pool, &org_a).await;
+    cleanup(&pool, &org_b).await;
+}
+
+#[tokio::test]
+async fn lq004_a_listing_longer_than_any_real_one_is_neither_recorded_nor_refreshed() {
+    let Some(pool) = common::test_pool().await else {
+        return skip("lq004_a_listing_longer_than_any_real_one_is_neither_recorded_nor_refreshed");
+    };
+    // Track Q review round 3: a custom endpoint's `/models` is a server the tenant controls;
+    // every id it lists became a probe candidate, a discovery row and part of a listing read
+    // on every request, and the sweep read it on every replica. Past the cap it is ignored.
+    let unique = &uuid::Uuid::new_v4().simple().to_string()[..10];
+    let prefix = format!("gpt-reach-cap-{unique}");
+    let listed: Vec<String> = (0..=aegis_gateway::engine::reachability::MAX_LISTED_IDS)
+        .map(|i| format!("{prefix}-{i}"))
+        .collect();
+    let fake = reach_fake_openai(&listed).await;
+    let state = streaming_state(pool.clone(), |_| {});
+    let (fixture, _key) =
+        org_with_byok_endpoint(&pool, &state, "reach-listing-cap", &fake.base_url).await;
+    let credential = repo::list_credentials(&pool, fixture.org_id).await.unwrap()[0].clone();
+    let headers = owner_session(&pool, &fixture).await;
+
+    let body = body_json(
+        management::test_provider(State(state.clone()), headers.clone(), Path(credential.id))
+            .await,
+    )
+    .await;
+    assert_eq!(body["ok"], true, "{body}");
+    assert!(repo::list_provider_model_discovery(&pool, fixture.org_id)
+        .await
+        .unwrap()
+        .is_empty());
+    let (rows,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM model_pricing WHERE model_id LIKE $1")
+            .bind(format!("openai/{prefix}-%"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, 0, "no discovery row for an over-long listing");
+
+    // The sweep does not replace a recorded listing with it either.
+    repo::record_provider_model_discovery(
+        &pool,
+        fixture.org_id,
+        "openai",
+        &["gpt-4o-mini".to_string()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        aegis_gateway::workers::provider_health::sweep_credential(&state, &credential, true)
+            .await,
+        Some(true)
+    );
+    let now = repo::list_provider_model_discovery(&pool, fixture.org_id)
+        .await
+        .unwrap();
+    assert_eq!(now.len(), 1);
+    assert_eq!(now[0].1, ["gpt-4o-mini"]);
+
+    sqlx::query("DELETE FROM model_pricing WHERE model_id LIKE $1")
+        .bind(format!("openai/{prefix}-%"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    cleanup(&pool, &fixture).await;
+}
