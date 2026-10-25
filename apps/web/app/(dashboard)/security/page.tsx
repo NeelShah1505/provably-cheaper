@@ -284,9 +284,9 @@ export default function SecurityPage() {
       {/* Setup steps only for the people who can take them. */}
       {canWrite && !setupComplete.sso && !setupComplete.scim && (
         <Card className="mb-6 border-[var(--color-accent-dark)] bg-[var(--color-accent-bg)] p-5">
-          <h3 className="text-sm font-bold text-[var(--color-accent-dark)]">
+          <h2 className="text-sm font-bold text-[var(--color-accent-dark)]">
             Getting this organisation set up
-          </h3>
+          </h2>
           <p className="mt-1 text-xs font-medium text-[var(--color-ink)]">
             Two things most Enterprise teams configure before rolling this out
             org-wide - neither is required to keep using Aegis in the meantime.
@@ -301,9 +301,9 @@ export default function SecurityPage() {
       <Card className="mb-6 p-6">
         <div className="flex items-start justify-between gap-4">
           <div>
-            <h3 className="text-sm font-medium text-[var(--color-ink)]">
+            <h2 className="text-sm font-medium text-[var(--color-ink)]">
               Single sign-on
-            </h3>
+            </h2>
             <p className="mt-1 text-xs text-[var(--color-muted-light)]">
               OIDC only. Once configured, anyone at your email domain signs in through
               your identity provider instead of an Aegis password.
@@ -407,9 +407,9 @@ export default function SecurityPage() {
       <Card className="mb-6 p-6">
         <div className="flex items-start justify-between gap-4">
           <div>
-            <h3 className="text-sm font-medium text-[var(--color-ink)]">
+            <h2 className="text-sm font-medium text-[var(--color-ink)]">
               SCIM provisioning
-            </h3>
+            </h2>
             <p className="mt-1 text-xs text-[var(--color-muted-light)]">
               Give this token to your identity provider so it can create, update and
               deactivate Aegis accounts itself, instead of someone doing it by hand.
@@ -498,7 +498,7 @@ export default function SecurityPage() {
       </Card>
 
       <Card className="mb-6 p-6">
-        <h3 className="text-sm font-medium text-[var(--color-ink)]">Data residency</h3>
+        <h2 className="text-sm font-medium text-[var(--color-ink)]">Data residency</h2>
         <p className="mt-1 text-xs text-[var(--color-muted-light)]">
           Set when the organisation was provisioned. Changing it means migrating the
           organisation&rsquo;s data, so it is not a setting on this page.
@@ -517,7 +517,7 @@ export default function SecurityPage() {
       <Card className="p-6">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
-            <h3 className="text-sm font-medium text-[var(--color-ink)]">Audit log</h3>
+            <h2 className="text-sm font-medium text-[var(--color-ink)]">Audit log</h2>
             <p className="mt-1 text-xs text-[var(--color-muted-light)]">
               Administrative changes in this organisation. The latest 20 are below; export
               the full log as JSONL for your SIEM.

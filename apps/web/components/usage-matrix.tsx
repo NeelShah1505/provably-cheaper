@@ -65,9 +65,9 @@ export function UsageMatrix({ data }: { data: UsageMatrixData }) {
       {(data.title || data.subtitle) && (
         <div className="mb-4 border-b border-[var(--color-line)] pb-3">
           {data.title && (
-            <h3 className="font-serif text-base font-bold text-[var(--color-ink)]">
+            <h2 className="font-serif text-base font-bold text-[var(--color-ink)]">
               {data.title}
-            </h3>
+            </h2>
           )}
           {data.subtitle && (
             <p className="mt-0.5 text-xs text-[var(--color-muted-light)]">

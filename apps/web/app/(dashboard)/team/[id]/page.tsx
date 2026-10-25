@@ -524,7 +524,7 @@ export default function ProjectPage() {
 
           <Card className="mb-6 p-5">
             <div className="mb-1 flex items-center gap-2">
-              <h3 className="text-sm font-bold text-[var(--color-ink)]">Project lead</h3>
+              <h2 className="text-sm font-bold text-[var(--color-ink)]">Project lead</h2>
               {lead && (
                 <Badge tone="accent" size="sm">
                   lead
@@ -549,9 +549,9 @@ export default function ProjectPage() {
           </Card>
 
           <Card className="mb-6 p-5">
-            <h3 className="mb-1 text-sm font-bold text-[var(--color-ink)]">
+            <h2 className="mb-1 text-sm font-bold text-[var(--color-ink)]">
               People in this project
-            </h3>
+            </h2>
             <p className="mb-4 text-xs font-medium text-[var(--color-muted-light)]">
               Each person&rsquo;s allocation is their own cap inside this project,
               enforced at the gateway under the project&rsquo;s budget and the
@@ -838,9 +838,9 @@ export default function ProjectPage() {
           {projectKeys && (
             <Card className="mb-6 p-5">
               <div className="mb-1 flex items-center justify-between gap-3">
-                <h3 className="text-sm font-bold text-[var(--color-ink)]">
+                <h2 className="text-sm font-bold text-[var(--color-ink)]">
                   Keys in this project
-                </h3>
+                </h2>
                 <Link
                   href="/keys"
                   className="text-xs font-bold text-[var(--color-accent)] hover:underline"
@@ -912,9 +912,9 @@ export default function ProjectPage() {
 
           {tokensByMember && tokensByMember.length > 0 && (
             <Card className="p-5">
-              <h3 className="mb-1 text-sm font-bold text-[var(--color-ink)]">
+              <h2 className="mb-1 text-sm font-bold text-[var(--color-ink)]">
                 Tokens by member
-              </h3>
+              </h2>
               <p className="mb-4 text-xs font-medium text-[var(--color-muted-light)]">
                 What each person actually sent and received in this project. Includes
                 traffic from shared project keys with nobody assigned, so these rows sum

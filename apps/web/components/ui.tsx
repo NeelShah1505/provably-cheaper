@@ -139,7 +139,10 @@ export function Card({
  * The page title, and the page's only `<h1>`: screen-reader users jump between pages by
  * heading, and the live dashboard (2026-10-25) had no `<h1>` on any page because this was
  * an `<h2>`. Render it exactly once per page, in every state (loading, failed, gated) -
- * a page that is still loading is still that page. Sections inside a page use `h3`.
+ * a page that is still loading is still that page. Sections inside a page use `h2` (and
+ * a card's own sub-sections `h3`), with the visual size set by class: jumping straight
+ * from `h1` to `h3` skips a level (axe heading-order), and screen-reader users who move
+ * by level miss every section.
  *
  * Always used bare, directly on the dashboard's desk - never inside a paper card. Its
  * text colors are therefore the `*-on-desk` trio, not `--color-ink`. If this ever gets

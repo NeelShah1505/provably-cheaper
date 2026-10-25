@@ -150,9 +150,9 @@ export default function AdminMetricsPage() {
             </div>
 
             <div>
-              <h3 className="mb-3 text-sm font-bold text-[var(--color-ink)]">
+              <h2 className="mb-3 text-sm font-bold text-[var(--color-ink)]">
                 What the bandit has learned
-              </h3>
+              </h2>
               {arms.length === 0 ? (
                 <p className="text-xs font-medium text-[var(--color-muted-light)]">
                   No established arms yet - needs real production traffic to learn from.

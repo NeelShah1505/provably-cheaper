@@ -620,9 +620,9 @@ export default function BudgetsPage() {
         <div className="space-y-10">
           {orgBudgets.length > 0 && (
             <section>
-              <h3 className="mb-1 text-sm font-bold text-[var(--color-ink)]">
+              <h2 className="mb-1 text-sm font-bold text-[var(--color-ink)]">
                 Whole organisation
-              </h3>
+              </h2>
               <p className="mb-3 text-xs font-medium text-[var(--color-muted-light)]">
                 The ceiling everything else is counted under. Projects and their members
                 can be capped more tightly below it, never more loosely.
@@ -633,9 +633,9 @@ export default function BudgetsPage() {
 
           {projectsWithBudgets.map((team) => (
             <section key={team.id}>
-              <h3 className="mb-1 text-sm font-bold text-[var(--color-ink)]">
+              <h2 className="mb-1 text-sm font-bold text-[var(--color-ink)]">
                 {team.name}
-              </h3>
+              </h2>
               <p className="mb-3 text-xs font-medium text-[var(--color-muted-light)]">
                 The project&rsquo;s own cap, then each member&rsquo;s share inside it.
                 Meters are month-to-date from attributed usage.
@@ -649,9 +649,9 @@ export default function BudgetsPage() {
 
           {otherBudgets.length > 0 && (
             <section>
-              <h3 className="mb-1 text-sm font-bold text-[var(--color-ink)]">
+              <h2 className="mb-1 text-sm font-bold text-[var(--color-ink)]">
                 Other scopes
-              </h3>
+              </h2>
               <p className="mb-3 text-xs font-medium text-[var(--color-muted-light)]">
                 Caps that sit outside the project hierarchy - a single key, a region, or a
                 person across every project.

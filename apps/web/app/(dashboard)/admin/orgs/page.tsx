@@ -154,7 +154,7 @@ export default function AdminOrgsPage() {
       )}
 
       <Card className="mb-8 p-5">
-        <h3 className="mb-4 text-sm font-bold text-[var(--color-ink)]">Create a tenant</h3>
+        <h2 className="mb-4 text-sm font-bold text-[var(--color-ink)]">Create a tenant</h2>
         <form
           onSubmit={handleCreate}
           className="grid gap-4 sm:grid-cols-[1fr_1fr_1fr_auto] sm:items-end"

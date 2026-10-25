@@ -277,7 +277,7 @@ export function DecisionTraceCard({
 }) {
   return (
     <Card className="p-5">
-      <h3 className="mb-3 text-sm font-bold text-[var(--color-ink)]">Decision trace</h3>
+      <h2 className="mb-3 text-sm font-bold text-[var(--color-ink)]">Decision trace</h2>
       <DecisionTrace steps={steps} score={score} routingReason={routingReason} />
     </Card>
   );

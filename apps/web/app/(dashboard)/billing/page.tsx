@@ -191,9 +191,9 @@ export default function BillingPage() {
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div>
               <div className="flex items-center gap-2">
-                <h3 className="text-lg font-bold capitalize text-[var(--color-ink)]">
+                <h2 className="text-lg font-bold capitalize text-[var(--color-ink)]">
                   {plan.plan} plan
-                </h3>
+                </h2>
                 <Badge tone="accent" size="sm">
                   {plan.savings_share_percent}% of savings
                 </Badge>
@@ -266,7 +266,7 @@ export default function BillingPage() {
         <Card className="mb-8 p-5">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="min-w-0">
-              <h3 className="text-sm font-bold text-[var(--color-ink)]">Referral credit</h3>
+              <h2 className="text-sm font-bold text-[var(--color-ink)]">Referral credit</h2>
               <p className="mt-1 max-w-xl text-xs font-medium leading-relaxed text-[var(--color-muted)]">
                 {credits.terms} Each side receives{" "}
                 {formatUsd(credits.credit_per_referral_mc)}, applied against future Aegis
@@ -343,7 +343,7 @@ export default function BillingPage() {
 
       <div className="mb-3 flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h3 className="text-sm font-bold text-[var(--color-ink)]">Chargeback by cost center</h3>
+          <h2 className="text-sm font-bold text-[var(--color-ink)]">Chargeback by cost center</h2>
           <p className="mt-0.5 text-xs font-medium text-[var(--color-muted-light)]">
             Spend attributed to projects, for internal recharge. Export as CSV for a
             finance system.
@@ -365,9 +365,19 @@ export default function BillingPage() {
       ) : !chargeback || chargeback.lines.length === 0 ? (
         <EmptyState
           title="Nothing to attribute yet"
-          description="Spend is attributed through the project an API key belongs to. Create projects and assign keys to them to get a breakdown here."
+          // Members and viewers cannot create projects or assign keys, so they get who can
+          // instead of a create-style action (as the budgets and providers empty states do).
+          description={
+            canWrite
+              ? "Spend is attributed through the project an API key belongs to. Create projects and assign keys to them to get a breakdown here."
+              : "Spend is attributed through the project an API key belongs to. An owner or admin can create projects and assign keys to them to get a breakdown here."
+          }
           action={
-            <LinkButton href="/team">Go to Projects &amp; People</LinkButton>
+            canWrite ? (
+              <LinkButton href="/team">Go to Projects &amp; People</LinkButton>
+            ) : (
+              <LinkButton href="/team" variant="secondary">See who can</LinkButton>
+            )
           }
         />
       ) : (
@@ -452,7 +462,7 @@ function UpgradeCard({ target, canWrite }: { target: string; canWrite: boolean }
 
   return (
     <Card className="mb-6 p-5">
-      <h3 className="text-sm font-bold text-[var(--color-ink)]">Activate {label}</h3>
+      <h2 className="text-sm font-bold text-[var(--color-ink)]">Activate {label}</h2>
       <p className="mt-1 text-xs font-medium leading-relaxed text-[var(--color-muted)]">
         {selfServe
           ? `Your organisation is ready on the Free plan. Check out to switch it to ${label}; you can cancel any time.`

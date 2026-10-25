@@ -223,16 +223,20 @@ export default function SavingsPage() {
             <Stat
               label="Your net saving"
               value={formatUsdCompact(derived?.customer_net_mc ?? 0)}
-              sublabel={`after ${formatUsd(summary?.aegis_fee_mc ?? 0)} fee`}
+              sublabel={
+                (summary?.aegis_fee_mc ?? 0) === 0
+                  ? "no Aegis fee in this period"
+                  : `after ${formatUsd(summary?.aegis_fee_mc ?? 0)} Aegis fee`
+              }
               accent
             />
           </div>
 
           {derived && summary && summary.gross_savings_mc > 0 && (
             <Card className="mt-6 p-6">
-              <h3 className="text-sm font-medium text-[var(--color-ink)]">
+              <h2 className="text-sm font-medium text-[var(--color-ink)]">
                 Where the savings came from
-              </h3>
+              </h2>
               <p className="mt-1 text-xs text-[var(--color-muted-light)]">
                 Gross savings split by lever. Compression and caching are each priced
                 directly; routing absorbs whatever of the total those two don&rsquo;t
@@ -268,9 +272,9 @@ export default function SavingsPage() {
 
           {members && members.length > 0 && (
             <Card className="mt-6 p-6">
-              <h3 className="text-sm font-medium text-[var(--color-ink)]">
+              <h2 className="text-sm font-medium text-[var(--color-ink)]">
                 By member
-              </h3>
+              </h2>
               <p className="mt-1 text-xs text-[var(--color-muted-light)]">
                 What each person sent and what it cost, across every project. Rows sum to
                 the organisation totals above - including traffic from shared keys with
@@ -339,9 +343,9 @@ export default function SavingsPage() {
 
           {byModel.length > 0 && (
             <Card className="mt-6 p-6">
-              <h3 className="text-sm font-medium text-[var(--color-ink)]">
+              <h2 className="text-sm font-medium text-[var(--color-ink)]">
                 Savings by served model
-              </h3>
+              </h2>
               <p className="mt-1 text-xs text-[var(--color-muted-light)]">
                 What each serving model cost, against what it saved versus the model
                 requested
@@ -414,9 +418,9 @@ export default function SavingsPage() {
           )}
 
           <Card className="mt-6 p-6">
-            <h3 className="text-sm font-medium text-[var(--color-ink)]">
+            <h2 className="text-sm font-medium text-[var(--color-ink)]">
               How the fee is calculated
-            </h3>
+            </h2>
             {/* The old copy ended "that overspend is ours to absorb", which reads as Aegis
                 paying it. It does not: the serving model's cost is billed as usual. What
                 the code does (metering/savings.rs) is floor each request's saving at zero,

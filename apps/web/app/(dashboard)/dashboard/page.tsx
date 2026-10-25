@@ -115,7 +115,14 @@ export default function DashboardPage() {
   const hasTraffic = (summary?.requests ?? 0) > 0;
   const reachableModels = models.filter((m) => m.is_reachable && m.is_active);
   const shownChips = chipModels(models).slice(0, CHIP_LIMIT);
-  const feePercent = ((org?.organization.savings_share_bp ?? 0) / 100).toFixed(0);
+  // The fee rate as the plan states it: 1250 bp is "12.5%", not a rounded "13%".
+  const shareBp = org?.organization.savings_share_bp;
+  const feePercent =
+    shareBp === undefined ? null : `${Number((shareBp / 100).toFixed(2))}%`;
+  // "No savings fee" only when the plan's rate is zero AND the period carried none: a rate
+  // changed mid-period leaves fees in the per-request records, and the ledger must still add
+  // up. With the org not loaded the rate is unknown, so the copy names no rate at all.
+  const noFee = shareBp === 0 && (summary?.aegis_fee_mc ?? 0) === 0;
 
   const providerLabels: Record<string, string> = {
     openai: "OpenAI",
@@ -172,10 +179,10 @@ export default function DashboardPage() {
           <div className="flex items-center gap-2.5">
             <span aria-hidden="true" className="flex h-3 w-3 shrink-0 rounded-full bg-[var(--color-positive)] motion-safe:animate-pulse" />
             <div>
-              <h3 className="text-sm font-bold text-[var(--color-ink)] flex flex-wrap items-center gap-2">
+              <h2 className="text-sm font-bold text-[var(--color-ink)] flex flex-wrap items-center gap-2">
                 Providers and models
                 <Badge tone="success">{reachableModels.length} models reachable</Badge>
-              </h3>
+              </h2>
               <p className="mt-0.5 text-xs text-[var(--color-muted-light)]">
                 Models your organisation can route to now. Click a model ID to copy it into Cline, Cursor or your SDK.
               </p>
@@ -282,7 +289,13 @@ export default function DashboardPage() {
             <Stat
               label="Net Saved"
               value={formatUsdCompact(derived?.customer_net_mc ?? 0)}
-              sublabel={`after the ${feePercent}% Aegis fee`}
+              sublabel={
+                noFee
+                  ? "no savings fee on your plan"
+                  : feePercent
+                    ? `after the ${feePercent} Aegis fee`
+                    : "after the Aegis fee"
+              }
               accent
             />
             <Stat
@@ -304,9 +317,9 @@ export default function DashboardPage() {
 
           {/* The full arithmetic, unaggregated. Anyone can check it. */}
           <Card className="mt-6 p-6">
-            <h3 className="text-sm font-medium text-[var(--color-ink)]">
+            <h2 className="text-sm font-medium text-[var(--color-ink)]">
               Savings ledger
-            </h3>
+            </h2>
             <p className="mt-1 text-xs text-[var(--color-muted-light)]">
               The arithmetic behind the net saving, summed from per-request records over the last 30 days. Savings &amp; ROI breaks it down by routing, caching and compression.
             </p>
@@ -328,8 +341,14 @@ export default function DashboardPage() {
                 />
               </div>
               <LedgerRow
-                label={`Aegis fee (${feePercent}% of gross savings)`}
-                value={`− ${formatUsd(summary?.aegis_fee_mc ?? 0)}`}
+                label={
+                  noFee
+                    ? "Aegis fee"
+                    : feePercent
+                      ? `Aegis fee (${feePercent} of gross savings)`
+                      : "Aegis fee (a share of gross savings)"
+                }
+                value={noFee ? "none on this plan" : `− ${formatUsd(summary?.aegis_fee_mc ?? 0)}`}
               />
               <div className="border-t border-[var(--color-line)] pt-3">
                 <LedgerRow

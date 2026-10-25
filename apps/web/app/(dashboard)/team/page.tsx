@@ -580,7 +580,7 @@ export default function TeamPage() {
         <Card className="mb-8 p-6 shadow-[2px_2px_0_var(--shadow-color)]">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--color-line)] pb-4 mb-5">
             <div>
-              <h3 className="text-sm font-bold text-[var(--color-ink)]">Add a team member</h3>
+              <h2 className="text-sm font-bold text-[var(--color-ink)]">Add a team member</h2>
               <p className="text-xs text-[var(--color-muted-light)]">
                 Invite a colleague. What they can do depends on the role you give them.
               </p>
@@ -745,9 +745,9 @@ export default function TeamPage() {
       <div className="mb-12">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-4">
           <div>
-            <h3 className="text-sm font-bold text-[var(--color-ink)]">
+            <h2 className="text-sm font-bold text-[var(--color-ink)]">
               Organisation People ({members.length})
-            </h3>
+            </h2>
             <p className="text-xs text-[var(--color-muted-light)]">
               {canWrite
                 ? "Change roles, assign projects, or remove access."
@@ -951,9 +951,9 @@ export default function TeamPage() {
           <div className="w-full max-w-xl rounded-2xl border-2 border-[var(--color-line-dark)] bg-[var(--color-surface)] p-6 shadow-[6px_6px_0_var(--shadow-color)] animate-in fade-in zoom-in-95 duration-150">
             <div className="flex items-center justify-between border-b border-[var(--color-line)] pb-4 mb-5">
               <div>
-                <h3 className="text-base font-bold text-[var(--color-ink)]">
+                <h2 className="text-base font-bold text-[var(--color-ink)]">
                   Edit Person: {editingMember.name || editingMember.email}
-                </h3>
+                </h2>
                 <p className="text-xs text-[var(--color-muted-light)]">
                   Update profile name, organisation role, and project memberships.
                 </p>
@@ -1109,9 +1109,9 @@ export default function TeamPage() {
       {removingMember && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--color-ink)]/50 p-4 backdrop-blur-xs">
           <div className="w-full max-w-md rounded-2xl border-2 border-[var(--color-accent)] bg-[var(--color-surface)] p-6 shadow-[6px_6px_0_var(--shadow-color)] animate-in fade-in zoom-in-95 duration-150">
-            <h3 className="text-base font-bold text-[var(--color-ink)] mb-2">
+            <h2 className="text-base font-bold text-[var(--color-ink)] mb-2">
               Remove {removingMember.name || removingMember.email}?
-            </h3>
+            </h2>
             <p className="text-xs text-[var(--color-muted)] leading-relaxed mb-4">
               This action will permanently revoke this user&rsquo;s dashboard access, remove them from all projects, and revoke every API key they created.
             </p>
@@ -1154,7 +1154,7 @@ export default function TeamPage() {
                 </svg>
               </div>
               <div>
-                <h3 className="font-serif text-base font-bold text-[var(--color-ink)]">Create a project</h3>
+                <h2 className="font-serif text-base font-bold text-[var(--color-ink)]">Create a project</h2>
                 <p className="text-xs text-[var(--color-muted)]">
                   Give a service or tool its own budget, routing mode and API keys, and see its spend separately.
                 </p>

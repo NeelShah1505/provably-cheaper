@@ -6,8 +6,8 @@ import { mockGateway, WRITER_ONLY_GETS } from "./mock-gateway";
  * carry the security headers, and run without a single Content-Security-Policy violation
  * or uncaught error in the browser console — the failure mode a nonce-based CSP risks.
  *
- * The dashboard pages run against e2e/mock-gateway.ts: one h1 each, no sideways scroll at
- * 390px or 1440px, no admin-only request from a member, and the loading, empty, error and
+ * The dashboard pages run against e2e/mock-gateway.ts: one h1 each, no skipped heading
+ * level, no sideways scroll at 390px or 1440px, no admin-only request from a member, and the loading, empty, error and
  * permission states (live QA 2026-10-25, findings a-g).
  */
 
@@ -93,6 +93,22 @@ const DASHBOARD_PAGES = [
   "/settings",
 ];
 
+/** Pages other tracks own; their section headings are still h3 until those tracks merge. */
+const OTHER_TRACK_PAGES = new Set(["/keys", "/policies", "/settings"]);
+
+/**
+ * The page's heading levels that skip one (an h3 straight after the h1): axe
+ * heading-order, and screen-reader users moving by level miss the section (PP1 review).
+ */
+function skippedHeadingLevels(page: import("@playwright/test").Page) {
+  return page.evaluate(() => {
+    const levels = [...document.querySelectorAll("h1, h2, h3, h4, h5, h6")]
+      .filter((heading) => heading.checkVisibility())
+      .map((heading) => ({ level: Number(heading.tagName[1]), text: heading.textContent?.trim() ?? "" }));
+    return levels.filter((heading, i) => i > 0 && heading.level > levels[i - 1].level + 1);
+  });
+}
+
 /** Wait until the shell and the page have finished loading (LoadingState is aria-busy). */
 async function settle(page: import("@playwright/test").Page) {
   await expect(page.locator("h1").first()).toBeVisible();
@@ -147,6 +163,9 @@ for (const viewport of [
           await settle(page);
 
           await expect(page.locator("h1")).toHaveCount(1);
+          if (!OTHER_TRACK_PAGES.has(path)) {
+            expect(await skippedHeadingLevels(page), `${path} skips a heading level`).toEqual([]);
+          }
           expect(await horizontalOverflow(page), `${path} scrolls sideways`).toBeLessThanOrEqual(0);
           await expect(page.getByText(/insufficient permissions|Request failed with status/)).toHaveCount(0);
           expect(problems, problems.join("\n")).toEqual([]);

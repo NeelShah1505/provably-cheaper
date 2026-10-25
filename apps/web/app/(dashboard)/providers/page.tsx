@@ -589,7 +589,7 @@ export default function ProvidersPage() {
       <Card className="mb-8">
         <div className="border-b border-[var(--color-line)] px-5 py-4 flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h3 className="text-sm font-bold text-[var(--color-ink)]">Active Provider Keys</h3>
+            <h2 className="text-sm font-bold text-[var(--color-ink)]">Active Provider Keys</h2>
             <p className="text-xs text-[var(--color-muted-light)]">
               Keys stored in your organisation. Click &ldquo;Reachable Models&rdquo; on any key to inspect all models it unlocks.
             </p>
@@ -706,9 +706,9 @@ export default function ProvidersPage() {
                     <div className="mt-4 rounded-xl border border-[var(--color-line)] bg-[var(--color-surface2)] p-4 shadow-[1px_1px_0_var(--shadow-color)]">
                       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--color-line)] pb-3 mb-3">
                         <div>
-                          <h4 className="text-xs font-bold text-[var(--color-ink)]">
+                          <h3 className="text-xs font-bold text-[var(--color-ink)]">
                             Reachable models via {PROVIDER_LABELS[credential.provider] || credential.provider}
-                          </h4>
+                          </h3>
                           <p className="text-[11px] text-[var(--color-muted-light)]">
                             Grouped by the three price tiers routing chooses between.
                           </p>
@@ -897,7 +897,7 @@ export default function ProvidersPage() {
       <Card className="mb-6 p-5">
         <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-[var(--color-line)] pb-4">
           <div>
-            <h3 className="text-sm font-bold text-[var(--color-ink)]">Provider Reachability & Model Catalogue</h3>
+            <h2 className="text-sm font-bold text-[var(--color-ink)]">Provider Reachability & Model Catalogue</h2>
             <p className="text-xs text-[var(--color-muted-light)]">
               Browse models across all supported providers. Green badges indicate models ready to route with your BYOK keys.
             </p>
@@ -1122,7 +1122,7 @@ function ProviderHealthPanel({ health }: { health: ProviderHealthResponse | null
   return (
     <Card className="mb-6 p-5">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <h3 className="text-sm font-bold text-[var(--color-ink)]">System check</h3>
+        <h2 className="text-sm font-bold text-[var(--color-ink)]">System check</h2>
         <p className="font-mono text-[11px] text-[var(--color-muted-light)]">
           {checked_at
             ? `last checked ${formatRelative(checked_at)}`

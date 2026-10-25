@@ -384,9 +384,9 @@ export default function UsagePage() {
         />
       ) : (
         <>
-          <h3 className="mb-3 text-sm font-bold text-[var(--color-ink)]">
+          <h2 className="mb-3 text-sm font-bold text-[var(--color-ink)]">
             {selectedProjectName ? `${selectedProjectName}, by day` : "Every project, by day"}
-          </h3>
+          </h2>
           <Card className="p-6">
             <div className="flex flex-wrap items-baseline justify-between gap-4">
               <h3 className="text-sm font-medium text-[var(--color-ink)]">

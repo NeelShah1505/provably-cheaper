@@ -95,7 +95,9 @@ everything else — never raw error text, and never an empty state under a faile
 Four rules that go with them (live QA 2026-10-25):
 
 - **One `<h1>` per page, in every state.** `SectionHeader` renders it; render it in the
-  loading, failed and gated branches too. Sections inside a page use `h3`.
+  loading, failed and gated branches too. Sections inside a page use `h2`, and a
+  sub-section inside one of those `h3`; never skip a level (axe `heading-order`). The
+  element sets the outline, the class sets the size, so a section title can stay small.
 - **Don't ask for what the role can't read.** A writer-only endpoint (email settings, the
   audit log, the org-wide project and member rollups) is requested only when
   `useAuth().canWrite`; everyone else gets the `AccessNotice` straight away, not a 403 in

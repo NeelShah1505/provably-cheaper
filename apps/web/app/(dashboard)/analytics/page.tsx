@@ -308,9 +308,9 @@ export default function AnalyticsPage() {
 
           {summary && summary.summary.gross_savings_mc > 0 && (
             <Card className="mb-6 p-6">
-              <h3 className="text-sm font-medium text-[var(--color-ink)]">
+              <h2 className="text-sm font-medium text-[var(--color-ink)]">
                 Where the savings came from
-              </h3>
+              </h2>
               <p className="mt-1 text-xs text-[var(--color-muted-light)]">
                 {selectedProjectName ?? "The organisation"}&rsquo;s gross savings split by
                 lever, for this period. Compression and caching are each priced directly;
@@ -326,9 +326,9 @@ export default function AnalyticsPage() {
           )}
 
           <Card className="p-6">
-            <h3 className="text-sm font-medium text-[var(--color-ink)]">
+            <h2 className="text-sm font-medium text-[var(--color-ink)]">
               Spend and savings by day
-            </h3>
+            </h2>
             <p className="mt-1 text-xs text-[var(--color-muted-light)]">
               Days without traffic are plotted as zero rather than skipped.
             </p>
@@ -395,9 +395,9 @@ export default function AnalyticsPage() {
           </Card>
 
           <Card className="mt-6 p-6">
-            <h3 className="text-sm font-medium text-[var(--color-ink)]">
+            <h2 className="text-sm font-medium text-[var(--color-ink)]">
               Requests by day
-            </h3>
+            </h2>
             <div className="mt-6 h-56">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart
@@ -446,9 +446,9 @@ export default function AnalyticsPage() {
           </Card>
 
           <div className="mt-6">
-            <h3 className="mb-1 text-sm font-bold text-[var(--color-ink)]">
+            <h2 className="mb-1 text-sm font-bold text-[var(--color-ink)]">
               Organisation-wide - every project side by side
-            </h3>
+            </h2>
             <p className="mb-3 text-xs font-medium text-[var(--color-muted-light)]">
               How spend is distributed across every project, for this period - regardless
               of which project is selected above.

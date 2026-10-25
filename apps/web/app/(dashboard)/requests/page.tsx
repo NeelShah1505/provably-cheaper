@@ -245,9 +245,9 @@ export default function RequestsPage() {
 
       {memberTotals && memberTotals.length > 0 && (
         <Card className="mb-4 p-5">
-          <h3 className="text-sm font-bold text-[var(--color-ink)]">
+          <h2 className="text-sm font-bold text-[var(--color-ink)]">
             Who sent what in this project
-          </h3>
+          </h2>
           <p className="mt-1 text-xs font-medium text-[var(--color-muted-light)]">
             Totals for the period, per person. Click a name to filter the log below to
             just their requests.
