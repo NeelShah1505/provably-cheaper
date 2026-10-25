@@ -2,8 +2,8 @@
 
 import Link from "next/link";
 import { useState } from "react";
-import { ErrorState, Stamp } from "@/components/ui";
-import { getApiUrl } from "@/lib/api";
+import { ErrorState } from "@/components/ui";
+import { getApiUrl, type ApiErrorBody } from "@/lib/api";
 
 /**
  * Public compression preview: paste a conversation, see what the real compressor saves.
@@ -17,7 +17,13 @@ import { getApiUrl } from "@/lib/api";
  * Colours are the design tokens of `app/globals.css` only (docs/design.md): the hero sits
  * bare on the desk, the tool is one sheet of paper, red is kept for the one action, amber
  * for the cache-busting warning (something to attend to), positive for the saving (a
- * settled outcome) and ochre for the provider's model (a third party).
+ * settled outcome) and ochre for the provider's model (a third party). Small text on a
+ * tinted box is ink or muted, never muted-light: muted-light on the positive tint is
+ * 3.2:1, below WCAG AA's 4.5:1, while muted is 6.8:1.
+ *
+ * Since A-058 the page really reaches the production gateway, so its failures are public
+ * too: they are told in plain words, never as the raw response body (a proxy's HTML error
+ * page, or the deserialiser's own text).
  */
 
 const EXAMPLE_MESSAGES = [
@@ -42,11 +48,19 @@ const EXAMPLE_MESSAGES = [
   },
 ];
 
+/**
+ * Models the saving can be priced as: current ids the gateway's pricing table carries
+ * with a dated, verified price (metering/pricing.rs; migration 0027 for Gemini). The page
+ * used to offer Gemini 1.5 Pro, retired and priced UNVERIFIED, and `claude-3-5-sonnet`, a
+ * bare alias of Claude Sonnet 4.5 that put the old id on the result. The price itself
+ * always comes from the gateway, never from here, so a price correction there reaches the
+ * page with no change to it.
+ */
 const MODELS = [
   ["openai/gpt-4o", "GPT-4o"],
   ["openai/gpt-4o-mini", "GPT-4o mini"],
-  ["anthropic/claude-3-5-sonnet", "Claude 3.5 Sonnet"],
-  ["google/gemini-1.5-pro", "Gemini 1.5 Pro"],
+  ["anthropic/claude-sonnet-4-5", "Claude Sonnet 4.5"],
+  ["google/gemini-3.1-pro-preview", "Gemini 3.1 Pro Preview"],
 ] as const;
 
 /** What the gateway's `POST /api/compression/preview` answers. */
@@ -55,13 +69,100 @@ interface CompressionPreview {
   tokens_after: number;
   tokens_saved: number;
   savings_percent: number;
+  /** The model's input price; 0 when the pricing table has no price for it. */
+  input_rate_per_mtok_mc?: number;
   cost_saved_mc: number;
   cost_saved_usd: string;
   model: string;
   prompt_before: string;
   prompt_after: string;
   techniques: Record<string, number>;
-  cache_bust: { detected: boolean; occurrences: number };
+  /** `kinds` has one entry per hit: `timestamp` or `uuid` (engine/cache_bust.rs). */
+  cache_bust: { detected: boolean; occurrences: number; kinds?: string[] };
+}
+
+/** Shown when the request never got an answer: the gateway is down, or unreachable. */
+const UNREACHABLE = "Could not reach the Aegis gateway. Try again in a moment.";
+/** Shown when the gateway answered 2xx with something that is not a preview. */
+const UNREADABLE =
+  "The gateway answered with something this page could not read. Try again in a moment.";
+/** Longest gateway message shown as is; the envelope's messages are one sentence. */
+const MAX_MESSAGE_LENGTH = 200;
+
+/**
+ * What the visitor reads when the preview fails with HTTP `status`.
+ *
+ * The gateway's error envelope (`ApiErrorBody`, lib/api.ts) is written for people, so its
+ * message is used, capped. Anything else is a fixed sentence for the status. The raw body
+ * is never shown: in front of the gateway a reverse proxy answers some failures itself
+ * (nginx's HTML 413 page, with its server banner), and the preview's JSON extractor
+ * rejects malformed messages in its own plain-text wording.
+ */
+function failureMessage(status: number, body: string): string {
+  try {
+    const message = (JSON.parse(body) as Partial<ApiErrorBody>)?.error?.message;
+    if (typeof message === "string" && message.trim()) {
+      const text = message.trim();
+      return text.length > MAX_MESSAGE_LENGTH ? `${text.slice(0, MAX_MESSAGE_LENGTH - 1)}…` : text;
+    }
+  } catch {
+    // Not JSON: fall through to the status.
+  }
+  switch (status) {
+    case 400:
+    case 422:
+      return `The compressor could not read these messages (HTTP ${status}). Each one needs a role and a content, like the example.`;
+    case 413:
+      return "That conversation is too large for the preview (HTTP 413). Try a shorter one.";
+    case 429:
+      return "Too many previews in a short time (HTTP 429). Wait a moment and try again.";
+    default:
+      return `The preview failed (HTTP ${status}). Try again in a moment.`;
+  }
+}
+
+/** True when `body` has the fields this page renders, so a stray 2xx cannot crash it. */
+function isPreview(body: unknown): body is CompressionPreview {
+  if (typeof body !== "object" || body === null) return false;
+  const preview = body as Partial<CompressionPreview>;
+  return (
+    typeof preview.tokens_before === "number" &&
+    typeof preview.tokens_after === "number" &&
+    typeof preview.tokens_saved === "number" &&
+    typeof preview.savings_percent === "number" &&
+    typeof preview.cost_saved_usd === "string" &&
+    typeof preview.model === "string" &&
+    typeof preview.techniques === "object" &&
+    preview.techniques !== null &&
+    typeof preview.cache_bust?.detected === "boolean" &&
+    typeof preview.cache_bust.occurrences === "number"
+  );
+}
+
+const CACHE_BUST_KINDS: Record<string, [one: string, many: string]> = {
+  timestamp: ["a timestamp", "timestamps"],
+  uuid: ["a UUID", "UUIDs"],
+};
+
+/**
+ * What the cache-busting scan found, in words: "a timestamp", "2 timestamps and a UUID".
+ * Counted from `kinds`, so it names only what was found; without `kinds` (an older
+ * gateway) it says "dynamic values" and gives the two kinds the scan looks for as examples.
+ */
+function describeCacheBust({ occurrences, kinds }: CompressionPreview["cache_bust"]): string {
+  if (!kinds?.length) {
+    return occurrences === 1
+      ? "a dynamic value (such as a timestamp or a UUID)"
+      : `${occurrences} dynamic values (such as timestamps or UUIDs)`;
+  }
+  const counts = new Map<string, number>();
+  for (const kind of kinds) counts.set(kind, (counts.get(kind) ?? 0) + 1);
+  const parts = Array.from(counts, ([kind, count]) => {
+    const [one, many] = CACHE_BUST_KINDS[kind] ?? ["a dynamic value", "dynamic values"];
+    return count === 1 ? one : `${count} ${many}`;
+  });
+  const last = parts.pop();
+  return parts.length === 0 ? `${last}` : `${parts.join(", ")} and ${last}`;
 }
 
 export default function CompressPage() {
@@ -87,18 +188,29 @@ export default function CompressPage() {
     }
 
     try {
-      const res = await fetch(`${getApiUrl()}/api/compression/preview`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ messages, model }),
-      });
-      if (!res.ok) {
-        const text = await res.text();
-        throw new Error(text || `HTTP ${res.status}`);
+      let res: Response;
+      try {
+        res = await fetch(`${getApiUrl()}/api/compression/preview`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ messages, model }),
+        });
+      } catch {
+        // fetch rejects only when no answer came back at all: the browser's own wording
+        // ("Failed to fetch", "Load failed") tells a visitor nothing.
+        setError(UNREACHABLE);
+        return;
       }
-      setResult((await res.json()) as CompressionPreview);
-    } catch (caught: unknown) {
-      setError(caught instanceof Error ? caught.message : "Request failed");
+      if (!res.ok) {
+        setError(failureMessage(res.status, await res.text().catch(() => "")));
+        return;
+      }
+      const body: unknown = await res.json().catch(() => null);
+      if (!isPreview(body)) {
+        setError(UNREADABLE);
+        return;
+      }
+      setResult(body);
     } finally {
       setLoading(false);
     }
@@ -107,6 +219,9 @@ export default function CompressPage() {
   const techniquesApplied = result
     ? Object.values(result.techniques).filter((count) => count > 0).length
     : 0;
+  // The gateway prices an unknown model at 0, which would read as "$0.000000 saved" next
+  // to a real token saving. Absent (an older gateway) counts as priced.
+  const priced = result?.input_rate_per_mtok_mc !== 0;
 
   return (
     <div className="space-y-10 pb-10 text-[var(--color-paper-on-desk)]">
@@ -127,9 +242,12 @@ export default function CompressPage() {
       {/* The tool: one sheet of paper on the desk */}
       <section className="mx-auto max-w-5xl">
         <div className="rounded-3xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] p-5 text-[var(--color-ink)] shadow-[4px_4px_0_var(--shadow-color)] sm:p-8">
-          <div className="grid gap-6 lg:grid-cols-2">
+          {/* grid-cols-1 is minmax(0, 1fr), not an auto track: without it an unbroken run
+              in the output (a URL, a minified JSON line) widened the card past a phone's
+              screen. min-w-0 lets each column shrink below its content too. */}
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
             {/* Input */}
-            <div className="flex flex-col gap-4">
+            <div className="flex min-w-0 flex-col gap-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <label
                   htmlFor="compress-messages"
@@ -158,7 +276,7 @@ export default function CompressPage() {
                 onChange={(event) => setInput(event.target.value)}
                 rows={18}
                 spellCheck={false}
-                className="w-full resize-none rounded-xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface2)] px-4 py-3 font-mono text-xs leading-relaxed text-[var(--color-ink)] placeholder:text-[var(--color-muted-light)] focus:border-[var(--color-accent)] focus:outline-none"
+                className="w-full resize-none rounded-xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface2)] px-4 py-3 font-mono text-xs leading-relaxed text-[var(--color-ink)] placeholder:text-[var(--color-muted)] focus:border-[var(--color-accent)] focus:outline-none"
                 placeholder='[{"role": "user", "content": "..."}]'
               />
               <button
@@ -169,11 +287,25 @@ export default function CompressPage() {
               >
                 {loading ? "Running compressor…" : "Preview compression →"}
               </button>
-              {error && <ErrorState message={error} />}
+              {error && (
+                <div className="[overflow-wrap:anywhere]">
+                  <ErrorState message={error} />
+                </div>
+              )}
             </div>
 
             {/* Results */}
-            <div className="flex flex-col gap-4">
+            <div className="flex min-w-0 flex-col gap-4">
+              {/* One live region that exists before the results do, so screen readers
+                  hear that they arrived; a region inserted with its content is often
+                  not announced. Errors announce themselves (ErrorState is an alert). */}
+              <p className="sr-only" aria-live="polite">
+                {loading
+                  ? "Running the compressor."
+                  : result
+                    ? `Preview ready: ${result.tokens_saved.toLocaleString()} tokens saved, ${result.savings_percent.toFixed(1)}%.`
+                    : ""}
+              </p>
               {!result && (
                 <div className="flex min-h-[400px] flex-1 items-center justify-center rounded-xl border-[1.5px] border-dashed border-[var(--color-muted-light)] bg-[var(--color-surface2)] p-8 text-center text-sm font-semibold text-[var(--color-muted)]">
                   Results will appear here after you run the compressor
@@ -181,29 +313,53 @@ export default function CompressPage() {
               )}
               {result && (
                 <>
-                  {/* The saving is the verdict; before and after are plain figures */}
-                  <div className="grid grid-cols-3 gap-3">
+                  {/* The saving is the verdict; before and after are plain figures. On a
+                      phone the verdict takes its own row: three tiles in a row leave a
+                      seven-digit count no room. */}
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
                     <Figure
                       label="Tokens saved"
                       value={result.tokens_saved.toLocaleString()}
                       sub={`${result.savings_percent.toFixed(1)}%`}
                       verdict
+                      className="col-span-2 sm:col-span-1"
                     />
                     <Figure label="Before" value={result.tokens_before.toLocaleString()} sub="tokens" />
                     <Figure label="After" value={result.tokens_after.toLocaleString()} sub="tokens" />
                   </div>
 
-                  {/* Cost saved: a settled outcome, hence the positive token */}
-                  <div className="rounded-xl border-[1.5px] border-[var(--color-positive)] bg-[var(--color-positive-bg)] p-4 text-center shadow-[2px_2px_0_var(--shadow-color)]">
-                    <p className="eyebrow-accent">Cost saved per request</p>
-                    <p className="tabular mt-1 font-serif text-3xl font-bold text-[var(--color-positive)]">
-                      ${result.cost_saved_usd}
+                  {/* Cost saved: a settled outcome, hence the positive token. With no price on
+                      file there is no outcome to state, so the box stays plain paper. */}
+                  <div
+                    className={`rounded-xl border-[1.5px] p-4 text-center shadow-[2px_2px_0_var(--shadow-color)] ${
+                      priced
+                        ? "border-[var(--color-positive)] bg-[var(--color-positive-bg)]"
+                        : "border-[var(--color-ink)] bg-[var(--color-surface2)]"
+                    }`}
+                  >
+                    <p className="font-mono text-[11px] font-bold uppercase tracking-[0.2em] text-[var(--color-muted)]">
+                      Cost saved per request
                     </p>
+                    {priced ? (
+                      <p className="tabular mt-1 font-serif text-3xl font-bold text-[var(--color-positive)] [overflow-wrap:anywhere]">
+                        ${result.cost_saved_usd}
+                      </p>
+                    ) : (
+                      <p className="mt-1 text-sm font-bold text-[var(--color-ink)]">
+                        No price on file for this model
+                      </p>
+                    )}
                     <p className="mt-2 flex flex-wrap items-center justify-center gap-2 text-xs font-medium text-[var(--color-muted)]">
-                      <span>at</span>
-                      <Stamp tone="other">{result.model}</Stamp>
+                      <span>{priced ? "at" : "for"}</span>
+                      {/* The provider's model: ochre marks the third party, as on the
+                          stamps, while the id itself is ink (the ochre stamp text is
+                          3.7:1 on paper, below AA for 10 px type). */}
+                      <span className="max-w-full rounded-sm border-[1.5px] border-[var(--color-ochre)] bg-[var(--color-surface)] px-2 py-0.5 font-mono text-[11px] font-bold text-[var(--color-ink)] [overflow-wrap:anywhere]">
+                        {result.model}
+                      </span>
                       <span>
-                        rates · {techniquesApplied} compression technique
+                        {priced ? "rates · " : ""}
+                        {techniquesApplied} compression technique
                         {techniquesApplied !== 1 ? "s" : ""} applied
                       </span>
                     </p>
@@ -215,10 +371,12 @@ export default function CompressPage() {
                       role="status"
                       className="rounded-xl border-[1.5px] border-[var(--color-amber)] bg-[var(--color-amber-bg)] p-4 text-sm"
                     >
-                      <p className="flex items-center gap-1.5 font-bold text-[var(--color-amber)]">
+                      {/* Amber marks it (border, icon); the words stay ink, since amber
+                          text on the amber tint is 4.0:1. */}
+                      <p className="flex items-center gap-1.5 font-bold text-[var(--color-ink)]">
                         <svg
                           aria-hidden="true"
-                          className="h-4 w-4 shrink-0"
+                          className="h-4 w-4 shrink-0 text-[var(--color-amber)]"
                           fill="none"
                           viewBox="0 0 24 24"
                           stroke="currentColor"
@@ -233,18 +391,22 @@ export default function CompressPage() {
                         <span>Cache-busting pattern detected</span>
                       </p>
                       <p className="mt-1 text-xs font-medium leading-relaxed text-[var(--color-muted)]">
-                        Your system prompt contains {result.cache_bust.occurrences} dynamic value
-                        {result.cache_bust.occurrences !== 1 ? "s" : ""} (a timestamp, a UUID) that
-                        invalidate the provider&apos;s prefix cache on every request, so you pay full
-                        price for tokens that could have been cached.
+                        Your system prompt contains {describeCacheBust(result.cache_bust)}, which{" "}
+                        {result.cache_bust.occurrences === 1 ? "changes" : "change"} on every
+                        request. The provider&apos;s prefix cache never matches it, so you pay
+                        full price for tokens that could have been cached.
                       </p>
                     </div>
                   )}
 
                   {/* Compressed output */}
                   <div className="max-h-64 overflow-auto rounded-xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface2)] p-4">
-                    <p className="eyebrow-accent">Compressed output</p>
-                    <pre className="mt-2 whitespace-pre-wrap font-mono text-xs leading-relaxed text-[var(--color-ink)]">
+                    <p className="font-mono text-[11px] font-bold uppercase tracking-[0.2em] text-[var(--color-muted)]">
+                      Compressed output
+                    </p>
+                    {/* Breaks anywhere: the compressor minifies JSON into one long line,
+                        and a URL or a token has no space to wrap at either. */}
+                    <pre className="mt-2 whitespace-pre-wrap font-mono text-xs leading-relaxed text-[var(--color-ink)] [overflow-wrap:anywhere]">
                       {result.prompt_after || "(no change)"}
                     </pre>
                   </div>
@@ -277,26 +439,29 @@ function Figure({
   value,
   sub,
   verdict = false,
+  className = "",
 }: {
   label: string;
   value: string;
   sub: string;
   /** The saving itself, in the positive token; the other figures stay in ink. */
   verdict?: boolean;
+  className?: string;
 }) {
   return (
     <div
-      className={`rounded-xl border-[1.5px] p-4 text-center shadow-[2px_2px_0_var(--shadow-color)] ${
+      className={`min-w-0 rounded-xl border-[1.5px] p-3 text-center shadow-[2px_2px_0_var(--shadow-color)] sm:p-4 ${
         verdict
           ? "border-[var(--color-positive)] bg-[var(--color-positive-bg)]"
           : "border-[var(--color-ink)] bg-[var(--color-surface2)]"
-      }`}
+      } ${className}`}
     >
-      <p className="font-mono text-[10px] font-bold uppercase tracking-[0.14em] text-[var(--color-muted-light)]">
+      {/* Muted, not muted-light: 10 px on these tints needs AA's 4.5:1. */}
+      <p className="font-mono text-[10px] font-bold uppercase tracking-[0.14em] text-[var(--color-muted)]">
         {label}
       </p>
       <p
-        className={`tabular mt-1 font-serif text-xl font-bold ${
+        className={`tabular mt-1 font-serif text-xl font-bold [overflow-wrap:anywhere] ${
           verdict ? "text-[var(--color-positive)]" : "text-[var(--color-ink)]"
         }`}
       >

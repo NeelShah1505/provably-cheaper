@@ -18,7 +18,15 @@ function cors(route: Route) {
   };
 }
 
-async function answer(route: Route, body: unknown) {
+/** How a stand-in answers: a JSON body by default, or a status and raw text of its own. */
+interface Reply {
+  status?: number;
+  contentType?: string;
+  /** Sent as is when a string (an HTML error page, say), as JSON otherwise. */
+  body: unknown;
+}
+
+async function answer(route: Route, body: unknown, reply: Omit<Reply, "body"> = {}) {
   if (route.request().method() === "OPTIONS") {
     await route.fulfill({
       status: 204,
@@ -30,35 +38,59 @@ async function answer(route: Route, body: unknown) {
     });
     return;
   }
+  // CORS headers on every answer, errors included: without them the browser hides the
+  // response and fetch rejects, which would test the unreachable path instead.
   await route.fulfill({
-    status: 200,
-    contentType: "application/json",
+    status: reply.status ?? 200,
+    contentType: reply.contentType ?? "application/json",
     headers: cors(route),
-    body: JSON.stringify(body),
+    body: typeof body === "string" ? body : JSON.stringify(body),
   });
 }
 
-/** A preview the way the gateway's `POST /api/compression/preview` answers it. */
+/**
+ * A preview the way the gateway's `POST /api/compression/preview` answers it
+ * (`compression_preview_public` in routes/management.rs): GPT-4o's $2.50 input rate,
+ * 61 tokens saved, so 152 micro-dollars.
+ */
 export const PREVIEW = {
   model: "openai/gpt-4o",
   tokens_before: 182,
   tokens_after: 121,
   tokens_saved: 61,
-  savings_percent: 33.5,
-  cost_saved_mc: 150,
-  cost_saved_usd: "0.000150",
-  prompt_before: "You are a helpful assistant. You are a helpful assistant.",
-  prompt_after: "You are a helpful assistant.",
-  techniques: { dedupe: 1, whitespace: 1, stopwords: 0 },
-  cache_bust: { detected: true, occurrences: 1 },
+  savings_percent: 33.52,
+  input_rate_per_mtok_mc: 2_500_000,
+  cost_saved_mc: 152,
+  cost_saved_usd: "0.000152",
+  techniques: {
+    duplicate_system_messages_removed: 1,
+    json_blocks_minified: 0,
+    duplicate_blocks_referenced: 0,
+    stale_tool_results_trimmed: 0,
+    whitespace_chars_removed: 14,
+    messages_truncated: 0,
+  },
+  prompt_before: "system: You are a helpful assistant. You are a helpful assistant.",
+  prompt_after: "system: You are a helpful assistant.",
+  cache_bust: { detected: true, occurrences: 1, kinds: ["timestamp"] },
 };
 
-/** Answer the compression preview; returns the URLs the page actually sent it to. */
-export async function mockCompressionPreview(page: Page): Promise<string[]> {
+/**
+ * Answer the compression preview with `reply` (the standard preview by default), or fail
+ * it at the network level with `"unreachable"`. Returns the URLs the page sent it to.
+ */
+export async function mockCompressionPreview(
+  page: Page,
+  reply: Reply | "unreachable" = { body: PREVIEW },
+): Promise<string[]> {
   const previews: string[] = [];
   await page.route("**/api/compression/preview", async (route) => {
     if (route.request().method() === "POST") previews.push(route.request().url());
-    await answer(route, PREVIEW);
+    if (reply === "unreachable") {
+      await route.abort("connectionrefused");
+      return;
+    }
+    await answer(route, reply.body, reply);
   });
   return previews;
 }
