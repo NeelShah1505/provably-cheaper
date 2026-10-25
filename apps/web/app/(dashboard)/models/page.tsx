@@ -2,7 +2,6 @@
 
 export const dynamic = "force-dynamic";
 
-import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { api, type ModelPrice } from "@/lib/api";
 import {
@@ -16,6 +15,7 @@ import {
   TableShell,
   Td,
   Th,
+  LinkButton,
 } from "@/components/ui";
 import { describeLoadFailure, type LoadFailure } from "@/lib/load-failure";
 import { SmartRoutingGuideModal } from "@/components/smart-routing-guide";
@@ -131,26 +131,42 @@ export default function ModelsPage() {
   const tier3Models = models.filter((m) => m.tier === "frontier" || m.tier === "premium");
   const tier3Reachable = tier3Models.filter((m) => m.is_reachable).length;
 
+  const header = (
+    <SectionHeader
+      eyebrow="Catalogue"
+      title="Models and pricing"
+      description="Every model Aegis can route to, priced per million tokens at a 3:1 input-to-output blend. Models matching your configured provider API keys are highlighted as reachable."
+      action={
+        <button
+          type="button"
+          onClick={() => setShowGuide(true)}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 text-xs font-bold text-[var(--color-ink)] shadow-[2px_2px_0_0_var(--color-ink)] hover:bg-[var(--color-surface2)] transition-all cursor-pointer"
+        >
+          <svg className="w-3.5 h-3.5 text-[var(--color-accent)]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+            <circle cx="12" cy="12" r="10" />
+            <path d="M12 16v-4M12 8h.01" />
+          </svg>
+          How routing works
+        </button>
+      }
+    />
+  );
+
+  // A failed load replaces the page: the tier cards, filters and table below all read the
+  // catalogue, and showing them at "0 reachable of 0" under the error read as an empty
+  // catalogue rather than an unloaded one.
+  if (failure) {
+    return (
+      <>
+        {header}
+        <LoadFailureState failure={failure} onRetry={() => setAttempt((n) => n + 1)} />
+      </>
+    );
+  }
+
   return (
     <>
-      <SectionHeader
-        eyebrow="Catalogue"
-        title="Models and pricing"
-        description="Every model Aegis can route to, priced per million tokens at a 3:1 input-to-output blend. Models matching your configured provider API keys are highlighted as reachable."
-        action={
-          <button
-            type="button"
-            onClick={() => setShowGuide(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 text-xs font-bold text-[var(--color-ink)] shadow-[2px_2px_0_0_var(--color-ink)] hover:bg-[var(--color-surface2)] transition-all cursor-pointer"
-          >
-            <svg className="w-3.5 h-3.5 text-[var(--color-accent)]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
-              <circle cx="12" cy="12" r="10" />
-              <path d="M12 16v-4M12 8h.01" />
-            </svg>
-            How Smart Routing Works
-          </button>
-        }
-      />
+      {header}
 
       {showGuide && (
         <SmartRoutingGuideModal
@@ -158,12 +174,6 @@ export default function ModelsPage() {
           models={models}
           configuredProviders={configuredProviders}
         />
-      )}
-
-      {failure && (
-        <div className="mb-6">
-          <LoadFailureState failure={failure} onRetry={() => setAttempt((n) => n + 1)} />
-        </div>
       )}
 
       {configuredProviders.length > 0 && (
@@ -182,12 +192,14 @@ export default function ModelsPage() {
             </div>
           </div>
           <span className="text-xs font-medium text-[var(--color-muted)]">
-            Smart routing dynamically selects among {reachableCount} active models across your keys.
+            Routing can choose among the {reachableCount} active models these keys reach.
           </span>
         </div>
       )}
 
-      {/* Real-time 3 Deterministic Capability Tiers Overview */}
+      {/* The three tier groups. Each card's price range is computed from the catalogue
+          rows themselves (priceRange below), not a fixed "Sub-$1/Mtok" claim that drifts
+          as prices change. */}
       <div className="mb-6 grid grid-cols-1 gap-3 sm:grid-cols-3">
         <button
           type="button"
@@ -201,12 +213,12 @@ export default function ModelsPage() {
           <div className="flex items-center justify-between">
             <span className="font-mono text-[10px] font-black uppercase tracking-wider text-[var(--color-positive)]">Tier 1 · Economy</span>
             <span className="rounded-full bg-[var(--color-positive)] px-1.5 py-0.5 font-mono text-[10px] font-bold text-[var(--color-surface)]">
-              {tier1Reachable} Live / {tier1Models.length}
+              {tier1Reachable} of {tier1Models.length} reachable
             </span>
           </div>
           <div className="mt-1.5 text-sm font-bold text-[var(--color-ink)]">Cheap / Economy</div>
           <p className="mt-0.5 text-[11px] text-[var(--color-muted)]">
-            Sub-$1/Mtok · summaries, extraction, simple Q&amp;A
+            {priceRange(tier1Models)} · short, simple requests: summaries, extraction, quick answers
           </p>
         </button>
 
@@ -222,12 +234,12 @@ export default function ModelsPage() {
           <div className="flex items-center justify-between">
             <span className="font-mono text-[10px] font-black uppercase tracking-wider text-[var(--color-amber)]">Tier 2 · Balanced</span>
             <span className="rounded-full bg-[var(--color-amber)] px-1.5 py-0.5 font-mono text-[10px] font-bold text-[var(--color-surface)]">
-              {tier2Reachable} Live / {tier2Models.length}
+              {tier2Reachable} of {tier2Models.length} reachable
             </span>
           </div>
           <div className="mt-1.5 text-sm font-bold text-[var(--color-ink)]">Mid / Balanced</div>
           <p className="mt-0.5 text-[11px] text-[var(--color-muted)]">
-            $1–$4/Mtok · coding, high context, multi-turn dev
+            {priceRange(tier2Models)} · code, longer context, multi-turn work and tool calls
           </p>
         </button>
 
@@ -243,12 +255,12 @@ export default function ModelsPage() {
           <div className="flex items-center justify-between">
             <span className="font-mono text-[10px] font-black uppercase tracking-wider text-[var(--color-accent)]">Tier 3 · Frontier</span>
             <span className="rounded-full bg-[var(--color-accent)] px-1.5 py-0.5 font-mono text-[10px] font-bold text-[var(--color-surface)]">
-              {tier3Reachable} Live / {tier3Models.length}
+              {tier3Reachable} of {tier3Models.length} reachable
             </span>
           </div>
           <div className="mt-1.5 text-sm font-bold text-[var(--color-ink)]">Frontier / Quality</div>
           <p className="mt-0.5 text-[11px] text-[var(--color-muted)]">
-            Flagship reasoning · tool calls, agent loops, zero floor
+            {priceRange(tier3Models)} · the hardest requests: multi-step reasoning and analysis
           </p>
         </button>
       </div>
@@ -270,8 +282,10 @@ export default function ModelsPage() {
 
       <Card className="mb-6 p-4">
         <div className="flex flex-wrap items-center gap-3">
+          {/* flex-wrap: five tier buttons are wider than a 390px screen's card, and
+              without wrapping they pushed the page 8px sideways (live QA 2026-10-25). */}
           <div
-            className="flex gap-1 rounded-xl border border-[var(--color-ink)] bg-[var(--color-surface2)] p-1"
+            className="flex flex-wrap gap-1 rounded-xl border border-[var(--color-ink)] bg-[var(--color-surface2)] p-1"
             role="group"
             aria-label="Filter by tier"
           >
@@ -292,9 +306,10 @@ export default function ModelsPage() {
             ))}
           </div>
 
-          <div className="relative min-w-[200px] flex-1 max-w-xs">
+          <div className="relative min-w-0 flex-1 basis-48 sm:max-w-xs">
             <input
-              type="text"
+              type="search"
+              aria-label="Search models or providers"
               placeholder="Search models or providers..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
@@ -343,7 +358,7 @@ export default function ModelsPage() {
 
       {loading ? (
         <LoadingState label="Loading catalogue…" rows={6} />
-      ) : failure ? null : visible.length === 0 ? (
+      ) : visible.length === 0 ? (
         <EmptyState
           title={models.length === 0 ? "The catalogue is empty" : "No models match these filters"}
           description={
@@ -355,12 +370,7 @@ export default function ModelsPage() {
           }
           action={
             models.length === 0 ? (
-              <Link
-                href="/providers"
-                className="inline-flex items-center justify-center rounded-xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-ink)] px-5 py-2.5 text-xs font-bold text-[var(--color-surface)]"
-              >
-                Go to Providers
-              </Link>
+              <LinkButton href="/providers">Go to Providers</LinkButton>
             ) : (
               <Button
                 variant="secondary"
@@ -488,11 +498,21 @@ export default function ModelsPage() {
 
       <p className="mt-4 text-[11px] font-medium leading-relaxed text-[var(--color-muted-light)]">
         Prices are list prices published by each provider, carried with their source date
-        in the pricing table. Aegis never marks them up: under BYOK you are billed by the
-        provider directly, and Aegis charges only a share of verified savings.
+        in the pricing table. Aegis does not mark them up: under BYOK the provider bills you
+        directly, and Aegis&rsquo;s own charge is your plan fee plus a share of measured
+        savings.
       </p>
     </>
   );
+}
+
+/** "$0.020-$0.900/Mtok" across a tier's active models, blended price; "" if none. */
+function priceRange(models: ModelPrice[]): string {
+  const prices = models.filter((m) => m.is_active).map((m) => m.blended_per_mtok_mc);
+  if (prices.length === 0) return "No active models";
+  const low = Math.min(...prices);
+  const high = Math.max(...prices);
+  return low === high ? `${perMtok(low)}/Mtok` : `${perMtok(low)}-${perMtok(high)}/Mtok`;
 }
 
 /** Micro-cents per million tokens, rendered as dollars. */

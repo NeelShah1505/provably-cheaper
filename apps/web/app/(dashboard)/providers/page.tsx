@@ -278,7 +278,7 @@ export default function ProvidersPage() {
               <circle cx="12" cy="12" r="10" />
               <path d="M12 16v-4M12 8h.01" />
             </svg>
-            How Smart Routing Works
+            How routing works
           </button>
         }
       />
@@ -628,7 +628,7 @@ export default function ProvidersPage() {
                 <li key={credential.id} className="p-5">
                   <div className="flex flex-wrap items-center justify-between gap-4">
                     <div className="min-w-0">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="text-sm font-bold text-[var(--color-ink)]">
                           {PROVIDER_LABELS[credential.provider] || credential.provider}
                         </span>
@@ -654,9 +654,13 @@ export default function ProvidersPage() {
                       )}
                     </div>
 
-                    <div className="flex shrink-0 items-center gap-2">
+                    {/* flex-wrap, not shrink-0: the models toggle plus Test and Remove are
+                        about 450px wide, and at phone width they pushed the page 101px
+                        sideways (caught by the 390px smoke check). */}
+                    <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
+                        aria-expanded={isExpanded}
                         onClick={() =>
                           setExpandedProvider(isExpanded ? null : credential.provider)
                         }
@@ -706,7 +710,7 @@ export default function ProvidersPage() {
                             Reachable models via {PROVIDER_LABELS[credential.provider] || credential.provider}
                           </h4>
                           <p className="text-[11px] text-[var(--color-muted-light)]">
-                            Dynamically segregated into the 3 capability tiers for real-time smart routing.
+                            Grouped by the three price tiers routing chooses between.
                           </p>
                         </div>
                         <div className="flex items-center gap-1.5">
@@ -1162,8 +1166,8 @@ function ProviderHealthPanel({ health }: { health: ProviderHealthResponse | null
       {totals.unreachable > 0 && (
         <p className="mt-3 text-xs font-medium leading-relaxed text-[var(--color-muted)]">
           An unreachable key is usually a typo, a rotated secret, or an account out of
-          quota. Routing skips it and falls back to another provider - which still works,
-          but costs more than the key you configured. Use Test below for the exact error.
+          quota. Routing skips it and uses another provider where one can serve the
+          request, which may cost more. Use Test below for the exact error.
         </p>
       )}
     </Card>

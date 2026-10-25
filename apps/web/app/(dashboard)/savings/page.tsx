@@ -1,6 +1,5 @@
 "use client";
 
-import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import {
   Bar,
@@ -31,6 +30,7 @@ import {
   Th,
   UpgradeRequired,
 } from "@/components/ui";
+import { FirstKeyAction } from "@/components/first-key-action";
 import { describeLoadFailure, type LoadFailure } from "@/lib/load-failure";
 import {
   bareModelName,
@@ -40,17 +40,10 @@ import {
   formatUsdCompact,
 } from "@/lib/format";
 import { useAuth } from "@/lib/auth-context";
+import { formatUsdTooltip, usdTickFormatter } from "@/lib/chart-format";
 
-/**
- * Tooltip value formatter.
- *
- * Recharts types a tooltip value as `ValueType | undefined`, which covers strings, arrays,
- * and missing data. Narrowing here rather than asserting a number keeps the chart from
- * rendering "NaN" when a series has a gap.
- */
-function formatChartUsd(value: unknown): string {
-  return typeof value === "number" ? `$${value.toFixed(4)}` : "-";
-}
+/** How many recent requests the per-model chart is computed from. */
+const REQUEST_SAMPLE = 500;
 
 /**
  * The savings report.
@@ -59,9 +52,9 @@ function formatChartUsd(value: unknown): string {
  * recompute every figure, and arrive at exactly our numbers - the arithmetic is integer
  * micro-cents specifically so that reconciliation is possible rather than approximate.
  *
- * The per-model breakdown is derived client-side from the request log rather than from a
- * separate aggregate endpoint, so what is charted is provably the same data the table
- * shows.
+ * The per-model breakdown is derived client-side from the most recent `REQUEST_SAMPLE`
+ * request-log rows rather than from a separate aggregate endpoint; its caption says so
+ * when the sample is smaller than the period.
  */
 export default function SavingsPage() {
   const { canWrite, planFeatures } = useAuth();
@@ -86,7 +79,7 @@ export default function SavingsPage() {
     setLoading(true);
     setFailure(null);
 
-    Promise.all([api.usageSummary(), api.requests(500)])
+    Promise.all([api.usageSummary(), api.requests(REQUEST_SAMPLE)])
       .then(([usageResponse, requestsResponse]) => {
         if (cancelled) return;
         setUsage(usageResponse);
@@ -161,7 +154,12 @@ export default function SavingsPage() {
     );
   }
   if (loading) {
-    return <LoadingState label="Loading savings…" rows={4} />;
+    return (
+      <>
+        <SectionHeader title="Savings" />
+        <LoadingState label="Loading savings…" rows={4} />
+      </>
+    );
   }
   if (failure) {
     return (
@@ -180,6 +178,7 @@ export default function SavingsPage() {
   const summary = usage?.summary;
   const derived = usage?.derived;
   const hasData = (summary?.requests ?? 0) > 0;
+  const chartMaxUsd = Math.max(0, ...byModel.map((group) => Math.max(group.spentUsd, group.savedUsd)));
 
   return (
     <>
@@ -197,20 +196,11 @@ export default function SavingsPage() {
       />
 
       {!hasData ? (
-        <Card>
-          <EmptyState
-            title="Nothing to report yet"
-            description="Once requests flow through the gateway, this page itemises exactly what each one saved and what we charged for it."
-            action={
-              <Link
-                href="/keys"
-                className="inline-flex items-center justify-center rounded-xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-ink)] px-5 py-2.5 text-xs font-bold text-[var(--color-surface)]"
-              >
-                Create an API key
-              </Link>
-            }
-          />
-        </Card>
+        <EmptyState
+          title="Nothing to report yet"
+          description="Once requests flow through the gateway, this page itemises what each one saved and what the Aegis fee on it was."
+          action={<FirstKeyAction />}
+        />
       ) : (
         <>
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -222,12 +212,12 @@ export default function SavingsPage() {
             <Stat
               label="Actually cost"
               value={formatUsdCompact(summary?.actual_cost_mc ?? 0)}
-              sublabel="paid to providers"
+              sublabel="on the models that served them"
             />
             <Stat
               label="Gross savings"
               value={formatUsdCompact(summary?.gross_savings_mc ?? 0)}
-              sublabel={formatPercent(derived?.savings_percent ?? 0)}
+              sublabel={`${formatPercent(derived?.savings_percent ?? 0)} of what it would have cost`}
               accent
             />
             <Stat
@@ -353,7 +343,11 @@ export default function SavingsPage() {
                 Savings by served model
               </h3>
               <p className="mt-1 text-xs text-[var(--color-muted-light)]">
-                What each model cost, against what it saved versus the model requested.
+                What each serving model cost, against what it saved versus the model
+                requested
+                {rows.length >= REQUEST_SAMPLE
+                  ? `, over the most recent ${REQUEST_SAMPLE.toLocaleString("en-US")} requests - the totals above cover the whole period.`
+                  : "."}
               </p>
 
               <div className="mt-6 h-72">
@@ -379,7 +373,8 @@ export default function SavingsPage() {
                       fontSize={11}
                       tickLine={false}
                       axisLine={false}
-                      tickFormatter={(value: number) => `$${Number(value).toFixed(2)}`}
+                      tickFormatter={usdTickFormatter(chartMaxUsd)}
+                      width={72}
                     />
                     <Tooltip
                       cursor={{ fill: "var(--color-surface)" }}
@@ -390,7 +385,7 @@ export default function SavingsPage() {
                         fontSize: "12px",
                       }}
                       labelStyle={{ color: "var(--color-ink)" }}
-                      formatter={(value, name) => [formatChartUsd(value), name]}
+                      formatter={(value, name) => [formatUsdTooltip(value), name]}
                     />
                     <Legend
                       wrapperStyle={{ fontSize: "12px" }}
@@ -403,10 +398,13 @@ export default function SavingsPage() {
                       fill="var(--color-muted-light)"
                       radius={[2, 2, 0, 0]}
                     />
+                    {/* Positive, not accent: a realised saving is a settled good outcome
+                        (docs/design.md), and the By member table beside it already marks
+                        savings that way. */}
                     <Bar
                       dataKey="savedUsd"
                       name="Saved"
-                      fill="var(--color-accent)"
+                      fill="var(--color-positive)"
                       radius={[2, 2, 0, 0]}
                     />
                   </BarChart>
@@ -419,11 +417,16 @@ export default function SavingsPage() {
             <h3 className="text-sm font-medium text-[var(--color-ink)]">
               How the fee is calculated
             </h3>
+            {/* The old copy ended "that overspend is ours to absorb", which reads as Aegis
+                paying it. It does not: the serving model's cost is billed as usual. What
+                the code does (metering/savings.rs) is floor each request's saving at zero,
+                so a request that cost more carries no fee and is not netted against
+                others. */}
             <p className="mt-2 text-sm leading-relaxed text-[var(--color-muted)]">
-              We charge a share of savings we actually delivered, and only when the figure
-              is positive. If a routing decision costs more than the model you asked for
-              would have, the saving floors at zero and no fee applies - that overspend is
-              ours to absorb.
+              Each request&rsquo;s saving is what the model you requested would have cost
+              minus what the serving model cost, never below zero. The Aegis fee is a share
+              of that saving, so a request that cost more than the model you asked for
+              carries no fee.
             </p>
             <pre className="tabular mt-4 overflow-x-auto rounded-[var(--radius)] border border-[var(--color-terminal-line)] bg-[var(--color-terminal)] p-4 text-xs text-[var(--color-muted-on-terminal)]">
               <code>{`baseline_cost  = ${formatUsd(summary?.baseline_cost_mc ?? 0)}

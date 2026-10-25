@@ -83,7 +83,7 @@ export function UsageMatrix({ data }: { data: UsageMatrixData }) {
         <div className="rounded-xl border border-[var(--color-line)] bg-[var(--color-surface2)] p-4">
           <div className="flex items-center justify-between">
             <span className="text-xs font-mono font-bold uppercase tracking-wider text-[var(--color-muted-light)]">
-              Request Routing
+              Requests
             </span>
             <span className="font-mono text-sm font-bold text-[var(--color-ink)]">
               {formatCount(total)} total
@@ -97,7 +97,7 @@ export function UsageMatrix({ data }: { data: UsageMatrixData }) {
                 <svg className="w-3.5 h-3.5 shrink-0 text-[var(--color-positive)]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 10V3L4 14h7v7l9-11h-7z" />
                 </svg>
-                <span>Cache Handled</span>
+                <span>Served from cache</span>
               </div>
               <div className="font-mono text-right">
                 <span className="font-bold text-[var(--color-positive)]">{formatCount(cacheCount)}</span>
@@ -113,7 +113,7 @@ export function UsageMatrix({ data }: { data: UsageMatrixData }) {
                 <svg className="w-3.5 h-3.5 shrink-0 text-[var(--color-muted)]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 5l7 7-7 7M5 5l7 7-7 7" />
                 </svg>
-                <span>Pass-through</span>
+                <span>Served as requested</span>
               </div>
               <div className="font-mono text-right">
                 <span className="font-bold text-[var(--color-ink)]">{formatCount(passCount)}</span>
@@ -129,7 +129,7 @@ export function UsageMatrix({ data }: { data: UsageMatrixData }) {
                 <svg className="w-3.5 h-3.5 shrink-0 text-[var(--color-accent)]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
                 </svg>
-                <span>Policy Governed</span>
+                <span>Chosen by a policy</span>
               </div>
               <div className="font-mono text-right">
                 <span className="font-bold text-[var(--color-accent)]">{formatCount(policyCount)}</span>
@@ -145,7 +145,7 @@ export function UsageMatrix({ data }: { data: UsageMatrixData }) {
         <div className="rounded-xl border border-[var(--color-line)] bg-[var(--color-surface2)] p-4">
           <div className="flex items-center justify-between">
             <span className="text-xs font-mono font-bold uppercase tracking-wider text-[var(--color-muted-light)]">
-              Token Volume
+              Tokens
             </span>
             <span className="font-mono text-sm font-bold text-[var(--color-ink)]">
               {formatTokens(totalTokens)} total
@@ -155,7 +155,7 @@ export function UsageMatrix({ data }: { data: UsageMatrixData }) {
           <div className="mt-3 space-y-2.5">
             {/* Input Tokens */}
             <div className="flex items-center justify-between rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 text-xs">
-              <span className="text-[var(--color-muted)] font-medium">Input Tokens Used</span>
+              <span className="text-[var(--color-muted)] font-medium">Input</span>
               <span className="font-mono font-bold text-[var(--color-ink)]">
                 {formatTokens(data.inputTokens)}
               </span>
@@ -163,7 +163,7 @@ export function UsageMatrix({ data }: { data: UsageMatrixData }) {
 
             {/* Output Tokens */}
             <div className="flex items-center justify-between rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 text-xs">
-              <span className="text-[var(--color-muted)] font-medium">Output Tokens Used</span>
+              <span className="text-[var(--color-muted)] font-medium">Output</span>
               <span className="font-mono font-bold text-[var(--color-ink)]">
                 {formatTokens(data.outputTokens)}
               </span>
@@ -171,8 +171,8 @@ export function UsageMatrix({ data }: { data: UsageMatrixData }) {
 
             {/* Total Tokens & Ratio */}
             <div className="flex items-center justify-between rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 text-xs">
-              <span className="text-[var(--color-muted)] font-medium">Total Tokens</span>
-              <span className="font-mono font-bold text-[var(--color-accent)]">
+              <span className="text-[var(--color-muted)] font-medium">Total</span>
+              <span className="font-mono font-bold text-[var(--color-ink)]">
                 {formatTokens(totalTokens)}
               </span>
             </div>
@@ -183,11 +183,11 @@ export function UsageMatrix({ data }: { data: UsageMatrixData }) {
         <div className="rounded-xl border border-[var(--color-line)] bg-[var(--color-surface2)] p-4">
           <div className="flex items-center justify-between">
             <span className="text-xs font-mono font-bold uppercase tracking-wider text-[var(--color-muted-light)]">
-              Budget & Allocation
+              Budget
             </span>
             {hasBudget && budgetPct !== null && (
               <span className="font-mono text-xs font-bold text-[var(--color-muted)]">
-                {budgetPct.toFixed(0)}% consumed
+                {budgetPct.toFixed(0)}% used
               </span>
             )}
           </div>
@@ -197,15 +197,15 @@ export function UsageMatrix({ data }: { data: UsageMatrixData }) {
             <div className="grid grid-cols-2 gap-2 text-xs">
               <div className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] p-2">
                 <span className="block text-[10px] uppercase font-mono text-[var(--color-muted-light)]">
-                  Allocated
+                  Budget
                 </span>
                 <span className="mt-0.5 block font-mono font-bold text-[var(--color-ink)]">
-                  {hasBudget ? formatUsd(budgetAllocated) : "Uncapped"}
+                  {hasBudget ? formatUsd(budgetAllocated) : "None set"}
                 </span>
               </div>
               <div className="rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] p-2">
                 <span className="block text-[10px] uppercase font-mono text-[var(--color-muted-light)]">
-                  Consumed
+                  Spent
                 </span>
                 <span className="mt-0.5 block font-mono font-bold text-[var(--color-ink)]">
                   {formatUsd(budgetConsumed)}
@@ -213,8 +213,10 @@ export function UsageMatrix({ data }: { data: UsageMatrixData }) {
               </div>
             </div>
 
-            {/* Remaining Budget Runway */}
-            {hasBudget && remaining !== null ? (
+            {/* The runway meter only when there is a budget to run down. Without one the
+                "None set" above says it; the green "Healthy (No Cap)" row that used to sit
+                here read as reassurance, when no cap means nothing stops a runaway spend. */}
+            {hasBudget && remaining !== null && (
               <div>
                 <DisclosureMeter
                   label={`Remaining: ${formatUsd(remaining)}`}
@@ -222,23 +224,17 @@ export function UsageMatrix({ data }: { data: UsageMatrixData }) {
                   tone={(budgetPct ?? 0) >= 90 ? "pending" : "verdict"}
                 />
               </div>
-            ) : (
-              <div className="flex items-center justify-between rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 text-xs">
-                <span className="text-[var(--color-muted)] font-medium">Budget Status</span>
-                <span className="font-mono font-bold text-[var(--color-positive)]">Healthy (No Cap)</span>
-              </div>
             )}
 
-            {/* Credits Info */}
-            {/* Credits are a balance, not an event: the same neutral row as Budget Status
-                above it, rather than the purple it used to borrow from outside the palette. */}
+            {/* Credits are a balance, not an event: a neutral row, rather than the purple it
+                used to borrow from outside the palette. */}
             {(data.creditsBalanceMc !== undefined && data.creditsBalanceMc !== null) && (
               <div className="flex items-center justify-between rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 text-xs">
                 <span className="text-[var(--color-muted)] font-medium flex items-center gap-1.5">
                   <svg aria-hidden="true" className="w-3.5 h-3.5 shrink-0 text-[var(--color-muted)]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8v13m0-13V6a2 2 0 112 2h-2zm0 0V6a2 2 0 10-2 2h2zm2-2H8m12 5H4v11a2 2 0 002 2h12a2 2 0 002-2V11z" />
                   </svg>
-                  <span>Available Credits</span>
+                  <span>Referral credit</span>
                 </span>
                 <span className="font-mono font-bold text-[var(--color-ink)]">
                   {formatUsd(data.creditsBalanceMc)}

@@ -1,6 +1,5 @@
 "use client";
 
-import Link from "next/link";
 import { useEffect, useState } from "react";
 import {
   api,
@@ -26,6 +25,7 @@ import {
   Th,
   UpgradeRequired,
   focusField,
+  LinkButton,
 } from "@/components/ui";
 import { formatTokens, formatUsd } from "@/lib/format";
 import { useAuth } from "@/lib/auth-context";
@@ -355,13 +355,19 @@ export default function BudgetsPage() {
   const projectsWithBudgets = teams.filter((team) =>
     budgets.some((b) => b.team_id === team.id),
   );
+  // Before the detector has enough history it reports a zero mean and spread. Showing
+  // "Usual daily $0.00 · Deviation 0.0σ" and a full meter next to "not enough history"
+  // (live QA, 2026-10-25) put three made-up-looking numbers beside the sentence that says
+  // there is no baseline yet - so only today's figure and the explanation are shown.
+  const anomalyHasBaseline =
+    anomaly !== null && (anomaly.baseline_mean_mc > 0 || anomaly.baseline_stddev_mc > 0);
 
   return (
     <>
       <SectionHeader
         eyebrow="Governance"
         title="Budgets and spend alerts"
-        description="The organisation ceiling bounds everything under it. Each project can carry its own cap, and each person inside a project their own token share - all evaluated before a request reaches a provider, so a hard limit costs nothing to enforce."
+        description="The organisation ceiling bounds everything under it. Each project can carry its own cap, and each person inside a project their own token share. Limits are checked before a request reaches a provider."
       />
 
       {error && (
@@ -376,8 +382,14 @@ export default function BudgetsPage() {
           className="mb-6 p-5"
         >
           <div className="flex flex-wrap items-start gap-3">
+            {/* "Spend normal" beside "not enough history" (live QA) claimed a verdict
+                the detector cannot make yet. */}
             <Badge tone={anomaly.is_anomalous ? "warn" : "neutral"}>
-              {anomaly.is_anomalous ? "Unusual spend" : "Spend normal"}
+              {anomaly.is_anomalous
+                ? "Unusual spend"
+                : anomalyHasBaseline
+                  ? "Spend normal"
+                  : "Not enough history"}
             </Badge>
             <div className="min-w-0 flex-1">
               <p className="text-xs font-medium leading-relaxed text-[var(--color-muted)]">
@@ -392,48 +404,57 @@ export default function BudgetsPage() {
                     {formatUsd(anomaly.observed_mc)}
                   </dd>
                 </div>
-                <div>
-                  <dt className="text-[10px] font-bold uppercase tracking-wider text-[var(--color-muted-light)]">
-                    Usual daily
-                  </dt>
-                  <dd className="font-mono text-sm font-bold text-[var(--color-muted)]">
-                    {formatUsd(anomaly.baseline_mean_mc)}
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-[10px] font-bold uppercase tracking-wider text-[var(--color-muted-light)]">
-                    Deviation
-                  </dt>
-                  <dd className="font-mono text-sm font-bold text-[var(--color-muted)]">
-                    {anomaly.z_score.toFixed(1)}&sigma;
-                  </dd>
-                </div>
+                {anomalyHasBaseline && (
+                  <>
+                    <div>
+                      <dt className="text-[10px] font-bold uppercase tracking-wider text-[var(--color-muted-light)]">
+                        Usual daily
+                      </dt>
+                      <dd className="font-mono text-sm font-bold text-[var(--color-muted)]">
+                        {formatUsd(anomaly.baseline_mean_mc)}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[10px] font-bold uppercase tracking-wider text-[var(--color-muted-light)]">
+                        Deviation
+                      </dt>
+                      <dd className="font-mono text-sm font-bold text-[var(--color-muted)]">
+                        {anomaly.z_score.toFixed(1)}&sigma;
+                      </dd>
+                    </div>
+                  </>
+                )}
               </dl>
-              <div className="mt-4 max-w-xs">
-                <DisclosureMeter
-                  label="Today vs. usual daily spend"
-                  tone={anomaly.is_anomalous ? "pending" : "verdict"}
-                  committedPct={
-                    anomaly.observed_mc > 0
-                      ? Math.min(100, (Math.min(anomaly.observed_mc, anomaly.baseline_mean_mc) / anomaly.observed_mc) * 100)
-                      : 100
-                  }
-                  reservedPct={
-                    anomaly.observed_mc > anomaly.baseline_mean_mc
-                      ? ((anomaly.observed_mc - anomaly.baseline_mean_mc) / anomaly.observed_mc) * 100
-                      : 0
-                  }
-                />
-                <p className="mt-1 text-[10px] text-[var(--color-muted-light)]">
-                  Solid = normal range. Hatched = spend above the usual baseline.
-                </p>
-              </div>
+              {anomalyHasBaseline && (
+                <div className="mt-4 max-w-xs">
+                  <DisclosureMeter
+                    label="Today vs. usual daily spend"
+                    tone={anomaly.is_anomalous ? "pending" : "verdict"}
+                    committedPct={
+                      anomaly.observed_mc > 0
+                        ? Math.min(100, (Math.min(anomaly.observed_mc, anomaly.baseline_mean_mc) / anomaly.observed_mc) * 100)
+                        : 100
+                    }
+                    reservedPct={
+                      anomaly.observed_mc > anomaly.baseline_mean_mc
+                        ? ((anomaly.observed_mc - anomaly.baseline_mean_mc) / anomaly.observed_mc) * 100
+                        : 0
+                    }
+                  />
+                  <p className="mt-1 text-[10px] text-[var(--color-muted-light)]">
+                    Solid = normal range. Hatched = spend above the usual baseline.
+                  </p>
+                </div>
+              )}
             </div>
           </div>
         </Card>
       )}
 
-      {failure ? null : canWrite ? (
+      {/* The form waits for the load: its scope list is built from the projects and
+          people it fetches, and offering it half-filled invited a budget on the wrong
+          scope. */}
+      {loading || failure ? null : canWrite ? (
         <Card className="mb-8 p-5">
           <form onSubmit={handleCreate} className="space-y-4">
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -562,7 +583,7 @@ export default function BudgetsPage() {
             <svg className="w-4 h-4 shrink-0 text-[var(--color-muted-light)]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v2h8z" />
             </svg>
-            <span>Read-only view: Only organization owners and admins can configure budgets and spending ceilings.</span>
+            <span>Read-only: only an organisation owner or admin can set or remove budgets.</span>
           </div>
         </Card>
       )}
@@ -584,19 +605,14 @@ export default function BudgetsPage() {
           title="No budgets set"
           description={
             canWrite
-              ? "Spend is currently uncapped. A monthly organisation budget is the single cheapest piece of protection you can add - it costs nothing to enforce and turns an unbounded bill into a bounded one."
-              : "Spend is currently uncapped. An owner or admin can add a monthly organisation budget - it costs nothing to enforce and turns an unbounded bill into a bounded one."
+              ? "Spend is currently uncapped. A monthly organisation budget puts an upper bound on the bill."
+              : "Spend is currently uncapped. An owner or admin can add a monthly organisation budget to put an upper bound on the bill."
           }
           action={
             canWrite ? (
               <Button onClick={() => focusField("limit")}>Set a monthly budget</Button>
             ) : (
-              <Link
-                href="/team"
-                className="inline-flex items-center justify-center rounded-xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] px-5 py-2.5 text-xs font-bold text-[var(--color-ink)]"
-              >
-                See who can
-              </Link>
+              <LinkButton href="/team" variant="secondary">See who can</LinkButton>
             )
           }
         />

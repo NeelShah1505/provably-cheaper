@@ -14,8 +14,9 @@
  * - `signed_out` - 401: the session ended; the next step is signing in again.
  * - `unreachable` - `fetch` itself rejected (a `TypeError`): the gateway could not be
  *   reached at all; retrying is the next step.
- * - `error` - anything else; the gateway's own message is already client-safe
- *   (`AegisError::client_message`), so it is shown, with a retry.
+ * - `error` - anything else, with a retry. A 4xx's own message is client-safe
+ *   (`AegisError::client_message`) and specific, so it is shown; a 5xx gets the page's
+ *   sentence plus "try again", since its body is generic.
  *
  * Duck-typed on `{ status, type, message }` rather than importing `ApiError`, so it has no
  * imports and `lib/load-failure.test.mjs` can load it directly.
@@ -66,14 +67,15 @@ export function describeLoadFailure(caught: unknown, fallback: string): LoadFail
           "Your role in this organisation doesn't include this. An owner or admin can change your role on Projects & People.",
       };
     }
+    // A server-side failure says what failed, in the page's own words, whatever the body
+    // carried: the gateway's 5xx sentence ("An internal error occurred. If this persists,
+    // contact support with the request id.") named neither the page nor a request id the
+    // dashboard ever shows.
+    if (caught.status >= 500) {
+      return { kind: "error", message: `${fallback} The service had a problem - try again in a moment.` };
+    }
     if (!message || STATUS_ONLY.test(message)) {
-      return {
-        kind: "error",
-        message:
-          caught.status >= 500
-            ? `${fallback} The service had a problem - try again in a moment.`
-            : fallback,
-      };
+      return { kind: "error", message: fallback };
     }
     return { kind: "error", message };
   }

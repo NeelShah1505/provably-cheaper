@@ -459,7 +459,7 @@ function StageCacheLookup({ result, tier }: { result: string; tier: number }) {
       <div className="mt-2 text-xs font-bold text-[var(--color-ink)]">
         Result: <span className="font-mono">{result}</span>
         {tier === 0 && " - forwarding to routing engine"}
-        {tier > 0 && " - served instantly, zero upstream cost"}
+        {tier > 0 && " - served from the cache, no provider call"}
       </div>
     </div>
   );

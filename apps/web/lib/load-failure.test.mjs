@@ -57,15 +57,21 @@ test("an unreachable gateway (fetch TypeError) is retryable and says so plainly"
   assert.doesNotMatch(failure.message, /Failed to fetch/);
 });
 
-test("a gateway error message is client-safe and shown as is", () => {
+test("a 4xx gateway message is client-safe and specific, so it is shown as is", () => {
+  const failure = describeLoadFailure(
+    apiError(400, "invalid_request", "start must be before end"),
+    FALLBACK,
+  );
+  assert.deepEqual(failure, { kind: "error", message: "start must be before end" });
+});
+
+test("a 5xx names the page that failed instead of the gateway's generic sentence", () => {
   const failure = describeLoadFailure(
     apiError(500, "internal_error", "An internal error occurred. If this persists, contact support with the request id."),
     FALLBACK,
   );
-  assert.deepEqual(failure, {
-    kind: "error",
-    message: "An internal error occurred. If this persists, contact support with the request id.",
-  });
+  assert.equal(failure.kind, "error");
+  assert.equal(failure.message, "Could not load budgets. The service had a problem - try again in a moment.");
 });
 
 test("a status-only placeholder (non-JSON proxy error) becomes the page's own sentence", () => {

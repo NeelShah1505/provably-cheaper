@@ -15,16 +15,19 @@ import {
 } from "recharts";
 import {
   api,
-  ApiError,
   type DailyUsageRow,
   type TeamUsageRow,
   type Team,
   type UsageSummaryResponse,
 } from "@/lib/api";
 import {
+  AccessNotice,
+  Button,
   Card,
   EmptyState,
   ErrorState,
+  LoadFailureState,
+  LoadingState,
   ProjectTabs,
   SavingsBreakdownBar,
   SectionHeader,
@@ -32,7 +35,9 @@ import {
   TableShell,
   Td,
   Th,
+  LinkButton,
 } from "@/components/ui";
+import { FirstKeyAction } from "@/components/first-key-action";
 import {
   formatCount,
   formatPercent,
@@ -40,6 +45,8 @@ import {
   formatUsd,
 } from "@/lib/format";
 import { useAuth } from "@/lib/auth-context";
+import { formatUsdTooltip, usdTickFormatter } from "@/lib/chart-format";
+import { describeLoadFailure, type LoadFailure } from "@/lib/load-failure";
 
 const MICRO_CENTS_PER_USD = 1_000_000;
 
@@ -79,7 +86,12 @@ export default function AnalyticsPage() {
   // serves either scope.
   const [summary, setSummary] = useState<UsageSummaryResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [failure, setFailure] = useState<LoadFailure | null>(null);
+  // An owner/admin whose project comparison failed to load sees that failure in its own
+  // section - not the "owner and admin view" note meant for people without the role.
+  const [projectsFailed, setProjectsFailed] = useState(false);
+  // Bumped by "Try again": re-runs the load without a full page reload.
+  const [attempt, setAttempt] = useState(0);
 
   // Fetched once: the project list doesn't change while a range is being adjusted, and an
   // org with no team-management feature simply gets an empty list and no filter control.
@@ -93,6 +105,8 @@ export default function AnalyticsPage() {
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
+    setFailure(null);
+    setProjectsFailed(false);
 
     const end = new Date();
     const start = new Date(end.getTime() - days * 24 * 60 * 60 * 1000);
@@ -104,7 +118,10 @@ export default function AnalyticsPage() {
       // A lead may read the series but not the org-wide comparison. Swallowing the
       // rejection here keeps the page useful for them instead of failing the whole view.
       canWrite
-        ? api.analyticsProjects(startIso, endIso).catch(() => null)
+        ? api.analyticsProjects(startIso, endIso).catch(() => {
+            if (!cancelled) setProjectsFailed(true);
+            return null;
+          })
         : Promise.resolve(null),
       (teamId
         ? api.projectUsage(teamId, startIso, endIso)
@@ -116,21 +133,18 @@ export default function AnalyticsPage() {
         setSeries(daily.days);
         setProjects(byProject?.projects ?? null);
         setSummary(summaryResponse);
-        setError(null);
         setLoading(false);
       })
       .catch((caught: unknown) => {
         if (cancelled) return;
-        setError(
-          caught instanceof ApiError ? caught.message : "Could not load analytics.",
-        );
+        setFailure(describeLoadFailure(caught, "Could not load analytics."));
         setLoading(false);
       });
 
     return () => {
       cancelled = true;
     };
-  }, [days, teamId, canWrite]);
+  }, [days, teamId, canWrite, attempt]);
 
   // Days with no traffic come back absent, not zero. Filling them here rather than on the
   // gateway keeps the API honest about what it actually recorded, while the chart still
@@ -181,6 +195,7 @@ export default function AnalyticsPage() {
       saved,
       requests,
       tokens,
+      activeDays,
       savingsPercent: baseline > 0 ? (saved / baseline) * 100 : 0,
       dailyAverage: activeDays > 0 ? Math.round(spend / activeDays) : 0,
     };
@@ -212,7 +227,7 @@ export default function AnalyticsPage() {
         description={
           selectedProjectName
             ? `Daily spend, savings and traffic for ${selectedProjectName}.`
-            : "Complete insight across the organisation - daily spend, savings, cache performance, and how each project compares."
+            : "Daily spend, savings and traffic across the organisation, cache hit rate, and how each project compares."
         }
         action={
           <select
@@ -237,25 +252,32 @@ export default function AnalyticsPage() {
         </div>
       )}
 
-      {error ? (
-        <ErrorState message={error} />
+      {failure ? (
+        <LoadFailureState failure={failure} onRetry={() => setAttempt((n) => n + 1)} />
       ) : loading ? (
-        <Card>
-          <p className="px-6 py-10 text-center text-sm text-[var(--color-muted-light)]">
-            Loading…
-          </p>
-        </Card>
+        <LoadingState label="Loading analytics…" rows={5} />
       ) : series.length === 0 ? (
-        <Card>
-          <EmptyState
-            title="No traffic in this period"
-            description={
-              teamId
-                ? "This project has no recorded requests in the selected range. Try a longer range, or “All projects”."
-                : "Once requests flow through the gateway, this page fills in day by day."
-            }
-          />
-        </Card>
+        <EmptyState
+          title="No traffic in this period"
+          description={
+            teamId
+              ? "This project has no recorded requests in the selected range. Try a longer range, or “All projects”."
+              : "Once requests flow through the gateway, this page fills in day by day."
+          }
+          action={
+            teamId ? (
+              <Button variant="secondary" onClick={() => setTeamId("")}>
+                Show all projects
+              </Button>
+            ) : days < 90 ? (
+              <Button variant="secondary" onClick={() => setDays(90)}>
+                Show the last 90 days
+              </Button>
+            ) : (
+              <FirstKeyAction />
+            )
+          }
+        />
       ) : (
         <>
           <div className="mb-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
@@ -273,12 +295,14 @@ export default function AnalyticsPage() {
                   ? formatPercent(summary.derived.cache_hit_rate)
                   : "-"
               }
-              sublabel="served free, no provider call"
+              sublabel="answered from cache, no provider call"
             />
+            {/* Averaged over the days that had traffic (the series has no row for a
+                quiet day), so the sublabel says which days it divides by. */}
             <Stat
               label="Daily average"
               value={formatUsd(totals.dailyAverage)}
-              sublabel={`${formatTokens(totals.tokens)} tokens total`}
+              sublabel={`over ${formatCount(totals.activeDays)} day${totals.activeDays === 1 ? "" : "s"} with traffic · ${formatTokens(totals.tokens)} tokens`}
             />
           </div>
 
@@ -306,8 +330,7 @@ export default function AnalyticsPage() {
               Spend and savings by day
             </h3>
             <p className="mt-1 text-xs text-[var(--color-muted-light)]">
-              Quiet days are shown as zero rather than skipped, so the shape of the week is
-              honest.
+              Days without traffic are plotted as zero rather than skipped.
             </p>
             <div className="mt-6 h-72">
               <ResponsiveContainer width="100%" height="100%">
@@ -333,7 +356,10 @@ export default function AnalyticsPage() {
                     fontSize={11}
                     tickLine={false}
                     axisLine={false}
-                    tickFormatter={(value: number) => `$${Number(value).toFixed(2)}`}
+                    tickFormatter={usdTickFormatter(
+                      Math.max(0, ...chartData.map((d) => Math.max(d.spentUsd, d.savedUsd))),
+                    )}
+                    width={72}
                   />
                   <Tooltip
                     cursor={{ fill: "var(--color-surface)" }}
@@ -344,10 +370,7 @@ export default function AnalyticsPage() {
                       fontSize: "12px",
                     }}
                     labelStyle={{ color: "var(--color-ink)" }}
-                    formatter={(value, name) => [
-                      `$${Number(value).toFixed(4)}`,
-                      name,
-                    ]}
+                    formatter={(value, name) => [formatUsdTooltip(value), name]}
                   />
                   <Legend wrapperStyle={{ fontSize: "12px" }} iconType="square" iconSize={8} />
                   <Area
@@ -362,8 +385,8 @@ export default function AnalyticsPage() {
                     type="monotone"
                     dataKey="savedUsd"
                     name="Saved"
-                    stroke="var(--color-accent)"
-                    fill="var(--color-accent-bg)"
+                    stroke="var(--color-positive)"
+                    fill="var(--color-positive-bg)"
                     strokeWidth={1.5}
                   />
                 </AreaChart>
@@ -430,20 +453,24 @@ export default function AnalyticsPage() {
               How spend is distributed across every project, for this period - regardless
               of which project is selected above.
             </p>
-            {!canWrite || projects === null ? (
-              <Card>
-                <p className="px-6 py-8 text-center text-sm text-[var(--color-muted-light)]">
-                  Comparing every project&rsquo;s spend is an owner and admin view. Your own
-                  project&rsquo;s figures are in the chart above - pick it from the tabs.
-                </p>
-              </Card>
+            {!canWrite ? (
+              <AccessNotice
+                title="An owner and admin view"
+                message="Comparing every project's spend needs the owner or admin role. Your own project's figures are in the chart above - pick it from the tabs."
+              />
+            ) : projectsFailed || projects === null ? (
+              <ErrorState
+                message="Could not load the project comparison. The figures above are unaffected."
+                onRetry={() => setAttempt((n) => n + 1)}
+              />
             ) : projectRows.length === 0 ? (
-              <Card>
-                <EmptyState
-                  title="No project activity"
-                  description="No requests were attributed to any project in this period."
-                />
-              </Card>
+              <EmptyState
+                title="No project activity"
+                description="No requests were attributed to any project in this period. Assign API keys to projects to see spend split by project here."
+                action={
+                  <LinkButton href="/team" variant="secondary">Go to Projects &amp; People</LinkButton>
+                }
+              />
             ) : (
               <TableShell>
                 <thead>

@@ -18,7 +18,10 @@ import {
   SectionHeader,
   Stat,
 } from "@/components/ui";
+import { FirstKeyAction } from "@/components/first-key-action";
+import { useAuth } from "@/lib/auth-context";
 import { describeLoadFailure, type LoadFailure } from "@/lib/load-failure";
+import { chipModels } from "@/lib/model-chips";
 import {
   formatCount,
   formatPercent,
@@ -37,7 +40,11 @@ import { SmartRoutingGuideModal } from "@/components/smart-routing-guide";
  * Showing the gross figure as the headline would be the small dishonesty that makes
  * everything else on the page suspect.
  */
+/** How many model chips the overview shows before collapsing the rest into a link. */
+const CHIP_LIMIT = 12;
+
 export default function DashboardPage() {
+  const { canWrite } = useAuth();
   const [org, setOrg] = useState<OrgResponse | null>(null);
   const [usage, setUsage] = useState<UsageSummaryResponse | null>(null);
   const [providers, setProviders] = useState<ProviderCredential[]>([]);
@@ -86,7 +93,12 @@ export default function DashboardPage() {
   }
 
   if (loading) {
-    return <LoadingState label="Loading overview…" rows={4} />;
+    return (
+      <>
+        <SectionHeader title="Overview" />
+        <LoadingState label="Loading overview…" rows={4} />
+      </>
+    );
   }
 
   if (failure) {
@@ -101,7 +113,9 @@ export default function DashboardPage() {
   const summary = usage?.summary;
   const derived = usage?.derived;
   const hasTraffic = (summary?.requests ?? 0) > 0;
-  const reachableModels = models.filter((m) => m.is_reachable);
+  const reachableModels = models.filter((m) => m.is_reachable && m.is_active);
+  const shownChips = chipModels(models).slice(0, CHIP_LIMIT);
+  const feePercent = ((org?.organization.savings_share_bp ?? 0) / 100).toFixed(0);
 
   const providerLabels: Record<string, string> = {
     openai: "OpenAI",
@@ -140,7 +154,7 @@ export default function DashboardPage() {
               <circle cx="12" cy="12" r="10" />
               <path d="M12 16v-4M12 8h.01" />
             </svg>
-            How Smart Routing Works
+            How routing works
           </button>
         }
       />
@@ -156,14 +170,14 @@ export default function DashboardPage() {
       <Card className="mb-6 p-5">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--color-line)] pb-3.5">
           <div className="flex items-center gap-2.5">
-            <span className="flex h-3 w-3 rounded-full bg-[var(--color-positive)] animate-pulse" />
+            <span aria-hidden="true" className="flex h-3 w-3 shrink-0 rounded-full bg-[var(--color-positive)] motion-safe:animate-pulse" />
             <div>
-              <h3 className="text-sm font-bold text-[var(--color-ink)] flex items-center gap-2">
-                Active Providers & Available Models
-                <Badge tone="success">{reachableModels.length} Models Reachable</Badge>
+              <h3 className="text-sm font-bold text-[var(--color-ink)] flex flex-wrap items-center gap-2">
+                Providers and models
+                <Badge tone="success">{reachableModels.length} models reachable</Badge>
               </h3>
               <p className="mt-0.5 text-xs text-[var(--color-muted-light)]">
-                Models accessible with your BYOK keys across your organization. Click any model ID to copy for Cline, Cursor, or your SDKs.
+                Models your organisation can route to now. Click a model ID to copy it into Cline, Cursor or your SDK.
               </p>
             </div>
           </div>
@@ -172,7 +186,7 @@ export default function DashboardPage() {
               href="/providers"
               className="rounded-lg border border-[var(--color-line-dark)] bg-[var(--color-surface2)] px-3 py-1.5 font-mono text-xs font-semibold text-[var(--color-ink)] hover:border-[var(--color-ink)] hover:bg-[var(--color-surface)] shadow-[1px_1px_0_var(--shadow-color)] transition-all"
             >
-              Configure Providers ({providers.length}) →
+              {canWrite ? "Configure providers" : "Providers"} ({providers.length}) →
             </Link>
           </div>
         </div>
@@ -182,7 +196,7 @@ export default function DashboardPage() {
           <span className="text-xs font-mono font-medium text-[var(--color-muted)]">Connected:</span>
           {providers.length === 0 ? (
             <span className="text-xs font-mono text-[var(--color-muted-light)]">
-              No BYOK keys connected yet (routing on shared fallbacks). Add a key in <Link href="/providers" className="underline text-[var(--color-accent)]">Providers</Link> to unlock full model access.
+              No provider keys connected yet, so requests run on Aegis&rsquo;s shared keys. {canWrite ? "Add" : "An owner or admin can add"} your own in <Link href="/providers" className="underline text-[var(--color-accent)]">Providers</Link> to reach the full model range.
             </span>
           ) : (
             providers.map((p) => (
@@ -202,17 +216,18 @@ export default function DashboardPage() {
           )}
         </div>
 
-        {/* Reachable Models Quick Chips */}
-        {reachableModels.length > 0 && (
+        {/* Current models to copy (lib/model-chips.ts): active, reachable chat models,
+            no dated snapshots, flagship first. The full list is one link away. */}
+        {shownChips.length > 0 && (
           <div className="mt-4">
-            <div className="mb-2 flex items-center justify-between text-xs text-[var(--color-muted-light)]">
-              <span className="font-mono text-[11px]">Ready-to-Route Models (1-Click Copy):</span>
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs text-[var(--color-muted-light)]">
+              <span className="font-mono text-[11px]">Current models - click to copy</span>
               <Link href="/models" className="font-mono text-[11px] text-[var(--color-accent)] hover:underline">
-                View pricing ledger for all {reachableModels.length} models →
+                All {reachableModels.length} models and prices →
               </Link>
             </div>
             <div className="flex flex-wrap gap-1.5">
-              {reachableModels.slice(0, 16).map((m) => {
+              {shownChips.map((m) => {
                 const isCopied = copiedModelId === m.model_id;
                 return (
                   <button
@@ -220,10 +235,10 @@ export default function DashboardPage() {
                     type="button"
                     onClick={() => handleCopy(m.model_id)}
                     title={`Click to copy "${m.model_id}" into your client`}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--color-line)] bg-[var(--color-surface)] px-2.5 py-1 font-mono text-[11px] text-[var(--color-ink)] shadow-[1px_1px_0_var(--shadow-color)] hover:border-[var(--color-ink)] transition-colors cursor-pointer"
+                    className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-[var(--color-line)] bg-[var(--color-surface)] px-2.5 py-1 text-left font-mono text-[11px] text-[var(--color-ink)] shadow-[1px_1px_0_var(--shadow-color)] hover:border-[var(--color-ink)] transition-colors cursor-pointer"
                   >
-                    <span className="font-bold">{m.model_id}</span>
-                    <span className="text-[10px] text-[var(--color-muted)]">
+                    <span className="min-w-0 break-all font-bold">{m.model_id}</span>
+                    <span className="shrink-0 whitespace-nowrap text-[10px] text-[var(--color-muted)]">
                       · {formatUsd(m.blended_per_mtok_mc)}/M
                     </span>
                     {isCopied ? (
@@ -241,12 +256,12 @@ export default function DashboardPage() {
                   </button>
                 );
               })}
-              {reachableModels.length > 16 && (
+              {reachableModels.length > shownChips.length && (
                 <Link
-                  href="/providers"
+                  href="/models"
                   className="inline-flex items-center rounded-md border border-[var(--color-line)] bg-[var(--color-surface2)] px-2 py-1 font-mono text-[11px] font-bold text-[var(--color-accent)] hover:underline"
                 >
-                  +{reachableModels.length - 16} more reachable models…
+                  +{reachableModels.length - shownChips.length} more in the catalogue
                 </Link>
               )}
             </div>
@@ -255,20 +270,11 @@ export default function DashboardPage() {
       </Card>
 
       {!hasTraffic ? (
-        <Card>
-          <EmptyState
-            title="No requests yet"
-            description="Point a client at the gateway and your first request will appear here within seconds, along with what it cost and what it saved."
-            action={
-              <Link
-                href="/keys"
-                className="inline-block rounded-[var(--radius)] bg-[var(--color-accent)] px-3 py-1.5 text-sm font-medium text-[var(--color-surface)]"
-              >
-                Create an API key
-              </Link>
-            }
-          />
-        </Card>
+        <EmptyState
+          title="No requests yet"
+          description="Point a client at the gateway with an Aegis API key, and each request appears here with what it cost and what it saved."
+          action={<FirstKeyAction />}
+        />
       ) : (
         <>
           {/* The headline: what the customer kept, after our fee. */}
@@ -276,58 +282,58 @@ export default function DashboardPage() {
             <Stat
               label="Net Saved"
               value={formatUsdCompact(derived?.customer_net_mc ?? 0)}
-              sublabel={`after Aegis ${((org?.organization.savings_share_bp ?? 0) / 100).toFixed(0)}% performance fee`}
+              sublabel={`after the ${feePercent}% Aegis fee`}
               accent
             />
             <Stat
               label="Actual Spend"
               value={formatUsdCompact(summary?.actual_cost_mc ?? 0)}
-              sublabel={`vs ${formatUsd(summary?.baseline_cost_mc ?? 0)} unoptimized baseline`}
+              sublabel={`vs ${formatUsd(summary?.baseline_cost_mc ?? 0)} on the models requested`}
             />
             <Stat
               label="Total Requests"
               value={formatCount(summary?.requests ?? 0)}
-              sublabel={`${formatPercent(derived?.cache_hit_rate ?? 0)} served via 0ms cache`}
+              sublabel={`${formatPercent(derived?.cache_hit_rate ?? 0)} served from cache`}
             />
             <Stat
               label="Cost Reduction"
               value={formatPercent(derived?.savings_percent ?? 0)}
-              sublabel="total budget saved"
+              sublabel="vs. the models requested"
             />
           </div>
 
           {/* The full arithmetic, unaggregated. Anyone can check it. */}
           <Card className="mt-6 p-6">
             <h3 className="text-sm font-medium text-[var(--color-ink)]">
-              Financial Optimization & Savings Ledger
+              Savings ledger
             </h3>
             <p className="mt-1 text-xs text-[var(--color-muted-light)]">
-              Verifiable accounting of cost reduction across semantic caching, intelligent model routing, and prompt compression.
+              The arithmetic behind the net saving, summed from per-request records over the last 30 days. Savings &amp; ROI breaks it down by routing, caching and compression.
             </p>
 
             <dl className="mt-5 space-y-3">
               <LedgerRow
-                label="Unoptimized Baseline Cost (what requests would cost on requested frontier models)"
+                label="Baseline (what the requests would have cost on the models requested)"
                 value={formatUsd(summary?.baseline_cost_mc ?? 0)}
               />
               <LedgerRow
-                label="Actual Provider Spend (direct upstream charges on your BYOK keys)"
+                label="Actual provider spend (what the models that served them cost)"
                 value={`− ${formatUsd(summary?.actual_cost_mc ?? 0)}`}
               />
               <div className="border-t border-[var(--color-line)] pt-3">
                 <LedgerRow
-                  label="Gross Savings Avoided (total optimization delta)"
+                  label="Gross savings"
                   value={formatUsd(summary?.gross_savings_mc ?? 0)}
                   emphasis
                 />
               </div>
               <LedgerRow
-                label={`Aegis Software Fee (${((org?.organization.savings_share_bp ?? 0) / 100).toFixed(0)}% performance share)`}
+                label={`Aegis fee (${feePercent}% of gross savings)`}
                 value={`− ${formatUsd(summary?.aegis_fee_mc ?? 0)}`}
               />
               <div className="border-t border-[var(--color-line)] pt-3">
                 <LedgerRow
-                  label="Your Net Bottom-Line Savings"
+                  label="Your net saving"
                   value={formatUsd(derived?.customer_net_mc ?? 0)}
                   emphasis
                   accent

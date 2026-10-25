@@ -92,6 +92,26 @@ by `lib/load-failure.ts` into the right thing: `UpgradeRequired` for a 403
 `ErrorState` (`role="alert"`, a plain sentence, a *Try again* that re-requests) for
 everything else — never raw error text, and never an empty state under a failed load.
 
+Four rules that go with them (live QA 2026-10-25):
+
+- **One `<h1>` per page, in every state.** `SectionHeader` renders it; render it in the
+  loading, failed and gated branches too. Sections inside a page use `h3`.
+- **Don't ask for what the role can't read.** A writer-only endpoint (email settings, the
+  audit log, the org-wide project and member rollups) is requested only when
+  `useAuth().canWrite`; everyone else gets the `AccessNotice` straight away, not a 403 in
+  the console.
+- **A supplementary section fails on its own.** When a page's main data loaded but one
+  section's call failed (chargeback on Billing, the audit card on Security, the project
+  comparison on Analytics), that section shows its own `ErrorState` with a retry; it must
+  not fall back to its empty state.
+- **No frame around a frame.** `EmptyState`, `LoadingState` and `TableShell` draw their own
+  border; don't wrap them in a `Card`.
+
+`e2e/smoke.spec.ts` checks the shared rules on every nav page for an owner and a member at
+390px and 1440px against a mocked gateway (`e2e/mock-gateway.ts`): one `h1`, no sideways
+scroll, no CSP violation, no writer-only request from a member, plus the no-gateway error,
+an empty state and a failed load with its retry.
+
 ### Gotcha: text color depends on what's behind it, not what the text says
 
 Anything that sits directly on the desk with no paper card behind it should use the

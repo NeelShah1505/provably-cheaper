@@ -29,6 +29,7 @@ import {
   TableShell,
   Td,
   Th,
+  LinkButton,
 } from "@/components/ui";
 import { AllocationMeters } from "@/components/allocation-meters";
 import { formatRelative, formatTokens, formatUsd } from "@/lib/format";
@@ -355,21 +356,13 @@ export default function ProjectPage() {
   if (notFound) {
     return (
       <>
-        <SectionHeader
-          title="Project not found"
-          description="Either this project does not exist, or you have not been added to it yet. Ask an organisation admin or owner to add you to this project."
-        />
+        <SectionHeader title="Project not found" />
         <EmptyState
           icon="lock"
-          title="Nothing to show"
-          description="Ask an organisation admin or owner to add you to this project, or select a project you belong to."
+          title="This project doesn't exist, or you aren't in it"
+          description="Ask an organisation owner or admin to add you to it, or open a project you belong to."
           action={
-            <Link
-              href="/team"
-              className="inline-flex items-center justify-center rounded-xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-ink)] px-5 py-2.5 text-xs font-bold text-[var(--color-surface)]"
-            >
-              Back to Projects &amp; People
-            </Link>
+            <LinkButton href="/team">Back to Projects &amp; People</LinkButton>
           }
         />
       </>

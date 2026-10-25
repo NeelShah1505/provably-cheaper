@@ -136,6 +136,11 @@ export function Card({
 }
 
 /**
+ * The page title, and the page's only `<h1>`: screen-reader users jump between pages by
+ * heading, and the live dashboard (2026-10-25) had no `<h1>` on any page because this was
+ * an `<h2>`. Render it exactly once per page, in every state (loading, failed, gated) -
+ * a page that is still loading is still that page. Sections inside a page use `h3`.
+ *
  * Always used bare, directly on the dashboard's desk - never inside a paper card. Its
  * text colors are therefore the `*-on-desk` trio, not `--color-ink`. If this ever gets
  * used inside a `Card`, it will need a `variant` prop instead.
@@ -159,9 +164,9 @@ export function SectionHeader({
             {eyebrow}
           </div>
         )}
-        <h2 className="font-serif text-2xl sm:text-3xl font-semibold tracking-tight text-[var(--color-paper-on-desk)]">
+        <h1 className="font-serif text-2xl sm:text-3xl font-semibold tracking-tight text-[var(--color-paper-on-desk)]">
           {title}
-        </h2>
+        </h1>
         {description && (
           <p className="mt-1 text-sm text-[var(--color-muted-on-desk)] max-w-2xl font-medium leading-relaxed font-sans">
             {description}
@@ -384,7 +389,11 @@ export function Stamp({
   tone?: StampTone;
   className?: string;
 }) {
-  return <span className={`stamp ${STAMP_TONES[tone]} ${className}`}>{children}</span>;
+  // nowrap: a two-word stamp ("cache · exact") broke onto two lines inside its own border
+  // in the narrow Routing column of Request Logs.
+  return (
+    <span className={`stamp whitespace-nowrap ${STAMP_TONES[tone]} ${className}`}>{children}</span>
+  );
 }
 
 /**
@@ -411,9 +420,12 @@ export function AttributionChip({
   label: string;
   className?: string;
 }) {
+  // A block-level box, not inline-flex: `truncate` only draws its ellipsis on a block
+  // container. As a centred flex row a long id overflowed both edges and was clipped to
+  // "EMINI-FLASH-LATES" with no ellipsis (Request Logs, live QA 2026-10-25).
   return (
     <span
-      className={`inline-flex max-w-[120px] truncate items-center justify-center gap-1 rounded-full px-2.5 py-0.5 text-center text-[10px] font-mono font-bold uppercase tracking-wider ${ATTRIBUTION_STYLES[actor]} ${className}`}
+      className={`inline-block max-w-[120px] truncate rounded-full px-2.5 py-0.5 align-middle text-left text-[10px] font-mono font-bold uppercase tracking-wider ${ATTRIBUTION_STYLES[actor]} ${className}`}
       title={label}
     >
       {label}
@@ -750,14 +762,7 @@ export function LoadFailureState({
       return (
         <ErrorState
           message={failure.message}
-          action={
-            <Link
-              href="/login"
-              className="inline-flex items-center justify-center rounded-xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-ink)] px-5 py-2.5 text-xs font-bold text-[var(--color-surface)]"
-            >
-              Sign in again
-            </Link>
-          }
+          action={<LinkButton href="/login">Sign in again</LinkButton>}
         />
       );
     default:
@@ -779,10 +784,15 @@ export function TableShell({
   tableClassName?: string;
 }) {
   return (
+    // `relative` on both boxes: a `sr-only` header cell ("Actions") is absolutely
+    // positioned, and without a positioned ancestor its containing block is the page, so
+    // `overflow` here never clipped it - it sat at the table's far right edge and made the
+    // whole page scroll sideways at phone width (/budgets 70px, /team 7px in the live QA).
+    // The scrollbar stays visible: hiding it left no sign that a wide table scrolls.
     <div
-      className={`w-full overflow-hidden rounded-2xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] shadow-[3px_3px_0_var(--shadow-color)] ${className}`}
+      className={`relative w-full overflow-hidden rounded-2xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] shadow-[3px_3px_0_var(--shadow-color)] ${className}`}
     >
-      <div className="w-full overflow-x-auto scrollbar-none">
+      <div className="relative w-full overflow-x-auto">
         <table className={`w-full border-collapse text-xs sm:text-sm ${tableClassName}`}>
           {children}
         </table>
@@ -889,6 +899,32 @@ export function Button({
     >
       {children}
     </button>
+  );
+}
+
+/**
+ * A navigation that looks like a `Button` - the next action from an empty state ("Create
+ * an API key") is a link to another page, and should be a real link (middle-click, open
+ * in new tab, announced as a link) rather than a button that calls `router.push`.
+ */
+export function LinkButton({
+  href,
+  children,
+  variant = "primary",
+  className = "",
+}: {
+  href: string;
+  children: ReactNode;
+  variant?: ButtonVariant;
+  className?: string;
+}) {
+  return (
+    <Link
+      href={href}
+      className={`inline-flex items-center justify-center gap-2 rounded-xl px-5 py-2.5 text-xs transition-all duration-150 ${BUTTON_VARIANTS[variant]} ${className}`}
+    >
+      {children}
+    </Link>
   );
 }
 
