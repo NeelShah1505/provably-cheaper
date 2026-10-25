@@ -51,8 +51,12 @@ Every OpenAI, Anthropic and Google model was re-read against the providers' own 
 | `apps/gateway/src/metering/pricing.rs` (`with_seed_data`, `cache_rates_for`, `long_context_tier_for`, `RETIRED_MODEL_IDS`) | What a fresh install bills, and what the database is unioned with | unit tests `metering::pricing::official_prices::*` load the JSON |
 | `model_pricing` (migration `0027_correct_provider_prices_2026_10_25.sql`) | What production bills | DB-backed tests `pq001_*` in `apps/gateway/tests/security_regressions.rs` |
 
-Rows created by model discovery (the provider-credential test) carry an `UNVERIFIED`
-source and a placeholder price until someone verifies them. Find them with:
+Model discovery (the provider-credential test) writes a row for every id a provider's
+`/models` lists that has no current row. A dated snapshot of a verified model
+(`gpt-5.4-mini-2026-03-17`, `claude-haiku-4-5-20251001`) gets that model's verified prices.
+Any other id gets a placeholder price and an `UNVERIFIED` source: inactive for OpenAI,
+Anthropic and Google (callable by name, never offered or routed), active for the other
+providers. Discovery never changes an existing row (PQ-015). Find the active ones with:
 
 ```bash
 psql "$DATABASE_URL" -c "SELECT model_id, input_cost_per_mtok_mc, output_cost_per_mtok_mc
@@ -60,6 +64,19 @@ psql "$DATABASE_URL" -c "SELECT model_id, input_cost_per_mtok_mc, output_cost_pe
 ```
 
 Price or retire every row it returns before a customer's traffic reaches that model.
+
+Inactive rows are never offered or routed, but a request that names one is still billed
+at its stored price. Migration 0027 deactivated every OpenAI, Anthropic and Google row no
+sheet price applies to (previews, Gemma, TTS, Lyria, image and legacy completion models,
+and ids such as `openai/chat-latest`) and left its stored price as it was. List them, and
+price the ones a customer might name, with:
+
+```bash
+psql "$DATABASE_URL" -c "SELECT model_id, input_cost_per_mtok_mc, output_cost_per_mtok_mc, source
+  FROM model_pricing WHERE effective_to IS NULL AND NOT is_active
+    AND provider IN ('openai', 'anthropic', 'google')
+    AND source NOT LIKE '%verified 2026-10-25%' ORDER BY provider, model_id;"
+```
 
 ---
 
@@ -110,8 +127,11 @@ Traps that have caught people before:
   Check a new model does not report them somewhere new, as Gemini's
   `thoughtsTokenCount` does.
 - **Floating names** (`gemini-flash-latest`) change model without a price change on the
-  sheet. Alias them to the pinned model the provider serves
-  (`PricingTable::register_default_aliases`) instead of pricing them.
+  sheet. Make each a price alias of the pinned model the provider documents
+  (`metering::pricing::PRICE_ALIASES`, and the migration's price-alias table): it is sent
+  upstream exactly as requested and billed at every price of its target. Never make it an
+  ordinary alias (`PricingTable::register_default_aliases`), which changes the model
+  that is dispatched.
 - **Promotional prices.** GPT-5.6 Sol's $4/$20 is "available at least through November 21,
   2026". Re-check it after that date.
 - **Batch, flex and priority tiers** are not applicable; the gateway serves Standard.
@@ -210,9 +230,10 @@ curl -s -X POST -H "Authorization: Bearer <admin token>" \
 ```
 
 The reload applies only to the replica it lands on; call it on each replica. Then confirm
-what is served. `GET /api/admin/pricing` lists every active row with its cached-input
-price, cache-write price, long-context band and source, plus `loaded_at`, `loaded_from`
-and `unverified_count`. `GET /v1/models` shows customers the same prices under each
+what is served. `GET /api/admin/pricing` lists every row the gateway can bill, inactive
+ones flagged `is_active: false`, with its cached-input price, cache-write price,
+long-context band and source, plus `loaded_at`, `loaded_from`, `active_count` and
+`unverified_count` (active rows only). `GET /v1/models` shows customers the same prices under each
 model's `aegis` object.
 
 ### 7. Record it

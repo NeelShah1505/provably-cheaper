@@ -182,13 +182,23 @@ Google prints these on the price sheet today. The table does not apply them on t
 
 ### Floating and deprecated names
 
-| Name | What Google serves today | Aegis resolves it to |
-|---|---|---|
-| `gemini-flash-latest` | `gemini-3.5-flash` (changelog 2026-05-19), which Google routes to `gemini-3.6-flash` (2026-10-08) | `google/gemini-3.6-flash` |
-| `gemini-pro-latest` | last documented target `gemini-3-pro-preview` (2026-01-21), shut down 2026-03-09 with `gemini-3.1-pro-preview` as its replacement. **Google documents no newer target.** | `google/gemini-3.1-pro-preview` (ASSUMPTION, PQ-004) |
-| `gemini-3.7-flash` | routed to `gemini-3.8-flash` | `google/gemini-3.8-flash` |
-| `gemini-3.5-flash` | routed to `gemini-3.6-flash` | `google/gemini-3.6-flash` |
-| `gemini-flash` (an Aegis shorthand) | n/a | `google/gemini-3.8-flash` (was the retired 2.5 Flash) |
+Aegis sends each of these to Google exactly as the caller wrote it. Only the bill follows
+another model's prices (a *price alias*, `metering::pricing::PRICE_ALIASES`): an ordinary
+alias would change the model Google is asked for, and Google documents no current target
+for some of them (CLAUDE.md rule 4). None is offered in `/v1/models` or chosen by the
+router.
+
+| Name | What Google serves today | Aegis sends | Billed as |
+|---|---|---|---|
+| `gemini-flash-latest` | `gemini-3.5-flash` (changelog 2026-05-19), which Google routes to `gemini-3.6-flash` (2026-10-08) | `gemini-flash-latest` | `google/gemini-3.6-flash` |
+| `gemini-pro-latest` | last documented target `gemini-3-pro-preview` (2026-01-21), shut down 2026-03-09 with `gemini-3.1-pro-preview` as its replacement. **Google documents no newer target.** | `gemini-pro-latest` | `google/gemini-3.1-pro-preview` (ASSUMPTION, PQ-004) |
+| `gemini-flash-lite-latest` | not documented | `gemini-flash-lite-latest` | `google/gemini-3.5-flash-lite`, the dearer current Flash-Lite |
+| `gemini-3.5-flash` | routed to `gemini-3.6-flash` | `gemini-3.5-flash` | `google/gemini-3.6-flash` |
+| `gemini-3.7-flash` | routed to `gemini-3.8-flash` | `gemini-3.7-flash` | its own row, $0.75 / $3.75 (retired in Aegis, so never offered) |
+
+`gemini-flash` is different: it is an Aegis shorthand no provider serves, so it is an
+ordinary alias. Aegis serves and bills it as `google/gemini-3.8-flash` (it was the retired
+2.5 Flash).
 
 Not added: Gemini Live, TTS, Transcribe, image (Nano Banana), Omni Flash video and
 Robotics models (not chat completions), and `gemini-embedding-2` ($0.20 text). The
@@ -197,8 +207,8 @@ semantic cache embeds locally or on OpenAI's embedding models.
 ## What could not be verified
 
 - **`gemini-pro-latest`'s current target.** It is not documented anywhere on Google's
-  site, so the alias is pinned to the documented replacement of its last documented target
-  (above).
+  site, so Aegis sends the name as requested and bills it at the price of the documented
+  replacement of its last documented target (above).
 - **The OpenAI embedding models' input limit** (8,191 tokens in the seed). Their model
   pages show only the price, so the figure is carried over unchanged.
 - **The context windows of retired Claude Opus 4.1 and Claude 3.5 Haiku.** Their prices
