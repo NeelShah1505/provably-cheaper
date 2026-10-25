@@ -19,6 +19,13 @@ Run from the repository root. Every step must pass; report exact counts, never "
    npm run lint && npm run typecheck && npm test && npm run build
    npm run check:headers                          # needs no NEXT_PUBLIC_* set, like CI
    npx playwright test                            # browser E2E against the build
+   # The configuration production runs, as CI's web-https job and GitLab's web_checks
+   # check it: an https site (HSTS, upgrade-insecure-requests) and a gateway on its own
+   # origin (connect-src names it exactly). NEXT_PUBLIC_* values are inlined at build
+   # time, so this is a rebuild; run it after Playwright, which tests the build above.
+   NEXT_PUBLIC_SITE_URL=https://aegis.example.com \
+     NEXT_PUBLIC_AEGIS_API_URL=https://api.aegis.example.com \
+     sh -c 'npm run build && npm run check:headers'
    npm audit --audit-level=high
    ```
 3. Pillars: run the `run-evals` skill; no headline regression without a recorded reason.

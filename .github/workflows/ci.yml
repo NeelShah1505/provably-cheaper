@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [main, master]
 
+# Read-only token for every job. Nothing here pushes, comments or publishes, and `npm ci`
+# and the builds run third-party install scripts, which should never hold a token that
+# can write to the repository (the default can be write-all).
+permissions:
+  contents: read
+
 # A new push to the same branch makes the previous run irrelevant.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
