@@ -71,8 +71,11 @@ pub fn build_body(request: &NormalizedRequest, model: &str) -> serde_json::Value
         // `max_tokens` keeps its meaning — the answer — and thinking gets room on top,
         // billed only when used.
         let bare = model.rsplit('/').next().unwrap_or(model);
-        let limit = if is_thinking_model(bare) {
-            max_tokens.saturating_add(super::REASONING_ALLOWANCE_TOKENS)
+        let limit = if thinks_by_default(bare) {
+            // Never above the API's accepted range (1..=65536 for 2.5+ and 3.x).
+            max_tokens
+                .saturating_add(super::REASONING_ALLOWANCE_TOKENS)
+                .min(GEMINI_MAX_OUTPUT_TOKENS.max(max_tokens))
         } else {
             max_tokens
         };
@@ -138,6 +141,19 @@ fn sanitize_gemini_schema(val: &mut serde_json::Value) {
         _ => {}
     }
 }
+/// The largest `maxOutputTokens` Gemini 2.5+ and 3.x accept.
+const GEMINI_MAX_OUTPUT_TOKENS: u32 = 65_536;
+
+/// Whether a Gemini model thinks unless told not to, and so needs the reasoning allowance.
+///
+/// Narrower than [`is_thinking_model`] (which picks the longer timeout for anything that
+/// *can* think): Google's thinking guide lists 2.5 Flash-Lite as "Default Thinking: Off",
+/// so for it the caller's `max_tokens` already bounds the answer alone (hotfix final
+/// review).
+pub fn thinks_by_default(bare: &str) -> bool {
+    is_thinking_model(bare) && !bare.starts_with("gemini-2.5-flash-lite")
+}
+
 /// Gemini models that think by default: 2.5 and later, and the `-latest` aliases that
 /// point at them.
 pub fn is_thinking_model(bare: &str) -> bool {
@@ -457,7 +473,11 @@ mod tests {
                 "{model}"
             );
         }
-        for model in ["gemini-2.0-flash", "gemini-1.5-pro"] {
+        for model in [
+            "gemini-2.0-flash",
+            "gemini-1.5-pro",
+            "gemini-2.5-flash-lite",
+        ] {
             assert_eq!(
                 build_body(&request, model)["generationConfig"]["maxOutputTokens"],
                 400,

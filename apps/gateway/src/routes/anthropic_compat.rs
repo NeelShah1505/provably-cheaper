@@ -600,7 +600,7 @@ async fn stream_messages(
     // PII redaction first, before compression and before any cache tier sees the
     // request (LQ-023/LQ-024, A-031).
     let mut request = request;
-    let policy =
+    let (policy, redact_pii) =
         crate::routes::openai_compat::apply_pii_policy(state, auth_context, &mut request, hint)
             .await;
 
@@ -611,6 +611,9 @@ async fn stream_messages(
         crate::engine::compressor::CompressorConfig::default()
     };
     let compression = crate::engine::compressor::compress(&mut request, &compressor_config);
+    if redact_pii {
+        crate::engine::pii::redact_request_pii(&mut request);
+    }
 
     // Exact cache: tiered lookup (L1 in-process → L2 Redis → L3 durable) for streaming
     let request_fingerprint = crate::cache::fingerprint::compute(&request, auth_context.org_id);

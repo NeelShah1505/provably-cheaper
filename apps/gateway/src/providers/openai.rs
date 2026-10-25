@@ -403,6 +403,31 @@ pub fn is_reasoning_model(native: &str) -> bool {
     o_series || gpt_five_onward
 }
 
+/// The largest completion OpenAI's reasoning models accept (o3/o4-mini: 100,000).
+const OPENAI_REASONING_MAX_OUTPUT_TOKENS: u64 = 100_000;
+
+/// Whether `native` is an OpenAI reasoning model that will reason on this request — the
+/// condition under which it gets the reasoning allowance. For budget projections.
+pub fn reasons_by_default_for(native: &str, effort: Option<&serde_json::Value>) -> bool {
+    is_reasoning_model(native) && reasons_by_default(native, effort)
+}
+
+/// Whether an OpenAI reasoning model will actually reason on this request.
+///
+/// `reasoning_effort: "none"` turns it off, and GPT-5.1 and 5.2 default to `none` when the
+/// caller says nothing (OpenAI's model pages); for those the reasoning allowance would only
+/// loosen the caller's bound on the answer (hotfix final review).
+fn reasons_by_default(model: &str, effort: Option<&serde_json::Value>) -> bool {
+    match effort.and_then(|v| v.as_str()) {
+        Some("none") => false,
+        Some(_) => true,
+        None => {
+            let id = model.to_ascii_lowercase();
+            !(id.starts_with("gpt-5.1") || id.starts_with("gpt-5.2"))
+        }
+    }
+}
+
 /// Rewrite a chat body into the shape OpenAI's reasoning models accept.
 ///
 /// They reject `max_tokens` ("use max_completion_tokens instead") and non-default
@@ -414,17 +439,22 @@ pub fn is_reasoning_model(native: &str) -> bool {
 /// `max_completion_tokens` becomes the smaller of the client's own value and the clamped
 /// `max_tokens`: keeping a larger client value let one request bypass the per-request
 /// token ceiling the budget reservation is sized from (hotfix re-review).
-fn adapt_for_reasoning_model(body: &mut serde_json::Value) {
+fn adapt_for_reasoning_model(body: &mut serde_json::Value, model: &str) {
     let Some(map) = body.as_object_mut() else {
         return;
     };
+    let reasons = reasons_by_default(model, map.get("reasoning_effort"));
     if let Some(clamped) = map.remove("max_tokens").and_then(|v| v.as_u64()) {
         let effective = match map.get("max_completion_tokens").and_then(|v| v.as_u64()) {
             // The caller used the reasoning-aware parameter itself: respected, within the cap.
             Some(client) => client.min(clamped),
             // A classic `max_tokens` sizes the answer; the reasoning gets room on top, or
-            // a routed simple request came back empty (LQ-026, as on Gemini).
-            None => clamped.saturating_add(u64::from(super::REASONING_ALLOWANCE_TOKENS)),
+            // a routed simple request came back empty (LQ-026, as on Gemini). Not when the
+            // model will not reason: then max_tokens alone bounds the answer.
+            None if reasons => clamped
+                .saturating_add(u64::from(super::REASONING_ALLOWANCE_TOKENS))
+                .min(OPENAI_REASONING_MAX_OUTPUT_TOKENS.max(clamped)),
+            None => clamped,
         };
         map.insert("max_completion_tokens".into(), serde_json::json!(effective));
     }
@@ -465,7 +495,7 @@ impl Provider for OpenAiProvider {
         let native = super::native_model_id(self.id(), model);
         let mut body = build_body(request, native);
         if is_reasoning_model(native) {
-            adapt_for_reasoning_model(&mut body);
+            adapt_for_reasoning_model(&mut body, native);
         }
         body
     }
@@ -612,12 +642,7 @@ mod tests {
     fn reasoning_models_get_max_completion_tokens_and_no_sampling_parameters() {
         // OpenAI answers 400 to `max_tokens` or a non-default temperature on these models,
         // and the router can send any request (temperature 0.2 here) to gpt-5-nano.
-        for model in [
-            "openai/gpt-5-nano",
-            "openai/gpt-5.1",
-            "openai/gpt-6-astra",
-            "openai/o3-mini",
-        ] {
+        for model in ["openai/gpt-5-nano", "openai/gpt-6-astra", "openai/o3-mini"] {
             let body = OpenAiProvider.build_body(&request(), model);
             assert_eq!(body["model"], model.trim_start_matches("openai/"));
             assert_eq!(
@@ -628,6 +653,25 @@ mod tests {
             assert!(body.get("max_tokens").is_none(), "{model}");
             assert!(body.get("temperature").is_none(), "{model}");
         }
+        // GPT-5.1 does not reason unless asked (default effort "none"): no allowance, but
+        // still the reasoning-family parameter shape.
+        let body = OpenAiProvider.build_body(&request(), "openai/gpt-5.1");
+        assert_eq!(body["max_completion_tokens"], 256);
+        assert!(body.get("temperature").is_none());
+        let mut high = request();
+        high.extra
+            .insert("reasoning_effort".into(), serde_json::json!("high"));
+        let body = OpenAiProvider.build_body(&high, "openai/gpt-5.1");
+        assert_eq!(
+            body["max_completion_tokens"],
+            256 + super::super::REASONING_ALLOWANCE_TOKENS
+        );
+        // An explicit "none" turns the allowance off for any family.
+        let mut off = request();
+        off.extra
+            .insert("reasoning_effort".into(), serde_json::json!("none"));
+        let body = OpenAiProvider.build_body(&off, "openai/gpt-5-nano");
+        assert_eq!(body["max_completion_tokens"], 256);
         // Everything else keeps the classic parameters.
         for model in ["openai/gpt-4.1", "openai/gpt-4o-mini"] {
             let body = OpenAiProvider.build_body(&request(), model);

@@ -648,7 +648,7 @@ pub async fn execute_with_headroom(
     }
 
     // ---- [5] PII redaction, before any cache tier sees the request ------------------
-    let policy = apply_pii_policy(state, auth, &mut request, hint).await;
+    let (policy, redact_pii) = apply_pii_policy(state, auth, &mut request, hint).await;
 
     // ---- [5a] Exact cache: tiered lookup (L1 in-process → L2 Redis → L3 durable) ----
     // Semantic caching (and the durable tier's promotion) is a Pro/Enterprise feature —
@@ -850,6 +850,9 @@ pub async fn execute_with_headroom(
         CompressorConfig::default()
     };
     let compression = compressor::compress(&mut request, &compressor_config);
+    if redact_pii {
+        crate::engine::pii::redact_request_pii(&mut request);
+    }
     // ---- [6] Routing with Conversation Affinity ----------------------------------
     // `affinity_key` was already computed before the semantic lookup (its
     // same-conversation guard needs the same partition) and is reused here.
@@ -1935,13 +1938,18 @@ fn resolve_usage(response: &NormalizedResponse, request: &NormalizedRequest) -> 
 /// switched on an answer cached from the unredacted request was still served — live QA
 /// got a raw email back from the exact cache with redaction on (LQ-023). Only rules whose
 /// conditions match this request apply (LQ-024; audit A-031 for both).
+///
+/// Returns whether redaction applies, so a path that compresses afterwards redacts again:
+/// compression strips terminal escape codes and collapses whitespace, which can turn text
+/// the first pass could not match into text it can (hotfix final review).
 pub(crate) async fn apply_pii_policy(
     state: &AppState,
     auth: &AuthContext,
     request: &mut NormalizedRequest,
     hint: RoutingHint,
-) -> Option<RoutingPolicy> {
+) -> (Option<RoutingPolicy>, bool) {
     let policy = load_policy(state, auth).await;
+    let mut redact = false;
     if let Some(policy) = policy.as_ref() {
         let context = crate::engine::policy::PolicyContext {
             complexity: None,
@@ -1954,9 +1962,10 @@ pub(crate) async fn apply_pii_policy(
         };
         if policy.redacts_pii_for(&context) {
             crate::engine::pii::redact_request_pii(request);
+            redact = true;
         }
     }
-    policy
+    (policy, redact)
 }
 
 pub(crate) async fn load_policy(state: &AppState, auth: &AuthContext) -> Option<RoutingPolicy> {
@@ -1967,10 +1976,20 @@ pub(crate) async fn load_policy(state: &AppState, auth: &AuthContext) -> Option<
     }
 
     let pool = state.db.as_ref()?;
-    let stored = crate::db::repo::find_active_policy(pool, auth.org_id)
-        .await
-        .ok()
-        .flatten()?;
+    let stored = match crate::db::repo::find_active_policy(pool, auth.org_id).await {
+        Ok(Some(stored)) => stored,
+        Ok(None) => {
+            // Cache "no policy" too: the policy is now read before the cache lookup, so an
+            // org without one would otherwise pay a database round trip on every request,
+            // cache hits included. create_policy/delete_policy invalidate this key.
+            let _ = state
+                .store
+                .set_ex(&cache_key, "[]", std::time::Duration::from_secs(300))
+                .await;
+            return None;
+        }
+        Err(_) => return None,
+    };
 
     let json = stored.rules.to_string();
     // Five-minute TTL: long enough to keep the database out of the hot path, short
@@ -2260,7 +2279,9 @@ async fn stream_chat(
     }
 
     // ---- [5-Streaming] PII redaction, before any cache tier sees the request -------
-    let policy = apply_pii_policy(state, auth_context, &mut request, hint).await;
+    // stream_chat compresses before this point, so this single pass already sees the
+    // compressed text; no second pass is needed here.
+    let (policy, _) = apply_pii_policy(state, auth_context, &mut request, hint).await;
 
     // ---- [5a-Streaming] Exact cache: tiered lookup, replayed as SSE -----------------
     // Over 80% of agent and IDE traffic is streaming; before this, streaming requests
@@ -3332,7 +3353,7 @@ mod tests {
     use crate::db::repo::KeyContext;
     use crate::providers::mock::{MockBehavior, MockProvider};
     use crate::providers::ProviderRegistry;
-    use crate::types::{ModelTier, ToolCallDelta};
+    use crate::types::{Message, ModelTier, Role, ToolCallDelta};
     use std::sync::Arc;
 
     #[test]
@@ -3860,6 +3881,61 @@ mod tests {
             CacheOutcome::Exact,
             "unredacted again, so it matches the entry cached from the raw request"
         );
+    }
+
+    #[tokio::test]
+    async fn redaction_catches_pii_in_parts_colour_codes_and_doubled_spaces() {
+        // Hotfix final review: redacting before compression let PII through in array
+        // content, in terminal-coloured tool output and with doubled spaces.
+        let mock = Arc::new(MockProvider::returning("ok"));
+        let state = test_state(Arc::clone(&mock));
+        let auth = auth_context("pro");
+        set_policy(
+            &state,
+            &auth,
+            r#"[{"when": {}, "then": {"redact_pii": true}}]"#,
+        )
+        .await;
+
+        let parts = Message {
+            role: Role::User,
+            content: Some(crate::types::Content::Parts(vec![serde_json::json!({
+                "type": "text",
+                "text": "My email is priya.kulkarni@fernwood.example  please confirm."
+            })])),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+        };
+        let coloured = Message::text(
+            Role::User,
+            "env: \u{1b}[1mAKIAABCDEFGHIJKLMNOP\u{1b}[0m set",
+        );
+        let spaced = Message::text(
+            Role::User,
+            "card 4111  2222  3333  4444 and ssn 123  45  6789",
+        );
+        for (label, message, secrets) in [
+            ("parts", parts, vec!["priya.kulkarni@fernwood.example"]),
+            ("ansi", coloured, vec!["AKIAABCDEFGHIJKLMNOP"]),
+            ("spaces", spaced, vec!["4111", "6789"]),
+        ] {
+            mock.reset();
+            let request = NormalizedRequest {
+                messages: vec![message],
+                ..NormalizedRequest::simple("mock/mock-premium", "")
+            };
+            execute(&state, &auth, request, RoutingHint::Passthrough)
+                .await
+                .unwrap();
+            let sent = &mock.calls()[0].sent_text;
+            for secret in secrets {
+                assert!(
+                    !sent.contains(secret),
+                    "{label}: {secret} reached the provider: {sent}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
