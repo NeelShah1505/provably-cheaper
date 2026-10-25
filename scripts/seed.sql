@@ -28,8 +28,20 @@
 BEGIN;
 
 -- ============================================================================
--- DEVELOPMENT ORGANISATION
+-- DEVELOPMENT ORGANISATION (local development databases only)
 -- ============================================================================
+--
+-- The account below is a PLATFORM ADMIN whose password is printed in this file, and the
+-- key's plaintext is printed too. Both are on every remote, so on any database other people
+-- can reach they let anyone in, the account as a platform admin (D-022, FA-021). Migration
+-- 0030 revokes the key and disables the account where they already exist, but it runs once,
+-- at the first gateway start, and the deploy runbooks ran this script after that, so the
+-- guard has to live here: without `-v i_am_local_dev=yes` this section is skipped and only
+-- the rest of the script runs, exactly like scripts/dev-demo-accounts.sql.
+--
+--   psql "$DATABASE_URL" -v i_am_local_dev=yes -f scripts/seed.sql
+\if :{?i_am_local_dev}
+SELECT CASE WHEN :'i_am_local_dev' = 'yes' THEN 1 ELSE 1 / 0 END AS confirmed_local_dev;
 
 -- Idempotent: re-running the seed must not create a second copy of everything.
 INSERT INTO users (id, email, name, password_hash, email_verified_at, is_admin)
@@ -44,8 +56,8 @@ VALUES (
     -- was fabricated text, not a real hash of anything, so `dev@aegis.local` with the
     -- documented password had never actually been able to log in. Found live, the first
     -- time this account was used against a real database — not by inspecting the file.
-    -- Development only; this account cannot exist in production because the seed is
-    -- never run there.
+    -- Development only: the runbooks once had operators run this seed on servers, so it
+    -- is now created only behind the local-dev guard above.
     '$argon2id$v=19$m=19456,t=2,p=1$tRLEzu4N8hVf8/YSu877Dg$qGCbZIrgAa69kb6toeKhLxBsHnAnvo8+dCRjo37mkEo',
     NOW(),
     true
@@ -87,6 +99,10 @@ VALUES (
     600
 )
 ON CONFLICT (id) DO NOTHING;
+\echo 'Local development data: Development Org, its owner dev@aegis.local (platform admin) and the development API key.'
+\else
+\echo 'Skipped the development organisation, user and API key: their credentials are published in this file. On a local development database only, pass -v i_am_local_dev=yes.'
+\endif
 
 COMMIT;
 
@@ -95,9 +111,6 @@ DO $$
 BEGIN
     RAISE NOTICE '';
     RAISE NOTICE 'Seed complete.';
-    RAISE NOTICE '  Organisation: Development Org (pro plan)';
-    RAISE NOTICE '  User:         dev@aegis.local';
-    RAISE NOTICE '  API key:      aegis_sk_devdevdevdevdevdevdevdevdevdevdevdevdev';
     RAISE NOTICE '';
     RAISE NOTICE 'Pricing: written by the migrations, not by this script. Unverified rows:';
     RAISE NOTICE '  SELECT model_id FROM model_pricing';

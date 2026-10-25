@@ -113,6 +113,20 @@ models their providers have shut down.
 **Then follow "Verify the database" in `docs/runbooks/pricing-update.md`.** No active row
 may carry `UNVERIFIED`; price or retire any that does before customer traffic reaches it.
 
+#### The first owner signs up
+
+No account exists yet, and none is seeded: `scripts/seed.sql` creates its development
+organisation, user and API key only when run with `-v i_am_local_dev=yes`, because their
+credentials are published in this repository (decision D-022). Never pass that flag here.
+Instead, the first owner signs up through the dashboard (`/signup`), which creates their
+account and an organisation they own. Platform admin (`/api/admin/*`, every organisation's
+data) is never granted through the API; grant it to that one account in the database:
+
+```bash
+docker exec -i aegis-postgres psql -U aegis aegis \
+  -c "UPDATE users SET is_admin = true WHERE email = 'you@your-company.com';"
+```
+
 ### 7. Verify
 
 ```bash
