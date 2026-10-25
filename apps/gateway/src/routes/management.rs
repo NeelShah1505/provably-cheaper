@@ -920,6 +920,10 @@ async fn do_create_key(
     )
     .await?;
     mark_revealable(&context, reveal_enabled, &mut key);
+    // What was actually stored, not what was offered: `create_api_key` re-reads the setting
+    // under the organisation's row lock and drops the copy if reveal was turned off after
+    // the read above (audit A-008). The warning and the audit line must say what is true.
+    let recoverable = key.encrypted_key.is_some();
 
     audit(
         state,
@@ -934,7 +938,7 @@ async fn do_create_key(
             // will produce — not just that a key appeared.
             "assigned_to_user_id": assignee,
             // Whether anything recoverable was kept (audit A-008).
-            "recoverable_copy": stored_copy.is_some(),
+            "recoverable_copy": recoverable,
         })),
     )
     .await;
@@ -947,7 +951,7 @@ async fn do_create_key(
         serde_json::json!({
             "key": generated.plaintext,
             "metadata": key,
-            "warning": new_key_warning(stored_copy.is_some()),
+            "warning": new_key_warning(recoverable),
         }),
     ))
 }
@@ -1044,8 +1048,9 @@ pub async fn get_key(
 /// Decrypt and return a key's stored copy (audit A-008). Every condition below must hold,
 /// checked before anything is decrypted:
 ///
-/// 1. The organisation allows key reveal — off by default; when off, no copy is kept and
-///    the answer is `key_reveal_disabled` whatever older rows may still hold.
+/// 1. The organisation allows key reveal — off by default; when off, new keys keep no copy
+///    and the answer is `key_reveal_disabled`, whatever copies older rows may still hold
+///    (legacy ones survive until an owner turns reveal off explicitly, which purges them).
 /// 2. The caller passes [`reveal_permitted`]: signed in, and the key's assignee — or, for
 ///    a shared key, an owner or admin.
 /// 3. A copy exists.
@@ -1422,26 +1427,11 @@ pub async fn update_org(
 
         // Owner/admin only, like everything on this route (`require_writer`), and recorded
         // on its own audit line: it decides whether any API key in the organisation can
-        // ever be read back (audit A-008).
+        // ever be read back (audit A-008). The repository writes that line in the same
+        // transaction as the change, so the change never lands unrecorded.
         if let Some(allow) = request.allow_key_reveal {
-            let purged = repo::set_allow_key_reveal(pool, context.org_id, allow).await?;
+            repo::set_allow_key_reveal(pool, context.org_id, allow, context.user_id).await?;
             org.allow_key_reveal = Some(allow);
-            audit(
-                &state,
-                &context,
-                if allow {
-                    "org.key_reveal_enabled"
-                } else {
-                    "org.key_reveal_disabled"
-                },
-                "organization",
-                Some(org.id),
-                Some(serde_json::json!({
-                    "allow_key_reveal": allow,
-                    "purged_key_copies": purged,
-                })),
-            )
-            .await;
         }
 
         // Enabling zero retention must not leave previously cached responses readable.
@@ -1475,11 +1465,17 @@ pub async fn update_org(
 }
 
 /// `GET /api/org/settings/email`
+///
+/// Never returns a secret (audit A-056): `has_password` and `has_api_key` say whether the
+/// SMTP password and the Resend key are configured and readable, nothing more. The
+/// dashboard shows a placeholder for a stored secret and sends a new one only when it is
+/// retyped.
 pub async fn get_email_settings(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match async {
         let context = require_writer(&state, &headers).await?;
         let pool = state.db()?;
-        let db_settings = repo::get_org_email_settings(pool, context.org_id).await?;
+        let db_settings =
+            repo::get_org_email_settings(pool, state.config.master_keys(), context.org_id).await?;
 
         let (
             configured,
@@ -1637,7 +1633,19 @@ pub struct UpdateEmailSettingsRequest {
     pub resend_api_key: Option<String>,
 }
 
+/// A secret field from the email settings form: `Some` only when a new value was typed.
+/// Empty, or the masked placeholder the dashboard shows for a stored secret, means "keep
+/// what is stored": the form never holds the stored value, because it is never sent one.
+fn replacement_secret(submitted: Option<String>) -> Option<String> {
+    submitted
+        .map(|secret| secret.trim().to_string())
+        .filter(|secret| !secret.is_empty() && !secret.contains('•'))
+}
+
 /// `POST /api/org/settings/email`
+///
+/// The SMTP password and Resend key are sealed under the organisation's tenant key before
+/// they are stored, and a secret not retyped keeps its stored value (audit A-056).
 pub async fn save_email_settings(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1653,30 +1661,19 @@ pub async fn save_email_settings(
             ));
         }
 
-        let existing = repo::get_org_email_settings(pool, context.org_id).await?;
-
-        // Merge password and api key so masked placeholders or empty strings preserve previous secret
-        let smtp_password = match request.smtp_password {
-            Some(p) if !p.trim().is_empty() && !p.contains('•') => Some(p.trim().to_string()),
-            _ => existing.as_ref().and_then(|e| e.smtp_password.clone()),
-        };
-        let resend_api_key = match request.resend_api_key {
-            Some(k) if !k.trim().is_empty() && !k.contains('•') => Some(k.trim().to_string()),
-            _ => existing.as_ref().and_then(|e| e.resend_api_key.clone()),
-        };
-
         let settings = repo::OrgEmailSettings {
             provider: Some(request.provider.clone()),
             smtp_host: request.smtp_host.filter(|s| !s.trim().is_empty()),
             smtp_port: request.smtp_port,
             smtp_username: request.smtp_username.filter(|s| !s.trim().is_empty()),
-            smtp_password,
+            smtp_password: replacement_secret(request.smtp_password),
             smtp_secure: request.smtp_secure.filter(|s| !s.trim().is_empty()),
             from_email: request.from_email.filter(|s| !s.trim().is_empty()),
-            resend_api_key,
+            resend_api_key: replacement_secret(request.resend_api_key),
         };
 
-        repo::save_org_email_settings(pool, context.org_id, &settings).await?;
+        repo::save_org_email_settings(pool, state.config.master_keys(), context.org_id, &settings)
+            .await?;
 
         audit(
             &state,
@@ -1690,6 +1687,9 @@ pub async fn save_email_settings(
                 "smtp_port": settings.smtp_port,
                 "smtp_username": settings.smtp_username,
                 "from_email": settings.from_email,
+                // Which credential changed, never what it is.
+                "smtp_password_replaced": settings.smtp_password.is_some(),
+                "resend_api_key_replaced": settings.resend_api_key.is_some(),
             })),
         )
         .await;
@@ -5995,6 +5995,12 @@ pub async fn list_key_requests(State(state): State<AppState>, headers: HeaderMap
 /// `POST /api/key-requests/:id/approve`
 ///
 /// Org admin approves a request, minting the key assigned to the member.
+///
+/// The approver sees the new key's plaintext only when no recoverable copy was stored
+/// (key reveal off), because then this response is the only place it will ever appear and
+/// someone has to hand it over. When a copy was stored, `api_key` is `null`: the key is the
+/// requester's, they reveal it from their own Keys page, and handing it to the approver as
+/// well would let an owner or admin act as that member, the harm A-008 closed.
 pub async fn approve_key_request(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -6058,7 +6064,8 @@ pub async fn approve_key_request(
             let generated = crypto::generate_api_key();
             // A copy only if the organisation allows reveal, exactly as `create_key`
             // (audit A-008). Without one the approving admin's response below is the only
-            // place this key ever appears, so the dashboard shows it to them to hand over.
+            // place this key ever appears, so the dashboard shows it to them to hand over;
+            // with one, only the requester can read it back.
             let stored_copy = recoverable_copy(&state, context.org_id, reveal_enabled, &generated)?;
 
             let created_key = repo::create_api_key(
@@ -6105,26 +6112,40 @@ pub async fn approve_key_request(
                 "assigned_to": req.user_id,
                 "is_topup": req.api_key_id.is_some(),
                 "budget_mc": key.monthly_budget_mc,
+                // Whether anything recoverable is kept for this key (audit A-008).
+                "recoverable_copy": key.encrypted_key.is_some(),
             })),
         )
         .await;
 
-        let warning = plaintext.as_ref().map(|_| {
-            if key.encrypted_key.is_some() {
-                "Give this key to the person who requested it, or let them reveal it from \
-                 their Keys page; every reveal is recorded in the audit log."
-            } else {
-                "This key is shown once and cannot be retrieved later. Give it to the person \
-                 who requested it now, over a secure channel."
-            }
-        });
+        // Read from the stored row, never from what was offered: `create_api_key` drops the
+        // copy if reveal was turned off between the read above and the insert. A new key
+        // with a copy is the requester's to reveal, so its plaintext stops here.
+        let (api_key, warning) = match plaintext {
+            None => (None, None),
+            Some(_) if key.encrypted_key.is_some() => (
+                None,
+                Some(
+                    "Approved. The key was issued to the person who requested it, and they \
+                     reveal it from their own Keys page; it is not shown to you. Every reveal \
+                     is recorded in the audit log.",
+                ),
+            ),
+            Some(plaintext) => (
+                Some(plaintext),
+                Some(
+                    "This key is shown once and cannot be retrieved later. Give it to the \
+                     person who requested it now, over a secure channel.",
+                ),
+            ),
+        };
 
         Ok::<_, AegisError>(respond(
             StatusCode::OK,
             serde_json::json!({
                 "request": updated,
                 "key": key,
-                "api_key": plaintext,
+                "api_key": api_key,
                 "warning": warning,
             }),
         ))

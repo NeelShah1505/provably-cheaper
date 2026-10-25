@@ -111,13 +111,17 @@ pub enum AegisError {
     #[error("a valid TOTP code is required")]
     TotpRequired,
 
-    /// This organisation keeps no recoverable copies of its API keys, so there is nothing
-    /// to reveal (audit A-008). A 403 with its own type, distinct from `Forbidden`: the
-    /// fix is an org setting, not a different role, and the dashboard says which.
+    /// This organisation has key reveal turned off, so no key can be revealed (audit
+    /// A-008). A 403 with its own type, distinct from `Forbidden`: the fix is an org
+    /// setting, not a different role, and the dashboard says which.
+    ///
+    /// The message says what the setting does, not what is stored: while reveal is off a
+    /// legacy copy from before the setting existed can still be on file (until an owner
+    /// turns reveal off explicitly, which purges it), so "no copy is kept" would be untrue.
     #[error(
-        "API key reveal is turned off for this organisation, so no recoverable copy of a key \
-         is kept: a key is shown once, when it is created. An owner or admin can allow \
-         reveal in Settings; otherwise revoke a lost key and create a new one."
+        "API key reveal is turned off for this organisation, so keys cannot be revealed: a \
+         key is shown once, when it is created. An owner or admin can allow reveal in \
+         Settings; otherwise revoke a lost key and create a new one."
     )]
     KeyRevealDisabled,
 
@@ -574,6 +578,11 @@ mod tests {
         assert_eq!(err.status(), StatusCode::FORBIDDEN);
         assert!(!err.is_our_fault());
         assert!(err.client_message().contains("Settings"));
+        // Legacy copies can still be on file while reveal is off, so the message must not
+        // promise that none is kept.
+        let message = err.client_message().to_lowercase();
+        assert!(!message.contains("no recoverable copy"), "{message}");
+        assert!(!message.contains("is kept"), "{message}");
 
         let body = axum::body::to_bytes(err.into_response().into_body(), usize::MAX)
             .await

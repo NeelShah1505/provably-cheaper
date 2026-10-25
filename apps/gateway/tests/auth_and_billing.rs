@@ -2492,12 +2492,12 @@ async fn clearing_a_keys_scope_returns_it_to_unrestricted_not_a_lockout() {
 /// Team pages answered 500 on the live deployment.
 #[tokio::test]
 async fn lq017_reading_email_settings_an_org_never_saved_is_none_not_an_error() {
-    let Some((_state, pool)) = setup().await else {
+    let Some((state, pool)) = setup().await else {
         return skip("lq017_reading_email_settings_an_org_never_saved_is_none_not_an_error");
     };
     let fixture = create_org(&pool, "lq017").await;
 
-    let settings = repo::get_org_email_settings(&pool, fixture.org_id)
+    let settings = repo::get_org_email_settings(&pool, state.config.master_keys(), fixture.org_id)
         .await
         .expect("an org with no email settings must not be an error");
     assert!(settings.is_none());

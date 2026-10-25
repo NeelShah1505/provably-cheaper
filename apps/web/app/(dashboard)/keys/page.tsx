@@ -110,6 +110,10 @@ export default function KeysPage() {
   const [approvingId, setApprovingId] = useState<string | null>(null);
   const [rejectingId, setRejectingId] = useState<string | null>(null);
   const [rejectReason, setRejectReason] = useState("");
+  // What an approval says when it hands the approver no key: with key reveal on, the new
+  // key is the requester's to reveal from their own Keys page and is never shown to the
+  // approver (audit A-008), so the server's message is the only feedback they get.
+  const [approvalNotice, setApprovalNotice] = useState<string | null>(null);
 
   // ---- Inline Budget Top-Up State (Direct on Key) --------------------------
   const [topupKeyId, setTopupKeyId] = useState<string | null>(null);
@@ -372,10 +376,13 @@ export default function KeysPage() {
     setApprovingId(id);
     try {
       const res = await api.approveKeyRequest(id);
-      // A new key's plaintext is in this response and, unless key reveal is on, nowhere
-      // else ever again: show it to the approver once, like a freshly created key, so it
-      // can be handed to the person who asked for it.
+      // The server sends a new key's plaintext only when it kept no recoverable copy: this
+      // response is then the only place it ever appears, so show it to the approver once,
+      // like a freshly created key, to be handed to the person who asked for it. With key
+      // reveal on, `api_key` is null and the requester reveals the key themselves; only
+      // the server's message is shown (audit A-008).
       if (res.api_key) {
+        setApprovalNotice(null);
         setCreated({
           key: res.api_key,
           metadata: res.key,
@@ -384,6 +391,9 @@ export default function KeysPage() {
         });
         setCopied(false);
         // The panel sits at the top of the page and the Approve button at the bottom.
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      } else if (res.warning) {
+        setApprovalNotice(res.warning);
         window.scrollTo({ top: 0, behavior: "smooth" });
       }
       await load();
@@ -522,6 +532,18 @@ export default function KeysPage() {
         <div className="mb-6">
           <ErrorState message={error} />
         </div>
+      )}
+
+      {/* An approval that handed over no key: the requester reveals it themselves. */}
+      {approvalNotice && (
+        <Card className="mb-6 flex flex-wrap items-center justify-between gap-3 border-[var(--color-positive)] bg-[var(--color-positive-bg)] p-5">
+          <p role="status" className="text-xs font-bold text-[var(--color-positive)]">
+            {approvalNotice}
+          </p>
+          <Button variant="ghost" onClick={() => setApprovalNotice(null)}>
+            Done
+          </Button>
+        </Card>
       )}
 
       {/* The key is shown once. Everything about this panel says so - unless key reveal
