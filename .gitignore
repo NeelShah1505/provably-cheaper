@@ -74,3 +74,6 @@ scratch/
 
 # Agent worktrees (Claude Code workflows create one per parallel task; merged, then removed).
 .claude/worktrees/
+
+# scripts/eval.sh scratch output; dated result folders are committed deliberately
+docs/evals/results/latest/

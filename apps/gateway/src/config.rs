@@ -280,7 +280,10 @@ pub struct Config {
     pub free_tier_monthly_requests: u64,
 
     /// Plan new organisations start on: `free` unless `AEGIS_DEFAULT_PLAN` says otherwise
-    /// (a single-company self-hosted install typically sets `enterprise`).
+    /// (a single-company self-hosted install typically sets `enterprise`). Unlike the
+    /// floor, it is written to each new organisation as its own stored plan, the one billing
+    /// and every gate read. Refused above `free` in staging and prod (`validate`, audit
+    /// A-057), where a paid plan comes only from billing.
     pub default_org_plan: String,
 
     /// The lowest plan every organisation's features and limits are evaluated at
@@ -553,6 +556,25 @@ impl Config {
                  in the cloud product an organisation's plan comes only from billing. Remove \
                  it or set AEGIS_PLAN_FLOOR=free (a self-hosted install sets \
                  AEGIS_ENV=self-hosted)"
+                    .into(),
+            ));
+        }
+        // The same rule for the plan every signup starts on (audit A-057). Worse than a
+        // floor, if anything: a floor is evaluated per request and disappears with the
+        // setting, while the default is written to each new organisation as its stored plan.
+        // A cloud deploy that inherited a self-hosted env file would create every self-serve
+        // signup on a paid plan nobody paid for, and keep them there after the setting was
+        // fixed — A-002 again, by configuration rather than by request body. Anything but
+        // `free` is refused, so a value that somehow skipped `from_env`'s parsing fails
+        // closed too.
+        if matches!(self.environment, Environment::Staging | Environment::Prod)
+            && self.default_org_plan != "free"
+        {
+            return Err(AegisError::Config(
+                "AEGIS_DEFAULT_PLAN (or AEGIS_DEFAULT_ORG_PLAN) above free is not allowed when \
+                 AEGIS_ENV is staging or prod: every signup would start on a paid plan nobody \
+                 paid for. Remove it or set AEGIS_DEFAULT_PLAN=free (a self-hosted install \
+                 sets AEGIS_ENV=self-hosted)"
                     .into(),
             ));
         }
@@ -878,6 +900,55 @@ mod tests {
             assert!(deployable(env, Some(PlanTier::Enterprise))
                 .validate()
                 .is_ok());
+        }
+    }
+
+    /// [`deployable`] with `AEGIS_DEFAULT_PLAN` set, and no floor, so a failure can only
+    /// come from the default plan.
+    fn deployable_with_default_plan(env: Environment, plan: &str) -> Config {
+        let mut config = deployable(env, None);
+        config.default_org_plan = plan.to_string();
+        config
+    }
+
+    #[test]
+    fn a057_a_default_plan_above_free_is_refused_in_staging_and_prod() {
+        // A cloud deploy that inherited a self-hosted env file (AEGIS_DEFAULT_PLAN=
+        // enterprise) used to start, and every self-serve signup became a free Enterprise
+        // org — stored on the org, so it outlives fixing the setting.
+        for env in [Environment::Staging, Environment::Prod] {
+            for plan in ["pro", "team", "enterprise"] {
+                let err = deployable_with_default_plan(env, plan)
+                    .validate()
+                    .expect_err("the cloud must never give signups a paid plan by configuration");
+                assert!(
+                    err.to_string().contains("AEGIS_DEFAULT_PLAN"),
+                    "{env:?} {plan}: {err}"
+                );
+            }
+            assert!(deployable_with_default_plan(env, "free").validate().is_ok());
+            // A value `from_env` would never produce still fails closed rather than slipping
+            // past a comparison against the plans it knows.
+            for odd in ["api", "Enterprise", ""] {
+                assert!(
+                    deployable_with_default_plan(env, odd).validate().is_err(),
+                    "{env:?} {odd:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a057_a_default_plan_above_free_is_accepted_in_dev_and_self_hosted() {
+        // A single-company self-hosted install starts everyone on Enterprise; nothing there
+        // is billed. Dev may do the same to try paid features locally.
+        for env in [Environment::Dev, Environment::SelfHosted] {
+            for plan in ["free", "pro", "team", "enterprise"] {
+                assert!(
+                    deployable_with_default_plan(env, plan).validate().is_ok(),
+                    "{env:?} {plan}"
+                );
+            }
         }
     }
 

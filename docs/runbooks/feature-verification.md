@@ -20,7 +20,9 @@ built yet, however it reads on the website.
 ## 0. Prerequisites
 
 ```bash
-# Terminal 1 — the gateway
+# Terminal 1 — the gateway. AEGIS_ENV is required: unset, the gateway refuses to start.
+# `cp .env.example .env` at the repository root sets it too.
+export AEGIS_ENV=dev
 cd apps/gateway && cargo run --bin aegis-gateway
 
 # Terminal 2 — the dashboard
@@ -41,7 +43,8 @@ WARN workers not started: no database configured
 
 ```bash
 docker compose -f infra/docker-compose.yml up -d   # postgres, redis, qdrant
-export DATABASE_URL="postgres://aegis:aegis@localhost:5432/aegis"
+export AEGIS_ENV=dev
+export DATABASE_URL="postgres://aegis:aegis_dev_password@localhost:5432/aegis"
 export REDIS_URL="redis://localhost:6379"
 export QDRANT_URL="http://localhost:6333"
 cd apps/gateway && cargo run --bin aegis-gateway

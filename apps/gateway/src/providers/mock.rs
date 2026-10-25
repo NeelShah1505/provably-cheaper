@@ -95,6 +95,9 @@ pub struct RecordedCall {
     /// the token circuit breaker's clamp reached the outgoing request, not just the
     /// pipeline's own view of it.
     pub max_tokens: Option<u32>,
+    /// Every message's text as the provider received it — recorded so a test can prove
+    /// what left the gateway, e.g. that PII was redacted before the call (LQ-023).
+    pub sent_text: String,
 }
 
 /// Scriptable in-process provider.
@@ -177,7 +180,7 @@ impl MockProvider {
         model: &str,
         streamed: bool,
         idempotency_key: Option<&str>,
-        max_tokens: Option<u32>,
+        request: &NormalizedRequest,
     ) {
         self.call_count.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut calls) = self.calls.lock() {
@@ -185,7 +188,8 @@ impl MockProvider {
                 model: model.to_string(),
                 streamed,
                 idempotency_key: idempotency_key.map(|k| k.to_string()),
-                max_tokens,
+                max_tokens: request.max_tokens,
+                sent_text: request.all_text(),
             });
         }
     }
@@ -284,7 +288,7 @@ impl Provider for MockProvider {
         timeout: Duration,
         idempotency_key: Option<&str>,
     ) -> Result<NormalizedResponse> {
-        self.record(model, false, idempotency_key, request.max_tokens);
+        self.record(model, false, idempotency_key, request);
         // A real upstream call always suspends at least once. Without this yield the mock
         // answers synchronously, and a caller that loops on it — the runaway re-open A-015
         // found — never gives a test's timeout the chance to fire: the test hangs instead
@@ -399,7 +403,7 @@ impl Provider for MockProvider {
     ) -> Result<ChunkStream> {
         // Measured from dispatch, as `openai::open_stream` measures it.
         let started = tokio::time::Instant::now();
-        self.record(model, true, idempotency_key, request.max_tokens);
+        self.record(model, true, idempotency_key, request);
         // See the same yield in `chat`.
         tokio::task::yield_now().await;
         let stream: ChunkStream = match self.next_outcome() {
