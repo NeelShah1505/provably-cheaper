@@ -4267,12 +4267,14 @@ async fn pq007_the_model_catalogue_publishes_every_billed_price_and_no_retired_m
 // ---------------------------------------------------------------------------------------
 
 /// A loopback OpenAI: `GET /v1/models` lists `listed`; a chat completion for a model in
-/// `missing` gets OpenAI's `404 model_not_found`, any other gets "ok". `calls` records the
-/// model of every chat completion it was sent.
+/// `missing` gets OpenAI's `404 model_not_found`, while `down` is set every other model
+/// gets a `503`, and otherwise "ok". `calls` records the model of every chat completion
+/// it was sent.
 struct ReachFakeOpenAi {
     base_url: String,
     missing: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     calls: Arc<std::sync::Mutex<Vec<String>>>,
+    down: Arc<std::sync::atomic::AtomicBool>,
 }
 
 async fn reach_fake_openai(listed: &[String]) -> ReachFakeOpenAi {
@@ -4282,12 +4284,13 @@ async fn reach_fake_openai(listed: &[String]) -> ReachFakeOpenAi {
     let address = listener.local_addr().expect("bound address");
     let missing = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let listing = serde_json::json!({
         "object": "list",
         "data": listed.iter().map(|id| serde_json::json!({"id": id, "object": "model"}))
             .collect::<Vec<_>>(),
     });
-    let (missing_in, calls_in) = (missing.clone(), calls.clone());
+    let (missing_in, calls_in, down_in) = (missing.clone(), calls.clone(), down.clone());
     let app = axum::Router::new()
         .route(
             "/v1/models",
@@ -4299,11 +4302,21 @@ async fn reach_fake_openai(listed: &[String]) -> ReachFakeOpenAi {
         .route(
             "/v1/chat/completions",
             axum::routing::post(move |Json(body): Json<serde_json::Value>| {
-                let (missing, calls) = (missing_in.clone(), calls_in.clone());
+                let (missing, calls, down) = (missing_in.clone(), calls_in.clone(), down_in.clone());
                 async move {
                     let model = body["model"].as_str().unwrap_or_default().to_string();
                     calls.lock().unwrap().push(model.clone());
-                    if missing.lock().unwrap().contains(&model) {
+                    let is_missing = missing.lock().unwrap().contains(&model);
+                    if !is_missing && down.load(Ordering::SeqCst) {
+                        return axum::response::IntoResponse::into_response((
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(serde_json::json!({"error": {
+                                "message": "The server is overloaded. Please try again later.",
+                                "type": "server_error"
+                            }})),
+                        ));
+                    }
+                    if is_missing {
                         return axum::response::IntoResponse::into_response((
                             StatusCode::NOT_FOUND,
                             Json(serde_json::json!({"error": {
@@ -4333,6 +4346,7 @@ async fn reach_fake_openai(listed: &[String]) -> ReachFakeOpenAi {
         base_url: format!("http://{address}/v1"),
         missing,
         calls,
+        down,
     }
 }
 
@@ -4579,56 +4593,41 @@ async fn lq004_an_org_whose_google_listing_lacks_gemini_2_5_pro_sees_it_not_list
     assert!(!listed.contains(&"google/gemini-3.6-flash".to_string()));
     assert!(!listed.contains(&"google/gemini-2.5-pro".to_string()));
 
-    // The router does not choose what the key cannot call: a request naming 3.6 Flash (no
-    // hint) is served by a model the listing has — the cheapest one at 3.6 Flash's tier or
-    // above, never weaker and never dearer than it needs to be (fix round 2 review: the
-    // "best available" rule served it on 3.1 Pro Preview) — and says why. Google is never
-    // sent 3.6.
-    let request = axum::http::Request::builder()
-        .method("POST")
-        .uri("/v1/chat/completions")
-        .header("authorization", format!("Bearer {key}"))
-        .header("content-type", "application/json")
-        .body(axum::body::Body::from(
-            serde_json::json!({
-                "model": "google/gemini-3.6-flash",
-                "messages": [{"role": "user", "content": "Reply with the word ok."}]
-            })
-            .to_string(),
-        ))
-        .unwrap();
-    let response = build_router(state.clone()).oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let served = pq_header(response.headers(), "x-aegis-model").to_string();
-    let explanation = response
-        .headers()
-        .get("x-aegis-routing-explanation")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .to_string();
-    let mut evidence = aegis_gateway::engine::reachability::Evidence::default();
-    evidence.add_listing(
-        "google",
-        [
-            "gemini-3.8-flash".to_string(),
-            "gemini-3.1-pro-preview".to_string(),
-        ],
-    );
-    let cheapest =
-        reach_cheapest_at_or_above(&state, "google/gemini-3.6-flash", &["google"], &evidence);
-    assert_eq!(served, cheapest, "{explanation}");
-    let pricing = state.pricing();
+    // The router does not choose what the key cannot call: an `auto` request is routed
+    // among the models the listing has, never to 3.6 Flash.
+    let send = |model: &str| {
+        let state = state.clone();
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("authorization", format!("Bearer {key}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::json!({
+                    "model": model,
+                    "messages": [{"role": "user", "content": "Reply with the word ok."}]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        async move {
+            let response = build_router(state).oneshot(request).await.unwrap();
+            let status = response.status();
+            let served = pq_header(response.headers(), "x-aegis-model").to_string();
+            let explanation = response
+                .headers()
+                .get("x-aegis-routing-explanation")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            (status, served, explanation)
+        }
+    };
+    let (status, served, explanation) = send("auto").await;
+    assert_eq!(status, StatusCode::OK, "{explanation}");
     assert!(
-        pricing.get(&served).unwrap().blended_per_mtok()
-            <= pricing
-                .get("google/gemini-3.1-pro-preview")
-                .unwrap()
-                .blended_per_mtok(),
-        "{served} is dearer than the listed alternative: {explanation}"
-    );
-    assert!(
-        explanation.contains("not in the model list google returns"),
-        "{explanation}"
+        ["google/gemini-3.8-flash", "google/gemini-3.1-pro-preview"].contains(&served.as_str()),
+        "{served}: {explanation}"
     );
     assert!(
         paths
@@ -4639,6 +4638,24 @@ async fn lq004_an_org_whose_google_listing_lacks_gemini_2_5_pro_sees_it_not_list
         "{:?}",
         paths.lock().unwrap()
     );
+
+    // A request that names 3.6 Flash is sent to it: a listing can be hours old, and the
+    // caller named the model (CLAUDE.md rule 4). Google's own 404 is what substitutes a
+    // named model (`lq004_a_named_model_the_listing_lacks_is_tried_and_its_404_substitutes_it`);
+    // the listing alone did, with an explanation that was false for a model priced or
+    // granted since the listing was taken (track Q review round 3).
+    let (status, served, explanation) = send("google/gemini-3.6-flash").await;
+    assert_eq!(status, StatusCode::OK, "{explanation}");
+    assert_eq!(served, "google/gemini-3.6-flash", "{explanation}");
+    assert!(
+        !explanation.contains("not in the model list"),
+        "{explanation}"
+    );
+    assert!(paths
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|path| path.contains("gemini-3.6-flash")));
 
     cleanup(&pool, &fixture).await;
 }
@@ -4918,10 +4935,12 @@ async fn lq004_a_named_model_the_keys_cannot_reach_is_served_like_for_like_never
             "lq004_a_named_model_the_keys_cannot_reach_is_served_like_for_like_never_by_a_frontier_model",
         );
     };
-    // Fix round 2 review: an org with OpenAI, Anthropic and Google keys whose Google
-    // listing lacks Gemini 3.6 Flash, or whose OpenAI key was told gpt-4.1 does not exist,
-    // had every non-exact request naming that model served by the most expensive model it
-    // could reach — Fable 5.1 or GPT-6 Astra at $10 / $50 — and billed so.
+    // Fix round 2 review: an org with OpenAI, Anthropic and Google keys whose OpenAI key
+    // was told gpt-4.1 does not exist had every non-exact request naming it served by the
+    // most expensive model it could reach — Fable 5.1 or GPT-6 Astra at $10 / $50 — and
+    // billed so. (A Google listing that lacks a named model no longer substitutes it at
+    // all: the model is tried, track Q review round 3. The listing here still narrows
+    // which Google models can substitute gpt-4.1.)
     let (base, seen) = reach_fake_any_provider().await;
     let state = streaming_state(pool.clone(), |_| {});
     let (fixture, key) = org_with_byok_provider_endpoint(
@@ -4970,16 +4989,10 @@ async fn lq004_a_named_model_the_keys_cannot_reach_is_served_like_for_like_never
         .is_empty());
     }
 
-    for (requested, reason) in [
-        (
-            "google/gemini-3.6-flash",
-            "not in the model list google returns",
-        ),
-        (
-            "openai/gpt-4.1",
-            "does not exist for your organisation's key",
-        ),
-    ] {
+    for (requested, reason) in [(
+        "openai/gpt-4.1",
+        "does not exist for your organisation's key",
+    )] {
         let request = axum::http::Request::builder()
             .method("POST")
             .uri("/v1/chat/completions")
@@ -5021,13 +5034,9 @@ async fn lq004_a_named_model_the_keys_cannot_reach_is_served_like_for_like_never
         }
         assert!(explanation.contains(reason), "{explanation}");
     }
-    // Neither unreachable model was sent upstream.
+    // The model OpenAI said does not exist was not sent upstream.
     let seen = seen.lock().unwrap().clone();
-    assert!(
-        seen.iter()
-            .all(|call| !call.contains("gemini-3.6-flash") && call != "gpt-4.1"),
-        "{seen:?}"
-    );
+    assert!(seen.iter().all(|call| call != "gpt-4.1"), "{seen:?}");
 
     cleanup(&pool, &fixture).await;
 }
@@ -5295,4 +5304,375 @@ async fn a_placeholder_row_another_tenants_key_discovered_is_not_in_this_tenants
     drop(catalogue_lock);
     cleanup(&pool, &owner).await;
     cleanup(&pool, &other).await;
+}
+
+// ---------------------------------------------------------------------------------------
+// Reachability, track Q review round 3: the fallback chain never ends on a model the
+// keys cannot serve, a listing alone never substitutes a named model, listings age out
+// and are refreshed by the health sweep, and nothing unpriced runs on the pooled keys.
+// ---------------------------------------------------------------------------------------
+
+/// One `/v1/chat/completions` request naming `model` with a prompt the router never
+/// downgrades; returns status, the served model, the routing explanation and the body.
+async fn reach_send_complex(
+    state: &AppState,
+    key: &str,
+    model: &str,
+    stream: bool,
+) -> (StatusCode, String, String, String) {
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("authorization", format!("Bearer {key}"))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::json!({
+                "model": model,
+                "messages": [{"role": "user", "content": REACH_COMPLEX_PROMPT}],
+                "stream": stream
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = build_router(state.clone()).oneshot(request).await.unwrap();
+    let status = response.status();
+    let served = response
+        .headers()
+        .get("x-aegis-model")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let explanation = response
+        .headers()
+        .get("x-aegis-routing-explanation")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    (
+        status,
+        served,
+        explanation,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+#[tokio::test]
+async fn lq004_the_fallback_chain_never_ends_on_a_named_model_the_keys_cannot_reach() {
+    let Some(pool) = common::test_pool().await else {
+        return skip("lq004_the_fallback_chain_never_ends_on_a_named_model_the_keys_cannot_reach");
+    };
+    // Track Q review round 3: OpenAI told this org's key that gpt-4.1 does not exist, so a
+    // request naming it is substituted like for like. The chain still ended on gpt-4.1:
+    // during an outage of the substitute (and its alternates) it made one more call, to
+    // a model that 404s, refreshed the 24 h mark, and the client got "model does not
+    // exist" instead of the real 503.
+    let fake = reach_fake_openai(&[]).await;
+    fake.missing.lock().unwrap().insert("gpt-4.1".to_string());
+    let state = streaming_state(pool.clone(), |_| {});
+    let (fixture, key) =
+        org_with_byok_endpoint(&pool, &state, "reach-chain-tail", &fake.base_url).await;
+    let scope = aegis_gateway::engine::reachability::credential_scope(fixture.org_id, true);
+    aegis_gateway::engine::reachability::mark_unavailable(
+        state.store.as_ref(),
+        &scope,
+        "openai/gpt-4.1",
+    )
+    .await;
+    fake.down.store(true, Ordering::SeqCst);
+
+    for stream in [false, true] {
+        fake.calls.lock().unwrap().clear();
+        let (status, _, _, body) =
+            reach_send_complex(&state, &key, "openai/gpt-4.1", stream).await;
+        let calls = fake.calls.lock().unwrap().clone();
+        assert!(!calls.is_empty(), "stream={stream}: the substitute was tried");
+        assert!(
+            calls.iter().all(|model| model != "gpt-4.1"),
+            "stream={stream}: {calls:?}"
+        );
+        assert_ne!(status, StatusCode::OK, "stream={stream}: {body}");
+        assert_ne!(status, StatusCode::NOT_FOUND, "stream={stream}: {body}");
+        assert!(!body.contains("does not exist"), "stream={stream}: {body}");
+    }
+
+    cleanup(&pool, &fixture).await;
+}
+
+#[tokio::test]
+async fn lq004_a_named_model_the_listing_lacks_is_tried_and_its_404_substitutes_it() {
+    let Some(pool) = common::test_pool().await else {
+        return skip("lq004_a_named_model_the_listing_lacks_is_tried_and_its_404_substitutes_it");
+    };
+    // Track Q review round 3 (CLAUDE.md rule 4): a listing can be hours or days old, so a
+    // request naming a model the listing lacks is sent to it. The provider's own 404 marks
+    // it, and from then on a request naming it is served like for like.
+    let fake = reach_fake_openai(&[]).await;
+    fake.missing.lock().unwrap().insert("gpt-4.1".to_string());
+    let state = streaming_state(pool.clone(), |_| {});
+    let (fixture, key) =
+        org_with_byok_endpoint(&pool, &state, "reach-listing-tried", &fake.base_url).await;
+    let pricing = state.pricing();
+    let listed: Vec<String> = pricing
+        .all()
+        .filter(|m| m.provider == "openai" && m.model_id != "openai/gpt-4.1")
+        .map(|m| aegis_gateway::engine::reachability::native_id(m, &pricing).to_string())
+        .collect();
+    repo::record_provider_model_discovery(&pool, fixture.org_id, "openai", &listed)
+        .await
+        .unwrap();
+    let headers = owner_session(&pool, &fixture).await;
+    let entry = reach_catalogue_entry(&state, &headers, "openai/gpt-4.1").await;
+    assert_eq!(entry["unreachable_reason"], "not_listed_by_provider");
+
+    // Named: tried, and OpenAI's answer is what the caller gets.
+    let (status, _, explanation, body) =
+        reach_send_complex(&state, &key, "openai/gpt-4.1", false).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{explanation}: {body}");
+    assert_eq!(fake.calls.lock().unwrap().as_slice(), ["gpt-4.1"]);
+    let scope = aegis_gateway::engine::reachability::credential_scope(fixture.org_id, true);
+    assert!(
+        aegis_gateway::engine::reachability::load_unavailable(state.store.as_ref(), &scope)
+            .await
+            .contains("openai/gpt-4.1")
+    );
+    let entry = reach_catalogue_entry(&state, &headers, "openai/gpt-4.1").await;
+    assert_eq!(entry["is_reachable"], false);
+
+    // Now OpenAI has said so: the next request naming it is substituted, never sent there.
+    fake.calls.lock().unwrap().clear();
+    let (status, served, explanation, body) =
+        reach_send_complex(&state, &key, "openai/gpt-4.1", false).await;
+    assert_eq!(status, StatusCode::OK, "{explanation}: {body}");
+    let mut evidence = aegis_gateway::engine::reachability::Evidence::default();
+    evidence.add_listing("openai", listed.iter().cloned());
+    evidence.unavailable.insert("openai/gpt-4.1".to_string());
+    assert_eq!(
+        served,
+        reach_cheapest_at_or_above(&state, "openai/gpt-4.1", &["openai"], &evidence),
+        "{explanation}"
+    );
+    assert!(
+        explanation.contains("does not exist for your organisation's key"),
+        "{explanation}"
+    );
+    assert!(fake
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|model| model != "gpt-4.1"));
+
+    cleanup(&pool, &fixture).await;
+}
+
+#[tokio::test]
+async fn lq004_a_provider_listing_older_than_a_week_restricts_nothing() {
+    let Some(pool) = common::test_pool().await else {
+        return skip("lq004_a_provider_listing_older_than_a_week_restricts_nothing");
+    };
+    // Track Q review round 3: `discovered_at` was written and never read, so a listing
+    // hid every model priced after the org's last credential test, indefinitely.
+    let fake = reach_fake_openai(&[]).await;
+    let state = streaming_state(pool.clone(), |_| {});
+    let (fixture, key) =
+        org_with_byok_endpoint(&pool, &state, "reach-listing-age", &fake.base_url).await;
+    repo::record_provider_model_discovery(
+        &pool,
+        fixture.org_id,
+        "openai",
+        &["gpt-4o-mini".to_string()],
+    )
+    .await
+    .unwrap();
+    let headers = owner_session(&pool, &fixture).await;
+    let age = |days: i32| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "UPDATE provider_model_discovery
+                 SET discovered_at = NOW() - make_interval(days => $2) WHERE org_id = $1",
+            )
+            .bind(fixture.org_id)
+            .bind(days)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+
+    // Inside the bound the listing narrows reach.
+    age(aegis_gateway::engine::reachability::LISTING_MAX_AGE_DAYS - 1).await;
+    let entry = reach_catalogue_entry(&state, &headers, "openai/gpt-4.1").await;
+    assert_eq!(entry["unreachable_reason"], "not_listed_by_provider");
+    assert!(!reach_listed_ids(&state, Some(&key), "")
+        .await
+        .contains(&"openai/gpt-4.1".to_string()));
+
+    // Past it, it restricts nothing: the model is reachable and offered again.
+    age(aegis_gateway::engine::reachability::LISTING_MAX_AGE_DAYS + 1).await;
+    assert!(repo::list_provider_model_discovery(&pool, fixture.org_id)
+        .await
+        .unwrap()
+        .is_empty());
+    let entry = reach_catalogue_entry(&state, &headers, "openai/gpt-4.1").await;
+    assert_eq!(entry["is_reachable"], true, "{entry}");
+    assert!(reach_listed_ids(&state, Some(&key), "")
+        .await
+        .contains(&"openai/gpt-4.1".to_string()));
+
+    cleanup(&pool, &fixture).await;
+}
+
+#[tokio::test]
+async fn lq004_the_health_sweep_rerecords_the_dispatch_keys_listing_and_no_other_keys() {
+    let Some(pool) = common::test_pool().await else {
+        return skip(
+            "lq004_the_health_sweep_rerecords_the_dispatch_keys_listing_and_no_other_keys",
+        );
+    };
+    // Track Q review round 3: the sweep already GETs every credential's `/models` every
+    // few hours and threw the body away, so only a manual Test ever recorded a listing.
+    let first = reach_fake_openai(&["gpt-4o-mini".to_string(), "gpt-4.1".to_string()]).await;
+    let second = reach_fake_openai(&["gpt-4o-mini".to_string()]).await;
+    let state = streaming_state(pool.clone(), |_| {});
+    let (fixture, _key) =
+        org_with_byok_endpoint(&pool, &state, "reach-sweep-listing", &first.base_url).await;
+    let second_id = reach_add_credential(&pool, &state, &fixture, "openai", &second.base_url).await;
+    // What a Test recorded long ago, before the key gained gpt-4.1.
+    repo::record_provider_model_discovery(
+        &pool,
+        fixture.org_id,
+        "openai",
+        &["gpt-4o-mini".to_string()],
+    )
+    .await
+    .unwrap();
+    let credentials = repo::list_credentials(&pool, fixture.org_id).await.unwrap();
+    let dispatch = credentials.iter().find(|c| c.id != second_id).unwrap();
+    let other = credentials.iter().find(|c| c.id == second_id).unwrap();
+    let listing = || {
+        let pool = pool.clone();
+        async move {
+            let listings = repo::list_provider_model_discovery(&pool, fixture.org_id)
+                .await
+                .unwrap();
+            assert_eq!(listings.len(), 1);
+            listings[0].1.clone()
+        }
+    };
+
+    // The second key is not the one requests go out on: its listing never speaks for
+    // the org, even if the sweep took it for the dispatch key (the write checks).
+    for claimed in [false, true] {
+        let reachable =
+            aegis_gateway::workers::provider_health::sweep_credential(&state, other, claimed)
+                .await;
+        assert_eq!(reachable, Some(true));
+        assert_eq!(listing().await, ["gpt-4o-mini"]);
+    }
+
+    // The dispatch key's sweep replaces the old listing with what it lists now.
+    let reachable =
+        aegis_gateway::workers::provider_health::sweep_credential(&state, dispatch, true).await;
+    assert_eq!(reachable, Some(true));
+    let now = listing().await;
+    assert!(now.contains(&"gpt-4.1".to_string()), "{now:?}");
+    let headers = owner_session(&pool, &fixture).await;
+    let entry = reach_catalogue_entry(&state, &headers, "openai/gpt-4.1").await;
+    assert_eq!(entry["is_reachable"], true, "{entry}");
+
+    cleanup(&pool, &fixture).await;
+}
+
+#[tokio::test]
+async fn pq015_an_unpriced_model_is_refused_on_the_pooled_keys_and_passed_through_on_byok() {
+    let Some(pool) = common::test_pool().await else {
+        return skip(
+            "pq015_an_unpriced_model_is_refused_on_the_pooled_keys_and_passed_through_on_byok",
+        );
+    };
+    // Track Q review round 3: discovery records a newly listed id as "discovered,
+    // unpriced", so the table cannot price it. An organisation on the platform's pooled
+    // keys naming it was served on a key Aegis pays for and metered at $0, past the plan
+    // ceiling and the budget projection. ASSUMPTION (for the founder): refused on the
+    // pool; an organisation on its own keys keeps the passthrough, as it pays its provider.
+    // The mock provider stands in for a pooled provider so no real API is ever called.
+    let mock = Arc::new(aegis_gateway::providers::mock::MockProvider::returning("ok"));
+    let mut registry = aegis_gateway::providers::ProviderRegistry::with_builtins();
+    registry.register(mock.clone());
+    let state = AppState {
+        providers: Arc::new(registry),
+        ..streaming_state(pool.clone(), |config| {
+            config
+                .shared_provider_keys
+                .insert("mock".into(), vec!["pooled-mock-key".into()]);
+        })
+    };
+    let unique = &uuid::Uuid::new_v4().simple().to_string()[..10];
+    let unpriced = format!("mock/discovered-{unique}");
+    assert!(state.pricing().billing_row(&unpriced).is_none());
+
+    // No key of its own: the pooled keys.
+    let pooled = create_org(&pool, "reach-pooled-unpriced").await;
+    let (pooled_key, _) = create_key(&pool, &pooled, "reach-pooled-unpriced").await;
+    for hint in [None, Some("passthrough")] {
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("authorization", format!("Bearer {pooled_key}"))
+            .header("content-type", "application/json");
+        if let Some(hint) = hint {
+            request = request.header("x-aegis-routing-hint", hint);
+        }
+        let response = build_router(state.clone())
+            .oneshot(
+                request
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "model": unpriced,
+                            "messages": [{"role": "user", "content": "hi"}]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "hint {hint:?}");
+        let body = body_json(response).await;
+        assert!(
+            body.to_string().contains("no price on this platform"),
+            "{body}"
+        );
+    }
+    assert_eq!(mock.call_count(), 0, "nothing reached the pooled provider");
+
+    // Its own key for the provider: passed through as named, billed nothing rather than
+    // a made-up price (PQ-006).
+    let (byok, byok_key) = org_with_byok_provider_endpoint(
+        &pool,
+        &state,
+        "reach-byok-unpriced",
+        "mock",
+        "http://mock.invalid",
+    )
+    .await;
+    let (status, headers, body) = pq_send(
+        &state,
+        &byok_key,
+        "/v1/chat/completions",
+        serde_json::json!({"model": unpriced, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(pq_header(&headers, "x-aegis-model"), unpriced);
+    assert_eq!(mock.call_count(), 1);
+    let events = pq_usage_events(&state).await;
+    assert_eq!(events.last().unwrap().actual_cost_mc, 0);
+
+    cleanup(&pool, &pooled).await;
+    cleanup(&pool, &byok).await;
 }
