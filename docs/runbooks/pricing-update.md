@@ -55,12 +55,21 @@ Model discovery (the provider-credential test, `POST /api/providers/:id/test`) r
 availability, never a price. The ids the provider's `/models` listed for that key go into
 `provider_model_discovery` (migration 0029, per organisation and provider), and from then
 on a model of that provider is offered and routed to that organisation only if the listing
-has it (`engine::reachability`). For pricing, a dated snapshot of a verified model
-(`gpt-5.4-mini-2026-03-17`, `claude-haiku-4-5-20251001`) gets that model's verified
-prices. Any other id gets an inactive `$0` row whose source starts with
+has it (`engine::reachability`). The listing is recorded only for the key requests for
+that provider go out on (the organisation's oldest key for it); testing a second key for
+the same provider records nothing. For pricing, an id the table already prices — itself,
+an alias, or a dated snapshot of a verified model (`gpt-5.4-mini-2026-03-17`,
+`claude-haiku-4-5-20251001`) — gets no row: billing prices a snapshot with no row of its
+own as its model, so a later price change to the model reaches the snapshot too. An
+OpenAI fine-tune (`ft:…`) gets no row either: it belongs to the organisation, and
+`model_pricing` is shared. Any other id gets an inactive `$0` row whose source starts with
 `discovered, unpriced`, for every provider. The gateway never loads such a row, so nothing
 routes, lists or bills it at a guess; an explicit request for it is treated like any
 unknown model. Discovery never changes an existing row (PQ-015).
+
+A dated-snapshot row an earlier discovery wrote (production has them; migration 0028
+repriced them as their model) is billed at its own row, not its model's. When a model's
+price changes, version its snapshot rows in the same migration, as 0028 does.
 
 Ids waiting for a price are listed under `discovered_unpriced` in `GET /api/admin/pricing`,
 or with:
@@ -75,15 +84,22 @@ To price one, supersede its row with a full-column insert (below) carrying the o
 price and a dated source.
 
 Rows an earlier version of discovery wrote carry a placeholder price and an `UNVERIFIED`
-source. The gateway treats those as unpriced too: never offered or routed. Find any still
-active with:
+source, or (the first version) a source starting `Discovered via` and no marker at all.
+The gateway treats both as unpriced: never offered or routed, though an explicit request
+is still billed at the placeholder. Where the binary's seed has a verified price for the
+same id, the seed's price wins (`metering::pricing::merge_with_seed`); an inactive row
+stays inactive. Find any still active, per provider, with:
 
 ```bash
-psql "$DATABASE_URL" -c "SELECT model_id, input_cost_per_mtok_mc, output_cost_per_mtok_mc
-  FROM model_pricing WHERE effective_to IS NULL AND is_active AND source LIKE '%UNVERIFIED%';"
+psql "$DATABASE_URL" -c "SELECT provider, count(*) FROM model_pricing
+  WHERE effective_to IS NULL AND is_active
+    AND (source LIKE '%UNVERIFIED%' OR source LIKE 'Discovered via%')
+  GROUP BY 1 ORDER BY 1;"
 ```
 
-Price or retire every row it returns before a customer's traffic reaches that model.
+Price or retire every row it returns before a customer's traffic reaches that model. An
+organisation whose only key is for a provider listed here has no routable model from it
+until then.
 
 Inactive rows are never offered or routed, but a request that names one is still billed
 at its stored price. Migration 0028 deactivated every OpenAI, Anthropic and Google row no
