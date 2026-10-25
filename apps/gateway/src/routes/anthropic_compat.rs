@@ -796,6 +796,7 @@ async fn stream_messages(
             .await;
     }
     let provider_id = opened.provider_id.clone();
+    let abandoned = opened.abandoned;
     let upstream = opened.upstream;
     let estimated_input = request.estimated_input_tokens();
     let complexity = decision.complexity_score;
@@ -939,6 +940,7 @@ async fn stream_messages(
             );
         }
         event.error_type = progress.error_type();
+        abandoned.add_to(&mut event);
         event.reserved_tokens = reservation.reserved_tokens();
         event.reserved_mc = reservation.commit();
 

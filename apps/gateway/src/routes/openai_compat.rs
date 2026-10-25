@@ -1325,6 +1325,75 @@ pub(crate) struct StreamAttempt {
     /// responsiveness — total_latency_ms includes the full generation time and cannot
     /// distinguish a slow start from a long answer.
     pub ttft_ms: f64,
+    /// Candidates the time-to-first-token gate opened and then abandoned for a refusal.
+    pub abandoned: AbandonedAttempts,
+}
+
+/// The candidates a stream opened and abandoned before one served it, and what they cost.
+///
+/// When the TTFT gate in [`open_stream_with_fallback`] sees a refusal in a candidate's
+/// first chunk it drops that stream and opens the next candidate. The provider billed the
+/// refused attempt — its whole prompt, and whatever it generated — but only the attempt
+/// that served was metered, so on BYOK keys the customer's provider bill ran above what
+/// Aegis reported, and on the pooled keys the platform paid for the first call
+/// (integration review, release 2). Each abandoned attempt is priced at its own model, on
+/// the request's estimated input and the output its first chunk carried, and added to the
+/// served request's usage event, flagged as an estimate.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct AbandonedAttempts {
+    /// The abandoned candidates, in order.
+    pub models: Vec<String>,
+    pub input_cost: MicroCents,
+    pub output_cost: MicroCents,
+}
+
+impl AbandonedAttempts {
+    /// Price one abandoned attempt on `model`: the provider's reported usage where its
+    /// first chunk carried any, otherwise `estimated_input` and the first chunk's output.
+    pub fn record(
+        &mut self,
+        pricing: &crate::metering::pricing::PricingTable,
+        model: &str,
+        estimated_input: u64,
+        first_chunk: &crate::types::StreamChunk,
+    ) {
+        let usage = usage::stream_usage_or_estimate(
+            &first_chunk.usage.clone().unwrap_or_default(),
+            estimated_input,
+            first_chunk.delta.chars().count() as u64,
+        );
+        if let Some(row) = pricing.billing_row(model) {
+            self.input_cost = self.input_cost + row.input_cost_of(&usage);
+            self.output_cost = self.output_cost + row.output_cost_of(&usage);
+        }
+        self.models.push(model.to_string());
+    }
+
+    /// What every abandoned attempt cost together.
+    pub fn cost(&self) -> MicroCents {
+        self.input_cost + self.output_cost
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.models.is_empty()
+    }
+
+    /// Fold the abandoned attempts into the served request's usage event.
+    pub fn add_to(&self, event: &mut UsageEvent) {
+        if self.is_empty() {
+            return;
+        }
+        event.actual_cost_mc += self.cost().as_i64();
+        event.input_cost_mc += self.input_cost.as_i64();
+        event.output_cost_mc += self.output_cost.as_i64();
+        event.tokens_estimated = true;
+        event.explanation.push(format!(
+            "{} declined the request before it was served; its estimated cost ({}) is \
+             included",
+            self.models.join(", "),
+            self.cost().to_usd_string()
+        ));
+    }
 }
 
 /// What an organisation's credentials can reach, loaded once per request for routing and
@@ -1669,6 +1738,7 @@ async fn open_stream_with_fallback(
     let mut last_error = None;
     let max_opens = chain.max_upstream_calls();
     let mut opens = 0usize;
+    let mut abandoned = AbandonedAttempts::default();
 
     'candidates: for (index, attempt) in chain.attempts.iter().enumerate() {
         let Some(provider) = state.providers.for_model(&attempt.model_id) else {
@@ -1775,6 +1845,14 @@ async fn open_stream_with_fallback(
                                         actual_provider.id(),
                                         elapsed_ms,
                                     );
+                                    // The provider billed this attempt; it is metered with
+                                    // the one that serves (`AbandonedAttempts`).
+                                    abandoned.record(
+                                        &state.pricing(),
+                                        &attempt.model_id,
+                                        request.estimated_input_tokens(),
+                                        &first_chunk,
+                                    );
                                     last_error = Some(AegisError::AllProvidersFailed(format!(
                                         "{} declined the request and no later fallback \
                                          candidate could serve it",
@@ -1851,6 +1929,7 @@ async fn open_stream_with_fallback(
                         provider_id: actual_provider.id().to_string(),
                         used_fallback: index > 0,
                         ttft_ms: elapsed_ms,
+                        abandoned,
                     });
                 }
                 Err(e) => {
@@ -1887,6 +1966,16 @@ async fn open_stream_with_fallback(
         }
     }
 
+    if !abandoned.is_empty() {
+        // Nothing served, so there is no usage event to fold these into; said, not lost
+        // silently. The caller gives the reservation back.
+        tracing::warn!(
+            models = %abandoned.models.join(","),
+            estimated_cost_mc = abandoned.cost().as_i64(),
+            "a stream's every candidate failed after one declined; the declined attempts \
+             were billed by their providers and are not metered"
+        );
+    }
     Err(last_error.unwrap_or_else(|| {
         AegisError::AllProvidersFailed(
             "no configured provider could serve this request".to_string(),
@@ -2908,6 +2997,7 @@ async fn stream_chat(
         provider_id,
         used_fallback,
         ttft_ms,
+        abandoned,
     } = opened;
     // The model that actually opened, which after a failover is not the router's pick.
     // The header used `decision.served_model` while the usage record used this, so the two
@@ -3110,6 +3200,7 @@ async fn stream_chat(
         event.user_id = auth_for_stream.user_id;
 
         event.error_type = progress.error_type();
+        abandoned.add_to(&mut event);
         // Convert the held projection into the real cost, exactly as the non-streaming
         // path does. Without this the reservation would sit on the counter until it
         // expired, and every subsequent request would see inflated spend.
@@ -6104,6 +6195,75 @@ mod tests {
             .expect("a chunk")
             .expect("not an error");
         assert!(first.delta.starts_with("I cannot"), "{first:?}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_candidate_the_gate_abandons_is_billed_with_the_one_that_serves() {
+        // Integration review (release 2): the provider billed each refused attempt — its
+        // prompt and its first chunk — but only the attempt that served was metered.
+        let mock = Arc::new(MockProvider::new());
+        mock.set_behavior(refusal());
+        let state = test_state(Arc::clone(&mock));
+        let chain = mock_chain(&["mock/mock-cheap", "mock/mock-model", "mock/mock-premium"]);
+        let request = streaming_request();
+
+        let opened = open_stream_with_fallback(
+            &state,
+            &auth_context("pro"),
+            &request,
+            &chain,
+            &OrgReach::default(),
+        )
+        .await
+        .expect("the last candidate answers");
+        assert_eq!(opened.model_id, "mock/mock-premium");
+        let abandoned = opened.abandoned;
+        assert_eq!(abandoned.models, ["mock/mock-cheap", "mock/mock-model"]);
+
+        // Each priced at its own model, on the prompt and the refusal it sent.
+        let pricing = state.pricing();
+        let refusal_chars = "I cannot help with that request.".chars().count() as u64;
+        let expected: i64 = ["mock/mock-cheap", "mock/mock-model"]
+            .iter()
+            .map(|model| {
+                let usage = usage::stream_usage_or_estimate(
+                    &TokenUsage::default(),
+                    request.estimated_input_tokens(),
+                    refusal_chars,
+                );
+                pricing.metered_cost(model, &usage).as_i64()
+            })
+            .sum();
+        assert!(expected > 0);
+        assert_eq!(abandoned.cost().as_i64(), expected);
+
+        // Folded into the served request's event: cost, its split, and an estimate flag.
+        let mut event = UsageEvent::new(
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            None,
+            None,
+            "mock/mock-premium".to_string(),
+            "mock/mock-premium".to_string(),
+            "mock".to_string(),
+            TokenUsage::default(),
+            SavingsBreakdown::compute(MicroCents::ZERO, MicroCents::ZERO, 0),
+            0,
+            0.0,
+            CacheOutcome::Miss,
+            RoutingReason::Fallback,
+            None,
+            200,
+        );
+        let before = event.actual_cost_mc;
+        abandoned.add_to(&mut event);
+        assert_eq!(event.actual_cost_mc - before, expected);
+        assert_eq!(event.input_cost_mc + event.output_cost_mc, expected);
+        assert!(event.tokens_estimated);
+        assert!(event
+            .explanation
+            .iter()
+            .any(|line| line.contains("mock/mock-cheap, mock/mock-model declined")));
     }
 
     #[tokio::test]
