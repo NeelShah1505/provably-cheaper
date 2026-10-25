@@ -760,3 +760,207 @@ async fn pq001_migration_0028_after_0027_bills_every_live_model_its_official_pri
 
     tx.rollback().await.unwrap();
 }
+
+const MIGRATION_0031: &str = include_str!("../migrations/0031_seed_only_model_prices.sql");
+
+/// The ids migration 0031 writes, read back out of its own VALUES list.
+fn ids_0031() -> Vec<String> {
+    MIGRATION_0031
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("('"))
+        .filter_map(|rest| rest.split('\'').next())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The table the gateway serves from, built from these stored rows exactly as
+/// `workers::pricing_refresh` builds it.
+fn runtime_table(stored: &[PricingRow]) -> aegis_gateway::metering::pricing::PricingTable {
+    use aegis_gateway::metering::pricing::{merge_with_seed, ModelPricing, PricingTable};
+    PricingTable::from_models(merge_with_seed(
+        stored.iter().cloned().map(ModelPricing::from).collect(),
+    ))
+}
+
+/// Integration review (release 2): 29 active models lived only in the code seed, so the
+/// nightly drift check reported each as "present in the pricing table but missing from the
+/// database" every night, burying any real drift. After every migration, nothing the
+/// gateway serves is missing from the database, and every row 0031 wrote is exactly the
+/// model the gateway already billed from its seed.
+#[tokio::test]
+async fn a_freshly_migrated_database_reports_no_pricing_drift() {
+    let Some(pool) = test_pool().await else {
+        return skip("a_freshly_migrated_database_reports_no_pricing_drift");
+    };
+    let mut tx = replay_tx(&pool).await;
+    let stored: Vec<PricingRow> = sqlx::query_as(
+        "SELECT model_id, provider, display_name, tier, input_cost_per_mtok_mc,
+                output_cost_per_mtok_mc, context_window, supports_tools, supports_vision,
+                supports_chat, is_active, source, cache_read_bp, cache_write_bp,
+                long_context_threshold_tokens, long_context_input_per_mtok_mc,
+                long_context_output_per_mtok_mc
+         FROM model_pricing
+         WHERE effective_to IS NULL AND source NOT LIKE 'discovered, unpriced%'
+         ORDER BY model_id",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    let table = runtime_table(&stored);
+    let missing: Vec<String> = aegis_gateway::workers::scheduler::diff_pricing(&table, &stored)
+        .into_iter()
+        .filter(|line| line.contains("missing from the database"))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "{} undrifted gaps: {missing:#?}",
+        missing.len()
+    );
+
+    let ids = ids_0031();
+    assert_eq!(ids.len(), 29, "{ids:?}");
+    let seed = runtime_table(&[]);
+    for id in &ids {
+        let row = stored
+            .iter()
+            .find(|row| &row.model_id == id)
+            .unwrap_or_else(|| panic!("{id} has a row"));
+        assert_eq!(
+            &aegis_gateway::metering::pricing::ModelPricing::from(row.clone()),
+            seed.get_exact(id).unwrap(),
+            "{id}'s row is the model the gateway billed from its seed"
+        );
+    }
+    tx.rollback().await.unwrap();
+}
+
+/// 0031 against production-shaped rows: a guessed price the first discovery wrote is
+/// superseded (history kept), a "discovered, unpriced" row is superseded and takes the
+/// seed's flag, a guessed row an operator deactivated stays inactive, a price an operator
+/// entered is left alone, and a second run changes nothing.
+#[tokio::test]
+async fn migration_0031_supersedes_only_placeholder_rows_and_is_idempotent() {
+    let Some(pool) = test_pool().await else {
+        return skip("migration_0031_supersedes_only_placeholder_rows_and_is_idempotent");
+    };
+    let mut tx = replay_tx(&pool).await;
+    let shaped = [
+        (
+            "zai/glm-4.6",
+            "Discovered via live zai /models endpoint",
+            true,
+        ),
+        (
+            "moonshot/kimi-k3",
+            "Discovered via live moonshot /models endpoint",
+            false,
+        ),
+        (
+            "deepseek/deepseek-v4-pro",
+            "discovered, unpriced — listed by the provider",
+            false,
+        ),
+        (
+            "grok/grok-4.6",
+            "entered by an operator from x.ai/api pricing, 2026-10-20",
+            true,
+        ),
+    ];
+    for (id, source, active) in shaped {
+        sqlx::query(
+            "UPDATE model_pricing SET effective_to = NOW() - INTERVAL '2 days'
+             WHERE model_id = $1 AND effective_to IS NULL",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO model_pricing (model_id, provider, display_name, tier,
+                 input_cost_per_mtok_mc, output_cost_per_mtok_mc, context_window,
+                 supports_tools, supports_vision, supports_chat, is_active, source,
+                 effective_from)
+             VALUES ($1, split_part($1, '/', 1), $1, 'mid', 1250000, 10000000, 128000,
+                     true, false, true, $2, $3, NOW() - INTERVAL '1 day')",
+        )
+        .bind(id)
+        .bind(active)
+        .bind(source)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    let before: Vec<i64> = {
+        let mut counts = Vec::new();
+        for (id, _, _) in shaped {
+            counts.push(versions(&mut tx, id).await);
+        }
+        counts
+    };
+
+    sqlx::raw_sql(MIGRATION_0031)
+        .execute(&mut *tx)
+        .await
+        .expect("0031 runs");
+
+    let seed = runtime_table(&[]);
+    let current =
+        |row: &PricingRow| aegis_gateway::metering::pricing::ModelPricing::from(row.clone());
+    let glm = current_row(&mut tx, "zai/glm-4.6").await;
+    assert_eq!(&current(&glm), seed.get_exact("zai/glm-4.6").unwrap());
+    let kimi = current_row(&mut tx, "moonshot/kimi-k3").await;
+    assert_eq!(
+        kimi.input_cost_per_mtok_mc,
+        seed.get_exact("moonshot/kimi-k3")
+            .unwrap()
+            .input_per_mtok
+            .as_i64()
+    );
+    assert!(!kimi.is_active, "an operator's deactivation holds");
+    let deepseek = current_row(&mut tx, "deepseek/deepseek-v4-pro").await;
+    assert_eq!(
+        &current(&deepseek),
+        seed.get_exact("deepseek/deepseek-v4-pro").unwrap()
+    );
+    let grok = current_row(&mut tx, "grok/grok-4.6").await;
+    assert_eq!(
+        (grok.input_cost_per_mtok_mc, grok.source.as_str()),
+        (
+            1_250_000,
+            "entered by an operator from x.ai/api pricing, 2026-10-20"
+        ),
+        "a price someone entered is not overwritten"
+    );
+    for ((id, _, _), before) in shaped.iter().zip(&before) {
+        let expected = if *id == "grok/grok-4.6" {
+            *before
+        } else {
+            before + 1
+        };
+        assert_eq!(
+            versions(&mut tx, id).await,
+            expected,
+            "{id}: superseded, never edited"
+        );
+    }
+
+    let after_first: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM model_pricing")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    // Its temp tables drop at commit; inside this transaction they are dropped by hand.
+    sqlx::raw_sql("DROP TABLE seed_prices_0031, superseded_0031")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::raw_sql(MIGRATION_0031)
+        .execute(&mut *tx)
+        .await
+        .expect("0031 re-runs");
+    let after_second: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM model_pricing")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(after_first, after_second, "a second run of 0031 is a no-op");
+    tx.rollback().await.unwrap();
+}
