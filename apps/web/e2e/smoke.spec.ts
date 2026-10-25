@@ -105,7 +105,7 @@ function skippedHeadingLevels(page: import("@playwright/test").Page) {
     const levels = [...document.querySelectorAll("h1, h2, h3, h4, h5, h6")]
       .filter((heading) => heading.checkVisibility())
       .map((heading) => ({ level: Number(heading.tagName[1]), text: heading.textContent?.trim() ?? "" }));
-    return levels.filter((heading, i) => i > 0 && heading.level > levels[i - 1].level + 1);
+    return levels.filter((heading, i) => i > 0 && heading.level > (levels[i - 1]?.level ?? 1) + 1);
   });
 }
 
@@ -246,6 +246,14 @@ test.describe("dashboard states", () => {
     await expect(page.getByText("Owners and admins only")).toBeVisible();
   });
 
+  test("a member's empty chargeback names who can act, not a create action", async ({ page }) => {
+    await mockGateway(page, { role: "member", empty: true });
+    await page.goto("/billing");
+    await settle(page);
+    await expect(page.getByText(/An owner or admin can create projects/)).toBeVisible();
+    await expect(page.getByRole("link", { name: "Go to Projects & People" })).toHaveCount(0);
+  });
+
   test("the overview offers current models, not dated snapshots, and plain copy", async ({ page }) => {
     await mockGateway(page, { role: "owner" });
     await page.goto("/dashboard");
@@ -254,6 +262,10 @@ test.describe("dashboard states", () => {
     await expect(page.getByRole("button", { name: /gpt-4o-2024-05-13|search-preview-2025-03-11|sonnet-4-5-20250929/ })).toHaveCount(0);
     await expect(page.getByText(/0ms|total budget saved|frontier models/)).toHaveCount(0);
     await expect(page.getByText("served from cache")).toBeVisible();
+    // The mock is the Enterprise demo org, savings_share_bp 0: no "0% Aegis fee".
+    await expect(page.getByText("no savings fee on your plan")).toBeVisible();
+    await expect(page.getByText("none on this plan")).toBeVisible();
+    await expect(page.getByText(/\b0% Aegis fee|0% of gross savings/)).toHaveCount(0);
   });
 
   test("the request log says what it keeps, without claiming content is never stored", async ({ page }) => {
@@ -271,6 +283,7 @@ test.describe("dashboard states", () => {
     await mockGateway(page, { role: "owner" });
     await page.goto("/savings");
     await settle(page);
+    await expect(page.getByText("no Aegis fee in this period")).toBeVisible();
     const ticks = page.locator(".recharts-yAxis-tick-labels .recharts-cartesian-axis-tick-value");
     await expect(ticks.first()).toBeVisible();
     const labels = await ticks.allTextContents();
