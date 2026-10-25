@@ -2892,6 +2892,108 @@ mod a056_email_secrets {
         cleanup(&pool, &org).await;
     }
 
+    /// LQ-017 on the sealed path. An organisation that never saved email settings has no
+    /// `email` key (SQL NULL from `settings->'email'`); one whose key holds JSON `null`
+    /// reads the same. The live deployment answered 500 for the first on `/settings` and
+    /// `/team`. Both must answer 200 "not configured", read as `None` without the lazy
+    /// sealing writing anything, be skipped by the rotation walk, and take a first save
+    /// that is sealed like any other.
+    #[tokio::test]
+    async fn a056_an_org_that_never_saved_email_settings_reads_not_configured_and_nothing_is_written(
+    ) {
+        let Some((state, pool)) = setup().await else {
+            return skip(
+                "a056_an_org_that_never_saved_email_settings_reads_not_configured_and_nothing_is_written",
+            );
+        };
+        let _serial = PLAINTEXT_EMAIL_SECRETS.lock().await;
+        let keys = state.config.master_keys();
+
+        let missing = create_org(&pool, "a056-null-missing").await;
+        let json_null = create_org(&pool, "a056-null-json").await;
+        sqlx::query("UPDATE organizations SET settings = settings - 'email' WHERE id = $1")
+            .bind(missing.org_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE organizations SET settings = jsonb_set(settings, '{email}', 'null'::jsonb, true)
+             WHERE id = $1",
+        )
+        .bind(json_null.org_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        for org in [&missing, &json_null] {
+            let before = settings_text(&pool, org.org_id).await;
+
+            let settings = repo::get_org_email_settings(&pool, keys, org.org_id)
+                .await
+                .expect("an org with no email settings must not be an error");
+            assert!(settings.is_none());
+
+            let owner = session(&pool, org.user_id).await;
+            let (status, body) = get_settings(&state, &owner).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["configured"], false, "{body}");
+            assert_eq!(body["provider"], "none", "{body}");
+            assert_eq!(body["source"], "none", "{body}");
+            assert_eq!(body["has_password"], false, "{body}");
+            assert_eq!(body["has_api_key"], false, "{body}");
+
+            // Nothing to seal, so the read wrote nothing.
+            assert_eq!(settings_text(&pool, org.org_id).await, before);
+        }
+
+        // The rotation walk passes over both: nothing to seal, nothing unreadable.
+        let report = key_rotation::rotate(&pool, keys, &RotationOptions::default())
+            .await
+            .expect("rotation runs");
+        for column in [
+            EncryptedColumn::OrgSmtpPassword,
+            EncryptedColumn::OrgResendApiKey,
+        ] {
+            let c = report.column(column).unwrap();
+            assert!(!c.unreadable.contains(&missing.org_id), "{}", column.name());
+            assert!(
+                !c.unreadable.contains(&json_null.org_id),
+                "{}",
+                column.name()
+            );
+        }
+
+        // The first save from either state is sealed and then reads back as configured.
+        for org in [&missing, &json_null] {
+            let owner = session(&pool, org.user_id).await;
+            let (status, body) = save_settings(
+                &state,
+                &owner,
+                json!({
+                    "provider": "resend",
+                    "resend_api_key": RESEND_KEY,
+                    "from_email": "Aegis <noreply@a056.test>",
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let document = stored_document(&pool, org.org_id).await;
+            assert_eq!(
+                sealed_secret(&state, org.org_id, &document, "resend_api_key"),
+                RESEND_KEY
+            );
+            assert!(!settings_text(&pool, org.org_id).await.contains(RESEND_KEY));
+            let (status, body) = get_settings(&state, &owner).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["configured"], true, "{body}");
+            assert_eq!(body["has_api_key"], true, "{body}");
+            assert!(!body.to_string().contains(RESEND_KEY), "{body}");
+        }
+
+        cleanup(&pool, &missing).await;
+        cleanup(&pool, &json_null).await;
+    }
+
     #[tokio::test]
     async fn a056_plaintext_email_secrets_from_before_the_fix_still_work_and_get_sealed() {
         let Some((state, pool)) = setup().await else {
