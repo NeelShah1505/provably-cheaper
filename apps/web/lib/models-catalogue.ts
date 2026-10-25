@@ -1,6 +1,6 @@
 
 
-import type { ModelPrice } from "./api";
+import type { ModelPrice, UnreachableReason } from "./api";
 
 export interface CatalogModel {
   model_id: string;
@@ -854,55 +854,54 @@ export const STATIC_CATALOG: CatalogModel[] = [
   },
 ];
 
+/** A catalogue entry with the gateway's reachability verdict for the caller's org. */
+export type CatalogEntry = CatalogModel & {
+  /** `/api/models`'s `is_reachable`; `undefined` until that list has loaded. */
+  is_reachable?: boolean;
+  /** Why not, when the gateway says the model is not reachable. A model the gateway has
+   *  no row for at all reads as `unpriced`: it has no price there, so nothing routes it. */
+  unreachable_reason?: UnreachableReason | null;
+};
+
+/** The gateway's verdict on a static entry, from its `/api/models` row. */
+function reachabilityOf(
+  dyn: ModelPrice | undefined,
+  loaded: boolean,
+): Pick<CatalogEntry, "is_reachable" | "unreachable_reason"> {
+  if (dyn) {
+    return { is_reachable: dyn.is_reachable, unreachable_reason: dyn.unreachable_reason ?? null };
+  }
+  return loaded
+    ? { is_reachable: false, unreachable_reason: "unpriced" }
+    : { is_reachable: undefined, unreachable_reason: undefined };
+}
+
 /**
  * Returns merged models for a provider, combining static catalog data with any dynamic models
  * loaded from the gateway API.
+ *
+ * Reachability is always the gateway's answer (`/api/models`, `engine::reachability`), never
+ * "the provider has a key": the static list still carries Gemini 2.5, o1, GPT-4 Turbo and
+ * Claude 3.x, and the Providers page marked every one of them reachable for any configured
+ * key. A static entry the gateway lists as inactive (retired, a price alias, unverified) is
+ * left out once `/api/models` has loaded (reachability review, round 2).
  */
 export function getCatalogModelsForProvider(
   provider: string,
   dynamicModels: ModelPrice[] = [],
-): (CatalogModel & { is_reachable?: boolean })[] {
+): CatalogEntry[] {
   // Normalize provider alias
   const normalizedProvider = provider.toLowerCase();
-
-  // OpenRouter is an aggregator: it can serve any model in the catalog, not just
-  // models explicitly labelled provider="openrouter". Without this special case,
-  // adding an OpenRouter key showed "0 Reachable Models" because the static catalog
-  // stores entries under their native providers (openai, anthropic, google, etc.).
-  if (normalizedProvider === "openrouter") {
-    // Return every model from the full catalog, enriched with dynamic pricing if
-    // available. Reachability is the gateway's answer, not assumed: an OpenRouter key
-    // reaches what /api/models says it reaches, and nothing the gateway does not list.
-    const dynamicMap = new Map<string, ModelPrice>();
-    for (const m of dynamicModels) {
-      dynamicMap.set(m.model_id, m);
-    }
-    return STATIC_CATALOG.map((sm) => {
-      const dyn = dynamicMap.get(sm.model_id);
-      return {
-        ...sm,
-        input_per_mtok_mc: dyn?.input_per_mtok_mc ?? sm.input_per_mtok_mc,
-        output_per_mtok_mc: dyn?.output_per_mtok_mc ?? sm.output_per_mtok_mc,
-        blended_per_mtok_mc: dyn?.blended_per_mtok_mc ?? sm.blended_per_mtok_mc,
-        context_window: dyn?.context_window ?? sm.context_window,
-        is_reachable: dyn?.is_reachable ?? false,
-      };
-    });
-  }
-
-  // Find all static models matching this provider
-  const staticModels = STATIC_CATALOG.filter(
-    (m) => m.provider.toLowerCase() === normalizedProvider,
-  );
-
-  // Map dynamic models by model_id for quick enrichment
+  const loaded = dynamicModels.length > 0;
   const dynamicMap = new Map<string, ModelPrice>();
   for (const m of dynamicModels) {
     dynamicMap.set(m.model_id, m);
   }
-
-  // If dynamic models contain additional models for this provider not in static catalog, include them
-  const result: (CatalogModel & { is_reachable?: boolean })[] = staticModels.map((sm) => {
+  const current = (sm: CatalogModel) => {
+    const dyn = dynamicMap.get(sm.model_id);
+    return !dyn || dyn.is_active;
+  };
+  const enrich = (sm: CatalogModel): CatalogEntry => {
     const dyn = dynamicMap.get(sm.model_id);
     return {
       ...sm,
@@ -910,9 +909,27 @@ export function getCatalogModelsForProvider(
       output_per_mtok_mc: dyn?.output_per_mtok_mc ?? sm.output_per_mtok_mc,
       blended_per_mtok_mc: dyn?.blended_per_mtok_mc ?? sm.blended_per_mtok_mc,
       context_window: dyn?.context_window ?? sm.context_window,
-      is_reachable: dyn?.is_reachable,
+      ...reachabilityOf(dyn, loaded),
     };
-  });
+  };
+
+  // OpenRouter is an aggregator: it can serve any model in the catalog, not just
+  // models explicitly labelled provider="openrouter". Without this special case,
+  // adding an OpenRouter key showed "0 Reachable Models" because the static catalog
+  // stores entries under their native providers (openai, anthropic, google, etc.).
+  if (normalizedProvider === "openrouter") {
+    // Every model from the full catalog, enriched with dynamic pricing. Reachability is
+    // the gateway's answer, not assumed: an OpenRouter key reaches what /api/models says
+    // it reaches, and nothing the gateway does not list.
+    return STATIC_CATALOG.filter(current).map(enrich);
+  }
+
+  // Find all static models matching this provider
+  const result: CatalogEntry[] = STATIC_CATALOG.filter(
+    (m) => m.provider.toLowerCase() === normalizedProvider,
+  )
+    .filter(current)
+    .map(enrich);
 
   // Check dynamic models for any extra ones
   for (const dm of dynamicModels) {
@@ -935,6 +952,7 @@ export function getCatalogModelsForProvider(
         supports_vision: dm.supports_vision,
         supports_tools: dm.supports_tools,
         is_reachable: dm.is_reachable,
+        unreachable_reason: dm.unreachable_reason ?? null,
       });
     }
   }
@@ -942,11 +960,9 @@ export function getCatalogModelsForProvider(
   return result;
 }
 
-export function getAllCatalogModels(
-  dynamicModels: ModelPrice[] = [],
-): (CatalogModel & { is_reachable?: boolean })[] {
+export function getAllCatalogModels(dynamicModels: ModelPrice[] = []): CatalogEntry[] {
   const providers = Array.from(new Set(STATIC_CATALOG.map((m) => m.provider)));
-  const all: (CatalogModel & { is_reachable?: boolean })[] = [];
+  const all: CatalogEntry[] = [];
   for (const p of providers) {
     all.push(...getCatalogModelsForProvider(p, dynamicModels));
   }

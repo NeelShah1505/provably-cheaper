@@ -6,6 +6,7 @@ import { useEffect, useState } from "react";
 import {
   api,
   ApiError,
+  UNREACHABLE_LABELS,
   type ModelPrice,
   type ProviderCredential,
   type ProviderHealthResponse,
@@ -198,7 +199,7 @@ export default function ProvidersPage() {
       setTestResult((previous) => ({
         ...previous,
         [credential.id]: result.ok
-          ? `Verified — ${result.model_count ?? 0} models ready`
+          ? `Verified — the provider lists ${result.model_count ?? 0} models for this key`
           : (result.error ?? "Failed"),
       }));
       await load();
@@ -305,6 +306,9 @@ export default function ProvidersPage() {
           {(() => {
             const selectedProviderModels = getCatalogModelsForProvider(provider, models);
             const isProviderConfigured = credentials.some((c) => c.provider === provider);
+            // The gateway's verdict, not "a key exists": a key reaches only what its
+            // provider lists for it and still answers (reachability review, round 2).
+            const reachableCount = selectedProviderModels.filter((m) => m.is_reachable).length;
             if (selectedProviderModels.length === 0) return null;
             return (
               <div className="rounded-xl border border-[var(--color-line)] bg-[var(--color-surface2)] p-4 shadow-[1px_1px_0_var(--shadow-color)]">
@@ -327,7 +331,7 @@ export default function ProvidersPage() {
                             <svg className="w-3 h-3 text-[var(--color-positive)]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2.5">
                               <polyline points="20 6 9 17 4 12" />
                             </svg>
-                            Key active - all {selectedProviderModels.length} models are currently reachable
+                            Key active - {reachableCount} of {selectedProviderModels.length} models reachable for your key
                           </span>
                         ) : (
                           <span>
@@ -589,9 +593,17 @@ export default function ProvidersPage() {
             {credentials.map((credential) => {
               const credentialModels = getCatalogModelsForProvider(credential.provider, models);
               const isExpanded = expandedProvider === credential.provider;
-              const t1 = credentialModels.filter((m) => m.tier === "cheap").length;
-              const t2 = credentialModels.filter((m) => m.tier === "mid").length;
-              const t3 = credentialModels.filter((m) => m.tier === "frontier" || m.tier === "premium").length;
+              // Counted from the gateway's `is_reachable`: every catalogue model of a
+              // configured provider used to count as reachable, Gemini 2.5 for a Google
+              // project that gets 404 for it included (reachability review, round 2).
+              const reachableModels = credentialModels.filter((m) => m.is_reachable);
+              const inTier = (list: typeof credentialModels, tier: "cheap" | "mid" | "frontier") =>
+                list.filter((m) =>
+                  tier === "frontier" ? m.tier === "frontier" || m.tier === "premium" : m.tier === tier,
+                ).length;
+              const t1 = inTier(reachableModels, "cheap");
+              const t2 = inTier(reachableModels, "mid");
+              const t3 = inTier(reachableModels, "frontier");
 
               return (
                 <li key={credential.id} className="p-5">
@@ -632,7 +644,7 @@ export default function ProvidersPage() {
                         className="inline-flex items-center gap-2 rounded-lg border border-[var(--color-line-dark)] bg-[var(--color-surface2)] px-3 py-1.5 text-xs font-mono font-medium text-[var(--color-ink)] hover:border-[var(--color-ink)] hover:bg-[var(--color-surface)] shadow-[1px_1px_0_var(--shadow-color)] transition-all cursor-pointer"
                       >
                         <span className="flex h-2 w-2 rounded-full bg-[var(--color-positive)]" />
-                        <span>Reachable ({credentialModels.length})</span>
+                        <span>Reachable ({reachableModels.length})</span>
                         <span className="text-[10px] text-[var(--color-muted)] border-l border-[var(--color-line-dark)] pl-1.5">
                           T1:{t1} · T2:{t2} · T3:{t3}
                         </span>
@@ -672,10 +684,10 @@ export default function ProvidersPage() {
                       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--color-line)] pb-3 mb-3">
                         <div>
                           <h4 className="text-xs font-bold text-[var(--color-ink)]">
-                            Reachable models via {PROVIDER_LABELS[credential.provider] || credential.provider}
+                            Models via {PROVIDER_LABELS[credential.provider] || credential.provider}
                           </h4>
                           <p className="text-[11px] text-[var(--color-muted-light)]">
-                            Dynamically segregated into the 3 capability tiers for real-time smart routing.
+                            Each badge is the gateway&rsquo;s answer for this key: reachable, or why not. Tier counts are reachable models.
                           </p>
                         </div>
                         <div className="flex items-center gap-1.5">
@@ -688,8 +700,8 @@ export default function ProvidersPage() {
                           <span className="rounded bg-[#FBD5D5] text-[#A8341E] border border-[#A8341E]/30 px-2 py-0.5 font-mono text-[10px] font-bold">
                             Tier 3: {t3}
                           </span>
-                          <Badge tone="success">
-                            {credentialModels.length} {credentialModels.length === 1 ? "model ready" : "models ready"}
+                          <Badge tone={reachableModels.length > 0 ? "success" : "neutral"}>
+                            {reachableModels.length} {reachableModels.length === 1 ? "model ready" : "models ready"}
                           </Badge>
                         </div>
                       </div>
@@ -717,7 +729,7 @@ export default function ProvidersPage() {
                                 : "text-[#3F6B34] hover:bg-[#DCE6CC]/50"
                             }`}
                           >
-                            Tier 1 · Economy ({t1})
+                            Tier 1 · Economy ({inTier(credentialModels, "cheap")})
                           </button>
                           <button
                             type="button"
@@ -728,7 +740,7 @@ export default function ProvidersPage() {
                                 : "text-[#93630F] hover:bg-[#F1E0B4]/50"
                             }`}
                           >
-                            Tier 2 · Balanced ({t2})
+                            Tier 2 · Balanced ({inTier(credentialModels, "mid")})
                           </button>
                           <button
                             type="button"
@@ -739,14 +751,14 @@ export default function ProvidersPage() {
                                 : "text-[#A8341E] hover:bg-[#FBD5D5]/50"
                             }`}
                           >
-                            Tier 3 · Frontier ({t3})
+                            Tier 3 · Frontier ({inTier(credentialModels, "frontier")})
                           </button>
                         </div>
 
                         <div className="relative min-w-[160px] flex-1 max-w-xs">
                           <input
                             type="text"
-                            placeholder="Filter reachable models..."
+                            placeholder="Filter models..."
                             value={drawerSearch}
                             onChange={(e) => setDrawerSearch(e.target.value)}
                             className="w-full rounded-md border border-[var(--color-line)] bg-[var(--color-surface2)] px-2 py-1 text-xs text-[var(--color-ink)] placeholder:text-[var(--color-muted-light)]"
@@ -822,10 +834,19 @@ export default function ProvidersPage() {
                                 </div>
 
                               <div className="mt-3 pt-2 border-t border-[var(--color-line)] flex items-center justify-between">
-                                <span className="text-[10px] font-mono text-[var(--color-positive)] flex items-center gap-1">
-                                  <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-positive)]" />
-                                  Reachable
-                                </span>
+                                {m.is_reachable ? (
+                                  <span className="text-[10px] font-mono text-[var(--color-positive)] flex items-center gap-1">
+                                    <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-positive)]" />
+                                    Reachable
+                                  </span>
+                                ) : (
+                                  <span className="text-[10px] font-mono text-[var(--color-muted)] flex items-center gap-1">
+                                    <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-muted-light)]" />
+                                    {m.unreachable_reason
+                                      ? UNREACHABLE_LABELS[m.unreachable_reason]
+                                      : "Not reachable"}
+                                  </span>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => copyToClipboard(m.model_id)}
@@ -1012,8 +1033,14 @@ export default function ProvidersPage() {
                           </div>
                         </td>
                         <td className="px-2.5 sm:px-3.5 py-2 sm:py-2.5">
-                          {isConfigured ? (
-                            <Badge tone="success" size="sm">Configured</Badge>
+                          {m.is_reachable ? (
+                            <Badge tone="success" size="sm">Reachable</Badge>
+                          ) : m.unreachable_reason ? (
+                            <Badge tone="neutral" size="sm">
+                              {UNREACHABLE_LABELS[m.unreachable_reason]}
+                            </Badge>
+                          ) : isConfigured ? (
+                            <Badge tone="neutral" size="sm">Configured</Badge>
                           ) : (
                             <Badge tone="neutral" size="sm">Needs Key</Badge>
                           )}

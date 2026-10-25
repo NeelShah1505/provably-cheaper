@@ -23,36 +23,32 @@ export const SCOPE_PROVIDERS = [
   "moonshot",
 ] as const;
 
+// Current models only (2026-10-25 price sheets). Retired ids (Gemini 2.5, o1/o3-mini,
+// GPT-4 Turbo, Claude 3.x) and price aliases (gemini-*-latest, gemini-3.5-flash) are
+// never routed to, so a key "Recommended" onto them had nothing smart routing could use.
 export const RECOMMENDED_TEXT_MODELS: Record<string, string[]> = {
   anthropic: [
-    "anthropic/claude-sonnet-4-5",
+    "anthropic/claude-haiku-5-5",
     "anthropic/claude-haiku-4-5",
     "anthropic/claude-sonnet-4-6",
-    "anthropic/claude-opus-4-5",
     "anthropic/claude-sonnet-5",
-    "anthropic/claude-haiku-5-5",
-    "anthropic/claude-3-5-sonnet",
-    "anthropic/claude-3-5-haiku",
-    "anthropic/claude-3-7-sonnet",
+    "anthropic/claude-sonnet-5-5",
+    "anthropic/claude-opus-4-5",
   ],
   openai: [
-    "openai/gpt-4o",
     "openai/gpt-4o-mini",
-    "openai/o3-mini",
-    "openai/gpt-4.1",
     "openai/gpt-4.1-mini",
-    "openai/o1-mini",
-    "openai/gpt-4-turbo",
+    "openai/gpt-5.4-mini",
+    "openai/gpt-4.1",
+    "openai/gpt-5.4",
+    "openai/gpt-4o",
   ],
   google: [
-    "google/gemini-2.5-flash",
-    "google/gemini-2.5-flash-lite",
-    "google/gemini-2.5-pro",
-    "google/gemini-flash-latest",
-    "google/gemini-flash-lite-latest",
-    "google/gemini-pro-latest",
-    "google/gemini-3.5-flash",
-    "google/gemini-1.5-flash",
+    "google/gemini-3.8-flash",
+    "google/gemini-3.6-flash",
+    "google/gemini-3.5-flash-lite",
+    "google/gemini-3.1-flash-lite",
+    "google/gemini-3.1-pro-preview",
   ],
   groq: [
     "groq/llama-3.3-70b-versatile",
@@ -71,8 +67,8 @@ export const RECOMMENDED_TEXT_MODELS: Record<string, string[]> = {
     "mistral/mistral-small-latest",
   ],
   vertex: [
-    "vertex/gemini-2.5-flash",
-    "vertex/gemini-2.5-pro",
+    "vertex/gemini-3.6-flash",
+    "vertex/gemini-3.1-pro-preview",
   ],
   zai: [
     "zai/glm-5",
