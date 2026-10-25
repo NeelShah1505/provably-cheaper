@@ -1,7 +1,8 @@
 # Runbook: updating the model pricing table
 
 **Owner:** whoever is on call for billing accuracy.
-**Frequency:** monthly, and immediately on any provider price-change announcement.
+**Frequency:** monthly, on every provider price-change announcement, and on the dates in
+"Scheduled price changes" below.
 **Criticality:** highest. Every savings figure and every invoice line depends on this
 table being right.
 
@@ -9,206 +10,298 @@ table being right.
 
 ## Why this is a runbook and not a script
 
-Provider prices are published as prose on marketing pages that change layout without
+Provider prices are published as prose on pricing pages that change layout without
 notice. A scraper that silently returns the wrong number is worse than no scraper: it
 produces confidently wrong invoices, and `MASTER_BUILD.md` Part 13 item 1 says a
 penny-wrong invoice destroys trust.
 
-So the reading is done by a human, and the tooling only checks arithmetic and flags drift.
+So a human reads the pages, and the tooling checks arithmetic, flags drift and refuses
+to drift silently.
 
-**`openrouter_pricing_reference`**: a separate table, populated by `POST
-/api/admin/pricing/openrouter/refresh`, holding a live snapshot of OpenRouter's public
-`/api/v1/models` pricing. Nothing in the request path or the router reads it — it exists
-so a future comparison against `model_pricing` has real, structured data to compare
-against instead of nothing. It is not itself a source for step 1 below: OpenRouter is a
-reseller, and nothing confirms their number is free of markup over what Aegis's own
-direct provider account is actually billed. See `metering::openrouter_reference`'s module
-doc for the full reasoning.
+**`openrouter_pricing_reference`** is a separate table, populated by `POST
+/api/admin/pricing/openrouter/refresh` with a snapshot of OpenRouter's public
+`/api/v1/models` prices. Nothing in the request path, the router or billing reads it, and
+**there is deliberately no setting that lets it overwrite `model_pricing`**. OpenRouter
+is a reseller: nothing confirms its number equals what Aegis's direct provider account is
+billed. The test `pq012_the_openrouter_reference_never_reaches_a_billed_price` pins this.
+Do not use it as a source for step 1.
 
-**What the tooling actually automates, and what it deliberately does not:**
-`workers::pricing_refresh` keeps every replica's in-memory table in sync with whatever
-`model_pricing` currently holds, within five minutes, so this runbook's old "restart the
-gateway" step is gone (§5 below). `workers::scheduler`'s nightly `check_pricing_drift` job
-compares the same two things again on its own schedule and logs a warning on any mismatch
-— now mostly a canary for "is the refresh worker itself actually running", since the two
-should almost never disagree once it's live. **Neither of these ever writes a price.**
-Both compare the database against memory; nothing in this codebase compares a price
-against what a provider currently publishes, and nothing ever will without a human
-reading the page — see the reasoning above.
+**What the tooling automates, and what it deliberately does not:**
+
+- `workers::pricing_refresh` keeps every replica's in-memory table in sync with
+  `model_pricing` within five minutes, so no restart is needed (step 6).
+- On every refresh it also logs an `aegis::pricing_drift` **error** for each announced
+  provider price change whose date has passed while the table still bills the old price
+  (`metering::pricing::scheduled_price_changes`).
+- `workers::scheduler`'s nightly `check_pricing_drift` compares the database with memory.
+
+None of these ever writes a price, and nothing compares a price with what a provider
+publishes. That takes a human reading the page.
 
 ---
 
-## ✅ Launch Blocker Resolved (Completed 2026-09-01)
+## Current state (2026-10-25)
 
-All active models across OpenAI, Anthropic, Google, DeepSeek, Mistral, Groq, Moonshot, and Vertex AI have been verified against live published provider price sheets. Zero `UNVERIFIED` rows remain in `model_pricing`.
+Every OpenAI, Anthropic and Google model was re-read against the providers' own pages on
+2026-10-25. The result is in three places that must always agree:
 
-To audit at any time:
+| Where | What | What checks it |
+|---|---|---|
+| `docs/pricing/official-prices-2026-10-25.{md,json}` | The official prices, cache prices, long-context bands, lifecycle status, with source URLs | — (the source of truth) |
+| `apps/gateway/src/metering/pricing.rs` (`with_seed_data`, `cache_rates_for`, `long_context_tier_for`, `RETIRED_MODEL_IDS`) | What a fresh install bills, and what the database is unioned with | unit tests `metering::pricing::official_prices::*` load the JSON |
+| `model_pricing` (migration `0027_correct_provider_prices_2026_10_25.sql`) | What production bills | DB-backed tests `pq001_*` in `apps/gateway/tests/security_regressions.rs` |
+
+Rows created by model discovery (the provider-credential test) carry an `UNVERIFIED`
+source and a placeholder price until someone verifies them. Find them with:
 
 ```bash
-psql "$DATABASE_URL" -c "SELECT COUNT(*) FROM model_pricing WHERE source LIKE '%UNVERIFIED%' AND effective_to IS NULL;"
+psql "$DATABASE_URL" -c "SELECT model_id, input_cost_per_mtok_mc, output_cost_per_mtok_mc
+  FROM model_pricing WHERE effective_to IS NULL AND is_active AND source LIKE '%UNVERIFIED%';"
 ```
 
-Expected result: `0`.
+Price or retire every row it returns before a customer's traffic reaches that model.
 
 ---
 
 ## Procedure
 
-### 1. Gather the current published prices
+### 1. Read the current published prices
 
-Open each provider's pricing page and record, for every model in our table:
+Read each provider's own pages; the Markdown exports are easiest to read accurately.
 
-| Provider | Page |
-|---|---|
-| OpenAI | `platform.openai.com/docs/pricing` |
-| Anthropic | `anthropic.com/pricing` (API section) |
-| Google | `ai.google.dev/pricing` |
-| DeepSeek | `api-docs.deepseek.com/quick_start/pricing` |
-| Mistral | `mistral.ai/pricing` |
-| Groq | `groq.com/pricing` |
-| Moonshot | `platform.moonshot.ai/docs/pricing` |
+| Provider | Pricing | Models and lifecycle |
+|---|---|---|
+| OpenAI | `developers.openai.com/api/docs/pricing` (`.md` export) | `developers.openai.com/api/docs/models/<id>.md`, `…/docs/deprecations.md`, `…/docs/guides/prompt-caching.md` |
+| Anthropic | `platform.claude.com/docs/en/about-claude/pricing` | `…/about-claude/models/overview`, `…/models/<model>/overview`, `…/about-claude/model-deprecations` |
+| Google (Gemini API) | `ai.google.dev/gemini-api/docs/pricing` (`.md.txt` export) | `…/gemini-api/docs/models`, `…/docs/deprecations`, `…/docs/changelog` |
+| DeepSeek | `api-docs.deepseek.com/quick_start/pricing` | |
+| Mistral | `mistral.ai/pricing` | `docs.mistral.ai/getting-started/models` |
+| Moonshot | `platform.kimi.ai/docs/pricing` | |
 
-Record the **date you checked**, not the date of the page.
+Record the **date you read it**. For every model, record:
 
-Watch for three traps that have caught people before:
+- input price
+- cached-input (cache read) price
+- cache-write price for the default lifetime (Anthropic 5 minutes, OpenAI 30 minutes)
+- output price
+- any long-context band, with its threshold and the provider's exact wording ("over N" or
+  "reaches N")
+- context window
+- lifecycle status and shutdown date
 
-- **Cached vs uncached input.** Several providers now quote a lower price for cached
-  prompt prefixes. Our `input_cost_per_mtok_mc` is the **uncached** rate — the
-  conservative choice, since assuming a discount we do not always get would understate
-  cost and overstate savings.
-- **Context-length tiers.** Gemini and others price long-context requests differently
-  above a threshold. Record the **base tier**, and open an issue if a customer's traffic
-  routinely exceeds it.
-- **Batch and off-peak discounts.** Not applicable; we serve synchronous traffic.
+Traps that have caught people before:
+
+- **Cached input is billed per class, not folded into input.** Each row carries
+  `cache_read_bp` and `cache_write_bp`, in basis points of its own input price: published
+  cache price × 10,000 / input price. For example, Claude Sonnet 5.5's $0.10 read on $2.00
+  is 500, and its $2.50 5-minute write is 12,500. A price with no published cache rate
+  gets 10,000 (full input price). Never invent a discount.
+- **Long-context bands re-price the whole request** once the total prompt (uncached +
+  cache reads + cache writes) is **strictly more than** `long_context_threshold_tokens`.
+  Enter "over N" as N; enter "reaches N" (xAI) as N − 1. Today's bands:
+
+  | Provider | Threshold | Long-context price |
+  |---|---|---|
+  | OpenAI GPT-6, 5.6, 5.5, 5.4 | over 272,000 | 2x input and cache, 1.5x output |
+  | Claude Haiku 5.5 | over 100,000 | 5x |
+  | Gemini 2.5 Pro and 3.1 Pro | over 200,000 | see the sheet |
+
+- **Reasoning tokens are output.** No column is needed; the adapters put them in output.
+  Check a new model does not report them somewhere new, as Gemini's
+  `thoughtsTokenCount` does.
+- **Floating names** (`gemini-flash-latest`) change model without a price change on the
+  sheet. Alias them to the pinned model the provider serves
+  (`PricingTable::register_default_aliases`) instead of pricing them.
+- **Promotional prices.** GPT-5.6 Sol's $4/$20 is "available at least through November 21,
+  2026". Re-check it after that date.
+- **Batch, flex and priority tiers** are not applicable; the gateway serves Standard.
 
 ### 2. Convert to micro-cents
 
-The table stores micro-cents per million tokens.
+The table stores micro-cents per million tokens: `micro_cents_per_mtok = usd_per_mtok ×
+1_000_000`, so $2.50/Mtok is `2_500_000`. Check two rows by hand.
 
-```
-micro_cents_per_mtok = usd_per_mtok × 1_000_000
-```
+### 3. Change the three places together
 
-So `$2.50/Mtok` becomes `2_500_000`. Check two rows by hand before trusting the rest.
-
-### 3. Apply the update
-
-Prices are versioned. **Never `UPDATE` a current row** — supersede it, so an invoice
-issued last month can still be recomputed with the prices that were in force then.
+1. Edit the JSON (`docs/pricing/official-prices-<date>.json`, or a new dated copy) and its
+   Markdown twin.
+2. Edit the seed in `pricing.rs`: the `m(...)` row, and the `cache_rates_for` /
+   `long_context_tier_for` arm if a cache or long-context price changed.
+3. Write a new migration (the next number) that supersedes the changed rows. Migration
+   0027 is the template: it compares every billed field, closes differing current rows and
+   inserts corrected ones, so it is safe to re-run. For one model by hand, the full-column
+   form is below. **Copy every column.** An `INSERT` that omits `cache_read_bp`,
+   `cache_write_bp` or the long-context triple silently resets them to "no discount, no
+   band".
 
 ```sql
 BEGIN;
 
--- Close the current row.
 UPDATE model_pricing
    SET effective_to = NOW()
- WHERE model_id = 'openai/gpt-4o' AND effective_to IS NULL;
+ WHERE model_id = 'openai/gpt-6-astra' AND effective_to IS NULL;
 
--- Insert the new one.
 INSERT INTO model_pricing (
     model_id, provider, display_name, tier,
-    input_cost_per_mtok_mc, output_cost_per_mtok_mc,
-    context_window, supports_tools, supports_vision, source
+    input_cost_per_mtok_mc, output_cost_per_mtok_mc, context_window,
+    supports_tools, supports_vision, supports_chat, is_active,
+    cache_read_bp, cache_write_bp,
+    long_context_threshold_tokens, long_context_input_per_mtok_mc,
+    long_context_output_per_mtok_mc, source
 ) VALUES (
-    'openai/gpt-4o', 'openai', 'GPT-4o', 'premium',
-    2500000, 10000000, 128000, true, true,
-    'OpenAI pricing page — verified 2026-09-01 by <your name>'
+    'openai/gpt-6-astra', 'openai', 'GPT-6 Astra', 'frontier',
+    10000000, 50000000, 1050000,
+    true, true, true, true,
+    1000, 12500,
+    272000, 20000000, 75000000,
+    'OpenAI published pricing — verified 2026-10-25 by <your name>'
 );
 
 COMMIT;
 ```
 
-The `source` must name **who** checked it as well as when. An unattributed price is one
-nobody can question later.
+Never `UPDATE` a current row's price in place. Superseding keeps an invoice issued last
+month recomputable with the prices that were in force then. Never `DELETE` a pricing row.
 
-### 4. Verify
+### 4. Run the checks
 
 ```bash
-# No unverified rows remain.
-psql "$DATABASE_URL" -c \
-  "SELECT model_id, source FROM model_pricing WHERE effective_to IS NULL AND source LIKE '%UNVERIFIED%';"
+CARGO_BUILD_JOBS=3 cargo test -p aegis-gateway --lib metering::pricing
+bash scripts/test-integration.sh security_regressions   # on an aegis_test* database only
+```
 
-# Exactly one current price per model — the partial unique index guarantees this, but
-# confirm the migration is actually applied.
+The `official_prices` tests fail on any number the seed bills from that disagrees with the
+JSON. The `pq001_*` DB-backed tests fail on any migrated row that disagrees.
+
+### 5. Verify the database
+
+```bash
+# No unverified current rows that can be served.
+psql "$DATABASE_URL" -c \
+  "SELECT model_id, source FROM model_pricing WHERE effective_to IS NULL AND is_active AND source LIKE '%UNVERIFIED%';"
+
+# Exactly one current price per model.
 psql "$DATABASE_URL" -c \
   "SELECT model_id, COUNT(*) FROM model_pricing WHERE effective_to IS NULL GROUP BY model_id HAVING COUNT(*) > 1;"
 
-# Sanity: output should cost more than input for every chat model.
+# Output costs more than input for every chat model (catches transposed columns).
 psql "$DATABASE_URL" -c \
-  "SELECT model_id FROM model_pricing
-    WHERE effective_to IS NULL
-      AND model_id NOT LIKE '%embedding%'
+  "SELECT model_id FROM model_pricing WHERE effective_to IS NULL AND supports_chat
       AND output_cost_per_mtok_mc < input_cost_per_mtok_mc;"
+
+# A long-context band is complete and costs more than the base band (the CHECK
+# constraints enforce this; confirm nothing slipped in before them).
+psql "$DATABASE_URL" -c \
+  "SELECT model_id FROM model_pricing WHERE effective_to IS NULL
+      AND long_context_threshold_tokens IS NOT NULL
+      AND long_context_input_per_mtok_mc < input_cost_per_mtok_mc;"
 ```
 
-All three should return zero rows. The third catches transposed input and output columns,
-which is the single most common data-entry error here and produces routing decisions that
-are exactly backwards.
+All four should return zero rows.
 
-### 5. Reload the gateway's in-memory table
+### 6. Reload and confirm what is served
 
-A restart is no longer required. `workers::pricing_refresh` re-reads `model_pricing` every
-five minutes on its own, so the update reaches every replica on its own within that
-window — but for right now:
+`workers::pricing_refresh` picks the change up within five minutes. To apply it
+immediately:
 
 ```bash
 curl -s -X POST -H "Authorization: Bearer <admin token>" \
-  https://api.aegis.dev/api/admin/pricing/reload
-# {"reloaded": true, "models": 28}
+  https://<gateway>/api/admin/pricing/reload
 ```
 
-Call it once per replica (or fan it out) if there is more than one behind the load
-balancer — it only reloads the process it lands on. Then confirm what is actually being
-served, including that this row no longer carries the `UNVERIFIED` marker:
+The reload applies only to the replica it lands on; call it on each replica. Then confirm
+what is served. `GET /api/admin/pricing` lists every active row with its cached-input
+price, cache-write price, long-context band and source, plus `loaded_at`, `loaded_from`
+and `unverified_count`. `GET /v1/models` shows customers the same prices under each
+model's `aegis` object.
 
-```bash
-curl -s -H "Authorization: Bearer <admin token>" \
-  https://api.aegis.dev/api/admin/pricing | head -40
-```
+### 7. Record it
 
-`GET /api/admin/pricing`'s response also carries `loaded_at`, `loaded_from`
-(`"database"` or `"seed_fallback"` — the latter means this replica has no database
-configured at all and this whole procedure does not apply to it), and
-`unverified_count` — the fast way to confirm step 4's zero-rows check actually landed,
-without a `psql` session.
-
-### 6. Record it
-
-Update `MEMORY.md` (remove the launch blocker once the first full pass is done) and add an
-audit entry:
+Add a dated entry to `docs/pricing/` (what changed, from what, the source URL) and an
+audit-log row:
 
 ```sql
 INSERT INTO audit_logs (org_id, action, resource_type, metadata)
-VALUES (
-    '00000000-0000-0000-0000-000000000000',
-    'pricing.updated',
-    'model_pricing',
-    '{"models_updated": 28, "verified_by": "<your name>"}'
-);
+VALUES ('00000000-0000-0000-0000-000000000000', 'pricing.updated', 'model_pricing',
+        '{"models_updated": 3, "verified_by": "<your name>"}');
 ```
+
+---
+
+## Scheduled price changes
+
+These are printed on the providers' sheets as of 2026-10-25. On the day, run the SQL,
+then reload (step 6). Until it runs, every pricing refresh logs an `aegis::pricing_drift`
+error naming the model, and those models bill at the old rate. In the same change, update
+the seed and the JSON to the new price, remove the entry from `scheduled_price_changes()`,
+and update the two `pq010_*` tests: they assert that today's seed reports the change as
+overdue on its date.
+
+**2026-12-01: Gemini 4 Argon** goes to $4.00 in, $20.00 out and $0.20 cached (still 5% of
+input, so `cache_read_bp` stays 500):
+
+```sql
+BEGIN;
+UPDATE model_pricing SET effective_to = NOW()
+ WHERE model_id = 'google/gemini-4-argon' AND effective_to IS NULL;
+INSERT INTO model_pricing (model_id, provider, display_name, tier, input_cost_per_mtok_mc,
+    output_cost_per_mtok_mc, context_window, supports_tools, supports_vision, supports_chat,
+    is_active, cache_read_bp, cache_write_bp, source)
+VALUES ('google/gemini-4-argon', 'google', 'Gemini 4 Argon', 'frontier', 4000000, 20000000,
+    1048576, true, true, true, true, 500, 10000,
+    'Google published pricing — scheduled change of 2026-12-01, applied by <your name>');
+COMMIT;
+```
+
+**2027-01-01: Gemini 3.8 Flash and 3.6 Flash** go to $1.50 in, $7.50 out and $0.15
+cached (still 10%, so `cache_read_bp` stays 1000):
+
+```sql
+BEGIN;
+UPDATE model_pricing SET effective_to = NOW()
+ WHERE model_id IN ('google/gemini-3.8-flash', 'google/gemini-3.6-flash') AND effective_to IS NULL;
+INSERT INTO model_pricing (model_id, provider, display_name, tier, input_cost_per_mtok_mc,
+    output_cost_per_mtok_mc, context_window, supports_tools, supports_vision, supports_chat,
+    is_active, cache_read_bp, cache_write_bp, source)
+VALUES
+ ('google/gemini-3.8-flash', 'google', 'Gemini 3.8 Flash', 'mid', 1500000, 7500000, 1048576,
+  true, true, true, true, 1000, 10000,
+  'Google published pricing — scheduled change of 2027-01-01, applied by <your name>'),
+ ('google/gemini-3.6-flash', 'google', 'Gemini 3.6 Flash', 'mid', 1500000, 7500000, 1048576,
+  true, true, true, true, 1000, 10000,
+  'Google published pricing — scheduled change of 2027-01-01, applied by <your name>');
+COMMIT;
+```
+
+**Lifecycle dates to act on** (retire the row, as in migration 0027's last step):
+
+| Date | Retire |
+|---|---|
+| 2026-11-30 | `claude-sonnet-4-5`. Repoint the `claude-3-5-sonnet` alias to `anthropic/claude-sonnet-5-5` first |
+| 2026-12-11 | `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `o3` |
+| 2027-01-14 | `gpt-4o`, `gpt-4o-mini`, `gpt-4.1`, `gpt-4.1-mini`. The `auto` savings anchor defaults to `openai/gpt-4o`; set `AEGIS_AUTO_ANCHOR_MODEL` before then |
+| 2027-04-01 | `gpt-5.1`, `gpt-5.4-nano` |
+| 2027-05-07 | `gemini-3.1-flash-lite` |
+
+Add each id to `RETIRED_MODEL_IDS` in the same change. Model discovery re-activates a
+deactivated row on every credential test, so a database-only deactivation does not stick.
 
 ---
 
 ## If a price went *down*
 
-Historical invoices are unaffected — they were computed with the prices in force at the
+Historical invoices are unaffected: they were computed with the prices in force at the
 time, which is why rows are superseded rather than overwritten.
 
-But note the second-order effect: a cheaper premium model narrows the gap our routing
-exploits, so savings figures will fall even though nothing is broken. Expect the question
-and have the answer ready.
+Note the second-order effect, though: a cheaper premium model narrows the gap routing
+exploits, so savings figures fall even though nothing is broken. Expect the question and
+have the answer ready.
 
 ## If a price went *up*
 
-Check whether any routing decision is now inverted — a model we treat as the cheap
+Check whether any routing decision is now inverted: a model treated as the cheap
 alternative might now cost more than the one it substitutes for. The savings calculation
 floors at zero and charges no fee in that case, so customers are not over-billed, but we
-are absorbing an overspend. Look for it:
-
-```bash
-curl -s https://api.aegis.dev/api/admin/metrics | grep -i overspend
-```
-
-The gateway logs a warning on every request where routing cost more than the requested
-model would have. A sudden burst of those after a price change means the table and the
-routing tiers have drifted apart.
+absorb the overspend. The gateway logs a warning on every request where routing cost more
+than the requested model would have. A burst of those after a price change means the
+table and the routing tiers have drifted apart.
