@@ -158,19 +158,115 @@ pub fn contains_pii(input: &str) -> bool {
 pub fn redact_request_pii(request: &mut crate::types::NormalizedRequest) -> usize {
     let mut count = 0;
     for msg in request.messages.iter_mut() {
-        if let Some(crate::types::Content::Text(ref mut text)) = msg.content {
-            if contains_pii(text) {
-                *text = redact_pii(text);
-                count += 1;
+        match msg.content {
+            Some(crate::types::Content::Text(ref mut text)) => {
+                if redact_in_place(text) {
+                    count += 1;
+                }
             }
+            // Multi-part content — Anthropic blocks, OpenAI parts — used to be skipped
+            // entirely (audit A-031 part 3), and was only redacted by accident when the
+            // compressor happened to flatten it to text first (hotfix final review).
+            Some(crate::types::Content::Parts(ref mut parts)) => {
+                for part in parts.iter_mut() {
+                    count += redact_json_strings(part);
+                }
+            }
+            None => {}
         }
     }
     count
 }
 
+/// Redact one string in place; true when anything changed. Detection runs on a copy with
+/// terminal escape codes removed and whitespace runs collapsed, so a secret printed in
+/// colour by a tool, or a card number with doubled spaces, is still found.
+fn redact_in_place(text: &mut String) -> bool {
+    if contains_pii(text) {
+        *text = redact_pii(text);
+        return true;
+    }
+    let normalised = normalise_for_detection(text);
+    if normalised != *text && contains_pii(&normalised) {
+        *text = redact_pii(&normalised);
+        return true;
+    }
+    false
+}
+
+/// Redact every string inside a content part that carries text a provider will read:
+/// `text`, a tool result's `content` (a string or nested parts), and nested arrays. Ids,
+/// types, URLs of images and tool inputs' keys are left alone.
+fn redact_json_strings(value: &mut serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut count = 0;
+            for (key, field) in map.iter_mut() {
+                match field {
+                    serde_json::Value::String(text)
+                        if matches!(key.as_str(), "text" | "content" | "input_text") =>
+                    {
+                        if redact_in_place(text) {
+                            count += 1;
+                        }
+                    }
+                    serde_json::Value::Array(_) | serde_json::Value::Object(_)
+                        if matches!(key.as_str(), "content" | "input" | "parts") =>
+                    {
+                        count += redact_json_strings(field);
+                    }
+                    _ => {}
+                }
+            }
+            count
+        }
+        serde_json::Value::Array(items) => items.iter_mut().map(redact_json_strings).sum(),
+        serde_json::Value::String(text) => usize::from(redact_in_place(text)),
+        _ => 0,
+    }
+}
+
+/// ANSI escape sequences removed and whitespace runs collapsed to one space.
+fn normalise_for_detection(text: &str) -> String {
+    static ANSI: Lazy<Regex> = Lazy::new(|| Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").unwrap());
+    static SPACES: Lazy<Regex> = Lazy::new(|| Regex::new(r"[ \t]{2,}").unwrap());
+    let without_ansi = ANSI.replace_all(text, "");
+    SPACES.replace_all(&without_ansi, " ").into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multi_part_content_is_redacted_including_anthropic_tool_results() {
+        let mut request = crate::types::NormalizedRequest {
+            messages: vec![crate::types::Message {
+                role: crate::types::Role::User,
+                content: Some(crate::types::Content::Parts(vec![
+                    serde_json::json!({"type": "text", "text": "mail me at a.b@example.com"}),
+                    serde_json::json!({"type": "tool_result", "tool_use_id": "toolu_1",
+                        "content": [{"type": "text", "text": "PAN ABCPK1234F on file"}]}),
+                    serde_json::json!({"type": "tool_result", "tool_use_id": "toolu_2",
+                        "content": "card 4111 1111 1111 1111"}),
+                    serde_json::json!({"type": "image", "source": {"type": "url", "url": "https://x.example/a.png"}}),
+                ])),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            ..crate::types::NormalizedRequest::simple("m", "")
+        };
+        assert!(redact_request_pii(&mut request) >= 3);
+        let rendered = serde_json::to_string(&request.messages[0].content).unwrap();
+        for secret in ["a.b@example.com", "ABCPK1234F", "4111 1111 1111 1111"] {
+            assert!(!rendered.contains(secret), "{secret} survived: {rendered}");
+        }
+        assert!(
+            rendered.contains("toolu_1") && rendered.contains("https://x.example/a.png"),
+            "ids and urls untouched"
+        );
+    }
 
     #[test]
     fn test_redacts_aadhaar_number() {

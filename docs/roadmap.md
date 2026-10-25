@@ -39,10 +39,10 @@ running log; this file is the checklist. Status: `todo` · `doing` · `done` · 
 | ST6 | Trusted-proxy client IP (A-007) | done (`02e7eb7`, `c05ffc5`) |
 | ST7 | API key reveal off by default, per-tenant key (A-008) | done (`7741acd`) |
 | ST8 | Streaming runaway retry + whole-body timeout (A-015, A-016) | done |
-| ST9 | Budget reservation for `auto`; timeout releases reservation (A-019, A-034) | todo |
+| ST9 | Budget reservation for `auto`; timeout releases reservation (A-019, A-034) | doing — second repair round |
 | ST10 | Master-key rotation tool + `docs/runbooks/master-key-rotation.md` (A-039) | done (with ST7, `7741acd`) |
 | ST11 | CSP + HSTS on the dashboard (A-035); design-token lint (A-040) | done (`e20ecf4`) |
-| ST12 | Review should-fixes for ST4–ST11 + new findings A-050..A-058 (plan/billing, key/crypto, web) | todo |
+| ST12 | Review should-fixes for ST4–ST11 + new findings A-050..A-058 (plan/billing, key/crypto, web) | doing — wave 3a tracks B, C, D, G (`wf_a57d58c9-733`); E after ST9 |
 | — | Cache/compression/routing High findings are fixed by the pillar rebuilds (P1–P3) | — |
 
 ## 5. Rebuild the three pillars
@@ -67,7 +67,7 @@ running log; this file is the checklist. Status: `todo` · `doing` · `done` · 
 
 | ID | Task | Status |
 |----|------|--------|
-| PP1 | Loading/empty/error/success/permission states on core flows | todo |
+| PP1 | Loading/empty/error/success/permission states on core flows; design-token migration + raw-colour lint | doing — wave 3a track P |
 | PP2 | Design-token lint failures (12 undeclared tokens) | done (ST11) |
 | PP3 | Browser E2E of every journey incl. edge cases | doing — harness + smoke + 4 core journeys green (`scripts/e2e.sh`); more journeys after integration |
 

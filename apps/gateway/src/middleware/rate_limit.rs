@@ -36,6 +36,20 @@ pub fn org_limit_for_plan(plan: &str) -> u32 {
     }
 }
 
+/// The organisation window for an org billed on `stored_plan` under this deployment's
+/// plan floor: the larger of its own plan's limit and its effective plan's
+/// (`Config::effective_plan`).
+///
+/// A floor exists to raise what an organisation gets, never to lower it. For every plan on
+/// the dashboard ladder the effective plan's limit is already the larger one, but `api` is
+/// sold outside that ladder and ranks as `free` there (`PlanTier::parse`), so a Pro or Team
+/// floor "raised" an api org from its own 10,000 a minute to 600 or 3,000 (ST5 review of
+/// audit A-006). The one function both the limiter ([`check`]) and
+/// `GET /api/billing/plan` read, so the number the dashboard shows is the one enforced.
+pub fn effective_org_limit(config: &Config, stored_plan: &str) -> u32 {
+    org_limit_for_plan(stored_plan).max(org_limit_for_plan(config.effective_plan(stored_plan)))
+}
+
 /// Redis key for a per-key window.
 fn key_window(api_key_id: Uuid) -> String {
     format!("aegis:rl:key:{api_key_id}")
@@ -92,7 +106,8 @@ impl RateLimitDecision {
 /// The organisation window follows the org's effective plan (`Config::effective_plan`),
 /// the same plan every other gate uses — and the one `GET /api/billing/plan` reports this
 /// limit for — so a plan floor that unlocks an org's features does not leave it on the
-/// free plan's 10 requests a minute (audit A-006).
+/// free plan's 10 requests a minute (audit A-006). It never drops below the stored plan's
+/// own limit ([`effective_org_limit`]).
 pub async fn check(
     store: &dyn KvStore,
     auth: &AuthContext,
@@ -108,7 +123,7 @@ pub async fn check(
         }
     }
 
-    let org_limit = org_limit_for_plan(config.effective_plan(&auth.plan));
+    let org_limit = effective_org_limit(config, &auth.plan);
     let outcome = store
         .rate_limit(&org_window(auth.org_id), org_limit, WINDOW)
         .await?;
@@ -374,5 +389,51 @@ mod tests {
         );
         let decision = check(&store, &context, &config).await.unwrap();
         assert_eq!(decision.limit, org_limit_for_plan("pro"));
+    }
+
+    #[test]
+    fn a_plan_floor_never_lowers_an_organisations_window() {
+        use crate::billing::features::PlanTier;
+
+        let mut config = Config::for_tests();
+        for floor in [
+            None,
+            Some(PlanTier::Free),
+            Some(PlanTier::Pro),
+            Some(PlanTier::Team),
+            Some(PlanTier::Enterprise),
+        ] {
+            config.plan_floor = floor;
+            // `api` ranks as free on the plan ladder, so a Pro or Team floor makes its
+            // effective plan pro/team — whose limits are below the 10,000 it is sold at.
+            assert_eq!(effective_org_limit(&config, "api"), 10_000, "{floor:?}");
+            for plan in ["free", "pro", "team", "enterprise", "api", "something-new"] {
+                let limit = effective_org_limit(&config, plan);
+                assert!(
+                    limit >= org_limit_for_plan(plan),
+                    "{floor:?} lowered {plan} below its own plan's limit"
+                );
+                assert!(
+                    limit >= org_limit_for_plan(config.effective_plan(plan)),
+                    "{floor:?} left {plan} below its effective plan's limit"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_team_floor_leaves_an_api_plan_org_on_its_own_window() {
+        // The limiter itself, not just the helper: an api org under a Team floor used to be
+        // admitted at Team's 3,000 a minute instead of the api plan's 10,000.
+        let store = MemoryStore::new();
+        let mut config = Config::for_tests();
+        config.plan_floor = Some(crate::billing::features::PlanTier::Team);
+        let mut context = auth("api", 100);
+        context.api_key_id = None;
+
+        let decision = check(&store, &context, &config).await.unwrap();
+        assert!(decision.allowed);
+        assert_eq!(decision.scope, "organization");
+        assert_eq!(decision.limit, 10_000);
     }
 }

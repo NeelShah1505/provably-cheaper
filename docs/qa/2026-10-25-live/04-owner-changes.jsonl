@@ -1,0 +1,20 @@
+{"ts_utc":"2026-10-25T07:07:38.387Z","actor":"owner (QA)","action":"create_policy","id":"0b93c668-cf01-4743-bb87-1a819d8a95f1","name":"QA-TEMP pii redaction test (Claude, 2026-10-25)","rules":[{"when":{},"then":{"redact_pii":true}}]}
+{"ts_utc":"2026-10-25T07:09:14.231Z","actor":"owner (QA)","action":"delete_policy","id":"0b93c668-cf01-4743-bb87-1a819d8a95f1","status":200}
+{"ts_utc":"2026-10-25T07:09:16.783Z","actor":"owner (QA)","action":"create_policy","id":"2883e3f3-1d60-4296-be40-7ac5caf04d62","name":"QA-TEMP scoped pii rule for another user (Claude)","rules":[{"when":{"user":"nobody-qa@example.invalid"},"then":{"redact_pii":true}}]}
+{"ts_utc":"2026-10-25T07:09:20.591Z","actor":"owner (QA)","action":"delete_policy","id":"2883e3f3-1d60-4296-be40-7ac5caf04d62","status":200}
+{"ts_utc":"2026-10-25T07:09:23.135Z","actor":"owner (QA)","action":"create_policy","id":"65a18d0c-bdeb-4d1f-9a82-766dce23a7b3","name":"QA-TEMP deny gpt-4-turbo (Claude)","rules":[{"when":{"model_requested":"openai/gpt-4-turbo"},"then":{"deny":true}}]}
+{"ts_utc":"2026-10-25T07:09:26.914Z","actor":"owner (QA)","action":"delete_policy","id":"65a18d0c-bdeb-4d1f-9a82-766dce23a7b3","status":200}
+{"ts_utc":"2026-10-25T07:09:29.644Z","actor":"owner (QA)","action":"create_policy","id":"e66961c3-6009-4dcb-a481-2b20de12eb4e","name":"QA-TEMP pin gpt-4o-mini to gemini-flash-latest (Claude)","rules":[{"when":{"model_requested":"openai/gpt-4o-mini"},"then":{"pin_model":"google/gemini-flash-latest"}}]}
+{"ts_utc":"2026-10-25T07:09:36.435Z","actor":"owner (QA)","action":"delete_policy","id":"e66961c3-6009-4dcb-a481-2b20de12eb4e","status":200}
+{"ts_utc":"2026-10-25T07:09:39.007Z","actor":"owner (QA)","action":"create_key","id":"cf01a84d-59c3-49e6-bd8e-96b58bab633a","name":"QA-TEMP budget test","monthly_budget_mc":1000,"assigned":true}
+{"ts_utc":"2026-10-25T07:10:18.357Z","actor":"owner (QA)","action":"cleanup_revoke_key","id":"cf01a84d-59c3-49e6-bd8e-96b58bab633a","status":200}
+{"ts_utc":"2026-10-25T07:11:34.995Z","actor":"owner (QA)","action":"create_policy","id":"c35495e6-6970-456d-8396-2704c8261929","name":"QA-TEMP scoped pii rule for another user, rerun (Claude)","rules":[{"when":{"user":"nobody-qa@example.invalid"},"then":{"redact_pii":true}}]}
+{"ts_utc":"2026-10-25T07:11:41.702Z","actor":"owner (QA)","action":"delete_policy","id":"c35495e6-6970-456d-8396-2704c8261929","status":200}
+{"ts_utc":"2026-10-25T07:11:44.256Z","actor":"owner (QA)","action":"create_policy","id":"23eb6d87-5829-4d43-bbd7-68fe24eb209b","name":"QA-TEMP pii redaction rerun (Claude)","rules":[{"when":{},"then":{"redact_pii":true}}]}
+{"ts_utc":"2026-10-25T07:11:50.601Z","actor":"owner (QA)","action":"delete_policy","id":"23eb6d87-5829-4d43-bbd7-68fe24eb209b","status":200}
+{"ts_utc":"2026-10-25T07:11:58.162Z","actor":"owner (QA)","action":"create_policy","id":"1a827ed0-3a20-4b5f-b304-dcbcc3dda277","name":"QA-TEMP pii redaction, cache check (Claude)","rules":[{"when":{},"then":{"redact_pii":true}}]}
+{"ts_utc":"2026-10-25T07:12:01.943Z","actor":"owner (QA)","action":"delete_policy","id":"1a827ed0-3a20-4b5f-b304-dcbcc3dda277","status":200}
+{"ts_utc":"2026-10-25T07:12:04.517Z","actor":"owner (QA)","action":"create_key","id":"55a8d12f-06dd-4337-b915-ee99b3202f5e","name":"QA-TEMP budget test rerun","monthly_budget_mc":1000}
+{"ts_utc":"2026-10-25T07:13:25.197Z","actor":"owner (QA)","action":"cleanup_revoke_key","id":"55a8d12f-06dd-4337-b915-ee99b3202f5e","status":200}
+{"ts_utc":"2026-10-25T07:13:46.338Z","actor":"owner (QA)","action":"create_key","id":"1c43f44d-f9e3-4c8b-ac33-a6d904a61d0e","name":"QA-TEMP budget test on gemini-pro","monthly_budget_mc":1000}
+{"ts_utc":"2026-10-25T07:13:47.671Z","actor":"owner (QA)","action":"cleanup_revoke_key","id":"1c43f44d-f9e3-4c8b-ac33-a6d904a61d0e","status":200}

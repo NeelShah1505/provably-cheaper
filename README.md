@@ -631,11 +631,16 @@ docker compose -f infra/docker-compose.yml up -d
 ```
 
 ### 2. Start the Rust Gateway
-Compile and start the gateway with local ONNX neural embeddings enabled:
+Create your local `.env` once, then compile and start the gateway with local ONNX neural
+embeddings enabled:
 ```bash
+[ -f .env ] || cp .env.example .env   # once: sets AEGIS_ENV=dev and the local service URLs
 cargo run -p aegis-gateway --features local-embeddings
 ```
 *The gateway initializes in `< 2 seconds` and listens on `http://localhost:8080`.*
+`AEGIS_ENV` has no default on purpose: without it the gateway refuses to start rather than
+guess `dev` (a deployment that forgot it used to run with the development master key). To
+run without a `.env`, prefix the command with `AEGIS_ENV=dev`.
 
 ### 3. Launch the Management Dashboard
 ```bash

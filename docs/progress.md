@@ -6,14 +6,22 @@ Resume protocol: read `CLAUDE.md`, this file, and `docs/roadmap.md`, then contin
 ## Current state
 
 - **Branch:** `claude-overhaul` (local only, never pushed)
-- **In progress:** ST9 under its second adversarial review (workflow `wf_5c531290-c40`).
-  Pillar engines built and measured (routing v2, compression v2, cache v2 policy); next is
-  their request-path integration (workflow script ready:
-  scratchpad `w3_integrate.js`, tracks A–E).
-- **Next:** merge ST9 → launch integration + stabilize-2 workflow (A: pillars in the request
-  path; B: plan/billing should-fixes + A-050/A-057; C: key/secret should-fixes + A-056; D: web
-  CSP follow-ups + A-058; E: A-052/A-053/A-054 + ST4/ST9 follow-ups) → merge → full suite +
-  evals → U3 tooling (Playwright) → PP1/PP3 polish and browser E2E → D1–D3 → E1–E3 → L1 → F1.
+- **Deployed:** 2026-10-25 02:09 IST `da4176b` (Release A). **Hotfix release `cc6ac39`
+  pushed to `origin/main` at ~13:15 IST** (pipeline running): provider-native model ids
+  (LQ-001), circuit/probe/passthrough/pin fixes (LQ-002/003, A-024), Gemini thinking billed
+  and given room (LQ-005, LQ-026), Gemini prices corrected (LQ-031, migration 0027), Gemini 2.5
+  priced-but-not-routed (0026), PII redaction before the cache and only for matching rules
+  (LQ-023/024), owner Settings/Team 500 (LQ-017), request id = stored id (LQ-018), plan/billing
+  track B (A-050, A-057). Four review rounds; whole suite green.
+- **Live QA so far** (`docs/qa/2026-10-25-live/`): 84 requests, < $0.01. Auth/validation,
+  cost-header = stored cost, budgets before the provider, deny/pin policies and structured PII
+  redaction pass; LQ-001..LQ-031 recorded in `03-defect-register.md`.
+- **Next:** (1) when the deploy is live, run `tools/batch_02_post_hotfix.py all` and re-run the
+  phase-5 PII/budget checks; (2) follow-up deploy: final-review fixes, `dc9ea42` (Claude 4.7+
+  sampling params PQ-017, OpenAI cache writes PQ-011), the pricing audit (track Q, OpenAI and
+  Anthropic prices, its migration renumbered 0028) once approved; (3) founder purges the nginx
+  proxy cache (FA-017); (4) wave-3a C/D/G/P and ST9 reviews and merges; (5) wave 3b (pillars in
+  the request path), wave 4, final QA report.
 - **Blockers:** none for code work. Live-provider evals need keys (FA-001); offline evals don't.
 
 ## How to run things (verified 2026-10-24)
