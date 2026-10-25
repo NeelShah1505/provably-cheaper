@@ -1,5 +1,7 @@
 # ADR-007: `jsonwebtoken` for Vertex AI service-account auth
 
+Status: superseded in part (2026-10-25) — `jsonwebtoken` is no longer confined to `providers/vertex.rs`: `enterprise/sso.rs` also uses it to verify OIDC ID-token signatures (RS256 against the IdP's JWKS), added with the SSO callback in `7615b8e` [P1-03]; no `docs/decisions.md` entry. The Vertex design itself (unchanged `Provider` trait, the service-account JSON as the credential) still holds.
+
 - **Status:** Accepted
 - **Date:** 2026-08-24
 - **Deviates from `MASTER_BUILD.md`:** Yes — introduces a dependency outside Part 2's

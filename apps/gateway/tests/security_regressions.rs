@@ -3413,3 +3413,153 @@ async fn a016_a_stalled_byok_stream_is_cut_with_an_error_and_never_cached() {
 
     common::cleanup(&pool, &fixture).await;
 }
+
+// ---------------------------------------------------------------------------------------
+// A-001 class — SQL seeds that create logins with passwords published in this repository
+// ---------------------------------------------------------------------------------------
+
+/// SQL scripts that track Q (pricing) owned when this check was written, so their guard
+/// could not land with it. Each entry must be removed once its guard lands — the check
+/// fails while a guarded script is still listed, so the exemption cannot outlive the fix.
+/// `scripts/seed.sql` needs the same guard as `scripts/dev-demo-accounts.sql`: the header
+/// warning, the `-v i_am_local_dev` flag and the `current_database()` name check, all
+/// before its first write (or its dev account and key move out of it).
+const A001_GUARD_PENDING_IN_ANOTHER_TRACK: &[&str] = &["seed.sql"];
+
+/// `scripts/seed.sql` creates a platform admin (`is_admin`, cross-tenant access to
+/// `/api/admin`) and an API key, and `scripts/dev-demo-accounts.sql` re-enables ten demo
+/// accounts — every credential written into this repository, the hole migration 0019
+/// shipped (audit A-001), one `psql -f` away on any deployed database. Such a script must
+/// say at the top that it is local-only, and refuse to run, before its first write, unless
+/// the operator confirms the target is local AND the database is named like a local
+/// dev/test one. Plain `aegis` must not pass the name check: it is the name the deploy
+/// runbooks give the production database.
+#[test]
+fn a001_sql_seeds_with_published_credentials_refuse_to_run_outside_local_databases() {
+    let scripts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+    let name_check = regex::Regex::new(r"current_database\(\)\s*~\s*'([^']+)'").unwrap();
+    let mut checked = Vec::new();
+    let mut pending_but_guarded = Vec::new();
+    for entry in std::fs::read_dir(&scripts).expect("scripts/ directory") {
+        let path = entry.expect("directory entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("sql") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("read the script");
+        let seeds_password = text.contains("password_hash") && text.contains("$argon2id$");
+        let seeds_api_key = text.contains("key_hash") && text.contains("'aegis_sk_");
+        if !(seeds_password || seeds_api_key) {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+
+        // Only statements count, not prose about them: drop comment lines first.
+        let code: String = text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("--"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let upper = code.to_ascii_uppercase();
+        let first_write = [
+            "INSERT ",
+            "UPDATE ",
+            "DELETE ",
+            "TRUNCATE ",
+            "COPY ",
+            "ALTER ",
+            "CREATE ",
+            "DROP ",
+            "MERGE ",
+        ]
+        .iter()
+        .filter_map(|keyword| upper.find(keyword))
+        .min()
+        .unwrap_or_else(|| panic!("scripts/{name} seeds a credential but never writes"));
+        let flag = code.find("\\if :{?i_am_local_dev}");
+        let name_pattern = name_check.captures(&code).map(|c| {
+            let at = c.get(0).unwrap().start();
+            (at, c[1].to_string())
+        });
+        let guarded = matches!(flag, Some(at) if at < first_write)
+            && matches!(&name_pattern, Some((at, _)) if *at < first_write);
+
+        if A001_GUARD_PENDING_IN_ANOTHER_TRACK.contains(&name.as_str()) {
+            if guarded {
+                pending_but_guarded.push(name);
+            }
+            continue;
+        }
+
+        let header: String = text
+            .lines()
+            .take_while(|line| line.trim_start().starts_with("--") || line.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            header.contains("LOCAL") && header.contains("refuses to run"),
+            "scripts/{name} seeds a credential published in this repository: its header \
+             must say, in capitals, that it is for LOCAL databases only and that it refuses \
+             to run anywhere else (audit A-001)"
+        );
+        let flag = flag.unwrap_or_else(|| {
+            panic!(
+                "scripts/{name} seeds a credential published in this repository but never \
+                 checks `\\if :{{?i_am_local_dev}}`: it must refuse to run unless the operator \
+                 confirms the target is local (audit A-001)"
+            )
+        });
+        assert!(
+            flag < first_write,
+            "scripts/{name}: the -v i_am_local_dev check must come before the first write"
+        );
+        let (at, pattern) = name_pattern.unwrap_or_else(|| {
+            panic!(
+                "scripts/{name} seeds a credential published in this repository but never \
+                 checks `current_database() ~ '...'`: it must refuse to run unless the \
+                 database is named like a local one (audit A-001)"
+            )
+        });
+        assert!(
+            at < first_write,
+            "scripts/{name}: the database-name check must come before the first write"
+        );
+        // Postgres `~` and the regex crate agree on a pattern this simple.
+        let pattern = regex::Regex::new(&pattern).expect("the name check is a valid regex");
+        for deployed in [
+            "aegis",
+            "aegis_prod",
+            "aegis_production",
+            "postgres",
+            "prod_aegis_test",
+        ] {
+            assert!(
+                !pattern.is_match(deployed),
+                "scripts/{name}'s name check admits `{deployed}`, a name a deployed database \
+                 has or could have (docs/runbooks/deploy.md names production `aegis`)"
+            );
+        }
+        for local in [
+            "aegis_dev",
+            "aegis_local",
+            "aegis_e2e",
+            "aegis_test",
+            "aegis_test_wg",
+        ] {
+            assert!(
+                pattern.is_match(local),
+                "scripts/{name}'s name check refuses `{local}`, a local dev/test database"
+            );
+        }
+        checked.push(name);
+    }
+    assert!(
+        pending_but_guarded.is_empty(),
+        "{pending_but_guarded:?} now carry their local-only guards: remove them from \
+         A001_GUARD_PENDING_IN_ANOTHER_TRACK so this check covers them"
+    );
+    assert!(
+        checked.iter().any(|name| name == "dev-demo-accounts.sql"),
+        "scripts/dev-demo-accounts.sql carries a published password and must be covered \
+         here; checked: {checked:?}"
+    );
+}

@@ -1,10 +1,12 @@
 # HANDOFF.md — Picking this project up cold
 
-> **Historical.** This is the pre-handoff guide, kept for context. Its `MEMORY.md` /
-> `.aegis/state.json` ritual is retired (decision D-005): `MEMORY.md` is frozen, CI no
-> longer checks its freshness, and `scripts/check-memory-freshness.sh` and
-> `scripts/update-memory.sh` are gone. Start from `CLAUDE.md`, then `docs/progress.md` and
-> `docs/roadmap.md`.
+> **Historical record — not maintained.** This is the pre-handoff onboarding guide, kept
+> for context only. The current state is `docs/progress.md`; the decisions are
+> `docs/decisions.md`; the working commands are in `CLAUDE.md`. Its `MEMORY.md` /
+> `.aegis/state.json` ritual is retired (decision D-005): `MEMORY.md` is frozen, CI no longer
+> checks its freshness, and `scripts/check-memory-freshness.sh`, `scripts/update-memory.sh`,
+> `scripts/status.sh` and `scripts/verify-phase.sh`, named below, have been removed
+> (audit A-042, A-048).
 
 You have just been handed the Aegis repository. This document gets you from nothing to
 productively contributing. It assumes no prior context and no conversation with whoever

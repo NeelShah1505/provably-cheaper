@@ -1,5 +1,7 @@
 # ADR-003: Single-server Hetzner topology
 
+Status: superseded in part (2026-10-25) — production is not a Hetzner CPX31 under Coolify behind Cloudflare: it runs `infra/docker-compose.self-hosted.yml` on the office server behind aaPanel nginx, with an external Postgres, deployed by `.gitlab-ci.yml` from `main` (`docs/architecture.md` Deployment, `docs/runbooks/office-server-deploy.md`); no `docs/decisions.md` entry records the move yet. The stateless gateway, the Redis requirement outside development (`Config::validate`) and per-process breakers (`engine/fallback.rs`) still hold.
+
 - **Status:** Accepted
 - **Date:** 2026-08-20
 - **Confirms:** `MASTER_BUILD.md` Part 10

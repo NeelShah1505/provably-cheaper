@@ -1,5 +1,7 @@
 # ADR-008: A durable, encrypted cache tier between Redis and "gone after 24 hours"
 
+Status: superseded in part (2026-10-25) — (1) the embedding no longer always rides on Aegis's pooled key: when there is none for the provider, the requesting org's own BYOK key is used, never another org's (`cache/embed.rs` `ProviderEmbedder::resolve_credential`; D-014, A-004); (2) the model is exactly `AEGIS_EMBEDDING_MODEL` (default `openai/text-embedding-3-small`), not `PricingTable::cheapest_embedding_model` (D-014, A-036); (3) the semantic threshold is `AEGIS_SEMANTIC_THRESHOLD`, default 0.80 (`config.rs`), adjusted per task domain by `cache::semantic::adaptive_threshold` (code ≥ 0.96, reasoning ≥ 0.92, language/general 0.82–0.88), not 0.95 (A-048); (4) the paid-plan gate reads `Config::effective_plan`, not `auth.plan` (D-012, A-006).
+
 - **Status:** Accepted
 - **Date:** 2026-08-27
 - **Deviates from `MASTER_BUILD.md`:** Yes — Part 5 specs exactly two cache tiers, exact
