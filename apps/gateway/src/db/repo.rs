@@ -838,14 +838,17 @@ pub async fn get_org_email_settings(
     pool: &PgPool,
     org_id: Uuid,
 ) -> Result<Option<OrgEmailSettings>> {
-    let row: Option<(serde_json::Value,)> =
+    // `Option` inside the tuple: an organisation that never saved email settings has no
+    // `email` key, which is SQL NULL here. Decoding that into a bare JSON value failed, so
+    // the owner's Settings and Team pages got a 500 on the live deployment (LQ-017).
+    let row: Option<(Option<serde_json::Value>,)> =
         sqlx::query_as("SELECT settings->'email' FROM organizations WHERE id = $1")
             .bind(org_id)
             .fetch_optional(pool)
             .await
             .map_err(AegisError::Database)?;
 
-    match row.and_then(|(v,)| if v.is_null() { None } else { Some(v) }) {
+    match row.and_then(|(v,)| v).filter(|v| !v.is_null()) {
         Some(val) => serde_json::from_value(val)
             .map(Some)
             .map_err(|e| AegisError::Internal(format!("failed to parse email settings: {e}"))),
