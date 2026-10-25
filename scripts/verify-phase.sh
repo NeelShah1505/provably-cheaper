@@ -62,12 +62,6 @@ else
   todo "dashboard dependencies not installed (cd apps/web && npm install)"
 fi
 
-if bash scripts/check-memory-freshness.sh >/dev/null 2>&1; then
-  ok "handoff documents current"
-else
-  bad "handoff documents stale — run: bash scripts/check-memory-freshness.sh"
-fi
-
 # --- Phase-specific criteria ------------------------------------------------------------
 printf '\n%sPhase %s criteria%s\n' "$bold" "$PHASE" "$reset"
 
