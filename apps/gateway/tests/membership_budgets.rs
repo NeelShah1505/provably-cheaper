@@ -200,6 +200,7 @@ fn record_for(org_id: Uuid, team_id: Uuid, user_id: Uuid, tokens: i64, cost_mc: 
         techniques_fired: None,
         cache_bust_hits: 0,
         explanation: Vec::new(),
+        decision: None,
         region: None,
         reserved_mc: 0,
         reserved_tokens: 0,

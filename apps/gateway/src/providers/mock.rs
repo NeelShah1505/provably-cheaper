@@ -82,7 +82,7 @@ impl Default for MockBehavior {
 }
 
 /// A record of one call the mock received.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RecordedCall {
     /// The model the router actually selected — the thing most routing tests assert on.
     pub model: String,
@@ -98,6 +98,10 @@ pub struct RecordedCall {
     /// Every message's text as the provider received it — recorded so a test can prove
     /// what left the gateway, e.g. that PII was redacted before the call (LQ-023).
     pub sent_text: String,
+    /// The messages exactly as the provider received them — so a test can prove a request
+    /// reached the provider byte-identical, or that a compacted one still pairs every
+    /// tool result with its call.
+    pub messages: Vec<crate::types::Message>,
 }
 
 /// Scriptable in-process provider.
@@ -213,6 +217,7 @@ impl MockProvider {
                 idempotency_key: idempotency_key.map(|k| k.to_string()),
                 max_tokens: request.max_tokens,
                 sent_text: request.all_text(),
+                messages: request.messages.clone(),
             });
         }
     }
