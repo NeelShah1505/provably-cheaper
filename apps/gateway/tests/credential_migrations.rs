@@ -320,3 +320,116 @@ async fn seeded_platform_admin_is_disabled_only_with_the_published_password() {
         tx.rollback().await.unwrap();
     }
 }
+
+/// scripts/seed.sql, local development only (it refuses to run elsewhere).
+const SEED: &str = include_str!("../../../scripts/seed.sql");
+
+/// The seed's writes: the statements between its `BEGIN;` and `COMMIT;`, which sit behind
+/// the psql-only local-dev guard and so cannot be run through sqlx with the rest.
+fn seed_writes() -> &'static str {
+    let start = SEED
+        .find("\nBEGIN;\n")
+        .expect("seed.sql opens a transaction")
+        + "\nBEGIN;\n".len();
+    let end = SEED.find("\nCOMMIT;\n").expect("seed.sql commits");
+    &SEED[start..end]
+}
+
+/// The seeded owner's (password hash, is platform admin, is disabled) and whether the
+/// development key is revoked.
+async fn seed_state(
+    tx: &mut Transaction<'_, Postgres>,
+    admin: Uuid,
+    dev_key_hash: &str,
+) -> ((Option<String>, bool, bool), bool) {
+    let user: (Option<String>, bool, bool) = sqlx::query_as(
+        "SELECT password_hash, is_admin, disabled_at IS NOT NULL FROM users WHERE id = $1",
+    )
+    .bind(admin)
+    .fetch_one(&mut **tx)
+    .await
+    .unwrap();
+    let key_revoked: bool =
+        sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM api_keys WHERE key_hash = $1")
+            .bind(dev_key_hash)
+            .fetch_one(&mut **tx)
+            .await
+            .unwrap();
+    (user, key_revoked)
+}
+
+/// Integration review (release 2): on a local database seeded before 0030 ran, 0030 disables
+/// the seeded owner and revokes the development key, and re-running seed.sql did nothing
+/// (`ON CONFLICT DO NOTHING`) while still printing that both existed. Re-running it restores
+/// them, and only what 0030 took away: a local password the developer set is kept.
+#[tokio::test]
+async fn re_running_the_local_seed_after_0030_restores_the_development_login_and_key() {
+    let Some(pool) = test_pool().await else {
+        return skip("re_running_the_local_seed_after_0030_restores_the_development_login_and_key");
+    };
+    let admin = Uuid::parse_str(SEED_ADMIN_ID).unwrap();
+    let dev_key_hash = sha256_hex("aegis_sk_devdevdevdevdevdevdevdevdevdevdevdevdev");
+    assert!(
+        revoked_hashes().contains(&dev_key_hash),
+        "0030 revokes the seed's development key"
+    );
+    let mut tx = pool.begin().await.expect("transaction");
+    // Start from the state a fresh local seed leaves, whatever this database held before.
+    sqlx::query("UPDATE api_keys SET revoked_at = NULL WHERE key_hash = $1")
+        .bind(&dev_key_hash)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET disabled_at = NULL, password_hash = NULL WHERE id = $1")
+        .bind(admin)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::raw_sql(seed_writes())
+        .execute(&mut *tx)
+        .await
+        .expect("seed writes run");
+    let ((hash, is_admin, disabled), key_revoked) = seed_state(&mut tx, admin, &dev_key_hash).await;
+    assert!(
+        hash.is_some() && is_admin && !disabled && !key_revoked,
+        "seeded"
+    );
+
+    sqlx::raw_sql(MIGRATION)
+        .execute(&mut *tx)
+        .await
+        .expect("0030 runs");
+    let ((hash, is_admin, disabled), key_revoked) = seed_state(&mut tx, admin, &dev_key_hash).await;
+    assert!(
+        hash.is_none() && !is_admin && disabled && key_revoked,
+        "0030 disables the published login and key"
+    );
+
+    sqlx::raw_sql(seed_writes())
+        .execute(&mut *tx)
+        .await
+        .expect("seed writes re-run");
+    let ((hash, is_admin, disabled), key_revoked) = seed_state(&mut tx, admin, &dev_key_hash).await;
+    assert!(hash.is_some(), "the development password is back");
+    assert!(
+        is_admin && !disabled,
+        "the development owner can log in again"
+    );
+    assert!(!key_revoked, "the development key authenticates again");
+
+    // A password the developer set themselves is not overwritten by a re-run.
+    let own_hash = "$argon2id$v=19$m=19456,t=2,p=1$b3BlcmF0b3I$Y2hhbmdlZA";
+    sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
+        .bind(admin)
+        .bind(own_hash)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::raw_sql(seed_writes())
+        .execute(&mut *tx)
+        .await
+        .expect("seed writes re-run");
+    let ((hash, _, _), _) = seed_state(&mut tx, admin, &dev_key_hash).await;
+    assert_eq!(hash.as_deref(), Some(own_hash));
+    tx.rollback().await.unwrap();
+}

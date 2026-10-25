@@ -683,6 +683,8 @@ impl PricingTable {
 
     /// Returns the anchor model pricing for a given requested model identifier.
     ///
+    /// The named anchors are [`VIRTUAL_BASELINE_ANCHORS`], in order.
+    ///
     /// If `requested` is a concrete model (e.g. `openai/gpt-4o`), it returns its pricing,
     /// inactive or not: the baseline of a request for a named model is that model's price.
     /// If `requested` is a routing mode or virtual identifier (e.g. `auto`, `balanced`, `quality`, `economy`),
@@ -712,23 +714,30 @@ impl PricingTable {
                     return Some(m);
                 }
             }
-            if let Some(m) = self.get_active("openai/gpt-4o") {
-                if plan_ceiling.is_none_or(|c| m.tier <= c) {
-                    return Some(m);
+            for named in VIRTUAL_BASELINE_ANCHORS {
+                if let Some(m) = self.get_active(named) {
+                    if plan_ceiling.is_none_or(|c| m.tier <= c) {
+                        return Some(m);
+                    }
                 }
             }
-            if let Some(m) = self.get_active("openai/gpt-5") {
-                if plan_ceiling.is_none_or(|c| m.tier <= c) {
-                    return Some(m);
-                }
-            }
+            // No named anchor is served any more (or the plan is below all of them): the
+            // dearest model at the premium tier or below. Not the dearest model at all —
+            // that is a $10 / $50 frontier model (GPT-6 Astra, Fable), four times GPT-4o's
+            // price, and every `auto` request's gross savings, and the savings-share fee
+            // charged on them, would have quadrupled the day GPT-4o was retired
+            // (integration review, release 2).
+            let ceiling = plan_ceiling
+                .unwrap_or(crate::types::ModelTier::Premium)
+                .min(crate::types::ModelTier::Premium);
             return self
                 .all()
-                .filter(|m| m.supports_chat && plan_ceiling.is_none_or(|c| m.tier <= c))
+                .filter(|m| m.supports_chat && m.tier <= ceiling)
                 .max_by(|a, b| {
                     a.tier
                         .cmp(&b.tier)
                         .then_with(|| a.blended_per_mtok().cmp(&b.blended_per_mtok()))
+                        .then_with(|| b.model_id.cmp(&a.model_id))
                 });
         }
         None
@@ -3366,6 +3375,16 @@ pub fn overdue_price_changes(table: &PricingTable, today: chrono::NaiveDate) -> 
         .collect()
 }
 
+/// The models a virtual request (`auto`, `balanced`, ...) is baselined on, first active
+/// one within the plan wins (after `AEGIS_AUTO_ANCHOR_MODEL`): the mainstream default a
+/// caller would otherwise have named. OpenAI shuts GPT-5 down on 2026-12-11 and GPT-4o on
+/// 2027-01-14 (docs/pricing/official-prices-2026-10-25.md); GPT-6 Sol is the current
+/// premium model nearest GPT-4o's price ($2 / $10 against $2.50 / $10) with no announced
+/// shutdown, so the baseline carries on at about the same level instead of falling through
+/// to the most expensive model in the table (integration review, release 2).
+pub const VIRTUAL_BASELINE_ANCHORS: [&str; 3] =
+    ["openai/gpt-4o", "openai/gpt-5", "openai/gpt-6-sol"];
+
 /// Unpriced models this process has already reported (see [`PricingTable::metered_cost`]).
 static UNPRICED_REPORTED: once_cell::sync::Lazy<dashmap::DashSet<String>> =
     once_cell::sync::Lazy::new(dashmap::DashSet::new);
@@ -3956,9 +3975,10 @@ mod tests {
                 model.is_active = false;
             }
         }
-        let table = PricingTable::from_models(models);
+        let table = PricingTable::from_models(models.clone());
         let anchor = table.anchor_model_for("auto", None).unwrap();
         assert!(anchor.is_active, "{}", anchor.model_id);
+        assert_eq!(anchor.model_id, "openai/gpt-6-sol");
         // A request that names the retired model is still its own baseline.
         assert_eq!(
             table
@@ -3967,6 +3987,51 @@ mod tests {
                 .model_id,
             "openai/gpt-4o"
         );
+    }
+
+    #[test]
+    fn a_virtual_models_last_resort_baseline_is_never_the_most_expensive_model() {
+        // Integration review (release 2): with every named anchor retired, `auto` fell
+        // through to the dearest active model — GPT-6 Astra or Fable at $10 / $50, four
+        // times GPT-4o — and every `auto` request's savings, and the fee on them, with it.
+        let mut models = merge_with_seed(Vec::new());
+        for model in &mut models {
+            if VIRTUAL_BASELINE_ANCHORS.contains(&model.model_id.as_str()) {
+                model.is_active = false;
+            }
+        }
+        let table = PricingTable::from_models(models);
+        let dearest = table
+            .all()
+            .filter(|m| m.supports_chat)
+            .map(|m| m.blended_per_mtok())
+            .max()
+            .unwrap();
+        let gpt_4o = table.get("openai/gpt-4o").unwrap().blended_per_mtok();
+        for mode in ["auto", "balanced", "quality", "economy"] {
+            let anchor = table.anchor_model_for(mode, None).unwrap();
+            assert!(anchor.is_active);
+            assert!(
+                anchor.tier <= ModelTier::Premium,
+                "{mode}: {}",
+                anchor.model_id
+            );
+            assert!(
+                anchor.blended_per_mtok() < dearest,
+                "{mode}: {}",
+                anchor.model_id
+            );
+            assert!(
+                anchor.blended_per_mtok().as_i64() <= gpt_4o.as_i64() * 2,
+                "{mode}: {} is more than twice GPT-4o's price",
+                anchor.model_id
+            );
+        }
+        // A plan ceiling still caps it.
+        let anchor = table
+            .anchor_model_for("auto", Some(ModelTier::Mid))
+            .unwrap();
+        assert!(anchor.tier <= ModelTier::Mid);
     }
 
     #[test]

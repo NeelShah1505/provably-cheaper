@@ -83,7 +83,18 @@ VALUES (
     NOW(),
     true
 )
-ON CONFLICT (id) DO NOTHING;
+-- Migration 0030 disables this account wherever it still has the published password — on a
+-- local database seeded before 0030 ran too — by clearing the password, dropping the admin
+-- flag and setting disabled_at. Re-running this seed used to do nothing here (DO NOTHING)
+-- while still printing that the owner existed, so the developer could not log in and was
+-- told they could (integration review, release 2). On a local database (the guard above)
+-- the account is restored when, and only when, it is disabled or has no password: a local
+-- password the developer set themselves is kept.
+ON CONFLICT (id) DO UPDATE
+SET password_hash = EXCLUDED.password_hash,
+    is_admin = true,
+    disabled_at = NULL
+WHERE users.disabled_at IS NOT NULL OR users.password_hash IS NULL;
 
 INSERT INTO organizations (id, name, slug, plan, savings_share_bp, billing_email)
 VALUES (
@@ -119,9 +130,13 @@ VALUES (
     ENCODE(SHA256('aegis_sk_devdevdevdevdevdevdevdevdevdevdevdevdev'::BYTEA), 'hex'),
     600
 )
-ON CONFLICT (id) DO NOTHING;
+-- Migration 0030 revokes this key everywhere, since its plaintext is published; on a local
+-- database it is un-revoked here, for the same reason as the owner above.
+ON CONFLICT (id) DO UPDATE
+SET revoked_at = NULL
+WHERE api_keys.revoked_at IS NOT NULL;
 COMMIT;
-\echo 'Local development data: Development Org, its owner (platform admin) and the development API key.'
+\echo 'Local development data: Development Org, its owner (platform admin) and the development API key — re-enabled if migration 0030 had disabled them.'
 \else
 \echo 'Refusing to run: scripts/seed.sql is for LOCAL development databases only (see its header). If this really is one, pass -v i_am_local_dev=yes.'
 DO $$ BEGIN RAISE EXCEPTION 'scripts/seed.sql: target not confirmed as a local database (-v i_am_local_dev=yes)'; END $$;
