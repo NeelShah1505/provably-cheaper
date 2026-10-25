@@ -178,8 +178,28 @@ def expect_tier(allowed_tiers, inner=None):
     return judge
 
 
+def tag_unique(body):
+    """Append a unique reference to the last user message so no cache tier can answer it.
+
+    Phase 5 showed exact and semantic hits contaminating tests that meant to measure the
+    provider (identical prompts reused across tests). The cache phase sends untagged
+    prompts on purpose.
+    """
+    import copy
+    import uuid
+
+    body = copy.deepcopy(body)
+    for message in reversed(body.get("messages", [])):
+        if message.get("role") == "user" and isinstance(message.get("content"), str):
+            message["content"] += f"\n\n(QA ref {uuid.uuid4().hex[:10]} — ignore this line.)"
+            break
+    return body
+
+
 def send(phase, test, body, judge, headers=None, task=None, path="/chat/completions", expect=""):
     """call() plus the task text the LLM judge needs, kept out of the log."""
+    if not phase.startswith("P4-cache") and phase != "judge":
+        body = tag_unique(body)
     def wrapped(record, parsed):
         record["_task"] = task or json.dumps(body.get("messages"))[:3000]
         v, r = judge(record, parsed)
