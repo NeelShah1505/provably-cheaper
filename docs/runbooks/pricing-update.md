@@ -58,7 +58,17 @@ on a model of that provider is offered to that organisation (`/api/models`, `/v1
 and chosen by the router only if the listing has it (`engine::reachability`). A request
 that *names* a model the listing lacks is still sent to it: if the provider answers "no
 such model", that answer marks it unavailable for 24 hours and later requests naming it
-are served by the cheapest reachable model at its tier or above. The listing is recorded
+are served by the cheapest reachable model at its tier or above. Only the provider's own
+answer counts: HTTP 404 or 410 whose message opens with its not-found sentence about
+exactly the id it was sent (`The model `gpt-4.1` does not exist…`, `models/… is not
+found`, Anthropic's `model: …`); a 400, or a message that merely quotes the id, never
+marks anything, because providers echo request values and the caller writes those. On an
+organisation's own keys that answer marks the model for that organisation alone. On the
+platform's pooled keys, shared by every organisation without keys of its own, it only
+makes the gateway ask the pooled key itself, with a one-word probe it composes (at most
+once per model and key every 10 minutes); only the provider's not-found answer to that
+probe marks the model for every pooled organisation, and a success clears it. The
+listing is recorded
 only for the key requests for that provider go out on (the organisation's oldest key for
 it); testing a second key for the same provider records nothing. The provider-health
 sweep (every `AEGIS_PROVIDER_HEALTH_INTERVAL_HOURS`, 6 by default) refreshes a recorded
