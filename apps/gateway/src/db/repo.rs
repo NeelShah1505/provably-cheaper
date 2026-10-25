@@ -1066,8 +1066,8 @@ pub async fn get_org_email_settings(
 ) -> Result<Option<OrgEmailSettings>> {
     // `Option` inside the tuple: an organisation that never saved email settings has no
     // `email` key at all, which is SQL NULL here. Decoding that into a bare JSON value
-    // failed, so every read for such an organisation used to error, and with it the
-    // dashboard's first save.
+    // failed, so the owner's Settings and Team pages got a 500 on the live deployment
+    // (LQ-017), and with it the dashboard's first save.
     let row: Option<(Option<serde_json::Value>,)> =
         sqlx::query_as("SELECT settings->'email' FROM organizations WHERE id = $1")
             .bind(org_id)
@@ -3432,7 +3432,13 @@ impl Default for PricingRow {
     }
 }
 
-/// Load the current pricing table.
+/// Load every current pricing row, active or not.
+///
+/// An inactive model must stay *priced*: a historical usage record, or an explicit
+/// request for a model some accounts can still reach, is billed at its real price, while
+/// the router never selects it ([`crate::metering::pricing::PricingTable::all`] skips
+/// inactive rows). Filtering inactive rows out here made a deactivated model unknown — an
+/// unpriced passthrough metered at $0 — and let the seed union revive it (audit A-029).
 pub async fn load_pricing(pool: &PgPool) -> Result<Vec<PricingRow>> {
     sqlx::query_as::<_, PricingRow>(concat!(
         "SELECT model_id, provider, display_name, tier, input_cost_per_mtok_mc, ",
@@ -3441,7 +3447,7 @@ pub async fn load_pricing(pool: &PgPool) -> Result<Vec<PricingRow>> {
         "       long_context_threshold_tokens, long_context_input_per_mtok_mc, ",
         "       long_context_output_per_mtok_mc ",
         "FROM model_pricing ",
-        "WHERE effective_to IS NULL AND is_active ",
+        "WHERE effective_to IS NULL ",
         "ORDER BY model_id",
     ))
     .fetch_all(pool)
@@ -3505,7 +3511,9 @@ pub async fn batch_upsert_discovered_models(pool: &PgPool, models: &[PricingRow]
                  supports_chat, is_active, source)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
              ON CONFLICT (model_id) WHERE effective_to IS NULL DO UPDATE SET
-                 is_active = true,
+                 -- is_active is deliberately left alone: discovery finding a model in a
+                 -- provider's list must not undo an operator's or a migration's decision to
+                 -- stop routing to it (A-029; migration 0026 was undone this way).
                  supports_chat = EXCLUDED.supports_chat,
                  supports_tools = EXCLUDED.supports_tools,
                  supports_vision = EXCLUDED.supports_vision",

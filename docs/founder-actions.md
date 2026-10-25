@@ -148,16 +148,128 @@ paid features by itself. In your local `.env` (never committed), make sure it ha
 `AEGIS_ENV=dev`, and add `AEGIS_PLAN_FLOOR=enterprise` if you want every local org to have
 every feature. `scripts/seed_scenario` needs `AEGIS_ENV=dev` too.
 
-## FA-001 — Provider API keys for live evaluation
+## FA-013 — URGENT: deploy the security release to aegis.aitglobalindia.com
 
-The eval harness (`npm run eval` / `scripts/eval.sh`) runs offline today, against simulated
-providers (decision D-006). To also measure *real* answer quality and real latency:
+Production runs `main` (`613935d`). That build has Next.js 15.5.23, which carries an
+unauthenticated remote-code-execution advisory (A-059). It also still has the
+published-password demo accounts (A-001) and paid plans a signup can give itself (A-002).
+The branch fixes all three. Claude does not deploy (hard stop); the complete procedure is
+`docs/runbooks/deploy-claude-overhaul.md`:
 
-1. Put keys in your local, gitignored `.env` only (never commit, never paste into chat):
-   `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY` (minimum), optionally
-   `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `MISTRAL_API_KEY`.
-2. Set a hard monthly spend cap on each provider dashboard (about $20 is enough).
-3. Run `scripts/eval.sh --live`.
+1. FA-005 first (secrets already printed in CI).
+2. Back up the database.
+3. Set `PROD_AEGIS_TRUSTED_PROXIES` if your proxy is outside the private ranges.
+4. Push the branch to `origin`.
+5. Open a merge request into `main` and wait for its check pipeline (FA-006).
+6. Merge.
+7. Verify.
+
+The full release (new engines in the request path) follows once it is finished.
+
+## FA-001 — Provider API keys for live testing
+
+The evals so far run offline, against simulated providers (decision D-006). The live-testing
+kit measures real answers, latency and spend: `scripts/live-test.sh`, documented in
+`docs/runbooks/live-testing.md` (being built — wave 4, track L). The keys never pass through
+Claude or the chat; the kit exports them only into the local gateway process it starts, and
+its results contain no secrets.
+
+1. `cp .env.live.example .env.live` (gitignored) and fill at least `SHARED_OPENAI_KEYS`,
+   `SHARED_ANTHROPIC_KEYS`, `SHARED_GOOGLE_KEYS` (comma-separated when you have several keys
+   for one provider). Never paste a key into chat, a commit, an issue or a screenshot.
+2. Set a hard spend cap on each provider's dashboard. The kit also prints an upper-bound cost
+   estimate before it spends anything, asks you to confirm, and stops before `--budget-usd`.
+3. Run `bash scripts/live-test.sh --sample 30` first, then `bash scripts/live-test.sh --suite all`.
+4. Share the results directory it prints (`docs/evals/results/<date>-live/`); Claude analyses it.
+
+Correction (2026-10-25): an earlier version of this entry named `OPENAI_API_KEY`-style
+variables and a `scripts/eval.sh --live` flag. Neither exists; the gateway reads pooled keys
+from `SHARED_<PROVIDER>_KEYS`.
+
+## FA-017 — URGENT: purge the nginx proxy cache in front of the dashboard (home, Keys and Providers are broken for every visitor)
+
+Live QA 2026-10-25 (LQ-013). Something in front of the app (the aaPanel nginx site's reverse-proxy
+cache, by every sign) still serves **year-old copies of three pages from the previous build** —
+`/` (the home page), `/keys` and `/providers` — to every browser. The previous build marked those
+pages static (`Cache-Control: s-maxage=31536000`), the proxy cached them for a year, and it keeps
+serving them although the new build sends `no-store`. The cached HTML points at JavaScript files
+that no longer exist, so the pages render blank (Keys, Providers) or stale (home). It only
+affects requests whose `Accept-Encoding` is exactly what Chrome sends
+(`gzip, deflate, br, zstd`), which is why a quick `curl` looks fine.
+
+Fix (on the office host, a few minutes):
+
+1. aaPanel → Websites → `aegis.aitglobalindia.com` → Reverse proxy → open the proxy entry →
+   **turn the cache off** (Next.js already sets correct cache headers for its static files;
+   page HTML must not be cached because every page carries a per-request CSP nonce).
+2. Clear the existing cache: aaPanel's "clear cache" button for the site, or on the shell
+   `grep -rn proxy_cache_path /www/server/nginx/conf/ /www/server/panel/vhost/nginx/` to find
+   the cache directory, delete its contents, then `nginx -t && nginx -s reload`.
+3. Check: `curl -s --compressed -H 'accept-encoding: gzip, deflate, br, zstd' https://aegis.aitglobalindia.com/keys | grep -o '1255-[a-f0-9]*\.js'`
+   must print `1255-dc3ddf72a1dc71a7.js` (or the next build's hash) — not `1255-a20f6c5e797a687b.js`
+   — and the response header must say `cache-control: private, no-cache, no-store…`.
+4. Add "purge the proxy cache" to every deploy until the cache is off
+   (`docs/runbooks/deploy-claude-overhaul.md` step 5 says so now).
+
+## FA-014 — Public gateway URL: open port 8080 or document the nginx path
+
+From outside the office network `https://aegis.aitglobalindia.com:8080` does not connect (TCP
+connect times out), while nginx already proxies the gateway at
+`https://aegis.aitglobalindia.com/api/…`. Customers' SDKs must use ONE of these:
+
+- `base_url = https://aegis.aitglobalindia.com/api/v1` (OpenAI SDKs) and
+  `https://aegis.aitglobalindia.com/api` for Anthropic SDKs (they append `/v1/messages`) — works
+  today, no infrastructure change; or
+- open 8080 on the firewall/router and front it with TLS, then keep `…:8080/v1`.
+
+Pick one, and make the dashboard's "Connect" page, README and docs print that URL. Until then the
+live QA uses the nginx path. (LQ-007 in `docs/qa/2026-10-25-live/03-defect-register.md`.)
+
+## FA-015 — Deploy the live-QA hotfix (needed before the paid tests and the demo)
+
+Branch `claude-overhaul` now carries, each with a regression test and adversarial review:
+
+- OpenAI and Anthropic answer again: provider-native model ids (LQ-001); GPT-5 / o-series
+  get `max_completion_tokens` and no unsupported sampling parameters.
+- The circuit breaker counts only provider-side failures and can no longer get stuck
+  half-open (LQ-003, A-024); a passthrough hint or policy pin is never answered by another
+  model (LQ-002).
+- Billing: Gemini thinking tokens billed (LQ-005); Gemini prices corrected to Google's list
+  prices, versioned (LQ-031, migration 0027); retired Gemini 2.5 rows priced but not routed
+  (migration 0026).
+- Thinking models no longer return truncated answers (LQ-026).
+- PII redaction runs before every cache tier and only for matching rules (LQ-023, LQ-024);
+  a redaction-only policy no longer switches smart routing off.
+- Owner Settings/Team pages no longer 500 (LQ-017); the request id a client gets is the one
+  in the request log (LQ-018).
+- Plan/billing hardening: SCIM gated on Enterprise (A-050), default plan check (A-057).
+
+Deploy exactly as before (`docs/runbooks/deploy-claude-overhaul.md`): take a database backup,
+`git checkout main && git merge --ff-only claude-overhaul && git push origin main`, let the
+pipeline's checks pass, then **purge the nginx proxy cache (FA-017)** and verify with the
+commands in the runbook. Migrations 0026 and 0027 run at start-up; both are non-destructive
+and versioned.
+
+## FA-016 — Provider usage exports for cost reconciliation
+
+For the reconciliation phase of the live QA, export each provider's usage/cost for the test
+window (UTC day) from the OpenAI, Anthropic and Google Cloud consoles and share the exports
+(they contain no keys). Without them the platform's costs can only be checked against the
+official price lists, not against what the providers actually billed.
+
+## FA-018 — Scheduled price changes to apply on time
+
+Google's pricing page lists 3.x Flash (3.8 and 3.6) at $0.75/$3.75 until 2026-12-31, then
+$1.50/$7.50, and Gemini 4 Argon at $2/$10 until 2026-11-30, then $4/$20. The gateway bills from
+its pricing table, so on those dates a versioned price update is needed (a migration like 0027,
+or `docs/runbooks/pricing-update.md`). Put both dates in the team calendar.
+
+## FA-012 — Decide whether the "99% uptime SLA" is a real commitment
+
+The pricing page's Enterprise tier promises "99% uptime SLA & dedicated architect". Nothing in
+the product or the operations setup (one office host, no redundancy) backs an SLA yet. Decide
+whether you will contract for it. Until then the final copy pass words it as "SLA available on
+Enterprise — terms on request".
 
 ## FA-003 — Confirm the self-hosted default plan
 

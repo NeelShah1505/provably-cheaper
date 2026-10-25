@@ -847,10 +847,23 @@ pub fn project_tokens(request: &NormalizedRequest) -> i64 {
 
 fn projected_token_counts(request: &NormalizedRequest) -> (u64, u64) {
     let input_tokens = request.estimated_input_tokens();
-    let projected_output = request
+    let mut projected_output = request
         .max_tokens
         .map(u64::from)
         .unwrap_or_else(|| (input_tokens / 3).max(256));
+    // A model that thinks gets the reasoning allowance on top of `max_tokens` (LQ-026), so
+    // the reservation covers it too; otherwise a hard cap could be overshot by up to the
+    // allowance at the model's output price on every in-flight request.
+    let bare = request.model.rsplit('/').next().unwrap_or(&request.model);
+    if crate::providers::google::thinks_by_default(bare)
+        || crate::providers::openai::reasons_by_default_for(
+            bare,
+            request.extra.get("reasoning_effort"),
+        )
+    {
+        projected_output = projected_output
+            .saturating_add(u64::from(crate::providers::REASONING_ALLOWANCE_TOKENS));
+    }
     (input_tokens, projected_output)
 }
 
@@ -864,6 +877,28 @@ mod tests {
     use crate::store::MemoryStore;
     use crate::types::{CacheOutcome, RoutingReason, TokenUsage};
     use uuid::Uuid;
+
+    #[test]
+    fn a_thinking_models_projection_covers_its_reasoning_allowance() {
+        let thinking = NormalizedRequest {
+            max_tokens: Some(400),
+            ..NormalizedRequest::simple("google/gemini-3.8-flash", "hi")
+        };
+        assert_eq!(
+            projected_token_counts(&thinking).1,
+            400 + u64::from(crate::providers::REASONING_ALLOWANCE_TOKENS)
+        );
+        let plain = NormalizedRequest {
+            max_tokens: Some(400),
+            ..NormalizedRequest::simple("openai/gpt-4.1", "hi")
+        };
+        assert_eq!(projected_token_counts(&plain).1, 400);
+        let off_by_default = NormalizedRequest {
+            max_tokens: Some(400),
+            ..NormalizedRequest::simple("openai/gpt-5.1", "hi")
+        };
+        assert_eq!(projected_token_counts(&off_by_default).1, 400);
+    }
 
     fn auth(plan: &str) -> AuthContext {
         AuthContext::from_key(KeyContext {

@@ -274,7 +274,7 @@ mod tests {
         // renamed model: the renamed one silently falls back to its tier default.
         let pricing = PricingTable::with_seed_data();
         let registry = Registry::embedded();
-        for (id, _) in registry.models.iter() {
+        for id in registry.models.keys() {
             assert!(pricing.get(id).is_some(), "{id} has a profile but no price");
         }
     }

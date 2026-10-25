@@ -392,11 +392,17 @@ async fn correlation_layer(
         next.run(request).instrument(span).await
     };
 
-    if let Ok(value) = axum::http::HeaderValue::from_str(&request_id) {
-        response.headers_mut().insert(
-            axum::http::HeaderName::from_static(REQUEST_ID_HEADER),
-            value,
-        );
+    // A handler that minted its own pipeline id has already put it on the response, and
+    // that is the id its usage record is stored under. Overwriting it handed customers an
+    // id the request log does not know: live QA could not match a single response to its
+    // stored record (LQ-018).
+    if !response.headers().contains_key(REQUEST_ID_HEADER) {
+        if let Ok(value) = axum::http::HeaderValue::from_str(&request_id) {
+            response.headers_mut().insert(
+                axum::http::HeaderName::from_static(REQUEST_ID_HEADER),
+                value,
+            );
+        }
     }
     response
 }
@@ -532,6 +538,41 @@ mod tests {
 
     fn origin(value: &str) -> HeaderValue {
         HeaderValue::from_str(value).expect("test origin must be a valid header value")
+    }
+
+    #[tokio::test]
+    async fn lq018_a_handlers_own_request_id_reaches_the_client() {
+        use axum::{body::Body, http::Request, routing::get};
+        use tower::ServiceExt;
+
+        let app = axum::Router::new()
+            .route(
+                "/pipeline",
+                get(|| async { ([(REQUEST_ID_HEADER, "stored-usage-id")], "ok") }),
+            )
+            .route("/plain", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(correlation_layer));
+
+        let response = app
+            .clone()
+            .oneshot(Request::get("/pipeline").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            response.headers()[REQUEST_ID_HEADER],
+            "stored-usage-id",
+            "the id the usage record is stored under must be the one the client sees"
+        );
+
+        let response = app
+            .oneshot(Request::get("/plain").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let minted = response.headers()[REQUEST_ID_HEADER].to_str().unwrap();
+        assert!(
+            uuid::Uuid::parse_str(minted).is_ok(),
+            "other routes still get one"
+        );
     }
 
     // -----------------------------------------------------------------------
