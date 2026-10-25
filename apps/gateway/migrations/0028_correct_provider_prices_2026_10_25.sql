@@ -13,6 +13,16 @@
 -- trio) were still offered, and current ones (Claude Opus/Sonnet 5.5, Gemini 4 Argon,
 -- Gemini 3.5 Flash-Lite) were missing.
 --
+-- Runs after 0027_correct_gemini_prices.sql, which production has already applied (the
+-- hotfix, LQ-031): 0027 re-priced the 3.x Gemini rows 0023 had broken and left everything
+-- else alone. This file was written as track Q's 0027 and renumbered when that collided;
+-- the two agree on every Gemini input, output and long-context price, so on 0027's rows
+-- this changes only fields 0027 did not set (cache rates, context window, display name,
+-- capability flags, the source: "migration 0027" becomes "migration 0028") and lowers
+-- `is_active` on the ones it left offered that are retired or price aliases (3.7 Flash,
+-- 3 Flash Preview, the `-latest` names). Such a row is superseded once more, so the
+-- history of what was billed when stays complete. Vertex rows are not touched here.
+--
 -- The lists below come from the official JSON, metering::pricing::RETIRED_MODEL_IDS and
 -- metering::pricing::PRICE_ALIASES. Unit tests (metering::pricing::official_prices) fail
 -- when the retired and price-alias lists here drift from the code; the DB-backed pq001
@@ -20,7 +30,7 @@
 -- together.
 --
 -- What it does, and why it is safe to re-run:
---   1. `official_prices_0027` holds one row per model on the official sheet.
+--   1. `official_prices_0028` holds one row per model on the official sheet.
 --   2. Every current row a price applies to is collected, with the values it must carry:
 --      a. the canonical `provider/model` row;
 --      b. its bare-name twin (`gpt-4o-mini`);
@@ -56,7 +66,7 @@
 -- flag an operator gave it. The table holds a few hundred rows at most; every statement is
 -- a short row-level change inside the migration's own transaction.
 
-CREATE TEMP TABLE official_prices_0027 (
+CREATE TEMP TABLE official_prices_0028 (
     model_id                        VARCHAR(100) NOT NULL,
     provider                        VARCHAR(50)  NOT NULL,
     display_name                    VARCHAR(255) NOT NULL,
@@ -76,71 +86,71 @@ CREATE TEMP TABLE official_prices_0027 (
     source                          TEXT         NOT NULL
 ) ON COMMIT DROP;
 
-INSERT INTO official_prices_0027 VALUES
+INSERT INTO official_prices_0028 VALUES
     -- The official sheet.
-    ('openai/gpt-6-astra', 'openai', 'GPT-6 Astra', 'frontier', 10000000, 50000000, 1050000, true, true, true, true, 1000, 12500, 272000, 20000000, 75000000, 'OpenAI published pricing — verified 2026-10-25'),
-    ('openai/gpt-6.1-sol', 'openai', 'GPT-6.1 Sol', 'frontier', 2000000, 10000000, 1050000, true, true, true, true, 500, 12500, 272000, 4000000, 15000000, 'OpenAI published pricing — verified 2026-10-25'),
-    ('openai/gpt-6-sol', 'openai', 'GPT-6 Sol', 'premium', 2000000, 10000000, 1050000, true, true, true, true, 1000, 12500, 272000, 4000000, 15000000, 'OpenAI published pricing — verified 2026-10-25'),
-    ('openai/gpt-6-luna', 'openai', 'GPT-6 Luna', 'cheap', 100000, 500000, 1050000, true, true, true, true, 1000, 12500, 272000, 200000, 750000, 'OpenAI published pricing — verified 2026-10-25'),
-    ('openai/gpt-5.6-sol', 'openai', 'GPT-5.6 Sol', 'frontier', 4000000, 20000000, 1050000, true, true, true, true, 1000, 12500, 272000, 8000000, 30000000, 'OpenAI published pricing — verified 2026-10-25'),
-    ('openai/gpt-5.6-terra', 'openai', 'GPT-5.6 Terra', 'premium', 2000000, 12000000, 1050000, true, true, true, true, 1000, 12500, 272000, 4000000, 18000000, 'OpenAI published pricing — verified 2026-10-25'),
-    ('openai/gpt-5.6-luna', 'openai', 'GPT-5.6 Luna', 'cheap', 200000, 1200000, 1050000, true, true, true, true, 1000, 12500, 272000, 400000, 1800000, 'OpenAI published pricing — verified 2026-10-25'),
-    ('openai/gpt-5.5', 'openai', 'GPT-5.5', 'frontier', 5000000, 30000000, 1050000, true, true, true, true, 1000, 10000, 272000, 10000000, 45000000, 'OpenAI published pricing — verified 2026-10-25'),
-    ('openai/gpt-5.4', 'openai', 'GPT-5.4', 'premium', 2500000, 15000000, 1050000, true, true, true, true, 1000, 10000, 272000, 5000000, 22500000, 'OpenAI published pricing — verified 2026-10-25'),
-    ('openai/gpt-5.4-mini', 'openai', 'GPT-5.4 mini', 'mid', 750000, 4500000, 400000, true, true, true, true, 1000, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25'),
-    ('openai/gpt-5.4-nano', 'openai', 'GPT-5.4 nano (deprecated)', 'cheap', 200000, 1250000, 400000, true, true, true, true, 1000, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25'),
-    ('openai/gpt-5.2', 'openai', 'GPT-5.2', 'premium', 1750000, 14000000, 400000, true, true, true, true, 1000, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25'),
-    ('openai/gpt-5.1', 'openai', 'GPT-5.1 (deprecated)', 'frontier', 1250000, 10000000, 400000, true, true, true, true, 1000, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25'),
-    ('openai/gpt-5', 'openai', 'GPT-5 (deprecated)', 'frontier', 1250000, 10000000, 400000, true, true, true, true, 1000, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25'),
-    ('openai/gpt-5-mini', 'openai', 'GPT-5 mini (deprecated)', 'mid', 250000, 2000000, 400000, true, true, true, true, 1000, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25'),
-    ('openai/gpt-5-nano', 'openai', 'GPT-5 nano (deprecated)', 'cheap', 50000, 400000, 400000, true, true, true, true, 1000, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25'),
-    ('openai/gpt-4.1', 'openai', 'GPT-4.1 (deprecated)', 'premium', 2000000, 8000000, 1047576, true, true, true, true, 2500, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25'),
-    ('openai/gpt-4.1-mini', 'openai', 'GPT-4.1 mini (deprecated)', 'mid', 400000, 1600000, 1047576, true, true, true, true, 2500, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25'),
-    ('openai/gpt-4o', 'openai', 'GPT-4o (deprecated)', 'premium', 2500000, 10000000, 128000, true, true, true, true, 5000, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25'),
-    ('openai/gpt-4o-mini', 'openai', 'GPT-4o mini (deprecated)', 'cheap', 150000, 600000, 128000, true, true, true, true, 5000, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25'),
-    ('openai/o3', 'openai', 'o3 (deprecated)', 'frontier', 2000000, 8000000, 200000, true, true, true, true, 2500, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25'),
-    ('openai/gpt-4.1-nano', 'openai', 'GPT-4.1 nano (retired)', 'cheap', 100000, 400000, 1047576, true, true, true, false, 2500, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25'),
-    ('openai/o4-mini', 'openai', 'o4-mini (retired)', 'premium', 1100000, 4400000, 200000, true, true, true, false, 2500, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25'),
-    ('openai/gpt-4-turbo', 'openai', 'GPT-4 Turbo (retired)', 'mid', 10000000, 30000000, 128000, true, true, true, false, 10000, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25'),
-    ('openai/text-embedding-3-small', 'openai', 'Embedding 3 small', 'cheap', 20000, 0, 8191, false, false, false, true, 10000, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25'),
-    ('openai/text-embedding-3-large', 'openai', 'Embedding 3 large', 'cheap', 130000, 0, 8191, false, false, false, true, 10000, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25'),
-    ('anthropic/claude-fable-5-1', 'anthropic', 'Claude Fable 5.1', 'frontier', 10000000, 50000000, 1000000, true, true, true, true, 250, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25'),
-    ('anthropic/claude-fable-5', 'anthropic', 'Claude Fable 5', 'frontier', 10000000, 50000000, 1000000, true, true, true, true, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25'),
-    ('anthropic/claude-opus-5-5', 'anthropic', 'Claude Opus 5.5', 'frontier', 4000000, 20000000, 1000000, true, true, true, true, 500, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25'),
-    ('anthropic/claude-opus-5', 'anthropic', 'Claude Opus 5', 'frontier', 5000000, 25000000, 1000000, true, true, true, true, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25'),
-    ('anthropic/claude-opus-4-8', 'anthropic', 'Claude Opus 4.8', 'frontier', 5000000, 25000000, 1000000, true, true, true, true, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25'),
-    ('anthropic/claude-opus-4-7', 'anthropic', 'Claude Opus 4.7', 'frontier', 5000000, 25000000, 1000000, true, true, true, true, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25'),
-    ('anthropic/claude-opus-4-6', 'anthropic', 'Claude Opus 4.6', 'frontier', 5000000, 25000000, 1000000, true, true, true, true, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25'),
-    ('anthropic/claude-opus-4-5', 'anthropic', 'Claude Opus 4.5', 'frontier', 5000000, 25000000, 200000, true, true, true, true, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25'),
-    ('anthropic/claude-sonnet-5-5', 'anthropic', 'Claude Sonnet 5.5', 'premium', 2000000, 10000000, 1000000, true, true, true, true, 500, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25'),
-    ('anthropic/claude-sonnet-5', 'anthropic', 'Claude Sonnet 5', 'premium', 2000000, 10000000, 1000000, true, true, true, true, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25'),
-    ('anthropic/claude-sonnet-4-6', 'anthropic', 'Claude Sonnet 4.6', 'premium', 3000000, 15000000, 1000000, true, true, true, true, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25'),
-    ('anthropic/claude-sonnet-4-5', 'anthropic', 'Claude Sonnet 4.5 (deprecated)', 'premium', 3000000, 15000000, 200000, true, true, true, true, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25'),
-    ('anthropic/claude-haiku-5-5', 'anthropic', 'Claude Haiku 5.5', 'cheap', 100000, 500000, 1000000, true, true, true, true, 1000, 12500, 100000, 500000, 2500000, 'Anthropic published pricing — verified 2026-10-25'),
-    ('anthropic/claude-haiku-4-5', 'anthropic', 'Claude Haiku 4.5', 'mid', 1000000, 5000000, 200000, true, true, true, true, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25'),
-    ('anthropic/claude-opus-4-1', 'anthropic', 'Claude Opus 4.1 (retired)', 'frontier', 15000000, 75000000, 200000, true, true, true, false, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25'),
-    ('anthropic/claude-3-5-haiku', 'anthropic', 'Claude 3.5 Haiku (retired)', 'cheap', 800000, 4000000, 200000, true, true, true, false, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25'),
-    ('google/gemini-4-argon', 'google', 'Gemini 4 Argon', 'frontier', 2000000, 10000000, 1048576, true, true, true, true, 500, 10000, NULL, NULL, NULL, 'Google published pricing — verified 2026-10-25'),
-    ('google/gemini-3.8-flash', 'google', 'Gemini 3.8 Flash', 'mid', 750000, 3750000, 1048576, true, true, true, true, 1000, 10000, NULL, NULL, NULL, 'Google published pricing — verified 2026-10-25'),
-    ('google/gemini-3.6-flash', 'google', 'Gemini 3.6 Flash', 'mid', 750000, 3750000, 1048576, true, true, true, true, 1000, 10000, NULL, NULL, NULL, 'Google published pricing — verified 2026-10-25'),
-    ('google/gemini-3.5-flash-lite', 'google', 'Gemini 3.5 Flash-Lite', 'cheap', 300000, 2500000, 1048576, true, true, true, true, 1000, 10000, NULL, NULL, NULL, 'Google published pricing — verified 2026-10-25'),
-    ('google/gemini-3.1-flash-lite', 'google', 'Gemini 3.1 Flash-Lite', 'cheap', 250000, 1500000, 1048576, true, true, true, true, 1000, 10000, NULL, NULL, NULL, 'Google published pricing — verified 2026-10-25'),
-    ('google/gemini-3.1-pro-preview', 'google', 'Gemini 3.1 Pro Preview', 'premium', 2000000, 12000000, 1048576, true, true, true, true, 1000, 10000, 200000, 4000000, 18000000, 'Google published pricing — verified 2026-10-25'),
-    ('google/gemini-3-flash-preview', 'google', 'Gemini 3 Flash Preview (legacy)', 'mid', 500000, 3000000, 1048576, true, true, true, false, 1000, 10000, NULL, NULL, NULL, 'Google published pricing — verified 2026-10-25'),
-    ('google/gemini-3.7-flash', 'google', 'Gemini 3.7 Flash (deprecated)', 'mid', 750000, 3750000, 1048576, true, true, true, false, 1000, 10000, NULL, NULL, NULL, 'Google published pricing — verified 2026-10-25'),
-    ('google/gemini-2.5-pro', 'google', 'Gemini 2.5 Pro (existing users only)', 'premium', 1250000, 10000000, 1048576, true, true, true, false, 1000, 10000, 200000, 2500000, 15000000, 'Google published pricing — verified 2026-10-25'),
-    ('google/gemini-2.5-flash', 'google', 'Gemini 2.5 Flash (existing users only)', 'mid', 300000, 2500000, 1048576, true, true, true, false, 1000, 10000, NULL, NULL, NULL, 'Google published pricing — verified 2026-10-25'),
-    ('google/gemini-2.5-flash-lite', 'google', 'Gemini 2.5 Flash-Lite (existing users only)', 'cheap', 100000, 400000, 1048576, true, true, true, false, 1000, 10000, NULL, NULL, NULL, 'Google published pricing — verified 2026-10-25');
+    ('openai/gpt-6-astra', 'openai', 'GPT-6 Astra', 'frontier', 10000000, 50000000, 1050000, true, true, true, true, 1000, 12500, 272000, 20000000, 75000000, 'OpenAI published pricing — verified 2026-10-25; migration 0028'),
+    ('openai/gpt-6.1-sol', 'openai', 'GPT-6.1 Sol', 'frontier', 2000000, 10000000, 1050000, true, true, true, true, 500, 12500, 272000, 4000000, 15000000, 'OpenAI published pricing — verified 2026-10-25; migration 0028'),
+    ('openai/gpt-6-sol', 'openai', 'GPT-6 Sol', 'premium', 2000000, 10000000, 1050000, true, true, true, true, 1000, 12500, 272000, 4000000, 15000000, 'OpenAI published pricing — verified 2026-10-25; migration 0028'),
+    ('openai/gpt-6-luna', 'openai', 'GPT-6 Luna', 'cheap', 100000, 500000, 1050000, true, true, true, true, 1000, 12500, 272000, 200000, 750000, 'OpenAI published pricing — verified 2026-10-25; migration 0028'),
+    ('openai/gpt-5.6-sol', 'openai', 'GPT-5.6 Sol', 'frontier', 4000000, 20000000, 1050000, true, true, true, true, 1000, 12500, 272000, 8000000, 30000000, 'OpenAI published pricing — verified 2026-10-25; migration 0028'),
+    ('openai/gpt-5.6-terra', 'openai', 'GPT-5.6 Terra', 'premium', 2000000, 12000000, 1050000, true, true, true, true, 1000, 12500, 272000, 4000000, 18000000, 'OpenAI published pricing — verified 2026-10-25; migration 0028'),
+    ('openai/gpt-5.6-luna', 'openai', 'GPT-5.6 Luna', 'cheap', 200000, 1200000, 1050000, true, true, true, true, 1000, 12500, 272000, 400000, 1800000, 'OpenAI published pricing — verified 2026-10-25; migration 0028'),
+    ('openai/gpt-5.5', 'openai', 'GPT-5.5', 'frontier', 5000000, 30000000, 1050000, true, true, true, true, 1000, 10000, 272000, 10000000, 45000000, 'OpenAI published pricing — verified 2026-10-25; migration 0028'),
+    ('openai/gpt-5.4', 'openai', 'GPT-5.4', 'premium', 2500000, 15000000, 1050000, true, true, true, true, 1000, 10000, 272000, 5000000, 22500000, 'OpenAI published pricing — verified 2026-10-25; migration 0028'),
+    ('openai/gpt-5.4-mini', 'openai', 'GPT-5.4 mini', 'mid', 750000, 4500000, 400000, true, true, true, true, 1000, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25; migration 0028'),
+    ('openai/gpt-5.4-nano', 'openai', 'GPT-5.4 nano (deprecated)', 'cheap', 200000, 1250000, 400000, true, true, true, true, 1000, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25; migration 0028'),
+    ('openai/gpt-5.2', 'openai', 'GPT-5.2', 'premium', 1750000, 14000000, 400000, true, true, true, true, 1000, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25; migration 0028'),
+    ('openai/gpt-5.1', 'openai', 'GPT-5.1 (deprecated)', 'frontier', 1250000, 10000000, 400000, true, true, true, true, 1000, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25; migration 0028'),
+    ('openai/gpt-5', 'openai', 'GPT-5 (deprecated)', 'frontier', 1250000, 10000000, 400000, true, true, true, true, 1000, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25; migration 0028'),
+    ('openai/gpt-5-mini', 'openai', 'GPT-5 mini (deprecated)', 'mid', 250000, 2000000, 400000, true, true, true, true, 1000, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25; migration 0028'),
+    ('openai/gpt-5-nano', 'openai', 'GPT-5 nano (deprecated)', 'cheap', 50000, 400000, 400000, true, true, true, true, 1000, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25; migration 0028'),
+    ('openai/gpt-4.1', 'openai', 'GPT-4.1 (deprecated)', 'premium', 2000000, 8000000, 1047576, true, true, true, true, 2500, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25; migration 0028'),
+    ('openai/gpt-4.1-mini', 'openai', 'GPT-4.1 mini (deprecated)', 'mid', 400000, 1600000, 1047576, true, true, true, true, 2500, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25; migration 0028'),
+    ('openai/gpt-4o', 'openai', 'GPT-4o (deprecated)', 'premium', 2500000, 10000000, 128000, true, true, true, true, 5000, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25; migration 0028'),
+    ('openai/gpt-4o-mini', 'openai', 'GPT-4o mini (deprecated)', 'cheap', 150000, 600000, 128000, true, true, true, true, 5000, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25; migration 0028'),
+    ('openai/o3', 'openai', 'o3 (deprecated)', 'frontier', 2000000, 8000000, 200000, true, true, true, true, 2500, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25; migration 0028'),
+    ('openai/gpt-4.1-nano', 'openai', 'GPT-4.1 nano (retired)', 'cheap', 100000, 400000, 1047576, true, true, true, false, 2500, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25; migration 0028'),
+    ('openai/o4-mini', 'openai', 'o4-mini (retired)', 'premium', 1100000, 4400000, 200000, true, true, true, false, 2500, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25; migration 0028'),
+    ('openai/gpt-4-turbo', 'openai', 'GPT-4 Turbo (retired)', 'mid', 10000000, 30000000, 128000, true, true, true, false, 10000, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25; migration 0028'),
+    ('openai/text-embedding-3-small', 'openai', 'Embedding 3 small', 'cheap', 20000, 0, 8191, false, false, false, true, 10000, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25; migration 0028'),
+    ('openai/text-embedding-3-large', 'openai', 'Embedding 3 large', 'cheap', 130000, 0, 8191, false, false, false, true, 10000, 10000, NULL, NULL, NULL, 'OpenAI published pricing — verified 2026-10-25; migration 0028'),
+    ('anthropic/claude-fable-5-1', 'anthropic', 'Claude Fable 5.1', 'frontier', 10000000, 50000000, 1000000, true, true, true, true, 250, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25; migration 0028'),
+    ('anthropic/claude-fable-5', 'anthropic', 'Claude Fable 5', 'frontier', 10000000, 50000000, 1000000, true, true, true, true, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25; migration 0028'),
+    ('anthropic/claude-opus-5-5', 'anthropic', 'Claude Opus 5.5', 'frontier', 4000000, 20000000, 1000000, true, true, true, true, 500, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25; migration 0028'),
+    ('anthropic/claude-opus-5', 'anthropic', 'Claude Opus 5', 'frontier', 5000000, 25000000, 1000000, true, true, true, true, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25; migration 0028'),
+    ('anthropic/claude-opus-4-8', 'anthropic', 'Claude Opus 4.8', 'frontier', 5000000, 25000000, 1000000, true, true, true, true, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25; migration 0028'),
+    ('anthropic/claude-opus-4-7', 'anthropic', 'Claude Opus 4.7', 'frontier', 5000000, 25000000, 1000000, true, true, true, true, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25; migration 0028'),
+    ('anthropic/claude-opus-4-6', 'anthropic', 'Claude Opus 4.6', 'frontier', 5000000, 25000000, 1000000, true, true, true, true, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25; migration 0028'),
+    ('anthropic/claude-opus-4-5', 'anthropic', 'Claude Opus 4.5', 'frontier', 5000000, 25000000, 200000, true, true, true, true, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25; migration 0028'),
+    ('anthropic/claude-sonnet-5-5', 'anthropic', 'Claude Sonnet 5.5', 'premium', 2000000, 10000000, 1000000, true, true, true, true, 500, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25; migration 0028'),
+    ('anthropic/claude-sonnet-5', 'anthropic', 'Claude Sonnet 5', 'premium', 2000000, 10000000, 1000000, true, true, true, true, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25; migration 0028'),
+    ('anthropic/claude-sonnet-4-6', 'anthropic', 'Claude Sonnet 4.6', 'premium', 3000000, 15000000, 1000000, true, true, true, true, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25; migration 0028'),
+    ('anthropic/claude-sonnet-4-5', 'anthropic', 'Claude Sonnet 4.5 (deprecated)', 'premium', 3000000, 15000000, 200000, true, true, true, true, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25; migration 0028'),
+    ('anthropic/claude-haiku-5-5', 'anthropic', 'Claude Haiku 5.5', 'cheap', 100000, 500000, 1000000, true, true, true, true, 1000, 12500, 100000, 500000, 2500000, 'Anthropic published pricing — verified 2026-10-25; migration 0028'),
+    ('anthropic/claude-haiku-4-5', 'anthropic', 'Claude Haiku 4.5', 'mid', 1000000, 5000000, 200000, true, true, true, true, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25; migration 0028'),
+    ('anthropic/claude-opus-4-1', 'anthropic', 'Claude Opus 4.1 (retired)', 'frontier', 15000000, 75000000, 200000, true, true, true, false, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25; migration 0028'),
+    ('anthropic/claude-3-5-haiku', 'anthropic', 'Claude 3.5 Haiku (retired)', 'cheap', 800000, 4000000, 200000, true, true, true, false, 1000, 12500, NULL, NULL, NULL, 'Anthropic published pricing — verified 2026-10-25; migration 0028'),
+    ('google/gemini-4-argon', 'google', 'Gemini 4 Argon', 'frontier', 2000000, 10000000, 1048576, true, true, true, true, 500, 10000, NULL, NULL, NULL, 'Google published pricing — verified 2026-10-25; migration 0028'),
+    ('google/gemini-3.8-flash', 'google', 'Gemini 3.8 Flash', 'mid', 750000, 3750000, 1048576, true, true, true, true, 1000, 10000, NULL, NULL, NULL, 'Google published pricing — verified 2026-10-25; migration 0028'),
+    ('google/gemini-3.6-flash', 'google', 'Gemini 3.6 Flash', 'mid', 750000, 3750000, 1048576, true, true, true, true, 1000, 10000, NULL, NULL, NULL, 'Google published pricing — verified 2026-10-25; migration 0028'),
+    ('google/gemini-3.5-flash-lite', 'google', 'Gemini 3.5 Flash-Lite', 'cheap', 300000, 2500000, 1048576, true, true, true, true, 1000, 10000, NULL, NULL, NULL, 'Google published pricing — verified 2026-10-25; migration 0028'),
+    ('google/gemini-3.1-flash-lite', 'google', 'Gemini 3.1 Flash-Lite', 'cheap', 250000, 1500000, 1048576, true, true, true, true, 1000, 10000, NULL, NULL, NULL, 'Google published pricing — verified 2026-10-25; migration 0028'),
+    ('google/gemini-3.1-pro-preview', 'google', 'Gemini 3.1 Pro Preview', 'premium', 2000000, 12000000, 1048576, true, true, true, true, 1000, 10000, 200000, 4000000, 18000000, 'Google published pricing — verified 2026-10-25; migration 0028'),
+    ('google/gemini-3-flash-preview', 'google', 'Gemini 3 Flash Preview (legacy)', 'mid', 500000, 3000000, 1048576, true, true, true, false, 1000, 10000, NULL, NULL, NULL, 'Google published pricing — verified 2026-10-25; migration 0028'),
+    ('google/gemini-3.7-flash', 'google', 'Gemini 3.7 Flash (deprecated)', 'mid', 750000, 3750000, 1048576, true, true, true, false, 1000, 10000, NULL, NULL, NULL, 'Google published pricing — verified 2026-10-25; migration 0028'),
+    ('google/gemini-2.5-pro', 'google', 'Gemini 2.5 Pro (existing users only)', 'premium', 1250000, 10000000, 1048576, true, true, true, false, 1000, 10000, 200000, 2500000, 15000000, 'Google published pricing — verified 2026-10-25; migration 0028'),
+    ('google/gemini-2.5-flash', 'google', 'Gemini 2.5 Flash (existing users only)', 'mid', 300000, 2500000, 1048576, true, true, true, false, 1000, 10000, NULL, NULL, NULL, 'Google published pricing — verified 2026-10-25; migration 0028'),
+    ('google/gemini-2.5-flash-lite', 'google', 'Gemini 2.5 Flash-Lite (existing users only)', 'cheap', 100000, 400000, 1048576, true, true, true, false, 1000, 10000, NULL, NULL, NULL, 'Google published pricing — verified 2026-10-25; migration 0028');
 
 -- Names Google serves under a target it does not name (metering::pricing::PRICE_ALIASES):
 -- sent to Google as requested, priced as `target`, never offered or routed.
-CREATE TEMP TABLE price_aliases_0027 (
+CREATE TEMP TABLE price_aliases_0028 (
     alias        VARCHAR(100) NOT NULL,
     target       VARCHAR(100) NOT NULL,
     display_name VARCHAR(255) NOT NULL
 ) ON COMMIT DROP;
 
-INSERT INTO price_aliases_0027 VALUES
+INSERT INTO price_aliases_0028 VALUES
     ('google/gemini-flash-latest', 'google/gemini-3.6-flash', 'Gemini Flash latest (floating alias)'),
     ('google/gemini-pro-latest', 'google/gemini-3.1-pro-preview', 'Gemini Pro latest (floating alias)'),
     ('google/gemini-flash-lite-latest', 'google/gemini-3.5-flash-lite', 'Gemini Flash-Lite latest (floating alias)'),
@@ -148,19 +158,19 @@ INSERT INTO price_aliases_0027 VALUES
 
 -- Names the gateway serves AS another model (no provider serves them under that id); a
 -- stored row of one is re-priced as that model and never offered.
-CREATE TEMP TABLE alias_targets_0027 (
+CREATE TEMP TABLE alias_targets_0028 (
     alias  VARCHAR(100) NOT NULL,
     target VARCHAR(100) NOT NULL
 ) ON COMMIT DROP;
 
-INSERT INTO alias_targets_0027 VALUES
+INSERT INTO alias_targets_0028 VALUES
     ('gemini-flash', 'google/gemini-3.8-flash'),
     ('claude-3-5-sonnet', 'anthropic/claude-sonnet-4-5');
 
 -- Retired at the provider (metering::pricing::RETIRED_MODEL_IDS).
-CREATE TEMP TABLE retired_0027 (model_id VARCHAR(100) NOT NULL) ON COMMIT DROP;
+CREATE TEMP TABLE retired_0028 (model_id VARCHAR(100) NOT NULL) ON COMMIT DROP;
 
-INSERT INTO retired_0027 VALUES
+INSERT INTO retired_0028 VALUES
     ('google/gemini-2.5-flash'), ('gemini-2.5-flash'), ('google/gemini-2.5-flash-lite'), ('gemini-2.5-flash-lite'),
     ('google/gemini-2.5-pro'), ('gemini-2.5-pro'), ('google/gemini-2.0-flash'), ('gemini-2.0-flash'),
     ('google/gemini-2.0-flash-001'), ('gemini-2.0-flash-001'), ('google/gemini-2.0-flash-lite'), ('gemini-2.0-flash-lite'),
@@ -195,14 +205,14 @@ INSERT INTO retired_0027 VALUES
     ('anthropic/claude-3-opus-20240229'), ('claude-3-opus-20240229');
 
 -- Every current row a price applies to, with the values it must carry.
-CREATE TEMP TABLE price_targets_0027 ON COMMIT DROP AS
+CREATE TEMP TABLE price_targets_0028 ON COMMIT DROP AS
 -- (a) The model's own `provider/model` row.
 SELECT o.model_id AS target_id, o.provider, o.display_name, o.tier,
        o.input_cost_per_mtok_mc, o.output_cost_per_mtok_mc, o.context_window,
        o.supports_tools, o.supports_vision, o.supports_chat, o.is_active, o.cache_read_bp,
        o.cache_write_bp, o.long_context_threshold_tokens, o.long_context_input_per_mtok_mc,
        o.long_context_output_per_mtok_mc, o.source
-FROM official_prices_0027 o
+FROM official_prices_0028 o
 UNION ALL
 -- (b) Its bare-name twin, when the database has one.
 SELECT split_part(o.model_id, '/', 2), o.provider, o.display_name, o.tier,
@@ -210,7 +220,7 @@ SELECT split_part(o.model_id, '/', 2), o.provider, o.display_name, o.tier,
        o.supports_tools, o.supports_vision, o.supports_chat, o.is_active, o.cache_read_bp,
        o.cache_write_bp, o.long_context_threshold_tokens, o.long_context_input_per_mtok_mc,
        o.long_context_output_per_mtok_mc, o.source
-FROM official_prices_0027 o
+FROM official_prices_0028 o
 WHERE EXISTS (
     SELECT 1 FROM model_pricing mp
     WHERE mp.model_id = split_part(o.model_id, '/', 2) AND mp.effective_to IS NULL
@@ -228,13 +238,13 @@ SELECT mp.model_id, o.provider,
        o.cache_write_bp, o.long_context_threshold_tokens, o.long_context_input_per_mtok_mc,
        o.long_context_output_per_mtok_mc, o.source
 FROM model_pricing mp
-JOIN official_prices_0027 o
+JOIN official_prices_0028 o
   ON regexp_replace(mp.model_id, '[-@](\d{4}-\d{2}-\d{2}|\d{8})$', '')
      IN (o.model_id, split_part(o.model_id, '/', 2))
 WHERE mp.effective_to IS NULL
   AND mp.provider = o.provider
   AND mp.model_id ~ '[-@](\d{4}-\d{2}-\d{2}|\d{8})$'
-  AND mp.model_id NOT IN (SELECT model_id FROM retired_0027)
+  AND mp.model_id NOT IN (SELECT model_id FROM retired_0028)
 UNION ALL
 -- (d) The price aliases, canonical always (inserted below when missing) and bare when the
 -- database has that row. Inactive: never offered or chosen by the router.
@@ -243,8 +253,8 @@ SELECT n.name, o.provider, a.display_name, o.tier,
        o.supports_tools, o.supports_vision, o.supports_chat, false, o.cache_read_bp,
        o.cache_write_bp, o.long_context_threshold_tokens, o.long_context_input_per_mtok_mc,
        o.long_context_output_per_mtok_mc, o.source || ' (priced as ' || o.model_id || ')'
-FROM price_aliases_0027 a
-JOIN official_prices_0027 o ON o.model_id = a.target
+FROM price_aliases_0028 a
+JOIN official_prices_0028 o ON o.model_id = a.target
 CROSS JOIN LATERAL (VALUES (a.alias), (split_part(a.alias, '/', 2))) AS n(name)
 WHERE n.name = a.alias
    OR EXISTS (SELECT 1 FROM model_pricing mp WHERE mp.model_id = n.name AND mp.effective_to IS NULL)
@@ -255,14 +265,14 @@ SELECT a.alias, o.provider, a.alias || ' (served as ' || o.display_name || ')', 
        o.supports_tools, o.supports_vision, o.supports_chat, false, o.cache_read_bp,
        o.cache_write_bp, o.long_context_threshold_tokens, o.long_context_input_per_mtok_mc,
        o.long_context_output_per_mtok_mc, o.source
-FROM alias_targets_0027 a
-JOIN official_prices_0027 o ON o.model_id = a.target
+FROM alias_targets_0028 a
+JOIN official_prices_0028 o ON o.model_id = a.target
 WHERE EXISTS (
     SELECT 1 FROM model_pricing mp WHERE mp.model_id = a.alias AND mp.effective_to IS NULL
 );
 
 -- The current rows that disagree with their target in any billed or displayed field.
-CREATE TEMP TABLE superseded_0027 ON COMMIT DROP AS
+CREATE TEMP TABLE superseded_0028 ON COMMIT DROP AS
 SELECT mp.id AS row_id,
        t.target_id,
        t.provider,
@@ -283,7 +293,7 @@ SELECT mp.id AS row_id,
        t.long_context_output_per_mtok_mc,
        t.source
 FROM model_pricing mp
-JOIN price_targets_0027 t ON mp.model_id = t.target_id
+JOIN price_targets_0028 t ON mp.model_id = t.target_id
 WHERE mp.effective_to IS NULL
   AND (mp.provider, mp.display_name, mp.tier, mp.input_cost_per_mtok_mc,
        mp.output_cost_per_mtok_mc, mp.context_window, mp.supports_tools, mp.supports_vision,
@@ -300,7 +310,7 @@ WHERE mp.effective_to IS NULL
 -- Close the stale rows, then insert their corrections.
 UPDATE model_pricing mp
 SET effective_to = NOW()
-FROM superseded_0027 s
+FROM superseded_0028 s
 WHERE mp.id = s.row_id;
 
 INSERT INTO model_pricing
@@ -314,7 +324,7 @@ SELECT target_id, provider, display_name, tier, input_cost_per_mtok_mc,
        supports_chat, is_active, cache_read_bp, cache_write_bp,
        long_context_threshold_tokens, long_context_input_per_mtok_mc,
        long_context_output_per_mtok_mc, source
-FROM superseded_0027;
+FROM superseded_0028;
 
 -- Sheet models and price aliases the database has never had a current row for. (Bare
 -- twins, snapshots and served-as aliases are corrected only where a row exists.)
@@ -329,9 +339,9 @@ SELECT t.target_id, t.provider, t.display_name, t.tier, t.input_cost_per_mtok_mc
        t.supports_chat, t.is_active, t.cache_read_bp, t.cache_write_bp,
        t.long_context_threshold_tokens, t.long_context_input_per_mtok_mc,
        t.long_context_output_per_mtok_mc, t.source
-FROM price_targets_0027 t
-WHERE (t.target_id IN (SELECT model_id FROM official_prices_0027)
-       OR t.target_id IN (SELECT alias FROM price_aliases_0027))
+FROM price_targets_0028 t
+WHERE (t.target_id IN (SELECT model_id FROM official_prices_0028)
+       OR t.target_id IN (SELECT alias FROM price_aliases_0028))
   AND NOT EXISTS (
       SELECT 1 FROM model_pricing mp
       WHERE mp.model_id = t.target_id AND mp.effective_to IS NULL
@@ -344,9 +354,9 @@ UPDATE model_pricing
 SET is_active = false
 WHERE effective_to IS NULL
   AND is_active
-  AND (model_id IN (SELECT model_id FROM retired_0027)
+  AND (model_id IN (SELECT model_id FROM retired_0028)
        OR regexp_replace(model_id, '[-@](\d{4}-\d{2}-\d{2}|\d{8})$', '')
-          IN (SELECT model_id FROM retired_0027));
+          IN (SELECT model_id FROM retired_0028));
 
 -- Every other current OpenAI, Anthropic and Google row: no verified price applies to it,
 -- so it is never offered or routed (step 6 above). Re-activate one only after pricing it
@@ -356,12 +366,12 @@ SET is_active = false
 WHERE mp.effective_to IS NULL
   AND mp.is_active
   AND mp.provider IN ('openai', 'anthropic', 'google')
-  AND NOT EXISTS (SELECT 1 FROM price_targets_0027 t WHERE t.target_id = mp.model_id);
+  AND NOT EXISTS (SELECT 1 FROM price_targets_0028 t WHERE t.target_id = mp.model_id);
 
 -- The long-context threshold is now "strictly more than N" (Google, OpenAI and
 -- Anthropic's wording). xAI's rate switches when a prompt *reaches* 200k, so its rows move
 -- to 199999 to bill exactly as before — superseded, like any change to a billed field.
-CREATE TEMP TABLE grok_thresholds_0027 ON COMMIT DROP AS
+CREATE TEMP TABLE grok_thresholds_0028 ON COMMIT DROP AS
 SELECT id FROM model_pricing
 WHERE effective_to IS NULL
   AND provider = 'grok'
@@ -369,7 +379,7 @@ WHERE effective_to IS NULL
 
 UPDATE model_pricing
 SET effective_to = NOW()
-WHERE id IN (SELECT id FROM grok_thresholds_0027);
+WHERE id IN (SELECT id FROM grok_thresholds_0028);
 
 INSERT INTO model_pricing
     (model_id, provider, display_name, tier, input_cost_per_mtok_mc,
@@ -382,4 +392,4 @@ SELECT model_id, provider, display_name, tier, input_cost_per_mtok_mc,
        supports_chat, is_active, cache_read_bp, cache_write_bp,
        199999, long_context_input_per_mtok_mc, long_context_output_per_mtok_mc, source
 FROM model_pricing
-WHERE id IN (SELECT id FROM grok_thresholds_0027);
+WHERE id IN (SELECT id FROM grok_thresholds_0028);

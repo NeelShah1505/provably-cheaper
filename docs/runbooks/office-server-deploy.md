@@ -190,7 +190,7 @@ You should see all 5 containers in **healthy** / **running** state:
 ## Step 6: Seed Database (development data only)
 
 The database migrations run automatically on gateway startup, and they write the model
-pricing table (migration 0027 carries the providers' 2026-10-25 prices). Nothing else is
+pricing table (migration 0028 carries the providers' 2026-10-25 prices). Nothing else is
 needed for pricing. To add development bootstrap data:
 
 ```bash

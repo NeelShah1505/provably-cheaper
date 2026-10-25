@@ -3151,7 +3151,7 @@ pub async fn upsert_pricing(pool: &PgPool, row: &PricingRow) -> Result<()> {
 /// A model that already has a current row is left exactly as it is. On conflict this used
 /// to set `is_active = true` and overwrite the capability flags with
 /// `management::infer_model_pricing_row`'s guesses from the model's name, so every
-/// credential test re-activated rows a migration had retired (0026's Gemini 2.5, 0027's
+/// credential test re-activated rows a migration had retired (0026's Gemini 2.5, 0028's
 /// shut-down OpenAI models) and undid verified flags — vision off on GPT-4.1, Claude Haiku
 /// 5.5 and Fable 5.1, tools off on GPT-5 nano — after which vision and tool requests could
 /// no longer route to those models (pricing audit PQ-015). An existing row records a

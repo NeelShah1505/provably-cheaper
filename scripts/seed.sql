@@ -8,7 +8,7 @@
 --
 -- This script used to write the whole model_pricing table as of 2026-09-21. It began by
 -- closing every current pricing row, so running it after the gateway's startup
--- migrations, as the deploy runbook said to, undid migration 0027: shut-down models came
+-- migrations, as the deploy runbook said to, undid migration 0028: shut-down models came
 -- back as active rows, the xAI long-context thresholds went back to 200000, and the
 -- corrected display names and provenance were lost (pricing audit, 2026-10-25 review).
 --

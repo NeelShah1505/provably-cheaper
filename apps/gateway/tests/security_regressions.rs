@@ -2494,8 +2494,8 @@ async fn a016_a_stalled_byok_stream_is_cut_with_an_error_and_never_cached() {
 // ---------------------------------------------------------------------------------------
 
 const PQ_OFFICIAL: &str = include_str!("../../../docs/pricing/official-prices-2026-10-25.json");
-const PQ_MIGRATION_0027: &str =
-    include_str!("../migrations/0027_correct_provider_prices_2026_10_25.sql");
+const PQ_MIGRATION_0028: &str =
+    include_str!("../migrations/0028_correct_provider_prices_2026_10_25.sql");
 
 fn pq_official_models() -> Vec<serde_json::Value> {
     let sheet: serde_json::Value = serde_json::from_str(PQ_OFFICIAL).expect("sheet parses");
@@ -2582,15 +2582,15 @@ fn pq_assert_row_is_official(row: &repo::PricingRow, model: &serde_json::Value) 
 }
 
 #[tokio::test]
-async fn pq001_after_migration_0027_every_official_model_carries_its_official_price() {
+async fn pq001_after_migration_0028_every_official_model_carries_its_official_price() {
     let Some(pool) = common::test_pool().await else {
-        return skip("pq001_after_migration_0027_every_official_model_carries_its_official_price");
+        return skip("pq001_after_migration_0028_every_official_model_carries_its_official_price");
     };
     for model in pq_official_models() {
         let id = model["id"].as_str().unwrap();
         let row = pq_current_row(&pool, id)
             .await
-            .unwrap_or_else(|| panic!("{id} has no current row after migration 0027"));
+            .unwrap_or_else(|| panic!("{id} has no current row after migration 0028"));
         pq_assert_row_is_official(&row, &model);
     }
     // Every id retired at its provider is inactive.
@@ -2601,13 +2601,13 @@ async fn pq001_after_migration_0027_every_official_model_carries_its_official_pr
     }
 }
 
-/// A transaction for replaying migration 0027 on simulated production rows, rolled back
+/// A transaction for replaying migration 0028 on simulated production rows, rolled back
 /// by the caller. The tests that do this run in parallel and rewrite the same rows, so
 /// each holds a transaction-scoped advisory lock: without it, two replays deadlock on the
 /// current-row unique index.
 async fn pq_migration_tx(pool: &PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
     let mut tx = pool.begin().await.expect("begin");
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('pq001-migration-0027-replay'))")
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('pq001-migration-0028-replay'))")
         .execute(&mut *tx)
         .await
         .expect("advisory lock");
@@ -2651,9 +2651,9 @@ async fn pq_insert_live_row(
 }
 
 #[tokio::test]
-async fn pq001_migration_0027_corrects_the_live_catalogue_and_is_safe_to_rerun() {
+async fn pq001_migration_0028_corrects_the_live_catalogue_and_is_safe_to_rerun() {
     let Some(pool) = common::test_pool().await else {
-        return skip("pq001_migration_0027_corrects_the_live_catalogue_and_is_safe_to_rerun");
+        return skip("pq001_migration_0028_corrects_the_live_catalogue_and_is_safe_to_rerun");
     };
     // Everything below runs in one transaction that is rolled back: the shared test
     // database ends exactly as it started.
@@ -2798,10 +2798,10 @@ async fn pq001_migration_0027_corrects_the_live_catalogue_and_is_safe_to_rerun()
         .await
         .unwrap();
 
-    sqlx::raw_sql(PQ_MIGRATION_0027)
+    sqlx::raw_sql(PQ_MIGRATION_0028)
         .execute(&mut *tx)
         .await
-        .expect("migration 0027 runs");
+        .expect("migration 0028 runs");
 
     let models = pq_official_models();
     let official = |id: &str| models.iter().find(|m| m["id"] == id).unwrap().clone();
@@ -2954,8 +2954,8 @@ async fn pq001_migration_0027_corrects_the_live_catalogue_and_is_safe_to_rerun()
     // A second run changes nothing. (Its temp tables are dropped at commit; inside this
     // one transaction they are dropped by hand first.)
     sqlx::raw_sql(
-        "DROP TABLE official_prices_0027, price_aliases_0027, alias_targets_0027, retired_0027,
-                    price_targets_0027, superseded_0027, grok_thresholds_0027",
+        "DROP TABLE official_prices_0028, price_aliases_0028, alias_targets_0028, retired_0028,
+                    price_targets_0028, superseded_0028, grok_thresholds_0028",
     )
     .execute(&mut *tx)
     .await
@@ -2967,7 +2967,7 @@ async fn pq001_migration_0027_corrects_the_live_catalogue_and_is_safe_to_rerun()
         .fetch_one(&mut *tx)
         .await
         .unwrap();
-    sqlx::raw_sql(PQ_MIGRATION_0027)
+    sqlx::raw_sql(PQ_MIGRATION_0028)
         .execute(&mut *tx)
         .await
         .expect("a second run succeeds");
@@ -2975,7 +2975,7 @@ async fn pq001_migration_0027_corrects_the_live_catalogue_and_is_safe_to_rerun()
         .fetch_one(&mut *tx)
         .await
         .unwrap();
-    assert_eq!(before_rerun, after_rerun, "migration 0027 is idempotent");
+    assert_eq!(before_rerun, after_rerun, "migration 0028 is idempotent");
     let rows_after_rerun: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM model_pricing")
         .fetch_one(&mut *tx)
         .await
@@ -2986,10 +2986,10 @@ async fn pq001_migration_0027_corrects_the_live_catalogue_and_is_safe_to_rerun()
 }
 
 #[tokio::test]
-async fn pq001_after_migration_0027_every_provider_row_bills_its_sheet_price_or_is_inactive() {
+async fn pq001_after_migration_0028_every_provider_row_bills_its_sheet_price_or_is_inactive() {
     let Some(pool) = common::test_pool().await else {
         return skip(
-            "pq001_after_migration_0027_every_provider_row_bills_its_sheet_price_or_is_inactive",
+            "pq001_after_migration_0028_every_provider_row_bills_its_sheet_price_or_is_inactive",
         );
     };
     let mut tx = pq_migration_tx(&pool).await;
@@ -3315,10 +3315,10 @@ async fn pq001_after_migration_0027_every_provider_row_bills_its_sheet_price_or_
     .await
     .expect("gemini-only correction");
 
-    sqlx::raw_sql(PQ_MIGRATION_0027)
+    sqlx::raw_sql(PQ_MIGRATION_0028)
         .execute(&mut *tx)
         .await
-        .expect("migration 0027 runs");
+        .expect("migration 0028 runs");
 
     // The sheet row that prices a stored id: its own, its provider-qualified spelling, or
     // the model a dated snapshot belongs to.

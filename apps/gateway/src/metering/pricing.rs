@@ -17,7 +17,7 @@
 //! The OpenAI, Anthropic and Google rows were last re-read against the providers' own
 //! pages on 2026-10-25. Those official figures live, machine-readable, in
 //! `docs/pricing/official-prices-2026-10-25.json`; the `official_prices` tests below load
-//! that file and fail when this seed drifts from it, and migration 0027 carries the same
+//! that file and fail when this seed drifts from it, and migration 0028 carries the same
 //! numbers into existing databases (see `docs/pricing/2026-10-25-audit.md`).
 
 use crate::money::MicroCents;
@@ -2558,7 +2558,7 @@ impl PricingTable {
         // historical usage record can still be priced, but the router must never
         // select one: the model is free-tier (a $0 row would win every price sort),
         // enterprise-only, delisted, discontinued or shut down. For the OpenAI, Anthropic
-        // and Google rows, migration 0027 deactivates the same models in the database;
+        // and Google rows, migration 0028 deactivates the same models in the database;
         // every runtime loader also applies RETIRED_MODEL_IDS. (scripts/seed.sql no longer
         // writes prices at all: run after the migrations, it used to put the
         // 2026-09-21 rows back.)
@@ -2715,7 +2715,7 @@ pub fn is_price_alias(model_id: &str) -> bool {
 /// that audit re-activated any row it found on conflict
 /// (`repo::batch_upsert_discovered_models`, PQ-015), so a deactivation in the database
 /// alone did not stick. It also holds the deprecated and floating Gemini names, so none of
-/// them is offered under its own name. Migration 0027 deactivates the same ids in the
+/// them is offered under its own name. Migration 0028 deactivates the same ids in the
 /// database. A dated snapshot of a listed model is retired with it ([`is_retired`]).
 ///
 /// Every runtime loader applies it — [`merge_with_seed`] and [`PricingSnapshot::seed`] —
@@ -3326,7 +3326,7 @@ fn first_report_of_unpriced(model: &str) -> bool {
 /// `openai/o4-mini`, `claude-opus-4-1-20250805` → `claude-opus-4-1`,
 /// `claude-opus-4-5@20251101` → `claude-opus-4-5`. `None` when `name` carries no
 /// `-YYYY-MM-DD` (OpenAI), `-YYYYMMDD` (Anthropic) or `@YYYYMMDD` / `@YYYY-MM-DD` (the
-/// Vertex spelling) suffix. Migration 0027 strips the same three shapes.
+/// Vertex spelling) suffix. Migration 0028 strips the same three shapes.
 ///
 /// Used to decide retirement — a snapshot of a retired model is retired with it — and to
 /// price a discovered snapshot as its model, deliberately *not* by
@@ -4537,7 +4537,7 @@ mod official_prices {
 
     const OFFICIAL: &str = include_str!("../../../../docs/pricing/official-prices-2026-10-25.json");
     const MIGRATION: &str =
-        include_str!("../../migrations/0027_correct_provider_prices_2026_10_25.sql");
+        include_str!("../../migrations/0028_correct_provider_prices_2026_10_25.sql");
 
     /// The quoted tuples of the migration's `INSERT INTO <table> VALUES ... ;` statement.
     fn migration_rows(table: &str) -> Vec<Vec<String>> {
@@ -4973,11 +4973,11 @@ mod official_prices {
     }
 
     #[test]
-    fn pq001_migration_0027_retires_and_price_aliases_exactly_what_the_code_does() {
+    fn pq001_migration_0028_retires_and_price_aliases_exactly_what_the_code_does() {
         // The migration deactivates in the database what the loaders retire in memory, and
         // re-prices the rows of the names the code prices through PRICE_ALIASES. A name
         // added to one list and not the other would be offered by one and not the other.
-        let mut retired: Vec<String> = migration_rows("retired_0027")
+        let mut retired: Vec<String> = migration_rows("retired_0028")
             .into_iter()
             .map(|tuple| tuple[0].clone())
             .collect();
@@ -4986,7 +4986,7 @@ mod official_prices {
         code.sort();
         assert_eq!(retired, code);
 
-        let aliases: Vec<(String, String, String)> = migration_rows("price_aliases_0027")
+        let aliases: Vec<(String, String, String)> = migration_rows("price_aliases_0028")
             .into_iter()
             .map(|t| (t[0].clone(), t[1].clone(), t[2].clone()))
             .collect();
@@ -4997,7 +4997,7 @@ mod official_prices {
         assert_eq!(aliases, code);
 
         // Every sheet model is in the migration, at the sheet's prices.
-        let official = migration_rows("official_prices_0027");
+        let official = migration_rows("official_prices_0028");
         for model in official_models() {
             let id = model["id"].as_str().unwrap();
             assert!(

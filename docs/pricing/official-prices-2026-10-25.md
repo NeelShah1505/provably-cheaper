@@ -3,12 +3,12 @@
 This document records what the three providers publish today for every chat model Aegis
 prices, and the billing rules that decide what a request costs. It is the source of truth
 for `apps/gateway/src/metering/pricing.rs` (the code seed) and for migration
-`0027_correct_provider_prices_2026_10_25.sql`.
+`0028_correct_provider_prices_2026_10_25.sql`.
 
 The same figures are in [`official-prices-2026-10-25.json`](official-prices-2026-10-25.json),
 in machine-readable form. The gateway's unit tests (`metering::pricing::official_prices`)
 load that file and fail when the seed disagrees with it. The DB-backed test
-`pq001_after_migration_0027_every_official_model_carries_its_official_price` fails when the
+`pq001_after_migration_0028_every_official_model_carries_its_official_price` fails when the
 migrated database disagrees. The tables below are generated from that JSON. To change a
 price, edit the JSON, the seed and the migration together; the tests show you any you
 missed.

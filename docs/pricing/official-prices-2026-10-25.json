@@ -1,11 +1,11 @@
 {
   "_doc": [
     "Official per-token prices for every model Aegis prices for OpenAI, Anthropic and Google (Gemini API), read from the providers' own pricing and model pages on 2026-10-25.",
-    "Machine-readable twin of docs/pricing/official-prices-2026-10-25.md. The gateway's unit tests (metering::pricing, official_prices module) load this file and fail when the code seed disagrees with it, and the DB-backed test pq001 fails when migration 0027 leaves a row that disagrees. Edit this file, the seed and the migration together.",
+    "Machine-readable twin of docs/pricing/official-prices-2026-10-25.md. The gateway's unit tests (metering::pricing, official_prices module) load this file and fail when the code seed disagrees with it, and the DB-backed test pq001 fails when migration 0028 leaves a row that disagrees. Edit this file, the seed and the migration together.",
     "Money: integer micro-dollars per million tokens (the gateway's MicroCents: 1 USD = 1,000,000). $2.50 / MTok = 2500000. Standard (non-batch, non-priority, global-region) rates.",
     "cached_input: the cache-read price; null when the provider lists none (cached tokens bill at the full input rate). cache_write: the price of writing the default-lifetime cache (Anthropic 5 minutes, OpenAI 30 minutes); null when the provider makes no separate write charge. cache_write_long: Anthropic's 1-hour / OpenAI's 12-hour write, recorded for reference; the gateway cannot incur it (see the audit, PQ-008).",
     "long_context: rates for the WHOLE request once its total prompt (uncached + cache reads + cache writes) is strictly over over_tokens.",
-    "status: the provider's lifecycle word. in_catalogue: whether Aegis offers and routes to the model after migration 0027; false rows stay priced so an explicit request or a historical record still bills correctly.",
+    "status: the provider's lifecycle word. in_catalogue: whether Aegis offers and routes to the model after migration 0028; false rows stay priced so an explicit request or a historical record still bills correctly.",
     "aliases: names no provider serves under that id (an Aegis shorthand, a retired spelling) or snapshot ids of the same model; Aegis serves each AS its target, which is dispatched and billed. price_aliases: names the provider serves itself under a target it does not document or reroutes (floating -latest names, deprecated ids); each is sent upstream exactly as requested, never offered or routed by Aegis, and bills every price of its priced_as model (metering::pricing::PRICE_ALIASES)."
   ],
   "read_on": "2026-10-25",

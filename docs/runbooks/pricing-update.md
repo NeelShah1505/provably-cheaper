@@ -49,7 +49,7 @@ Every OpenAI, Anthropic and Google model was re-read against the providers' own 
 |---|---|---|
 | `docs/pricing/official-prices-2026-10-25.{md,json}` | The official prices, cache prices, long-context bands, lifecycle status, with source URLs | — (the source of truth) |
 | `apps/gateway/src/metering/pricing.rs` (`with_seed_data`, `cache_rates_for`, `long_context_tier_for`, `RETIRED_MODEL_IDS`) | What a fresh install bills, and what the database is unioned with | unit tests `metering::pricing::official_prices::*` load the JSON |
-| `model_pricing` (migration `0027_correct_provider_prices_2026_10_25.sql`) | What production bills | DB-backed tests `pq001_*` in `apps/gateway/tests/security_regressions.rs` |
+| `model_pricing` (migration `0028_correct_provider_prices_2026_10_25.sql`) | What production bills | DB-backed tests `pq001_*` in `apps/gateway/tests/security_regressions.rs` |
 
 Model discovery (the provider-credential test) writes a row for every id a provider's
 `/models` lists that has no current row. A dated snapshot of a verified model
@@ -66,7 +66,7 @@ psql "$DATABASE_URL" -c "SELECT model_id, input_cost_per_mtok_mc, output_cost_pe
 Price or retire every row it returns before a customer's traffic reaches that model.
 
 Inactive rows are never offered or routed, but a request that names one is still billed
-at its stored price. Migration 0027 deactivated every OpenAI, Anthropic and Google row no
+at its stored price. Migration 0028 deactivated every OpenAI, Anthropic and Google row no
 sheet price applies to (previews, Gemma, TTS, Lyria, image and legacy completion models,
 and ids such as `openai/chat-latest`) and left its stored price as it was. List them, and
 price the ones a customer might name, with:
@@ -148,7 +148,7 @@ The table stores micro-cents per million tokens: `micro_cents_per_mtok = usd_per
 2. Edit the seed in `pricing.rs`: the `m(...)` row, and the `cache_rates_for` /
    `long_context_tier_for` arm if a cache or long-context price changed.
 3. Write a new migration (the next number) that supersedes the changed rows. Migration
-   0027 is the template: it compares every billed field, closes differing current rows and
+   0028 is the template: it compares every billed field, closes differing current rows and
    inserts corrected ones, so it is safe to re-run. For one model by hand, the full-column
    form is below. **Copy every column.** An `INSERT` that omits `cache_read_bp`,
    `cache_write_bp` or the long-context triple silently resets them to "no discount, no
@@ -294,7 +294,7 @@ VALUES
 COMMIT;
 ```
 
-**Lifecycle dates to act on** (retire the row, as in migration 0027's last step):
+**Lifecycle dates to act on** (retire the row, as in migration 0028's last step):
 
 | Date | Retire |
 |---|---|

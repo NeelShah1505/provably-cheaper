@@ -104,7 +104,7 @@ Add through Coolify, in this order:
 ### 6. Migrate
 
 Migrations run automatically at gateway startup, and they write the model pricing table:
-migration 0027 carries the providers' 2026-10-25 prices. Nothing else needs to run for
+migration 0028 carries the providers' 2026-10-25 prices. Nothing else needs to run for
 pricing. **Do not run `scripts/seed.sql` here.** It creates a development organisation,
 user and API key whose credentials are published in the file, and it used to rewrite the
 pricing table: run after the migrations, it put the 2026-09-21 prices back and re-activated

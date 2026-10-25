@@ -122,8 +122,14 @@ rollback.
   requests already billed keep the price they were billed at. Undo: close the new rows and
   re-open the old ones (each old row's `effective_to` equals its replacement's
   `effective_from`).
+- **0028** (pricing release, not part of the hotfix) supersedes every OpenAI, Anthropic and
+  Google row that differs from the providers' 2026-10-25 price sheets
+  (`docs/pricing/official-prices-2026-10-25.md`), deactivates models retired at the provider
+  and rows with no verified price, and inserts sheet models the table lacks. It runs after
+  0027 and agrees with every Gemini price 0027 set. Versioned like 0027, nothing deleted,
+  safe to re-run. Undo as for 0027; a deactivated row comes back with `is_active = true`.
 
-All four only add or version rows. The previous release runs unchanged against the new
+All of these only add or version rows. The previous release runs unchanged against the new
 schema, which is what makes the rollback below safe.
 
 ## 5. Verify (about 5 minutes)
