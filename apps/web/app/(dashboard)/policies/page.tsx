@@ -582,14 +582,18 @@ export default function PoliciesPage() {
                         }`}
                       >
                         <span className="flex items-center gap-1.5">
-                          <svg className="w-3.5 h-3.5 text-[var(--color-positive)] shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                          {/* Ink, not positive: positive is kept for a settled good outcome
+                              (docs/design.md), and choosing an action is not one. */}
+                          <svg className="w-3.5 h-3.5 text-[var(--color-ink)] shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
                           </svg>
                           <span>Redact PII (DLP Shield)</span>
                           {/* Tokens only, with no dark-mode variant: the design system is light-only
                               (color-scheme: light), and the old variant painted this chip dark green
-                              on the light card whenever the OS was in dark mode. */}
-                          <span className="ml-auto inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-mono font-semibold bg-[var(--color-positive-bg)] text-[var(--color-positive)]">
+                              on the light card whenever the OS was in dark mode. Neutral paper and
+                              muted ink: a plan requirement is a fact, not an outcome, so it does
+                              not take the positive "verdict" colour (docs/design.md). */}
+                          <span className="ml-auto inline-flex items-center px-1.5 py-0.5 rounded border border-[var(--color-line)] text-[9px] font-mono font-semibold bg-[var(--color-surface)] text-[var(--color-muted)]">
                             Enterprise P2
                           </span>
                         </span>
