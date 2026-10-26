@@ -121,7 +121,11 @@ pub fn openai_messages(messages: &[Message]) -> Vec<serde_json::Value> {
             for part in parts {
                 let kind = part.get("type").and_then(|t| t.as_str());
                 if !kind.is_some_and(|k| OPENAI_PART_TYPES.contains(&k)) {
-                    tracing::info!(part_type = ?kind, "dropping a content part OpenAI-compatible providers do not accept");
+                    // `warn`, not `info`: this is context the model will never see, so
+                    // the answer is about less than the caller attached (CLAUDE.md: never
+                    // silently downgrade). Only the part's *type* is logged — never its
+                    // text, a URL or base64 data (rule 3, no prompt content in logs).
+                    tracing::warn!(part_type = ?kind, role = ?message.role, "dropping a content part OpenAI-compatible providers cannot read");
                     continue;
                 }
                 if message.role == Role::Tool && kind != Some("text") {
@@ -137,6 +141,13 @@ pub fn openai_messages(messages: &[Message]) -> Vec<serde_json::Value> {
             // (`search_result`, a `document` with a file id), which `validate()` rightly
             // accepts as substance.
             if kept.is_empty() {
+                // `warn`: the whole turn's content was substituted, so this is the loudest
+                // case of the drop above — the model answers as if the attachment had
+                // never been there.
+                tracing::warn!(
+                    role = ?message.role,
+                    "a turn's entire content was unreadable by this provider and was replaced with a placeholder"
+                );
                 kept.push(if message.role == Role::Tool {
                     serde_json::json!({"type": "text", "text": "[The tool returned an image, attached below.]"})
                 } else {
