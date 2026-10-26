@@ -517,7 +517,27 @@ fn truncate_history(
         return 0;
     }
 
-    let mut start = conversation.len() - keep_recent;
+    let window = conversation.len() - keep_recent;
+    // The kept window begins on a real user turn wherever one can be reached. Two ways it
+    // used not to:
+    //
+    // - on a tool result, orphaned from the assistant turn that made the call, which every
+    //   provider answers 400 — and a 400 ends the fallback chain (audit A-014);
+    // - on an assistant turn, which Anthropic and Gemini answer 400 because they require
+    //   the first non-system message to be the user's. This is the dominant validity
+    //   failure in the compression eval ("first non-system message is Assistant").
+    //
+    // Reaching further back only ever keeps *more* context, the fail-safe direction. A
+    // conversation with no earlier user turn to reach (a pure agentic loop of calls and
+    // results) still has to be truncated under budget pressure, so it falls back to the
+    // A-014 rule alone rather than giving up on truncation altogether.
+    let on_a_user_turn = |index: usize| {
+        conversation[index].role == Role::User && !is_tool_result(&conversation[index])
+    };
+    let mut start = match (0..=window).rev().find(|&i| on_a_user_turn(i)) {
+        Some(index) if index > 0 => index,
+        _ => window,
+    };
     while start > 0 && is_tool_result(&conversation[start]) {
         start -= 1;
     }
@@ -1361,6 +1381,52 @@ mod tests {
             "Here is my code:\ndef f():\n    return 1",
             "leading indentation kept, internal runs collapsed"
         );
+    }
+
+    /// Anthropic and Gemini answer 400 when the first non-system message is not the
+    /// user's, which is the dominant validity failure the compression eval reports. The
+    /// window reaches back to a user turn when one is there to reach.
+    #[test]
+    fn a_truncated_window_begins_on_a_user_turn_when_one_can_be_reached() {
+        let mut messages = vec![message(Role::System, "agent")];
+        for i in 0..24 {
+            messages.push(message(Role::User, &format!("ask {i}")));
+            messages.push(Message {
+                role: Role::Assistant,
+                content: None,
+                name: None,
+                tool_calls: Some(
+                    serde_json::json!([{"id": format!("c{i}"), "type": "function",
+                    "function": {"name": "step", "arguments": "{}"}}]),
+                ),
+                tool_call_id: None,
+            });
+            messages.push(Message {
+                role: Role::Tool,
+                content: Some(Content::Text(format!("result {i}"))),
+                name: None,
+                tool_calls: None,
+                tool_call_id: Some(format!("c{i}")),
+            });
+        }
+        let mut request = NormalizedRequest {
+            messages,
+            ..NormalizedRequest::simple("gpt-4o", "")
+        };
+        // 72 conversation messages; keeping 20 would start the window on an assistant turn.
+        let config = CompressorConfig {
+            keep_recent: 20,
+            ..CompressorConfig::default()
+        };
+        let result = compress(&mut request, &config);
+        assert!(result.messages_truncated > 0, "still truncates");
+        let first_turn = request
+            .messages
+            .iter()
+            .find(|m| !matches!(m.role, Role::System))
+            .unwrap();
+        assert_eq!(first_turn.role, Role::User);
+        assert!(!is_tool_result(first_turn), "and not a tool result");
     }
 
     #[test]
