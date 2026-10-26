@@ -1042,6 +1042,29 @@ async fn a_request_nothing_can_serve_is_tried_once_rather_than_refused_untried()
         );
         assert_eq!(calls[0].1.streamed, stream);
     }
+
+    // And when the provider really is down, the last resort probes it once per candidate
+    // rather than retrying it: a request must not become a retry storm against a provider
+    // whose circuit is already open (track R review round 1).
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, _) = live.key("pro");
+    for provider in ["openai", "anthropic", "google"] {
+        live.mock(provider).set_behavior(MockBehavior::Fail {
+            status: 503,
+            message: "overloaded".into(),
+        });
+    }
+    open_every_circuit(&live);
+    let response = live.chat(&token, "auto", S2).await;
+    assert!(response.status().is_server_error(), "{}", response.status());
+    let mut once: HashSet<String> = HashSet::new();
+    for (_, call) in live.calls() {
+        assert!(
+            once.insert(call.model.clone()),
+            "{} was called twice: no retries on a bypassed attempt",
+            call.model
+        );
+    }
 }
 
 #[tokio::test]
