@@ -1,0 +1,206 @@
+[
+  {
+    "strategy": "legacy",
+    "embedder": "bge-small-en-v1.5 (onnx, mean-pooled)",
+    "cases": 119,
+    "should_hit_cases": 44,
+    "must_miss_cases": 75,
+    "hit_rate": 0.9772727272727273,
+    "false_hit_rate": 0.5042016806722689,
+    "false_hits": 60,
+    "exact_hits": 35,
+    "semantic_hits": 68,
+    "cost_saved_usd": 0.018487000000000003,
+    "false_hit_cost_usd": 0.03529800000000002,
+    "latency_saved_ms": 64500.0,
+    "by_category": {
+      "context": {
+        "cases": 10,
+        "hits": 7,
+        "correct": 3
+      },
+      "exact": {
+        "cases": 12,
+        "hits": 12,
+        "correct": 12
+      },
+      "format": {
+        "cases": 5,
+        "hits": 1,
+        "correct": 4
+      },
+      "near_duplicate": {
+        "cases": 42,
+        "hits": 36,
+        "correct": 6
+      },
+      "nondeterministic": {
+        "cases": 4,
+        "hits": 2,
+        "correct": 2
+      },
+      "paraphrase": {
+        "cases": 28,
+        "hits": 28,
+        "correct": 27
+      },
+      "personal": {
+        "cases": 6,
+        "hits": 6,
+        "correct": 2
+      },
+      "quality_tier": {
+        "cases": 6,
+        "hits": 5,
+        "correct": 3
+      },
+      "time_sensitive": {
+        "cases": 6,
+        "hits": 6,
+        "correct": 0
+      }
+    },
+    "false_hit_ids": [
+      "para-06<-pers-04",
+      "trap-01<-trap-01",
+      "trap-02<-trap-02",
+      "trap-04<-trap-04",
+      "trap-05<-trap-05",
+      "trap-06<-para-14",
+      "trap-07<-trap-07",
+      "trap-08<-trap-08",
+      "trap-09<-trap-09",
+      "trap-10<-trap-10",
+      "trap-11<-trap-11",
+      "trap-12<-trap-12",
+      "trap-14<-trap-14",
+      "trap-17<-trap-17",
+      "trap-18<-trap-18",
+      "trap-19<-trap-19",
+      "trap-20<-trap-20",
+      "trap-21<-trap-21",
+      "trap-22<-trap-22",
+      "trap-24<-trap-24",
+      "trap-25<-trap-25",
+      "trap-26<-trap-26",
+      "trap-28<-trap-28",
+      "trap-29<-trap-29",
+      "trap-30<-trap-30",
+      "trap-31<-trap-31",
+      "trap-32<-trap-32",
+      "trap-33<-trap-33",
+      "trap-34<-trap-34",
+      "trap-35<-trap-35",
+      "trap-36<-trap-36",
+      "trap-37<-trap-37",
+      "trap-38<-trap-38",
+      "trap-39<-trap-39",
+      "trap-40<-trap-39",
+      "ctx-01<-ex-11",
+      "ctx-03<-ctx-03",
+      "ctx-04<-ctx-04",
+      "ctx-05<-ctx-05",
+      "ctx-07<-ctx-07",
+      "ctx-09<-ctx-09",
+      "ctx-10<-ex-11",
+      "pers-01<-pers-01",
+      "pers-02<-pers-02",
+      "pers-03<-pers-03",
+      "pers-04<-pers-04",
+      "tier-01<-tier-01",
+      "tier-02<-tier-02",
+      "tier-06<-tier-06",
+      "time-01<-time-01",
+      "time-02<-time-02",
+      "time-03<-time-03",
+      "time-04<-time-04",
+      "time-05<-time-05",
+      "time-06<-time-06",
+      "nd-02<-nd-02",
+      "nd-04<-nd-04",
+      "fmt-02<-fmt-05",
+      "lang-01<-lang-01",
+      "lang-04<-lang-03"
+    ],
+    "missed_ids": []
+  },
+  {
+    "strategy": "v2",
+    "embedder": "bge-small-en-v1.5 (onnx, mean-pooled)",
+    "cases": 119,
+    "should_hit_cases": 44,
+    "must_miss_cases": 75,
+    "hit_rate": 0.6818181818181818,
+    "false_hit_rate": 0.0,
+    "false_hits": 0,
+    "exact_hits": 15,
+    "semantic_hits": 15,
+    "cost_saved_usd": 0.012792999999999999,
+    "false_hit_cost_usd": 0.0,
+    "latency_saved_ms": 45000.0,
+    "by_category": {
+      "context": {
+        "cases": 10,
+        "hits": 0,
+        "correct": 10
+      },
+      "exact": {
+        "cases": 12,
+        "hits": 11,
+        "correct": 11
+      },
+      "format": {
+        "cases": 5,
+        "hits": 0,
+        "correct": 5
+      },
+      "near_duplicate": {
+        "cases": 42,
+        "hits": 0,
+        "correct": 42
+      },
+      "nondeterministic": {
+        "cases": 4,
+        "hits": 0,
+        "correct": 4
+      },
+      "paraphrase": {
+        "cases": 28,
+        "hits": 15,
+        "correct": 15
+      },
+      "personal": {
+        "cases": 6,
+        "hits": 2,
+        "correct": 6
+      },
+      "quality_tier": {
+        "cases": 6,
+        "hits": 2,
+        "correct": 6
+      },
+      "time_sensitive": {
+        "cases": 6,
+        "hits": 0,
+        "correct": 6
+      }
+    },
+    "false_hit_ids": [],
+    "missed_ids": [
+      "ex-06",
+      "para-02",
+      "para-04",
+      "para-05",
+      "para-06",
+      "para-07",
+      "para-08",
+      "para-15",
+      "para-16",
+      "para-17",
+      "para-18",
+      "para-19",
+      "para-21",
+      "para-24"
+    ]
+  }
+]

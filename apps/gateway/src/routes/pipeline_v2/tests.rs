@@ -1845,6 +1845,58 @@ async fn an_economy_answer_never_serves_a_caller_who_asked_for_quality() {
 }
 
 #[tokio::test]
+async fn lq019_a_passthrough_request_is_never_answered_from_another_models_entry() {
+    // LQ-019, exactly as the live QA saw it: stored rows show `anthropic/claude-sonnet-4-5`
+    // requests served from cache by `google/gemini-pro-latest`'s answer. The requested
+    // model is part of the key, so the entry under that key was written by an earlier
+    // *planned* request for the same model that routing moved elsewhere. A passthrough
+    // request is an exact decision (LQ-002) and may only be served by its own model.
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, _) = live.key("pro");
+    // `google/gemini-pro-latest` is the live log's own case: routing v2 plans this trivial
+    // prompt onto an equal it can reach more cheaply, so the entry under the named model's
+    // key was written by another model — the trap LQ-019 fell into.
+    let named = "google/gemini-pro-latest";
+
+    let planned = live.chat(&token, named, STABLE).await;
+    assert_eq!(planned.status(), StatusCode::OK);
+    let answered_by = served(&planned);
+    assert_ne!(
+        answered_by, named,
+        "the trivial prompt is routed off the named model, which is what sets the trap"
+    );
+
+    let passthrough = live
+        .chat_with(
+            &token,
+            named,
+            STABLE,
+            &[("x-aegis-routing-hint", "passthrough")],
+        )
+        .await;
+    assert_eq!(
+        cache_header(&passthrough),
+        Some("miss"),
+        "an exact decision must not be served by {answered_by}'s answer"
+    );
+    assert_eq!(served(&passthrough), named);
+    assert_eq!(live.cache_calls(), 2);
+
+    // Its own answer does serve the next passthrough request.
+    let again = live
+        .chat_with(
+            &token,
+            named,
+            STABLE,
+            &[("x-aegis-routing-hint", "passthrough")],
+        )
+        .await;
+    assert_eq!(cache_header(&again), Some("exact"));
+    assert_eq!(served(&again), named);
+    assert_eq!(live.cache_calls(), 2);
+}
+
+#[tokio::test]
 async fn a_refusal_is_never_stored() {
     // A-011: the legacy cache stored any 200, refusals included, and then served them for
     // a day.
