@@ -1520,20 +1520,22 @@ fn pooled_key_fingerprints(
 pub(crate) async fn load_org_reach(state: &AppState, org_id: Uuid, plan: &str) -> OrgReach {
     let mut org_providers = std::collections::HashSet::new();
     let mut evidence = crate::engine::reachability::Evidence::default();
-    let mut credentials_known = false;
+    // Without a database no organisation can have a credential of its own, so "none" is a
+    // known answer; only a failed query leaves the reach unknown.
+    let mut credentials_known = true;
     if let Some(pool) = state.db.as_ref() {
         match crate::db::repo::list_credentials(pool, org_id).await {
-            Ok(creds) => {
-                credentials_known = true;
-                org_providers.extend(creds.into_iter().map(|c| c.provider));
-            }
+            Ok(creds) => org_providers.extend(creds.into_iter().map(|c| c.provider)),
             // An empty set now means "we do not know", not "the org has none": a caller
             // that refuses on the absence of an own key must not refuse on this.
-            Err(e) => tracing::warn!(
-                org_id = %org_id,
-                error = %e,
-                "credentials could not be read; the org's reach is unknown"
-            ),
+            Err(e) => {
+                credentials_known = false;
+                tracing::warn!(
+                    org_id = %org_id,
+                    error = %e,
+                    "credentials could not be read; the org's reach is unknown"
+                );
+            }
         }
         if !org_providers.is_empty() {
             match crate::db::repo::list_provider_model_discovery(pool, org_id).await {
