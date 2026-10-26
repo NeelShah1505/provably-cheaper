@@ -424,6 +424,7 @@ impl Provider for VertexProvider {
             parse_stream_chunk_free,
         )
         .await
+        .map(google::sequence_stream)
     }
 }
 

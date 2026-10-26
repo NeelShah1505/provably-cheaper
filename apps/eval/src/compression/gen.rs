@@ -250,6 +250,7 @@ fn build(id: &str, scenario: &str, shape: Shape, exchanges: usize) -> Conversati
             response_format: None,
             user: None,
             extra: BTreeMap::new(),
+            anthropic: None,
         },
         facts: b.facts,
         user_turns: b.user_turns,

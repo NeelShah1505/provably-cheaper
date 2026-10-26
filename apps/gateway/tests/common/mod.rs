@@ -36,22 +36,23 @@ use uuid::Uuid;
 /// driver of the runtime that opened them. Once that runtime is gone those connections are
 /// dead while still occupying slots, so the next test to borrow one either panics ("a Tokio
 /// 1.x context was found, but it is being shutdown") or waits out `acquire_timeout`
-/// (`PoolTimedOut`, surfacing as 500s). That is what six DB-backed suites did here.
+/// (`PoolTimedOut`, surfacing as 500s). That is what six DB-backed suites did here, and what
+/// hung CI for 46 minutes on 2026-10-26 (commits c9f387a and 576e100).
 ///
 /// What is shared process-wide is the *work*, not the pool: migrations and partition
 /// maintenance run once ([`SCHEMA_READY`]) instead of once per test, and each pool holds at
-/// most four connections and none while idle — four because
-/// `a008_turning_reveal_off_during_an_in_flight_create_leaves_no_copy` needs three at the
-/// same time (an open transaction, a statement queued behind its lock, and the query
-/// watching them) — so a whole suite's worth of concurrent tests
-/// fits well inside the ceiling of either CI's Postgres (`.gitlab-ci.yml` and
-/// `.github/workflows/ci.yml` both raise it; the GitHub runner's default is 100 — track R
-/// review round 1).
+/// most five connections and none while idle — five because
+/// `a008_turning_reveal_off_during_an_in_flight_create_leaves_no_copy` and its two siblings
+/// hold one connection on an INSERT queued behind a row lock while polling
+/// `pg_stat_activity` on another, and time out with fewer — so a whole suite's worth of
+/// concurrent tests fits well inside the ceiling of either CI's Postgres
+/// (`.gitlab-ci.yml` and `.github/workflows/ci.yml` both raise it; the GitHub runner's
+/// default is 100 — track R review round 1).
 pub async fn test_pool() -> Option<PgPool> {
     let url = std::env::var("AEGIS_TEST_DATABASE_URL").ok()?;
 
     let pool = match sqlx::postgres::PgPoolOptions::new()
-        .max_connections(4)
+        .max_connections(5)
         .min_connections(0)
         .acquire_timeout(std::time::Duration::from_secs(60))
         .connect(&url)
@@ -64,8 +65,10 @@ pub async fn test_pool() -> Option<PgPool> {
         }
     };
 
-    // The schema is the same for every test in this binary, and `sqlx`'s migrator takes a
-    // lock on the whole database while it runs: doing it per test was pure contention.
+    // Once per process, not once per test: the schema is the same for every test in this
+    // binary, and `sqlx`'s migrator takes a lock on the whole database while it runs, so
+    // doing it per test was pure contention. The cell holds a unit, never the pool, so
+    // nothing outlives the runtime that created it.
     SCHEMA_READY
         .get_or_init(|| async {
             pool::migrate(&pool).await.expect("migrations must apply");

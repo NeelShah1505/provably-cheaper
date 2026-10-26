@@ -3595,6 +3595,7 @@ pub(crate) async fn stream_cache_v2(
             // degradation (track R review round 3).
             planned.route.plan.degraded || planned.route.forced_substitution,
             anthropic_shape,
+            planned.request.wants_stream_usage(),
         )
         .await,
     ))

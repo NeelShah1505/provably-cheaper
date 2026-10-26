@@ -34,7 +34,10 @@ const mono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  metadataBase: new URL(process.env.NEXT_PUBLIC_SITE_URL ?? "https://aegis.dev"),
+  // `||`, not `??`: infra/docker-compose.self-hosted.yml passes this as a build ARG, and an
+  // ARG the deploy leaves unset arrives as an empty string, which `new URL("")` rejects and
+  // which failed every production web build (2026-10-27).
+  metadataBase: new URL(process.env.NEXT_PUBLIC_SITE_URL || "https://aegis.dev"),
   title: {
     default: "Aegis: Enterprise AI Cost Optimization & Intelligent Gateway",
     template: "%s · Aegis",

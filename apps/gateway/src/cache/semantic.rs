@@ -264,6 +264,35 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     similarity.clamp(-1.0, 1.0)
 }
 
+/// Whether a request's answer depends on tool traffic, which an embedding cannot see.
+///
+/// The semantic tier matches on the last question's meaning. A turn that carries tool
+/// definitions, a model's tool call, or a tool's result has an answer that depends on
+/// *those*, and two requests whose questions read alike can need different answers — or,
+/// worse, a stored answer that is itself a tool call gets handed to a plain question.
+///
+/// Both happened on the deployment (live QA 2026-10-27, requests 303, 306 and 311): a
+/// `[question, assistant tool_call, tool result]` turn was answered from a semantic entry
+/// stored for the bare question, so the caller received a repeat tool call instead of the
+/// answer, and one of those entries still carried a provider's own pre-release shape. The
+/// exact tier covers this through the fingerprint (A-005); the semantic tier cannot, so it
+/// stands aside: no lookup, and nothing stored.
+pub fn carries_tool_traffic(request: &NormalizedRequest) -> bool {
+    if !request.tools.is_empty() || request.tool_choice.is_some() {
+        return true;
+    }
+    request.messages.iter().any(|message| {
+        message.role == crate::types::Role::Tool
+            || message.tool_call_id.is_some()
+            || message.tool_calls.as_ref().is_some_and(|calls| {
+                calls
+                    .as_array()
+                    .map(|list| !list.is_empty())
+                    .unwrap_or(true)
+            })
+    })
+}
+
 /// The text embedded for a request.
 ///
 /// Only the system prompt and the final user message: earlier turns add noise that pulls
@@ -1152,6 +1181,62 @@ impl<'a> SemanticCache<'a> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn tool_traffic_is_not_semantically_cacheable() {
+        use crate::types::{Message, NormalizedRequest, Role};
+
+        let plain = NormalizedRequest::simple("gpt-4o-mini", "What is the capital of France?");
+        assert!(!carries_tool_traffic(&plain));
+
+        let mut with_tools = plain.clone();
+        with_tools.tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {"name": "get_weather"}
+        })];
+        assert!(carries_tool_traffic(&with_tools), "tool definitions");
+
+        let mut forced = plain.clone();
+        forced.tool_choice = Some(serde_json::json!("required"));
+        assert!(carries_tool_traffic(&forced), "tool_choice");
+
+        // The live failure: a question, the model's call, the tool's answer. Answered from
+        // an entry stored for the bare question, the caller got the call back again.
+        let mut loop_turn = plain.clone();
+        loop_turn.messages.push(Message {
+            role: Role::Assistant,
+            content: None,
+            name: None,
+            tool_calls: Some(serde_json::json!([{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}
+            }])),
+            tool_call_id: None,
+        });
+        assert!(carries_tool_traffic(&loop_turn), "an assistant tool call");
+
+        let mut with_result = plain.clone();
+        with_result.messages.push(Message {
+            role: Role::Tool,
+            content: Some(crate::types::Content::Text("17C, light rain".into())),
+            name: None,
+            tool_calls: None,
+            tool_call_id: Some("call_1".into()),
+        });
+        assert!(carries_tool_traffic(&with_result), "a tool result");
+
+        // An assistant turn that merely carries an empty list is still a plain turn.
+        let mut empty_calls = plain.clone();
+        empty_calls.messages.push(Message {
+            role: Role::Assistant,
+            content: Some(crate::types::Content::Text("Paris.".into())),
+            name: None,
+            tool_calls: Some(serde_json::json!([])),
+            tool_call_id: None,
+        });
+        assert!(!carries_tool_traffic(&empty_calls));
+    }
     use super::*;
     use crate::types::{Message, Role, TokenUsage};
 

@@ -218,6 +218,17 @@ pub struct Config {
     /// own provider-side rate limit.
     pub shared_provider_keys: std::collections::HashMap<String, Vec<String>>,
 
+    /// Model names the gateway must **not** refuse as retired, however the catalogue and
+    /// [`crate::metering::pricing::RETIRED_MODEL_IDS`] have them (LQ-036).
+    ///
+    /// The retirement refusal rests on an offline claim for most of the ~60 retired names:
+    /// live QA only ever proved a 404 for four of them. One wrong entry turns a model a
+    /// customer is being served into a permanent-sounding `410 model_retired`, and without
+    /// this list the only way back is a code release. Populated from
+    /// `AEGIS_RETIREMENT_EXEMPT`, a comma-separated list of names as a caller writes them
+    /// (`openai/gpt-5-codex`) or bare (`gpt-5-codex`).
+    pub retirement_exempt_models: Vec<String>,
+
     /// Resend API key for transactional email. `None` logs emails instead of sending.
     pub resend_api_key: Option<String>,
     pub email_from: String,
@@ -427,6 +438,7 @@ impl Config {
             previous_master_keys,
 
             shared_provider_keys: load_shared_keys(),
+            retirement_exempt_models: list("AEGIS_RETIREMENT_EXEMPT"),
 
             resend_api_key: opt("RESEND_API_KEY"),
             email_from: opt("AEGIS_EMAIL_FROM")
@@ -515,6 +527,7 @@ impl Config {
             master_key: [7u8; 32],
             previous_master_keys: Vec::new(),
             shared_provider_keys: std::collections::HashMap::new(),
+            retirement_exempt_models: Vec::new(),
             resend_api_key: None,
             email_from: "Aegis <noreply@aegis.dev>".to_string(),
             smtp_host: None,

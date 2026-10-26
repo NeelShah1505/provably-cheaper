@@ -581,6 +581,10 @@ pub(crate) async fn replay_cache_v2_hit(
     // force-substituted. A replay must report it too — see `execute`'s note.
     degraded: bool,
     anthropic_shape: bool,
+    // LQ-034: whether the client asked for OpenAI's final usage chunk. A replayed stream
+    // carries usage in the live path's shape, so a client counting tokens sees the same
+    // thing whether the answer came from a provider or from the cache (commit 4e04e4e).
+    client_wants_usage: bool,
 ) -> Response {
     let clock = OverheadClock::start();
     let mut outcome = cache_hit_outcome(
@@ -635,6 +639,7 @@ pub(crate) async fn replay_cache_v2_hit(
             &hit.response,
             &request_id,
             &hit.served_model,
+            client_wants_usage,
         )
     };
     let sse_stream = async_stream::stream! {
@@ -904,6 +909,10 @@ pub(crate) async fn cache_lookup(
     let mut request_embedding: Option<Vec<f32>> = None;
     let cacheable_request = fingerprint::cacheability(request, auth.zero_retention).is_cacheable();
     let conversation_ok = request.messages.len() <= SEMANTIC_MAX_CONVERSATION_MESSAGES;
+    // Tool traffic is not semantically cacheable: the answer turns on the tool results, and
+    // an embedding of the question cannot see them (LQ-047, A-005,
+    // `semantic::carries_tool_traffic`).
+    let semantically_cacheable = !semantic::carries_tool_traffic(request);
     let worth_it = state.config.semantic_cache_evaluate_all
         || semantic_lookup_worth_it(
             state.embedder.is_local(),
@@ -915,6 +924,7 @@ pub(crate) async fn cache_lookup(
         && !auth.zero_retention
         && cacheable_request
         && conversation_ok
+        && semantically_cacheable
         && worth_it
     {
         let text = semantic::embedding_text(request);
@@ -1008,6 +1018,7 @@ pub(crate) async fn cache_lookup(
             zero_retention = auth.zero_retention,
             cacheable_request,
             conversation_ok,
+            semantically_cacheable,
             worth_it,
             "semantic cache lookup bypassed"
         );
@@ -1779,6 +1790,14 @@ pub(crate) struct OrgReach {
     /// clear the one it disproves: under `pool` a mark names one pooled key, and a model
     /// is in `evidence.unavailable` only once every pooled key has been told.
     pub marks: std::collections::HashSet<String>,
+    /// Whether the credentials lookup actually answered.
+    ///
+    /// `false` means the reach is *unknown*, not "no own keys": no database is configured,
+    /// or the query failed. A check that refuses a request because the org has no key of
+    /// its own must not fire on an unknown reach — that turns a brief Postgres hiccup into
+    /// a permanent-sounding refusal of a request the gateway could have served (CLAUDE.md:
+    /// when unsure, keep the requested model).
+    pub credentials_known: bool,
 }
 
 impl Default for OrgReach {
@@ -1790,6 +1809,7 @@ impl Default for OrgReach {
             scope: "pool".to_string(),
             evidence: Default::default(),
             marks: Default::default(),
+            credentials_known: false,
         }
     }
 }
@@ -1833,9 +1853,22 @@ fn pooled_key_fingerprints(
 pub(crate) async fn load_org_reach(state: &AppState, org_id: Uuid, plan: &str) -> OrgReach {
     let mut org_providers = std::collections::HashSet::new();
     let mut evidence = crate::engine::reachability::Evidence::default();
+    // Without a database no organisation can have a credential of its own, so "none" is a
+    // known answer; only a failed query leaves the reach unknown.
+    let mut credentials_known = true;
     if let Some(pool) = state.db.as_ref() {
-        if let Ok(creds) = crate::db::repo::list_credentials(pool, org_id).await {
-            org_providers.extend(creds.into_iter().map(|c| c.provider));
+        match crate::db::repo::list_credentials(pool, org_id).await {
+            Ok(creds) => org_providers.extend(creds.into_iter().map(|c| c.provider)),
+            // An empty set now means "we do not know", not "the org has none": a caller
+            // that refuses on the absence of an own key must not refuse on this.
+            Err(e) => {
+                credentials_known = false;
+                tracing::warn!(
+                    org_id = %org_id,
+                    error = %e,
+                    "credentials could not be read; the org's reach is unknown"
+                );
+            }
         }
         if !org_providers.is_empty() {
             match crate::db::repo::list_provider_model_discovery(pool, org_id).await {
@@ -1885,6 +1918,7 @@ pub(crate) async fn load_org_reach(state: &AppState, org_id: Uuid, plan: &str) -
         scope,
         evidence,
         marks,
+        credentials_known,
     }
 }
 
@@ -2939,6 +2973,16 @@ async fn handle_chat(
     }
     check_model_name(&request.model)?;
 
+    // ---- [4a] Validation and retired models (LQ-040, LQ-036) -------------------------
+    // The caller's mistake, refused before any budget is reserved or provider called.
+    crate::routes::request_checks::check_request(
+        state,
+        &auth_context,
+        &request,
+        "/v1/chat/completions",
+    )
+    .await?;
+
     // ---- [4b] Token circuit breaker -------------------------------------------------
     // Before the budget reservation below, deliberately: the reservation projects cost
     // from `max_tokens`, so clamping first means the projection reflects the bound that
@@ -3136,6 +3180,8 @@ pub(crate) async fn stream_cache_lookup(
 ) -> StreamLookup {
     let request_fingerprint = fingerprint::compute(request, auth_context.org_id);
     let smart_caching_enabled = state.config.effective_plan(&auth_context.plan) != "free";
+    // LQ-034: a replayed stream carries usage in the live path's shape (commit 4e04e4e).
+    let client_wants_usage = request.wants_stream_usage();
 
     let replay = |outcome: PipelineOutcome,
                   response: NormalizedResponse,
@@ -3171,6 +3217,7 @@ pub(crate) async fn stream_cache_lookup(
             &response,
             &request_id,
             &served_model,
+            client_wants_usage,
         );
         let sse_stream = async_stream::stream! {
             for chunk in sse_chunks {
@@ -3241,6 +3288,8 @@ pub(crate) async fn stream_cache_lookup(
         && !auth_context.zero_retention
         && fingerprint::cacheability(request, auth_context.zero_retention).is_cacheable()
         && request.messages.len() <= SEMANTIC_MAX_CONVERSATION_MESSAGES
+        // Tool traffic is not semantically cacheable (LQ-047, A-005).
+        && !semantic::carries_tool_traffic(request)
         && (state.config.semantic_cache_evaluate_all
             || semantic_lookup_worth_it(
                 state.embedder.is_local(),
@@ -3685,6 +3734,10 @@ pub(crate) fn serve_openai_stream(
     let escalated = annotations.escalated;
     let decision_record = annotations.decision;
     let requested_model_header = requested_model.clone();
+    // LQ-034: whether the client asked for OpenAI's final usage chunk, and whether the
+    // provider already sent it one in OpenAI's shape (so it is never sent twice).
+    let client_wants_usage = request_for_stream.wants_stream_usage();
+    let mut usage_chunk_sent = false;
 
     // Routing v2's health and feedback observation needs the assembled answer, so it runs
     // in the body once the upstream stream ends; the legacy breaker is fed by the meter.
@@ -3922,6 +3975,12 @@ pub(crate) fn serve_openai_stream(
                             meter.progress().usage.get_or_insert(TokenUsage::default()),
                             &usage,
                         );
+                        if client_wants_usage
+                            && chunk.source_shape == Some(crate::types::WireShape::OpenAiCompatible)
+                            && chunk.raw.is_some()
+                        {
+                            usage_chunk_sent = true;
+                        }
                     }
                     // `raw` is the literal bytes the *serving* provider sent, in that
                     // provider's own wire format — safe to forward verbatim only when the
@@ -3932,20 +3991,16 @@ pub(crate) fn serve_openai_stream(
                     // Anthropic adapter or Gemini — forwarding *their* raw SSE bytes here
                     // would hand an OpenAI-SDK client JSON it cannot parse. Reconstruct
                     // from the normalised fields instead whenever the shapes don't match.
-                    let payload = match chunk.source_shape {
-                        Some(crate::types::WireShape::OpenAiCompatible) => chunk
-                            .raw
-                            .clone()
-                            .unwrap_or_else(|| {
-                                to_openai_stream_chunk(&request_id, &served_model, &chunk)
-                                    .to_string()
-                            }),
-                        _ => to_openai_stream_chunk(&request_id, &served_model, &chunk)
-                            .to_string(),
-                    };
-                    yield Ok::<_, std::convert::Infallible>(
-                        axum::body::Bytes::from(format!("data: {payload}\n\n"))
-                    );
+                    if let Some(payload) = openai_stream_payload(
+                        &request_id,
+                        &served_model,
+                        &chunk,
+                        client_wants_usage,
+                    ) {
+                        yield Ok::<_, std::convert::Infallible>(
+                            axum::body::Bytes::from(format!("data: {payload}\n\n"))
+                        );
+                    }
                 }
                 Err(e) => {
                     meter.progress().stream_error = Some(e.error_type().to_string());
@@ -4022,6 +4077,16 @@ pub(crate) fn serve_openai_stream(
         // payload.
         meter.progress().cache_outcome = Some(cache_outcome);
         if !stream_failed {
+            // LQ-034: the same figures the usage record gets, whichever provider served.
+            if client_wants_usage && !usage_chunk_sent {
+                let tokens = usage::stream_usage_or_estimate(
+                    &meter.progress().usage.unwrap_or_default(),
+                    estimated_input,
+                    meter.progress().output_chars,
+                );
+                let usage_chunk = openai_usage_chunk(&request_id, &served_model, &tokens);
+                yield Ok(axum::body::Bytes::from(format!("data: {usage_chunk}\n\n")));
+            }
             yield Ok(axum::body::Bytes::from_static(b"data: [DONE]\n\n"));
         }
 
@@ -4228,7 +4293,7 @@ async fn record_rejection(
 /// A 402 recorded against `unknown` is not much use to a customer asking which model they
 /// were blocked on, and the budget check now runs after parsing, so the real name is
 /// available.
-async fn record_rejection_for_model(
+pub(crate) async fn record_rejection_for_model(
     state: &AppState,
     auth: &AuthContext,
     model: &str,
@@ -4267,13 +4332,36 @@ pub fn to_openai_response(outcome: &PipelineOutcome) -> serde_json::Value {
             return raw.clone();
         }
     }
+    // The response's tool calls are canonical whichever provider made them (live QA found
+    // Gemini `functionCall` parts and Anthropic `tool_use` blocks here). A Gemini call
+    // keeps its `extra_content`, which an OpenAI SDK sends back on the next turn and the
+    // Gemini adapter needs. `content` is null on a turn that only calls tools, as OpenAI
+    // sends it.
+    let tool_calls = outcome
+        .response
+        .tool_calls
+        .as_ref()
+        .and_then(|calls| calls.as_array())
+        .filter(|calls| !calls.is_empty());
     let mut message = serde_json::json!({
         "role": "assistant",
-        "content": outcome.response.content,
+        "content": if outcome.response.content.is_empty() && tool_calls.is_some() {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!(outcome.response.content)
+        },
     });
-    if let Some(tool_calls) = &outcome.response.tool_calls {
-        message["tool_calls"] = tool_calls.clone();
-    }
+    let finish_reason = match tool_calls {
+        Some(calls) => {
+            message["tool_calls"] = serde_json::Value::Array(calls.clone());
+            "tool_calls".to_string()
+        }
+        None => outcome
+            .response
+            .finish_reason
+            .clone()
+            .unwrap_or_else(|| "stop".into()),
+    };
     serde_json::json!({
         "id": if outcome.response.id.is_empty() {
             format!("chatcmpl-{}", outcome.request_id)
@@ -4286,14 +4374,80 @@ pub fn to_openai_response(outcome: &PipelineOutcome) -> serde_json::Value {
         "choices": [{
             "index": 0,
             "message": message,
-            "finish_reason": outcome.response.finish_reason.clone().unwrap_or_else(|| "stop".into()),
+            "finish_reason": finish_reason,
         }],
-        "usage": {
-            "prompt_tokens": outcome.tokens.input_tokens,
-            "completion_tokens": outcome.tokens.output_tokens,
-            "total_tokens": outcome.tokens.total(),
-        }
+        "usage": openai_usage(&outcome.tokens),
     })
+}
+
+/// Token counts in OpenAI's `usage` shape. OpenAI's `prompt_tokens` includes the cached
+/// part, reported again under `prompt_tokens_details.cached_tokens`.
+pub(crate) fn openai_usage(tokens: &TokenUsage) -> serde_json::Value {
+    let mut usage = serde_json::json!({
+        "prompt_tokens": tokens.total_input(),
+        "completion_tokens": tokens.output_tokens,
+        "total_tokens": tokens.total(),
+    });
+    if tokens.cached_input_tokens > 0 {
+        usage["prompt_tokens_details"] =
+            serde_json::json!({"cached_tokens": tokens.cached_input_tokens});
+    }
+    usage
+}
+
+/// OpenAI's final usage chunk (`choices: []`), sent when the client asked for
+/// `stream_options.include_usage` and the provider that served the stream did not send
+/// one in OpenAI's shape (LQ-034: a Claude-served stream ended with none).
+pub(crate) fn openai_usage_chunk(
+    request_id: &Uuid,
+    model: &str,
+    tokens: &TokenUsage,
+) -> serde_json::Value {
+    serde_json::json!({
+        "id": format!("chatcmpl-{request_id}"),
+        "object": "chat.completion.chunk",
+        "created": chrono::Utc::now().timestamp(),
+        "model": model,
+        "choices": [],
+        "usage": openai_usage(tokens),
+    })
+}
+
+/// What one upstream chunk becomes on the OpenAI-shaped stream, if anything.
+///
+/// An OpenAI-shaped provider's own bytes are forwarded, except its usage when the client
+/// did not ask for usage: the gateway always asks upstream for it (billing must not fall
+/// back to an estimate), so forwarding it would hand that client a chunk it never
+/// requested. Any other provider's chunk is rebuilt, and one with nothing to say in
+/// OpenAI's shape (Anthropic's thinking and usage events) is skipped rather than sent as
+/// an empty delta.
+fn openai_stream_payload(
+    request_id: &Uuid,
+    model: &str,
+    chunk: &crate::types::StreamChunk,
+    client_wants_usage: bool,
+) -> Option<String> {
+    if chunk.source_shape == Some(crate::types::WireShape::OpenAiCompatible) {
+        if let Some(raw) = &chunk.raw {
+            if chunk.usage.is_none() || client_wants_usage {
+                return Some(raw.clone());
+            }
+            let Ok(mut event) = serde_json::from_str::<serde_json::Value>(raw) else {
+                return Some(raw.clone());
+            };
+            if let Some(map) = event.as_object_mut() {
+                map.remove("usage");
+            }
+            let has_choices = event["choices"]
+                .as_array()
+                .is_some_and(|choices| !choices.is_empty());
+            return has_choices.then(|| event.to_string());
+        }
+    }
+    if chunk.delta.is_empty() && chunk.tool_call.is_none() && chunk.finish_reason.is_none() {
+        return None;
+    }
+    Some(to_openai_stream_chunk(request_id, model, chunk).to_string())
 }
 
 /// Render a chunk in OpenAI streaming shape — when the served provider's own raw payload
@@ -4327,6 +4481,10 @@ fn to_openai_stream_chunk(
                 .unwrap_or_else(|| format!("call_{}_{}", request_id, tc.index)));
             entry["type"] = serde_json::json!("function");
             entry["function"]["name"] = serde_json::json!(tc.name.clone().unwrap_or_default());
+        }
+        // A Gemini thought signature, which the client must send back with the call.
+        if let Some(extra) = &tc.extra_content {
+            entry["extra_content"] = extra.clone();
         }
         delta["tool_calls"] = serde_json::json!([entry]);
     }
@@ -4904,6 +5062,7 @@ mod tests {
                 id: Some("call_1".to_string()),
                 name: Some("get_weather".to_string()),
                 arguments_fragment: "{\"city\":".to_string(),
+                extra_content: None,
             }),
             ..Default::default()
         };
@@ -4935,6 +5094,7 @@ mod tests {
                 id: None,
                 name: None,
                 arguments_fragment: "\"Paris\"}".to_string(),
+                extra_content: None,
             }),
             ..Default::default()
         };
@@ -6563,6 +6723,92 @@ mod tests {
         assert_eq!(body["choices"][0]["message"]["content"], "4");
         assert_eq!(body["usage"]["total_tokens"], 11);
         assert!(body["id"].as_str().unwrap().starts_with("chatcmpl-"));
+
+        // A turn that only calls tools: content null, canonical calls (a Gemini call keeps
+        // its signature for the client to send back), finish_reason tool_calls whatever
+        // the provider said.
+        let mut tools_only = outcome.clone();
+        tools_only.response.content = String::new();
+        tools_only.response.raw = Some(serde_json::json!({"candidates": []}));
+        tools_only.response.tool_calls = Some(serde_json::json!([{
+            "id": "call_1", "type": "function",
+            "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"},
+            "extra_content": {"google": {"thought_signature": "EpYC"}}
+        }]));
+        let body = to_openai_response(&tools_only);
+        let choice = &body["choices"][0];
+        assert_eq!(choice["message"]["content"], serde_json::Value::Null);
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        assert_eq!(
+            choice["message"]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            "EpYC"
+        );
+        assert!(body.get("candidates").is_none());
+
+        // OpenAI's prompt_tokens includes cached tokens, reported again under details.
+        let mut cached = outcome.clone();
+        cached.tokens.cached_input_tokens = 90;
+        let usage = &to_openai_response(&cached)["usage"];
+        assert_eq!(usage["prompt_tokens"], 100);
+        assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 90);
+        assert_eq!(usage["total_tokens"], 101);
+    }
+
+    #[test]
+    fn lq034_an_openai_shaped_usage_chunk_reaches_only_a_client_that_asked() {
+        let request_id = Uuid::new_v4();
+        let usage_only = crate::types::StreamChunk {
+            usage: Some(TokenUsage {
+                input_tokens: 5,
+                output_tokens: 2,
+                ..Default::default()
+            }),
+            raw: Some(r#"{"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2}}"#.into()),
+            source_shape: Some(crate::types::WireShape::OpenAiCompatible),
+            ..Default::default()
+        };
+        assert!(openai_stream_payload(&request_id, "m", &usage_only, true).is_some());
+        assert!(openai_stream_payload(&request_id, "m", &usage_only, false).is_none());
+
+        // A provider that puts usage on its finishing chunk: the finish survives, the
+        // usage goes.
+        let finishing = crate::types::StreamChunk {
+            raw: Some(
+                r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5}}"#
+                    .into(),
+            ),
+            finish_reason: Some("stop".into()),
+            ..usage_only.clone()
+        };
+        let payload = openai_stream_payload(&request_id, "m", &finishing, false).unwrap();
+        assert!(
+            payload.contains("\"finish_reason\":\"stop\"") && !payload.contains("usage"),
+            "{payload}"
+        );
+
+        // Another provider's usage or thinking event has nothing to say in OpenAI's shape.
+        let anthropic_usage = crate::types::StreamChunk {
+            source_shape: Some(crate::types::WireShape::Anthropic),
+            raw: Some("{}".into()),
+            ..usage_only
+        };
+        assert!(openai_stream_payload(&request_id, "m", &anthropic_usage, true).is_none());
+
+        let chunk = openai_usage_chunk(
+            &request_id,
+            "anthropic/claude-haiku-5-5",
+            &TokenUsage {
+                input_tokens: 10,
+                cached_input_tokens: 30,
+                output_tokens: 7,
+                ..Default::default()
+            },
+        );
+        assert_eq!(chunk["choices"], serde_json::json!([]));
+        assert_eq!(chunk["usage"]["prompt_tokens"], 40);
+        assert_eq!(chunk["usage"]["completion_tokens"], 7);
+        assert_eq!(chunk["usage"]["total_tokens"], 47);
+        assert_eq!(chunk["usage"]["prompt_tokens_details"]["cached_tokens"], 30);
     }
 
     #[test]

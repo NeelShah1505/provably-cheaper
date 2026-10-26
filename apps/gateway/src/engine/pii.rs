@@ -174,8 +174,77 @@ pub fn redact_request_pii(request: &mut crate::types::NormalizedRequest) -> usiz
             }
             None => {}
         }
+        // A tool call's arguments are prompt text too, and no pass used to see them: an
+        // Anthropic `tool_use` block is normalised into `tool_calls` with its input as a
+        // JSON string (`AnthropicRequest::normalize`), and an OpenAI client sends an
+        // assistant turn's calls the same way. Missing them sent a PAN or a card number
+        // the policy said to redact straight to the provider, and hashed it into the
+        // cache fingerprint (audit A-031 part 3, LQ-023/LQ-024).
+        if let Some(calls) = msg.tool_calls.as_mut() {
+            count += redact_tool_call_arguments(calls);
+        }
+    }
+    // A `/v1/messages` request keeps its messages as the client sent them, and the
+    // Anthropic adapter replays each one upstream wherever the canonical form it became
+    // still matches by digest. Those originals are not redacted here — they must stay
+    // byte-identical for a signed `thinking` block to be valid — so the adapter is told a
+    // policy fired and replays nobody's reasoning instead. Without this, a PAN inside a
+    // `thinking` block (which has no canonical form to redact, so the digest still
+    // matches) would go upstream past the policy (LQ-023/LQ-024, A-031).
+    if count > 0 {
+        if let Some(original) = request.anthropic.as_deref_mut() {
+            original.redactions_applied = true;
+        }
     }
     count
+}
+
+/// Redact the arguments of every canonical tool call in `calls`.
+///
+/// `function.arguments` is a JSON string: it is parsed, every string leaf inside is
+/// redacted and it is re-serialised, so the provider still receives valid JSON. A value
+/// that does not parse is redacted as the raw string it is, which is the fail-safe
+/// direction (a secret is removed even when the shape is unexpected).
+fn redact_tool_call_arguments(calls: &mut serde_json::Value) -> usize {
+    let Some(calls) = calls.as_array_mut() else {
+        return 0;
+    };
+    let mut count = 0;
+    for call in calls.iter_mut() {
+        let Some(arguments) = call.pointer_mut("/function/arguments") else {
+            continue;
+        };
+        match arguments {
+            serde_json::Value::String(raw) => match serde_json::from_str(raw) {
+                Ok(mut parsed) => {
+                    let redacted = redact_all_strings(&mut parsed);
+                    if redacted > 0 {
+                        if let Ok(text) = serde_json::to_string(&parsed) {
+                            *raw = text;
+                        }
+                        count += redacted;
+                    }
+                }
+                Err(_) => count += usize::from(redact_in_place(raw)),
+            },
+            other => count += redact_all_strings(other),
+        }
+    }
+    count
+}
+
+/// Redact every string *value* nested anywhere in `value`, whatever its key.
+///
+/// Used for a tool call's or a tool block's arguments, where the keys are the tool's own
+/// schema (`file_path`, `query`) and every value is the caller's data. Keys themselves are
+/// never rewritten, so the tool still receives the arguments it declared.
+fn redact_all_strings(value: &mut serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::String(text) => usize::from(redact_in_place(text)),
+        serde_json::Value::Array(items) => items.iter_mut().map(redact_all_strings).sum(),
+        serde_json::Value::Object(map) => map.values_mut().map(redact_all_strings).sum(),
+        _ => 0,
+    }
 }
 
 /// Redact one string in place; true when anything changed. Detection runs on a copy with
@@ -210,8 +279,16 @@ fn redact_json_strings(value: &mut serde_json::Value) -> usize {
                             count += 1;
                         }
                     }
+                    // A `tool_use` block's `input` is the tool's own schema, so its
+                    // values are redacted whatever they are called — `{"content": ...}`
+                    // and `{"file_path": ...}` are both the caller's data (A-031 part 3).
                     serde_json::Value::Array(_) | serde_json::Value::Object(_)
-                        if matches!(key.as_str(), "content" | "input" | "parts") =>
+                        if key == "input" =>
+                    {
+                        count += redact_all_strings(field);
+                    }
+                    serde_json::Value::Array(_) | serde_json::Value::Object(_)
+                        if matches!(key.as_str(), "content" | "parts") =>
                     {
                         count += redact_json_strings(field);
                     }
@@ -266,6 +343,73 @@ mod tests {
             rendered.contains("toolu_1") && rendered.contains("https://x.example/a.png"),
             "ids and urls untouched"
         );
+    }
+
+    /// A `/v1/messages` `tool_use` block, built the way the route builds it, carries its
+    /// input into `Message.tool_calls` as a JSON string; before this fix no redaction pass
+    /// walked that field, so a redact-PII policy let the secrets through (A-031 part 3).
+    #[test]
+    fn an_anthropic_tool_use_input_is_redacted_after_normalize() {
+        let sent = serde_json::json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "write the KYC helper"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "Write", "input": {
+                        "file_path": "kyc.py",
+                        "content": "PAN ABCPK1234F, card 4111 1111 1111 1111"
+                    }}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "written"}
+                ]}
+            ]
+        });
+        let request: crate::routes::anthropic_compat::AnthropicRequest =
+            serde_json::from_value(sent).expect("a valid /v1/messages body");
+        let mut request = request.normalize();
+        assert!(
+            redact_request_pii(&mut request) >= 1,
+            "the tool input must be counted, so the post-compression pass sees it too"
+        );
+        let rendered = serde_json::to_string(&request.messages).unwrap();
+        for secret in ["ABCPK1234F", "4111 1111 1111 1111"] {
+            assert!(!rendered.contains(secret), "{secret} survived: {rendered}");
+        }
+        assert!(
+            rendered.contains("toolu_1") && rendered.contains("kyc.py"),
+            "the call's id and its non-PII arguments are untouched: {rendered}"
+        );
+    }
+
+    /// The same for an OpenAI-surface assistant turn, which sends `tool_calls` directly.
+    #[test]
+    fn an_openai_assistant_tool_call_argument_is_redacted() {
+        let mut request = crate::types::NormalizedRequest {
+            messages: vec![crate::types::Message {
+                role: crate::types::Role::Assistant,
+                content: None,
+                name: None,
+                tool_calls: Some(serde_json::json!([crate::types::canonical_tool_call(
+                    "call_1",
+                    "search_crm",
+                    "{\"query\":\"a.b@customer.com\",\"limit\":5}"
+                )])),
+                tool_call_id: None,
+            }],
+            ..crate::types::NormalizedRequest::simple("m", "")
+        };
+        assert_eq!(redact_request_pii(&mut request), 1);
+        let rendered = serde_json::to_string(&request.messages).unwrap();
+        assert!(!rendered.contains("a.b@customer.com"), "{rendered}");
+        let arguments =
+            crate::types::tool_call_arguments(&request.messages[0].tool_calls.as_ref().unwrap()[0]);
+        assert_eq!(
+            arguments["limit"], 5,
+            "the arguments are still valid JSON after redaction: {arguments}"
+        );
+        assert!(arguments["query"].as_str().unwrap().contains("REDACTED"));
     }
 
     #[test]

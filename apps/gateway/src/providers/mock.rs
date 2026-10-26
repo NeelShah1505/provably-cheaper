@@ -498,6 +498,7 @@ impl Provider for MockProvider {
                         id: Some("call_mock_0".to_string()),
                         name: Some(tool_name),
                         arguments_fragment: fragments.next().unwrap_or_default(),
+                        extra_content: None,
                     }),
                     raw: None,
                     ..Default::default()
@@ -509,6 +510,7 @@ impl Provider for MockProvider {
                             id: None,
                             name: None,
                             arguments_fragment: fragment,
+                            extra_content: None,
                         }),
                         raw: None,
                         ..Default::default()

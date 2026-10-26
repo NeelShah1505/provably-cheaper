@@ -430,7 +430,8 @@ export default function BillingPage() {
   );
 }
 
-const SALES_EMAIL = process.env.NEXT_PUBLIC_SALES_EMAIL ?? "sales@aegis.dev";
+// Empty is unset: an unset build ARG arrives as an empty string.
+const SALES_EMAIL = process.env.NEXT_PUBLIC_SALES_EMAIL || "sales@aegis.dev";
 
 /**
  * Finish the upgrade a user chose at signup. Pro and Team go to Stripe Checkout; the plan

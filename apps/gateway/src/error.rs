@@ -87,6 +87,17 @@ pub enum AegisError {
     #[error("{0}")]
     ModelNotAllowed(String),
 
+    /// The requested model has been retired by its provider (LQ-036). HTTP 410: asking
+    /// again will never work, and naming the replacement is the whole fix.
+    #[error(
+        "model {model} has been retired by its provider and is no longer served. {}",
+        retired_model_hint(.replacement)
+    )]
+    ModelRetired {
+        model: String,
+        replacement: Option<String>,
+    },
+
     /// A management-API write the caller is otherwise authorised for (by role) is gated
     /// behind a plan this organisation is not on. Distinct from `Forbidden`: a role problem
     /// is fixed by asking someone else to do it; a plan problem is fixed by upgrading, which
@@ -188,6 +199,14 @@ pub enum AegisError {
     Internal(String),
 }
 
+/// The second sentence of a [`AegisError::ModelRetired`] message.
+fn retired_model_hint(replacement: &Option<String>) -> String {
+    match replacement {
+        Some(model) => format!("Use {model} instead."),
+        None => "Choose a current model from GET /v1/models.".to_string(),
+    }
+}
+
 impl AegisError {
     /// Stable, machine-readable error type. Clients branch on this string.
     pub fn error_type(&self) -> &'static str {
@@ -199,6 +218,7 @@ impl AegisError {
             AegisError::RateLimited { .. } => "rate_limit_exceeded",
             AegisError::BudgetExceeded { .. } => "budget_exceeded",
             AegisError::ModelNotAllowed(_) => "model_not_allowed",
+            AegisError::ModelRetired { .. } => "model_retired",
             AegisError::PlanRestricted { .. } => "plan_restricted",
             AegisError::PayloadTooLarge => "payload_too_large",
             AegisError::TotpRequired => "totp_required",
@@ -225,6 +245,7 @@ impl AegisError {
             AegisError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             AegisError::BudgetExceeded { .. } => StatusCode::PAYMENT_REQUIRED,
             AegisError::ModelNotAllowed(_) => StatusCode::FORBIDDEN,
+            AegisError::ModelRetired { .. } => StatusCode::GONE,
             AegisError::PlanRestricted { .. } => StatusCode::FORBIDDEN,
             AegisError::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             // 401, same as a wrong password: this must not distinguish "right password,
