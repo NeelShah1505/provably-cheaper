@@ -1449,7 +1449,7 @@ pub async fn execute(
     let mut answer: Option<Answer> = None;
     let mut last_error: Option<AegisError> = None;
     for (planned, role) in &candidates {
-        match executor.call(planned, *role, retries, &mut clock).await {
+        match executor.call(planned, role, retries, &mut clock).await {
             Ok(found) => {
                 answer = Some(found);
                 break;
@@ -2302,7 +2302,7 @@ impl OpenedStream {
             }),
             baseline_ceiling: plan_ceiling,
             reservation,
-            finish: StreamFinish::V2(observation),
+            finish: StreamFinish::V2(Box::new(observation)),
             annotations,
             regret_v2,
             // v2 never substitutes a model nobody chose: an exact decision is served only

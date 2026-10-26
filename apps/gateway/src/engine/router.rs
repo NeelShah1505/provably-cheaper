@@ -1197,16 +1197,14 @@ pub(crate) fn refuse_unpriced_model_on_the_pool(
     }
     match pricing.billing_row(served_model) {
         None => Err(AegisError::ModelNotAllowed(format!(
-            "model {} has no price on this platform yet, so it cannot be served on Aegis's \
-             shared provider keys; add your own key for its provider under Providers to use it",
-            served_model
+            "model {served_model} has no price on this platform yet, so it cannot be served on Aegis's \
+             shared provider keys; add your own key for its provider under Providers to use it"
         ))),
         Some(row) if crate::engine::reachability::is_unpriced(row) => {
             Err(AegisError::ModelNotAllowed(format!(
-                "model {} has no verified price on this platform yet, so it cannot be served \
+                "model {served_model} has no verified price on this platform yet, so it cannot be served \
                  on Aegis's shared provider keys; add your own key for its provider under \
-                 Providers to use it",
-                served_model
+                 Providers to use it"
             )))
         }
         Some(_) => Ok(()),

@@ -736,10 +736,9 @@ pub(crate) async fn cache_lookup(
     // storage and embedding calls to optimise it further. Judged on the effective plan,
     // like every plan gate (`Config::effective_plan`).
     let smart_caching_enabled = state.config.effective_plan(&auth.plan) != "free";
-    let request_fingerprint = fingerprint::compute(&request, auth.org_id);
+    let request_fingerprint = fingerprint::compute(request, auth.org_id);
 
-    if let Some((hit, tier)) =
-        tiered_exact_lookup(state, auth, &request, &request_fingerprint).await
+    if let Some((hit, tier)) = tiered_exact_lookup(state, auth, request, &request_fingerprint).await
     {
         // An L1 or Redis hit proves this fingerprint has been asked at least twice within
         // the window — promote it to the durable tier so a repeat after the hot tiers'
@@ -791,12 +790,12 @@ pub(crate) async fn cache_lookup(
     // request's model and sampling params (`SemanticContext`), and conversations longer
     // than `SEMANTIC_MAX_CONVERSATION_MESSAGES` skip the tier entirely — in a long agent
     // conversation, a similar question is a follow-up, not a repeat.
-    let semantic_classification = Classifier::new().classify(&request);
+    let semantic_classification = Classifier::new().classify(request);
     // Computed once here, reused at routing — the semantic tier's same-conversation
     // suppression and routing's KV-cache affinity must partition conversations the same way.
-    let affinity_key = conversation_affinity_key(auth.org_id, &request);
+    let affinity_key = conversation_affinity_key(auth.org_id, request);
     let mut request_embedding: Option<Vec<f32>> = None;
-    let cacheable_request = fingerprint::cacheability(&request, auth.zero_retention).is_cacheable();
+    let cacheable_request = fingerprint::cacheability(request, auth.zero_retention).is_cacheable();
     let conversation_ok = request.messages.len() <= SEMANTIC_MAX_CONVERSATION_MESSAGES;
     let worth_it = state.config.semantic_cache_evaluate_all
         || semantic_lookup_worth_it(
@@ -811,7 +810,7 @@ pub(crate) async fn cache_lookup(
         && conversation_ok
         && worth_it
     {
-        let text = semantic::embedding_text(&request);
+        let text = semantic::embedding_text(request);
         // Embedded on this organisation's behalf: a remote embedder may only spend a
         // credential the organisation is entitled to (A-004).
         if let Some(embedding) = state.embedder.embed(auth.org_id, &text).await {
@@ -822,7 +821,7 @@ pub(crate) async fn cache_lookup(
                 domain,
             );
             let semantic_context = semantic::SemanticContext::of(
-                &request,
+                request,
                 affinity_key.clone(),
                 state.embedder.model_id(),
             );
@@ -848,7 +847,7 @@ pub(crate) async fn cache_lookup(
                     tiered_exact_store(
                         state,
                         auth,
-                        &request,
+                        request,
                         &request_fingerprint,
                         &hit.entry.response,
                         &hit.entry.served_model,
@@ -3183,7 +3182,8 @@ pub(crate) enum StreamFinish {
     /// The legacy per-provider breaker.
     Legacy,
     /// Routing v2's per-credential health book and per-org feedback book.
-    V2(crate::routes::pipeline_v2::StreamObservation),
+    /// Boxed: the observation carries the task profile, far larger than `Legacy`.
+    V2(Box<crate::routes::pipeline_v2::StreamObservation>),
 }
 
 /// The `x-aegis-compression-*` headers a stream sends up front.
