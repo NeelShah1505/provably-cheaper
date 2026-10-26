@@ -95,6 +95,34 @@ impl HealthBook {
         }
     }
 
+    /// Claim the probe lease for a call nothing else can serve, even while the circuit is
+    /// open ([`routes::pipeline_v2::breaker_bypassed`]).
+    ///
+    /// [`HealthBook::admit`] answers `Rejected` for the whole open window, which is
+    /// exactly the state a last-resort call is in: there is no other model the caller may
+    /// use, so refusing before trying turns one provider's incident into an outage
+    /// (CLAUDE.md rule 4, LQ-004). This admits one such call at a time — the same lease
+    /// `admit`'s half-open arm takes, so 50 concurrent requests make one upstream call and
+    /// 49 fast refusals rather than 50 x (1 + retries) calls into a provider that is
+    /// already down (track R review round 1).
+    ///
+    /// A cooldown is still honoured: it comes from the provider's own 429 `Retry-After`,
+    /// which is an instruction, not a guess about the provider's health.
+    pub fn claim_last_resort_probe(&self, provider: &str, scope: &str, now: Instant) -> bool {
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = states.get_mut(&(provider.to_string(), scope.to_string())) else {
+            return true;
+        };
+        if state.cooldown_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        if state.probe_lease_until.is_some_and(|lease| now < lease) {
+            return false;
+        }
+        state.probe_lease_until = Some(now + PROBE_LEASE);
+        true
+    }
+
     /// Would [`HealthBook::admit`] allow a call, without claiming a probe? For filtering
     /// candidates at planning time.
     pub fn is_available(&self, provider: &str, scope: &str, now: Instant) -> bool {
@@ -243,6 +271,45 @@ mod tests {
             "pool",
             probe_at + BASE_OPEN * 2 + Duration::from_millis(1)
         ));
+    }
+
+    #[test]
+    fn a_last_resort_call_takes_the_probe_lease_while_the_circuit_is_open() {
+        // Track R review: the bypass used to skip the health book entirely, so every
+        // concurrent request was dispatched to a provider whose circuit was open.
+        let book = HealthBook::new();
+        let t = Instant::now();
+        for _ in 0..OPEN_AFTER {
+            book.record("google", "pool", CallOutcome::ProviderError, t);
+        }
+        let during_open = t + Duration::from_secs(1);
+        assert_eq!(
+            book.admit("google", "pool", during_open),
+            Admission::Rejected
+        );
+        assert!(book.claim_last_resort_probe("google", "pool", during_open));
+        assert!(
+            !book.claim_last_resort_probe("google", "pool", during_open),
+            "a second concurrent last-resort call is refused"
+        );
+        let after_lease = during_open + PROBE_LEASE + Duration::from_millis(1);
+        assert!(book.claim_last_resort_probe("google", "pool", after_lease));
+    }
+
+    #[test]
+    fn a_last_resort_call_still_honours_a_retry_after_cooldown() {
+        let book = HealthBook::new();
+        let t = Instant::now();
+        book.record(
+            "openai",
+            "pool",
+            CallOutcome::RateLimited {
+                retry_after: Some(Duration::from_secs(60)),
+            },
+            t,
+        );
+        assert!(!book.claim_last_resort_probe("openai", "pool", t + Duration::from_secs(5)));
+        assert!(book.claim_last_resort_probe("openai", "pool", t + Duration::from_secs(61)));
     }
 
     #[test]

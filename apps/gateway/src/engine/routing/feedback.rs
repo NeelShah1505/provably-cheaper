@@ -93,6 +93,13 @@ impl FeedbackBook {
     /// current offset already applied — the prediction it actually routed on), a signal that
     /// reveals a failure with probability `sensitivity` was watched, and it either fired
     /// (`negative`) or did not.
+    ///
+    /// `global` says whether the observation also moves the deployment-wide prior every
+    /// scope is shrunk toward ([`FeedbackBook::term`]). Aegis's own observations — a
+    /// check that ran, a re-ask it detected — do; a rating supplied by a tenant over
+    /// `POST /v1/feedback` does not, or a few thousand thumbs-down on one tenant's own
+    /// cheap requests would move every other organisation's routing (track R review
+    /// round 1).
     fn observe(
         &self,
         scope: &str,
@@ -101,6 +108,7 @@ impl FeedbackBook {
         p: f64,
         sensitivity: f64,
         negative: bool,
+        global: bool,
     ) {
         let p = p.clamp(1e-6, 1.0 - 1e-6);
         let slope = p * (1.0 - p) / self.tau; // dp/dΔ on the logistic scale
@@ -112,6 +120,9 @@ impl FeedbackBook {
         };
         let mut estimates = self.estimates.write().unwrap_or_else(|e| e.into_inner());
         for key in [scope, GLOBAL] {
+            if key == GLOBAL && !global && scope != GLOBAL {
+                break;
+            }
             for (term, rate) in [(None, MODEL_RATE), (Some(task), TASK_RATE)] {
                 let estimate = estimates
                     .entry((key.to_string(), model.to_string(), term))
@@ -137,7 +148,7 @@ impl FeedbackBook {
         detectable: f64,
         rejected: bool,
     ) {
-        self.observe(scope, model, task, p, detectable, rejected);
+        self.observe(scope, model, task, p, detectable, rejected, true);
     }
 
     /// An answer that passed its checks was served; `regret` says whether the user re-asked.
@@ -158,10 +169,17 @@ impl FeedbackBook {
             p,
             (1.0 - detectable) * REGRET_CAPTURE,
             regret,
+            true,
         );
     }
 
     /// Explicit feedback on a served answer (thumbs down = negative); it sees every failure.
+    ///
+    /// Written to the rating organisation's own scope only. This is the one observation
+    /// that comes from outside the deployment (`POST /v1/feedback`, at full sensitivity),
+    /// so it moves the routing of the tenant that gave it and nothing else: feeding it to
+    /// the deployment-wide prior would let one signed-up tenant push a model down for
+    /// every other organisation (track R review round 1).
     pub fn record_explicit(
         &self,
         scope: &str,
@@ -170,7 +188,7 @@ impl FeedbackBook {
         p: f64,
         negative: bool,
     ) {
-        self.observe(scope, model, task, p, 1.0, negative);
+        self.observe(scope, model, task, p, 1.0, negative, false);
     }
 
     fn estimate(&self, scope: &str, model: &str, task: Option<TaskType>) -> Estimate {
@@ -274,6 +292,21 @@ mod tests {
         run(&book, "big", 0.99, 0.85, 600, 0.4);
         let small = book.offset("small", "m", TaskType::Coding);
         assert!(small < -0.1, "{small}");
+    }
+
+    #[test]
+    fn explicit_ratings_move_only_the_organisation_that_gave_them() {
+        // Track R review: `POST /v1/feedback` is the one observation an outside tenant
+        // controls. A few thousand thumbs-down on its own requests must not re-route
+        // every other organisation.
+        let book = FeedbackBook::new(TAU);
+        for _ in 0..2_000 {
+            book.record_explicit("attacker", "m", TaskType::Coding, 0.9, true);
+        }
+        let attacker = book.offset("attacker", "m", TaskType::Coding);
+        assert!(attacker < -0.1, "the rater's own estimate moves: {attacker}");
+        let bystander = book.offset("other-org", "m", TaskType::Coding);
+        assert_eq!(bystander, 0.0, "another organisation is untouched");
     }
 
     #[test]

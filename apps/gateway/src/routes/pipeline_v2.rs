@@ -541,7 +541,9 @@ impl Planner<'_> {
     /// incident into an outright outage for the customer — and, for a named model whose
     /// substitutes are all on the same downed provider, into an error the client cannot
     /// act on (LQ-004, `lq004_the_fallback_chain_never_ends_on_a_named_model_...`). The
-    /// call is then attempted: `HealthBook::admit` still rations it to one half-open probe.
+    /// call is then attempted, rationed to one in flight by
+    /// [`HealthBook::claim_last_resort_probe`] and with no retries, so a provider that is
+    /// already down is probed rather than hammered (track R review round 1).
     fn plan_or_last_resort(
         &self,
         request: &NormalizedRequest,
@@ -688,7 +690,9 @@ impl Planner<'_> {
 
     /// What a request that names `named` by its own id may be served by (LQ-004).
     ///
-    /// `None` when the named model can be served and v2 may plan around it. Otherwise the
+    /// `Ok(None)` when the named model can be served and v2 may plan around it, and an
+    /// error only when the name may not be served at all on the platform's pooled keys
+    /// (an unpriced row: `router::refuse_unpriced_model_on_the_pool`). Otherwise the
     /// legacy router's rule for a named model it cannot serve as asked
     /// (`router::passthrough_capped`), reproduced so both routers answer the same way:
     ///
@@ -708,7 +712,7 @@ impl Planner<'_> {
         mode: Mode,
         tier_ceiling: Option<ModelTier>,
         notes: &[String],
-    ) -> Option<Route> {
+    ) -> Result<Option<Route>> {
         let inputs = RoutingInputs {
             allowed_models: self.auth.allowed_models.clone(),
             ..Default::default()
@@ -737,20 +741,48 @@ impl Planner<'_> {
         if servable {
             if reasons.is_empty() && has_adapter {
                 // v2 plans, holding the named model as the quality it may not fall below.
-                return None;
+                return Ok(None);
             }
             if !has_adapter {
                 // No adapter can call it: the planner would have excluded it anyway, and
                 // there is nothing to pass through to.
-                return None;
+                return Ok(None);
             }
+            // Which reasons a passthrough may override, listed rather than left residual:
+            // the branch is reached precisely when `reasons` is non-empty, so anything
+            // not named here (a future `Unreachable` variant, `NotChat`) must substitute
+            // instead of being dispatched (track R review round 1).
+            use reachability::Unreachable;
+            let passthroughable = [
+                Unreachable::NotListedByProvider,
+                Unreachable::Unpriced,
+                Unreachable::Retired,
+            ];
+            if !Unreachable::ORDER
+                .into_iter()
+                .filter(|reason| reasons.contains(*reason))
+                .all(|reason| passthroughable.contains(&reason))
+            {
+                return Ok(None);
+            }
+            // On the platform's pooled keys a model with no verified price is refused, not
+            // passed through: Aegis would pay the provider and meter the request at $0
+            // (release 2a, `router::refuse_unpriced_on_the_pool`). The `Directive::Exact`
+            // branch applies the same guard; this branch used to skip it, which is the
+            // same revenue hole on a named `DISCOVERED_UNPRICED` model (track R review
+            // round 1).
+            refuse_unpriced_model_on_the_pool(
+                &named.model_id,
+                self.pricing,
+                self.ctx.reach.on_pooled_keys(),
+            )?;
             let (plan, scored) = self.exact_plan(request, &named.model_id, &named.provider, mode);
             let mut notes = notes.to_vec();
             notes.push(format!(
                 "{} is the model you named; it is served by it unchanged",
                 named.model_id
             ));
-            return Some(Route {
+            return Ok(Some(Route {
                 plan,
                 exact: true,
                 scored,
@@ -759,7 +791,7 @@ impl Planner<'_> {
                 tier_ceiling,
                 notes,
                 forced_substitution: false,
-            });
+            }));
         }
 
         // Substitution. The permitted set is the legacy router's: what this key and plan
@@ -798,7 +830,9 @@ impl Planner<'_> {
             .cloned();
         // Nothing at the named model's tier or above is reachable: v2 plans over what is
         // left and flags the result degraded, rather than inventing a substitute.
-        let substitute = like_for_like?;
+        let Some(substitute) = like_for_like else {
+            return Ok(None);
+        };
         let (mut plan, scored) =
             self.exact_plan(request, &substitute.model_id, &substitute.provider, mode);
         // The chain may still try other models at or above the named model's tier, in
@@ -835,7 +869,7 @@ impl Planner<'_> {
             gap,
             self.ctx.reach.on_pooled_keys(),
         ));
-        Some(Route {
+        Ok(Some(Route {
             plan,
             exact: false,
             scored,
@@ -849,7 +883,7 @@ impl Planner<'_> {
             forced_substitution: allowed_by_plan
                 && allowed_by_list
                 && (!provider_up || gap.is_some()),
-        })
+        }))
     }
 }
 
@@ -865,8 +899,9 @@ const MAX_SUBSTITUTE_ALTERNATES: usize = 2;
 /// caller may use is behind an open circuit there is no elsewhere, and skipping them all
 /// returns an error with nothing attempted — the client cannot tell a dead provider from
 /// a gateway that refused to try, and a named model whose like-for-like substitutes are
-/// all on the same provider gets no answer at all (LQ-004). One attempt is made instead;
-/// `HealthBook::admit`'s probe lease still rations it to one in flight.
+/// all on the same provider gets no answer at all (LQ-004). One attempt is made instead,
+/// rationed to one in flight by [`HealthBook::claim_last_resort_probe`] and given no
+/// retries, and a `Retry-After` cooldown is still obeyed (track R review round 1).
 fn breaker_bypassed(state: &AppState, ctx: &RouteContext, plan: &RoutePlan) -> bool {
     let now = Instant::now();
     let scope = ctx.health_scope();
@@ -957,18 +992,23 @@ pub fn route_request(
             if let Some(named) = planner.pricing.get(&request.model) {
                 if !is_virtual_model(&request.model) {
                     if let Some(route) =
-                        planner.named_model_route(request, named, mode, tier_ceiling, &notes)
+                        planner.named_model_route(request, named, mode, tier_ceiling, &notes)?
                     {
                         return Ok(route);
                     }
                 }
             }
-            let mut notes = std::mem::take(&mut notes);
             match planner.plan_or_last_resort(request, mode, tier_ceiling, &|_| true) {
                 Ok((plan, last_resort)) => {
                     if last_resort {
+                        // One sentence, written with continuations so no source
+                        // indentation is captured: this note is stored on the usage
+                        // record and shown in the dashboard's request log, where a run of
+                        // spaces is visible (track R review round 1, LQ-039).
                         notes.push(format!(
-                            "every model this request may use is on a provider whose circuit is                              open; {} was tried rather than refusing the request",
+                            "every model this request may use is on a provider whose \
+                             circuit is open; {} was tried rather than refusing the \
+                             request",
                             plan.primary.model_id
                         ));
                     }
@@ -1373,7 +1413,8 @@ struct Executor<'a> {
     deadline: Deadline,
     attempts: Vec<AttemptRecord>,
     /// Nothing this request may use is admitted by the health book
-    /// ([`breaker_bypassed`]), so the breakers do not skip these attempts.
+    /// ([`breaker_bypassed`]), so an open circuit is softened to one last-resort probe
+    /// ([`HealthBook::claim_last_resort_probe`]) instead of skipping the attempt.
     bypass_breaker: bool,
 }
 
@@ -1402,8 +1443,16 @@ impl Executor<'_> {
             };
         let engine = &self.state.routing_v2;
         let scope = self.ctx.health_scope().to_string();
-        if !self.bypass_breaker
-            && engine.health.admit(provider.id(), &scope, Instant::now()) == Admission::Rejected
+        // The breaker is consulted on every attempt, bypass or not: when nothing else can
+        // serve the request the open circuit is softened to one probe, it is not skipped.
+        // `&&` short-circuiting used to mean `admit` was never called on the bypass path,
+        // so no lease was claimed and every concurrent request was dispatched to a dead
+        // provider (track R review round 1).
+        if engine.health.admit(provider.id(), &scope, Instant::now()) == Admission::Rejected
+            && !(self.bypass_breaker
+                && engine
+                    .health
+                    .claim_last_resort_probe(provider.id(), &scope, Instant::now()))
         {
             self.attempts.push(AttemptRecord::skipped(
                 planned,
@@ -1416,6 +1465,9 @@ impl Executor<'_> {
                 provider.id()
             )));
         }
+        // A last-resort attempt gets no retries: the provider is already failing, and one
+        // request must not become a retry storm against it (track R review round 1).
+        let retries_allowed = if self.bypass_breaker { 0 } else { retries_allowed };
         let base_timeout = if is_reasoning_model(&planned.model_id) {
             self.state.config.provider_timeout_reasoning
         } else {
@@ -1920,18 +1972,30 @@ pub async fn execute(
             "routing decision cost more than the requested model"
         );
     }
-    let served_pricing = pricing.get(&served_model);
+    // The row the bill uses, as the executor and the legacy path do (`billing_row`: a
+    // dated snapshot is priced as its base model). `get` returned None for
+    // `anthropic/claude-haiku-4-5-20251001` and reported no cache or compression saving
+    // at all for it (track R review round 1).
+    let served_pricing = pricing.billing_row(&served_model);
     let cache_savings_raw = served_pricing
         .map(|m| m.cache_discount_of(&answer.tokens))
         .unwrap_or(MicroCents::ZERO);
-    let savings_components =
-        SavingsComponents::compute(savings.gross_savings, MicroCents::ZERO, cache_savings_raw);
     let compression_estimate = served_pricing
         .map(|m| {
             let (input_rate, _) = m.rates_for(answer.tokens.total_input());
             MicroCents::cost_for_tokens(input_rate, fitted.tokens_saved())
         })
         .unwrap_or(MicroCents::ZERO);
+    // The compression component of the split, as the legacy path prices it
+    // (`openai_compat::savings_for` callers). `compute` clamps it to `gross_savings`, so
+    // it cannot inflate the savings-share fee, which comes from `SavingsBreakdown` and
+    // never from compression (A-020). Passing ZERO here read $0 compression savings on
+    // every v2 request (track R review round 1).
+    let savings_components = SavingsComponents::compute(
+        savings.gross_savings,
+        compression_estimate,
+        cache_savings_raw,
+    );
 
     // ---- Cache store, affinity, regret ------------------------------------------------
     cache_store(state, auth, &request, miss, &answer.response, &served_model).await;
@@ -2721,8 +2785,28 @@ pub async fn open_planned(
         None,
         &[],
     );
+    // What the compaction saved at the served model's input rate, priced exactly as the
+    // non-streaming path does (`execute`). It was hardcoded to 0, so a compacted stream
+    // reported no estimate at all and streamed traffic was invisible in the compression
+    // evidence (track R review round 1). An estimate only: it never enters the fee
+    // (A-020).
+    let compression_estimate = pricing
+        .billing_row(&served.model_id)
+        .map(|m| {
+            let (input_rate, _) = m.rates_for(request.estimated_input_tokens());
+            MicroCents::cost_for_tokens(input_rate, fitted.tokens_saved())
+        })
+        .unwrap_or(MicroCents::ZERO);
     let decision = decision_record(
-        &choice, &route, &fitted, &attempts, &served, degraded, escalated, None, 0,
+        &choice,
+        &route,
+        &fitted,
+        &attempts,
+        &served,
+        degraded,
+        escalated,
+        None,
+        compression_estimate.as_i64(),
     );
     let observation = StreamObservation {
         org_id: auth.org_id,
@@ -2751,7 +2835,7 @@ pub async fn open_planned(
             decision: Some(decision),
             escalated,
             degraded,
-            compression_estimate_mc: 0,
+            compression_estimate_mc: compression_estimate.as_i64(),
         },
         routing_reason,
         regret_v2,
@@ -2793,7 +2877,14 @@ async fn open_stream(
     use futures::StreamExt;
 
     let engine = &state.routing_v2;
-    let retries_allowed = retries_for(route);
+    let bypass_breaker = breaker_bypassed(state, ctx, &route.plan);
+    // A last-resort open gets no retries: the provider is already failing (track R review
+    // round 1, the same rule as `Executor::call`).
+    let retries_allowed = if bypass_breaker {
+        0
+    } else {
+        retries_for(route)
+    };
     let mut queue: VecDeque<(PlannedModel, &'static str)> =
         std::iter::once((route.plan.primary.clone(), "primary"))
             .chain(
@@ -2812,7 +2903,6 @@ async fn open_stream(
     let mut opens = 0usize;
     let mut attempts: Vec<AttemptRecord> = Vec::new();
     let mut last_error: Option<AegisError> = None;
-    let bypass_breaker = breaker_bypassed(state, ctx, &route.plan);
     let task = route.plan.profile.task;
     let detectable =
         engine.registry.task_prior(task).detectable_failure_share * STREAMING_DETECTABLE_SCALE;
@@ -2837,8 +2927,13 @@ async fn open_stream(
             }
         };
         let scope = ctx.health_scope().to_string();
-        if !bypass_breaker
-            && engine.health.admit(provider.id(), &scope, Instant::now()) == Admission::Rejected
+        // As in `Executor::call`: a bypass softens an open circuit to one probe, held by
+        // the same lease, rather than skipping the health book (track R review round 1).
+        if engine.health.admit(provider.id(), &scope, Instant::now()) == Admission::Rejected
+            && !(bypass_breaker
+                && engine
+                    .health
+                    .claim_last_resort_probe(provider.id(), &scope, Instant::now()))
         {
             attempts.push(AttemptRecord::skipped(
                 &planned,
@@ -2846,6 +2941,10 @@ async fn open_stream(
                 role,
                 "circuit_open",
             ));
+            last_error = Some(AegisError::AllProvidersFailed(format!(
+                "{} is cooling down after provider errors",
+                provider.id()
+            )));
             continue;
         }
         let base = stream_timeouts_for(&state.config, &planned.model_id);
