@@ -1829,6 +1829,12 @@ pub async fn execute(
             &clock,
         );
         outcome.annotations.strategy = Some(choice.header_value());
+        // A replay must report the plan's degradation too (track R review round 3). The
+        // substitution is a property of the *request* — the caller named a model their
+        // credentials cannot reach — not of where the answer came from, so a client that
+        // gates on `x-aegis-degraded` must not see the same request as undegraded purely
+        // because the answer was cached.
+        outcome.annotations.degraded = route.plan.degraded || route.forced_substitution;
         outcome.annotations.decision = Some(json!({
             "strategy": choice.configured.as_label(),
             "arm": "v2",
@@ -3381,6 +3387,9 @@ pub(crate) async fn stream_cache_v2(
             reservation,
             Some(choice.header_value()),
             Some(decision),
+            // As on the non-streaming path: a replay still reports the plan's
+            // degradation (track R review round 3).
+            planned.route.plan.degraded || planned.route.forced_substitution,
             anthropic_shape,
         )
         .await,

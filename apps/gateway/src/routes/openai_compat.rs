@@ -578,6 +578,9 @@ pub(crate) async fn replay_cache_v2_hit(
     reservation: budget::Reservation,
     strategy: Option<String>,
     decision: Option<serde_json::Value>,
+    // Whether the plan this request would have been served by was degraded or
+    // force-substituted. A replay must report it too — see `execute`'s note.
+    degraded: bool,
     anthropic_shape: bool,
 ) -> Response {
     let clock = OverheadClock::start();
@@ -595,6 +598,7 @@ pub(crate) async fn replay_cache_v2_hit(
     );
     outcome.annotations.strategy = strategy;
     outcome.annotations.decision = decision;
+    outcome.annotations.degraded = degraded;
 
     let endpoint = if anthropic_shape {
         "/v1/messages"

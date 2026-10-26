@@ -1711,6 +1711,28 @@ impl Live {
         .await
     }
 
+    /// As [`Live::chat`], streamed, on either wire format: `/v1/chat/completions` with
+    /// OpenAI SSE, or `/v1/messages` with Anthropic's event sequence.
+    async fn stream(&self, token: &str, model: &str, prompt: &str, anthropic: bool) -> Response {
+        let path = if anthropic {
+            "/v1/messages"
+        } else {
+            "/v1/chat/completions"
+        };
+        self.post(
+            path,
+            token,
+            serde_json::json!({
+                "model": model,
+                "messages": [{"role": "user", "content": format!("{prompt}{QA_TAG}")}],
+                "max_tokens": 4096,
+                "stream": true,
+            }),
+            &[],
+        )
+        .await
+    }
+
     /// Every embedding is the same vector, so similarity is always 1.0 and what decides a
     /// semantic match is exactly what cache v2 claims decides it: the context namespace,
     /// the salient-token guard and admission.
@@ -1854,6 +1876,58 @@ async fn a_cache_hit_charges_the_savings_share_fee_on_its_measured_saving() {
     let event = hit.usage_event(&auth, 200, "test");
     assert_eq!(event.aegis_fee_mc, hit.savings.aegis_fee.as_i64());
     assert!(event.aegis_fee_mc > 0);
+}
+
+#[tokio::test]
+async fn a_cache_hit_on_a_substituted_plan_still_reports_the_degradation() {
+    // Track R review round 3: a cache hit built `RoutingAnnotations::default()`, so
+    // `x-aegis-degraded` was dropped on a replay. The substitution is a property of the
+    // request — the caller named a model their credentials cannot reach — not of where
+    // the answer came from, so a client that gates on the header must not see the same
+    // request as undegraded merely because it was answered twice (LQ-004 reports the
+    // substitution; this is the header, not the fee).
+    //
+    // The entry has to be stored *before* the outage, because admission deliberately
+    // refuses a degraded answer (A-011) — so the shape of this fixture is the shape of
+    // the only way the bug is reachable: a healthy request stores the answer, the named
+    // model's provider then goes down, and the repeat is both substituted and replayed.
+    let named = "anthropic/claude-opus-4-5";
+    for stream in [false, true] {
+        let live = Live::new(PriceSheet::Production20261025);
+        let (token, _) = live.key_with("pro", Some(&[named, "google/gemini-3.8-flash"]), false);
+
+        let miss = live.chat(&token, named, C1).await;
+        assert_eq!(cache_header(&miss), Some("miss"));
+        assert_eq!(header_of(&miss, "x-aegis-degraded"), None, "healthy first");
+
+        let now = Instant::now();
+        for _ in 0..5 {
+            live.state
+                .routing_v2
+                .health
+                .record("anthropic", "pool", CallOutcome::ProviderError, now);
+        }
+        let route = plan_for(&live, &token, named, C1);
+        assert!(
+            route.plan.degraded && route.forced_substitution,
+            "the fixture must actually substitute: {:?}",
+            route.notes
+        );
+
+        let hit = if stream {
+            live.stream(&token, named, C1, false).await
+        } else {
+            live.chat(&token, named, C1).await
+        };
+        assert_eq!(hit.status(), StatusCode::OK);
+        assert_eq!(cache_header(&hit), Some("exact"), "stream={stream}");
+        assert_eq!(
+            header_of(&hit, "x-aegis-degraded"),
+            Some("true"),
+            "a replay of a substituted plan still reports it (stream={stream})"
+        );
+        assert_eq!(live.calls().len(), 1, "the repeat called no provider");
+    }
 }
 
 #[tokio::test]
@@ -2382,6 +2456,49 @@ async fn a_streamed_repeat_is_replayed_from_the_cache() {
         1,
         "a streaming repeat opened no upstream stream"
     );
+}
+
+#[tokio::test]
+async fn an_anthropic_stream_is_replayed_from_the_cache_in_anthropic_shape() {
+    // Track R review round 3: nothing drove the `anthropic_shape: true` branch of
+    // `stream_cache_v2` into `replay_cache_v2_hit` end to end. `to_anthropic_sse_chunks`
+    // is unit-tested, but a mis-wired shape flag, or a lookup placed after the stream was
+    // opened, would hang an Anthropic SDK state-machining over the event sequence and no
+    // test would have said so.
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, _) = live.key("pro");
+
+    live.chat(&token, "auto", STABLE).await;
+    assert_eq!(live.cache_calls(), 1);
+
+    let streamed = live.stream(&token, "auto", STABLE, true).await;
+    assert_eq!(streamed.status(), StatusCode::OK);
+    assert_eq!(cache_header(&streamed), Some("exact"));
+    assert_eq!(
+        live.cache_calls(),
+        1,
+        "the Anthropic streaming repeat opened no upstream stream"
+    );
+
+    // The event sequence an Anthropic client state-machines over, in order.
+    let body = body_text(streamed).await;
+    let order = [
+        "event: message_start",
+        "event: content_block_start",
+        "event: content_block_delta",
+        "event: content_block_stop",
+        "event: message_delta",
+        "event: message_stop",
+    ];
+    let mut from = 0usize;
+    for event in order {
+        let at = body[from..]
+            .find(event)
+            .unwrap_or_else(|| panic!("{event} missing or out of order in:\n{body}"));
+        from += at + event.len();
+    }
+    // And it is Anthropic's shape, not OpenAI's wearing Anthropic headers.
+    assert!(!body.contains("[DONE]"), "{body}");
 }
 
 #[tokio::test]
