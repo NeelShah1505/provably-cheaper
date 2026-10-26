@@ -2057,27 +2057,43 @@ async fn a_semantic_hit_needs_the_same_context_and_the_same_salient_tokens() {
         "the guard refuses a numeric mismatch (A-010)"
     );
 
-    // And a different context is a different namespace: same question, other document.
-    let with_system = live
-        .post(
+    // And a different context is a different namespace. The same pair of questions, asked
+    // under one system prompt and then under another: only the context changes, so a hit
+    // in the first pair and a miss in the second can be nothing else.
+    async fn in_context(live: &Live, token: &str, system: &str, question: &str) -> Response {
+        live.post(
             "/v1/chat/completions",
-            &token,
+            token,
             serde_json::json!({
                 "model": "auto",
                 "messages": [
-                    {"role": "system", "content": "You are a hotel concierge."},
-                    {"role": "user", "content": "How can I reset my password?"},
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": format!("{question}{QA_TAG}")},
                 ],
                 "max_tokens": 4096,
             }),
             &[],
         )
-        .await;
+        .await
+    }
+    let concierge = "You are a hotel concierge. Answer in one sentence.";
+    let teller = "You are a bank teller. Answer in one sentence.";
+
+    let stored = in_context(&live, &token, concierge, "How do I cancel my booking?").await;
+    assert_eq!(cache_header(&stored), Some("miss"));
+    let same_context = in_context(&live, &token, concierge, "How can I cancel my booking?").await;
     assert_eq!(
-        cache_header(&with_system),
+        cache_header(&same_context),
+        Some("semantic"),
+        "a paraphrase inside the same context"
+    );
+    let other_context = in_context(&live, &token, teller, "How can I cancel my booking?").await;
+    assert_eq!(
+        cache_header(&other_context),
         Some("miss"),
         "a semantic match never crosses contexts"
     );
+    assert_eq!(served(&same_context), served(&other_context));
 }
 
 #[tokio::test]
@@ -2139,6 +2155,31 @@ async fn purging_an_organisations_cache_makes_every_stored_answer_unreachable() 
     let after = live.chat(&token, "auto", STABLE).await;
     assert_eq!(cache_header(&after), Some("miss"));
     assert_eq!(live.cache_calls(), 2);
+}
+
+#[tokio::test]
+async fn bumping_the_epoch_alone_orphans_every_stored_key() {
+    // The epoch is folded into every key, which is what makes a purge reach the L1 caches
+    // of replicas this process cannot empty: no tier is touched here, only the counter.
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, org_id) = live.key("pro");
+
+    live.chat(&token, "auto", STABLE).await;
+    assert_eq!(
+        cache_header(&live.chat(&token, "auto", STABLE).await),
+        Some("exact")
+    );
+
+    assert_eq!(
+        crate::cache::v2::engine::bump_epoch(&live.state, org_id).await,
+        1
+    );
+    let after = live.chat(&token, "auto", STABLE).await;
+    assert_eq!(
+        cache_header(&after),
+        Some("miss"),
+        "every key computed under the old epoch is unreachable"
+    );
 }
 
 #[tokio::test]
