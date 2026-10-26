@@ -2,6 +2,48 @@
 
 Every recorded run, newest first. Each entry links its full result set.
 
+## 2026-10-26 — Legacy router: an open circuit is served like for like (integration-r2) — `results/2026-10-26-outage-like-for-like/`
+
+Change: when a named model's provider circuit is open, `passthrough_capped` serves the
+cheapest reachable model at the requested tier or above (as for a credential gap), not the
+dearest top-tier model. Only the outage path of named models moves; v2 and every normal and
+stream number are unchanged by it. Same harness, test split, 97 items x 5 seeds. The base run
+(`routing-base-c615e57.*`) is c615e57 rebuilt and re-run here; its eval world lacks the 19
+models track Q added (75aebd2), so base vs this run mixes the router change with the
+catalogue change.
+
+**Legacy, outage scenario (Anthropic down + 3% transient errors), cost vs passthrough:**
+
+| mode | c615e57 | integration-r2 before the fix (review) | this run | pass rate (c615e57 / this run) |
+|---|---|---|---|---|
+| quality | 76.6% | 160.1% | **76.5%** | 89.9% / 92.2% |
+| balanced | 23.3% | 50.8% | **45.8%** | 88.0% / 88.9% |
+| economy | 32.7% | 61.0% | **51.9%** | 87.0% / 89.3% |
+
+Split by what the request names (per-item dumps, seed 1, `AEGIS_EVAL_DUMP`):
+
+| mode | named models, c615e57 → this run | `auto` (virtual), c615e57 → this run |
+|---|---|---|
+| quality | 54.5% → 43.3% | 21.7% → 32.9% |
+| balanced | 13.0% → 10.7% | 10.1% → 34.5% |
+| economy | 8.8% → 11.2% | 22.2% → 46.0% |
+
+- Quality mode is back to its c615e57 cost, and named-model requests, the path the fix
+  touches, cost less than at c615e57 in quality and balanced.
+- Balanced and economy stay above c615e57 because of `auto`, not the outage rule. Two complex
+  `auto` items (sum-03, code-18) account for $0.214 of the $0.225 gap in balanced.
+  A virtual model's complex request goes to its scoped anchor, the highest-tier and then
+  dearest model reachable. That rule is unchanged since c615e57. In this eval world GPT-6
+  Astra is now a frontier model at $10 / $50 (track Q), so with Anthropic down the anchor is
+  Astra where it was o3. With every provider up it is Fable 5 in both runs, at the same cost.
+  The open item is logged for the lead: should the `auto` anchor for complex requests be the
+  dearest frontier model?
+- Economy named-model requests rise 2.4 points. The cause is one cheaper-alternative pick
+  (lc-05, a gpt-5 request served on DeepSeek V4.1 Flash, where c615e57 chose Mistral Small).
+  That request is outside the outage path, so the rise comes from the catalogue change.
+- No test or held-out tuning; one look at the test split for this run, plus one for the
+  base rebuild.
+
 ## 2026-10-25 — Cache v2 policy (cache::v2, not yet in the request path) — `results/2026-10-25-cache-v2/`
 
 v2 = injective keys over every content part, images, tools, format and sampling (A-005,
