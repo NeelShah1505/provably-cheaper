@@ -7666,3 +7666,128 @@ async fn lq004_a_listing_longer_than_any_real_one_is_neither_recorded_nor_refres
         .unwrap();
     cleanup(&pool, &fixture).await;
 }
+
+// ---------------------------------------------------------------------------------------
+// A-005: the cache key covers every content part, tool call and tool result
+// ---------------------------------------------------------------------------------------
+
+/// An OpenAI-compatible upstream that answers every chat completion with a numbered
+/// answer and counts the calls, so a cache hit is visible as a missing call.
+async fn a005_numbered_upstream() -> (String, Arc<AtomicUsize>) {
+    let served = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback port");
+    let address = listener.local_addr().expect("bound address");
+    let counter = Arc::clone(&served);
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move || {
+            let counter = Arc::clone(&counter);
+            async move {
+                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                axum::Json(serde_json::json!({
+                    "id": format!("chatcmpl-{n}"), "object": "chat.completion", "model": "gpt-4o-mini",
+                    "choices": [{"index": 0, "finish_reason": "stop",
+                                 "message": {"role": "assistant", "content": format!("answer {n}")}}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 3, "total_tokens": 23}
+                }))
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{address}/v1"), served)
+}
+
+async fn a005_send(state: &AppState, key: &str, path: &str, body: serde_json::Value) -> String {
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("authorization", format!("Bearer {key}"))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .expect("request builds");
+    let response = build_router(state.clone())
+        .oneshot(request)
+        .await
+        .expect("the router always answers");
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[tokio::test]
+async fn a005_two_users_asking_the_same_question_about_different_images_get_their_own_answers() {
+    let Some(pool) = common::test_pool().await else {
+        return skip(
+            "a005_two_users_asking_the_same_question_about_different_images_get_their_own_answers",
+        );
+    };
+    let (base_url, served) = a005_numbered_upstream().await;
+    let state = streaming_state(pool.clone(), |_| {});
+    let (fixture, key) = org_with_byok_endpoint(&pool, &state, "a005-image", &base_url).await;
+    let ask = |image: &str| {
+        serde_json::json!({
+            "model": "openai/gpt-4o-mini", "temperature": 0,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "What does this screenshot show?"},
+                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{image}")}}
+            ]}]
+        })
+    };
+
+    let first = a005_send(&state, &key, "/v1/chat/completions", ask("VXNlckE=")).await;
+    // The exact repeat is a cache hit: the cache is live in this test.
+    let repeat = a005_send(&state, &key, "/v1/chat/completions", ask("VXNlckE=")).await;
+    assert_eq!(served.load(Ordering::SeqCst), 1, "{repeat}");
+    // Same words, different image: version 1 of the key hashed only the text, and served
+    // the first user's answer about the first user's screenshot.
+    let second = a005_send(&state, &key, "/v1/chat/completions", ask("VXNlckI=")).await;
+    assert_eq!(served.load(Ordering::SeqCst), 2, "{second}");
+    assert!(
+        first.contains("answer 1") && second.contains("answer 2"),
+        "{first} {second}"
+    );
+
+    common::cleanup(&pool, &fixture).await;
+}
+
+#[tokio::test]
+async fn a005_two_agent_turns_differing_only_in_a_tool_result_are_not_served_each_others_answer() {
+    let Some(pool) = common::test_pool().await else {
+        return skip("a005_two_agent_turns_differing_only_in_a_tool_result_are_not_served_each_others_answer");
+    };
+    let (base_url, served) = a005_numbered_upstream().await;
+    let state = streaming_state(pool.clone(), |_| {});
+    let (fixture, key) = org_with_byok_endpoint(&pool, &state, "a005-tool", &base_url).await;
+    // Claude Code's shape: the tool output is a tool_result block, which version 1 of the
+    // key never saw.
+    let turn = |file: &str| {
+        serde_json::json!({
+            "model": "openai/gpt-4o-mini", "max_tokens": 200, "temperature": 0,
+            "messages": [
+                {"role": "user", "content": "Summarise config.yaml"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "Read",
+                                                   "input": {"file_path": "config.yaml"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": file}]}
+            ]
+        })
+    };
+
+    a005_send(&state, &key, "/v1/messages", turn("region: eu-central-1")).await;
+    a005_send(&state, &key, "/v1/messages", turn("region: eu-central-1")).await;
+    assert_eq!(
+        served.load(Ordering::SeqCst),
+        1,
+        "the exact repeat is a hit"
+    );
+    let other = a005_send(&state, &key, "/v1/messages", turn("region: us-east-1")).await;
+    assert_eq!(served.load(Ordering::SeqCst), 2, "{other}");
+    assert!(other.contains("answer 2"), "{other}");
+
+    common::cleanup(&pool, &fixture).await;
+}
