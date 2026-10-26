@@ -444,6 +444,18 @@ pub fn plan(input: &PlanInput) -> Result<RoutePlan, PlanError> {
     }
 
     let primary = cascade_from.unwrap_or(single);
+    // The named model's ability floor, reported as a fact. `objective_for` pins
+    // `max_ability_drop` to zero for a model the caller named, but when `acceptable` comes
+    // out empty the branch above re-selects on `p >= best_p - 0.002` with no ability test
+    // at all, and `degraded`'s 0.005 slack hides it on an easy prompt: the registry scored
+    // the served model 0.07 below the model named and nothing said so. The selection is
+    // deliberately unchanged — a request nothing can serve at the floor still gets the
+    // best there is, rather than an error — but it is reported as degraded, which is also
+    // what stops it being billed as a routing win (track R review round 3, CLAUDE.md
+    // rule 4).
+    if !within_drop(primary) {
+        degraded = true;
+    }
 
     // Escalation ladder: strictly better predicted acceptance at each step.
     let mut escalation: Vec<&Scored> = Vec::new();

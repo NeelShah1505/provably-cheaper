@@ -2852,6 +2852,15 @@ async fn lq004_a_substitution_nobody_chose_claims_no_savings_however_easy_the_pr
             "the explanation says so: {:?}",
             route.notes
         );
+        // And the plan itself says it is below the named model's ability floor, whatever
+        // the prompt's difficulty: when `acceptable` comes out empty the planner
+        // re-selects with no ability test, and `degraded`'s 0.005 slack used to hide that
+        // on S1/S2/S4 while reporting it on C1 (track R review round 3).
+        assert!(
+            route.plan.degraded,
+            "prompt {prompt:?}: served below the named model's floor: {:?}",
+            route.plan.explanation
+        );
 
         // The money, not just the flag: no savings, and therefore no savings-share fee.
         let auth = live.auth(&token);

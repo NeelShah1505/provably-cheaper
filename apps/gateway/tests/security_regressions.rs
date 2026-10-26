@@ -7928,5 +7928,61 @@ async fn lq022_purging_a_cache_needs_an_owner_session() {
         "an inference key authenticates but cannot administer an organisation"
     );
 
+    // The realistic privilege escalation for a destructive org-wide route: a logged-in
+    // member of the same organisation. `require_writer` is what refuses them, and until
+    // now nothing pinned it on this route — an inference key fails on a different check,
+    // so a refactor to a plain `authenticate_management` would have kept every assertion
+    // above green (track R review round 3).
+    let member = repo::create_user(
+        &pool,
+        &format!("lq022-member-{}@aegis-test.local", uuid::Uuid::new_v4()),
+        Some("$argon2id$fake"),
+        None,
+    )
+    .await
+    .expect("member user");
+    repo::add_member(&pool, fixture.org_id, member.id, "member", None)
+        .await
+        .expect("membership");
+    let generated = aegis_gateway::crypto::generate_session_token();
+    repo::create_session(
+        &pool,
+        member.id,
+        &generated.hash,
+        chrono::Utc::now() + chrono::Duration::days(1),
+    )
+    .await
+    .expect("member session");
+    let mut member_headers = HeaderMap::new();
+    member_headers.insert(
+        axum::http::header::COOKIE,
+        axum::http::HeaderValue::from_str(&format!("aegis_session={}", generated.plaintext))
+            .unwrap(),
+    );
+    let response = management::purge_cache(State(state.clone()), member_headers).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::FORBIDDEN,
+        "a member session is not an owner or admin"
+    );
+
+    // And a purge an owner *is* allowed to run does not reach another organisation's
+    // epoch, which is what keeps one tenant's purge out of another's keys.
+    let other = common::create_org_on_plan(&pool, "lq022-purge-other", "pro").await;
+    let before = aegis_gateway::cache::v2::engine::read_epoch(&state, other.org_id).await;
+    let owner = owner_session(&pool, &fixture).await;
+    let purge = management::purge_cache(State(state.clone()), owner).await;
+    assert_eq!(purge.status(), StatusCode::OK);
+    assert_eq!(
+        aegis_gateway::cache::v2::engine::read_epoch(&state, other.org_id).await,
+        before,
+        "another organisation's cache epoch is untouched"
+    );
+
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(member.id)
+        .execute(&pool)
+        .await;
+    cleanup(&pool, &other).await;
     cleanup(&pool, &fixture).await;
 }
