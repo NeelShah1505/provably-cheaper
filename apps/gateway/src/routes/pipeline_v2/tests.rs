@@ -1783,6 +1783,80 @@ async fn an_exact_repeat_is_served_from_cache_and_priced_on_the_virtual_baseline
 }
 
 #[tokio::test]
+async fn a_cache_hit_charges_the_savings_share_fee_on_its_measured_saving() {
+    // The billing policy A-038 implies, pinned as a decision rather than left as a
+    // consequence of reusing `SavingsBreakdown::compute` (track R review round 3).
+    //
+    // WHY the fee applies here while A-020 keeps compression savings out of it: A-020
+    // excludes *estimates*. A compression saving is a chars/4 guess, so a share of it is
+    // a share of an approximation. A cache hit's actual cost is a measured $0 — no
+    // provider call happened — against the same priced baseline a miss would have
+    // carried, so there is nothing approximate to over-bill. See the ASSUMPTION in
+    // docs/evals/results/2026-10-27-r-stage2/README.md; the lead copies it into
+    // docs/decisions.md.
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, _) = live.key("pro"); // savings_share_bp = 2_000 (20%)
+    let auth = live.auth(&token);
+    let bp = auth.savings_share_bp;
+    assert_eq!(bp, 2_000, "the Pro share this test's arithmetic assumes");
+
+    let request = || {
+        let mut request = NormalizedRequest::simple("auto", &format!("{STABLE}{QA_TAG}"));
+        request.max_tokens = Some(4096);
+        request
+    };
+
+    let miss = crate::routes::openai_compat::execute(
+        &live.state,
+        &auth,
+        request(),
+        RoutingHint::Auto,
+    )
+    .await
+    .expect("the first request is served by a provider");
+    assert_eq!(miss.cache, crate::types::CacheOutcome::Miss);
+
+    let hit = crate::routes::openai_compat::execute(
+        &live.state,
+        &auth,
+        request(),
+        RoutingHint::Auto,
+    )
+    .await
+    .expect("the repeat is served from the cache");
+    assert_eq!(hit.cache, crate::types::CacheOutcome::Exact);
+    assert_eq!(live.calls().len(), 1, "the repeat called no provider");
+
+    // The whole baseline is the saving, because the actual cost really is zero.
+    assert_eq!(hit.savings.actual_cost, MicroCents::ZERO);
+    assert!(
+        hit.savings.gross_savings > MicroCents::ZERO,
+        "A-038: a virtual-name hit reports its real saving"
+    );
+    assert_eq!(hit.savings.gross_savings, hit.savings.baseline_cost);
+
+    // And the fee is exactly the org's share of it — the decision this test exists to
+    // pin. If someone later decides a cache hit should be free of the share, this is the
+    // assertion that must change, deliberately.
+    assert_eq!(
+        hit.savings.aegis_fee,
+        hit.savings.gross_savings.mul_basis_points(bp),
+        "a cache hit's measured saving carries the savings-share fee"
+    );
+    assert!(hit.savings.aegis_fee > MicroCents::ZERO);
+    assert_eq!(
+        hit.savings.aegis_fee + hit.savings.customer_net,
+        hit.savings.gross_savings
+    );
+
+    // The same figure is what the customer is invoiced from: the usage record, not just
+    // the header.
+    let event = hit.usage_event(&auth, 200, "test");
+    assert_eq!(event.aegis_fee_mc, hit.savings.aegis_fee.as_i64());
+    assert!(event.aegis_fee_mc > 0);
+}
+
+#[tokio::test]
 async fn a_question_about_today_always_reaches_the_provider() {
     // LQ-032: the live QA asked this twice and got the first answer back from L1.
     let live = Live::new(PriceSheet::Production20261025);

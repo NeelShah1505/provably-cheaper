@@ -59,3 +59,24 @@ the streaming lookup and store, the purge — is therefore pinned by tests throu
 axum router instead (`routes::pipeline_v2::tests`, 17 cache tests) and against a real
 database (`security_regressions::a033_*`, `lq022_*`). Four of those tests were re-run
 against a deliberately reverted condition and fail without it.
+
+## ASSUMPTION — cache-hit savings carry the savings-share fee
+
+Brief item 10 asked for this to be stated rather than left to fall out of the code. A-038
+prices a cache hit on the baseline a miss would have used, so a hit on `auto`, `balanced`
+or `economy` now reports a real saving where it used to report `$0`. That saving **does**
+enter the savings-share fee.
+
+The reason it is consistent with A-020, which keeps compression savings *out* of the fee:
+A-020 excludes **estimates**. Compression savings are computed from a chars/4 token guess,
+so billing a share of them bills a share of an approximation. A cache hit's actual cost is
+a measured `$0` — no provider call was made, nothing is approximated — and the baseline is
+the same priced figure a miss would have carried. Aegis avoided the entire call, which is
+precisely what the savings share is for.
+
+For the lead: this belongs in `docs/decisions.md` as an ASSUMPTION. It is a business call
+and it changes invoices — repeat traffic on virtual model names grows a savings-share line
+it did not previously carry, because it previously reported no saving at all. It is pinned
+by `a_cache_hit_charges_the_savings_share_fee_on_its_measured_saving`
+(`routes::pipeline_v2::tests`), which asserts the fee is exactly the org's `savings_share_bp`
+of the hit's gross saving, so the policy cannot change silently.

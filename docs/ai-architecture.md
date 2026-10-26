@@ -242,7 +242,11 @@ The order is fixed by what each question needs to know:
 
 Cache-hit savings are priced on the same baseline a miss would use
 (`anchor_model_for_scoped`), so a hit on `auto`, `balanced` or `economy` reports its real
-saving instead of the `$0` a virtual name used to price at (A-038).
+saving instead of the `$0` a virtual name used to price at (A-038). Those savings **do**
+carry the savings-share fee: a hit's actual cost is a measured `$0`, not an estimate, so
+unlike the compression figures A-020 keeps out of the fee there is nothing approximate to
+over-bill. The fee is pinned by
+`a_cache_hit_charges_the_savings_share_fee_on_its_measured_saving`.
 
 ### Per-request control and invalidation
 
