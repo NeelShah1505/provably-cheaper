@@ -833,7 +833,7 @@ async fn stream_messages(
         // PQ-006); a stream the client left partway usually has no usage yet, and is billed
         // for its prompt and for what was delivered.
         let tokens = usage::stream_usage_or_estimate(
-            &progress.usage.clone().unwrap_or_default(),
+            &progress.usage.unwrap_or_default(),
             estimated_input,
             progress.output_chars,
         );
@@ -1049,7 +1049,7 @@ async fn stream_messages(
         // (pricing audit PQ-006); the closing `message_delta` reports the same output count
         // the meter computes from the same progress.
         let final_output = usage::stream_usage_or_estimate(
-            &meter.progress().usage.clone().unwrap_or_default(),
+            &meter.progress().usage.unwrap_or_default(),
             estimated_input,
             meter.progress().output_chars,
         )

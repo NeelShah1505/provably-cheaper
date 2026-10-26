@@ -1397,13 +1397,13 @@ impl AbandonedAttempts {
         first_chunk: &crate::types::StreamChunk,
     ) {
         let usage = usage::stream_usage_or_estimate(
-            &first_chunk.usage.clone().unwrap_or_default(),
+            &first_chunk.usage.unwrap_or_default(),
             estimated_input,
             first_chunk.delta.chars().count() as u64,
         );
         if let Some(row) = pricing.billing_row(model) {
-            self.input_cost = self.input_cost + row.input_cost_of(&usage);
-            self.output_cost = self.output_cost + row.output_cost_of(&usage);
+            self.input_cost += row.input_cost_of(&usage);
+            self.output_cost += row.output_cost_of(&usage);
         }
         self.models.push(model.to_string());
     }
@@ -3104,7 +3104,7 @@ async fn stream_chat(
         // a stream the client left partway usually has no usage chunk yet: it is billed
         // for its prompt and for what was delivered.
         let tokens = usage::stream_usage_or_estimate(
-            &progress.usage.clone().unwrap_or_default(),
+            &progress.usage.unwrap_or_default(),
             estimated_input,
             progress.output_chars,
         );
