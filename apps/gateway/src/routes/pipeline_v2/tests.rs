@@ -1176,7 +1176,10 @@ async fn a_failed_last_resort_probe_does_not_re_arm_the_bypass_for_the_next_requ
     let first = live.chat(&token, "auto", S2).await;
     assert!(first.status().is_server_error(), "{}", first.status());
     let after_first = live.calls().len();
-    assert!(after_first > 0, "the first request probes once per provider");
+    assert!(
+        after_first > 0,
+        "the first request probes once per provider"
+    );
 
     let second = live.chat(&token, "auto", S2).await;
     assert!(second.status().is_server_error(), "{}", second.status());
@@ -1524,8 +1527,6 @@ fn failure_classes_name_the_status_never_the_message() {
     let _ = HeaderMap::new();
 }
 
-
-
 /// The planner's choice and expected cost for `request` in `mode`, with and without
 /// [`Planner::objective_for`]'s named-model quality floor. Everything else — eligibility,
 /// feedback, the registry, the difficulty model — is what `plan_with_health` uses.
@@ -1634,7 +1635,12 @@ async fn the_named_model_quality_floor_is_measured_on_the_live_logs_named_reques
             300,
         ),
         (1, "anthropic/claude-haiku-5-5", S1, 512),
-        (1, "anthropic/claude-sonnet-4-6", "What's the weather in Oslo?", 1024),
+        (
+            1,
+            "anthropic/claude-sonnet-4-6",
+            "What's the weather in Oslo?",
+            1024,
+        ),
     ];
     let mut requests = 0u32;
     let mut changed = 0u32;
@@ -1660,7 +1666,13 @@ async fn the_named_model_quality_floor_is_measured_on_the_live_logs_named_reques
             changed += count;
         }
     }
-    assert_eq!(requests, 14, "the planned named-model slice of the live log");
-    assert_eq!(changed, 8, "named requests the floor moves to another model");
+    assert_eq!(
+        requests, 14,
+        "the planned named-model slice of the live log"
+    );
+    assert_eq!(
+        changed, 8,
+        "named requests the floor moves to another model"
+    );
     assert_eq!((with_floor_mc, without_floor_mc), (13_582, 10_854));
 }
