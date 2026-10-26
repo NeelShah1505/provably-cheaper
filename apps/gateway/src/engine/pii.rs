@@ -184,6 +184,18 @@ pub fn redact_request_pii(request: &mut crate::types::NormalizedRequest) -> usiz
             count += redact_tool_call_arguments(calls);
         }
     }
+    // A `/v1/messages` request keeps its messages as the client sent them, and the
+    // Anthropic adapter replays each one upstream wherever the canonical form it became
+    // still matches by digest. Those originals are not redacted here — they must stay
+    // byte-identical for a signed `thinking` block to be valid — so the adapter is told a
+    // policy fired and replays nobody's reasoning instead. Without this, a PAN inside a
+    // `thinking` block (which has no canonical form to redact, so the digest still
+    // matches) would go upstream past the policy (LQ-023/LQ-024, A-031).
+    if count > 0 {
+        if let Some(original) = request.anthropic.as_deref_mut() {
+            original.redactions_applied = true;
+        }
+    }
     count
 }
 

@@ -322,6 +322,17 @@ pub struct AnthropicOriginal {
     /// `output_config`, `tool_choice` in Anthropic's own shape, … — sent only when Claude
     /// serves the request.
     pub params: BTreeMap<String, serde_json::Value>,
+    /// Whether a PII policy redacted anything on this request (LQ-023/LQ-024, A-031).
+    ///
+    /// The canonical messages carry the redaction; these originals do not, and they are
+    /// what goes upstream wherever a message's digest still matches. A `thinking` block's
+    /// text lives *only* here — `canonical_assistant` has no canonical home for it — so a
+    /// PAN a client put in one would be replayed straight past the policy, and the digest
+    /// gate cannot see it because the canonical message never held it. Any redaction
+    /// therefore also means: replay nobody's reasoning (`strip_thinking` on every
+    /// original) and do not ask for more (`thinking` is left off the body, and the
+    /// default allowance covers what the model still does on its own).
+    pub redactions_applied: bool,
 }
 
 impl AnthropicOriginal {

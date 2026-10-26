@@ -2443,6 +2443,110 @@ mod tests {
         assert_eq!(body["messages"][2], sent["messages"][2]);
     }
 
+    /// `thinking` and the replayed messages are one decision. Enabling extended thinking
+    /// on a body whose assistant `tool_use` turn has lost its thinking block is what
+    /// Anthropic answers 400 to ("Expected `thinking` or `redacted_thinking`"), and a
+    /// provider 400 ends the fallback chain — the failure class LQ-035 exists to prevent.
+    /// Routine causes: the compressor eliding a stale tool result, whitespace collapsing
+    /// on the system prompt, PII redaction of any turn.
+    #[test]
+    fn lq035_a_changed_history_loses_the_thinking_parameter_with_the_thinking_blocks() {
+        use crate::providers::Provider;
+        let mut sent = claude_code_turn();
+        sent["model"] = serde_json::json!("claude-sonnet-5-5");
+        let request = parse(sent);
+
+        // Replayed as sent: thinking rides along and `max_tokens` is the client's.
+        let body = crate::providers::anthropic::AnthropicProvider
+            .build_body(&request, "claude-sonnet-5-5");
+        assert_eq!(body["thinking"], serde_json::json!({"type": "adaptive"}));
+        assert_eq!(body["max_tokens"], 2048);
+
+        // One changed message (compression, or a PII redaction) and the whole request
+        // loses its thinking: no block in any turn, and no `thinking` parameter either.
+        let mut changed = request.clone();
+        changed.messages[1].content = Some(Content::Text("Why does this fail? [EMAIL]".into()));
+        let body = crate::providers::anthropic::AnthropicProvider
+            .build_body(&changed, "claude-sonnet-5-5");
+        assert!(body.get("thinking").is_none(), "{body}");
+        let blocks = serde_json::to_string(&body["messages"]).unwrap();
+        assert!(!blocks.contains("\"thinking\""), "{blocks}");
+        assert!(!blocks.contains("redacted_thinking"), "{blocks}");
+        // ...and the reasoning the model still does by default gets room on top instead.
+        assert_eq!(
+            body["max_tokens"],
+            2048 + u64::from(crate::providers::REASONING_ALLOWANCE_TOKENS)
+        );
+    }
+
+    /// An edit *after* a thinking block invalidates it just as much as one before it:
+    /// Anthropic's history-editing check rejects a replayed signed block whenever the
+    /// request is not the one it was produced against. So the verdict is taken for the
+    /// whole conversation before any message is emitted.
+    #[test]
+    fn lq035_an_edit_after_a_thinking_block_still_drops_it() {
+        use crate::providers::Provider;
+        let request = parse(claude_code_turn());
+        // The last user turn (canonical messages 3..=5: two tool results and the text) is
+        // what changes; the thinking block sits in the assistant turn before it.
+        let mut changed = request.clone();
+        changed.messages[5].content = Some(Content::Text("Keep going. [EMAIL]".into()));
+        let body = crate::providers::anthropic::AnthropicProvider
+            .build_body(&changed, "claude-sonnet-4-6");
+        assert!(body.get("thinking").is_none(), "{body}");
+        let blocks = serde_json::to_string(&body["messages"]).unwrap();
+        assert!(!blocks.contains("\"thinking\""), "{blocks}");
+    }
+
+    /// A redaction the digests cannot see. A PAN inside a `thinking` block has no
+    /// canonical form to redact, so the canonical message still matches its original and
+    /// the original would be replayed upstream with the PAN in it — past the policy that
+    /// said to remove it (LQ-023/LQ-024, A-031). Any redaction therefore also means:
+    /// replay nobody's reasoning.
+    #[test]
+    fn a031_a_redacted_request_replays_no_thinking_block_upstream() {
+        use crate::providers::Provider;
+        let mut sent = claude_code_turn();
+        sent["messages"][1]["content"][0] = serde_json::json!({
+            "type": "thinking",
+            "thinking": "the card is 4111 1111 1111 1111",
+            "signature": "sig-1"
+        });
+        let mut request = parse(sent);
+        // The canonical form never held the thinking text, so redaction finds the PAN
+        // nowhere and the digests are untouched...
+        assert_eq!(crate::engine::pii::redact_request_pii(&mut request), 0);
+        // ...so simulate a policy that fired on some *other* turn, which is what marks
+        // the originals unsafe to replay.
+        request.messages[5].content = Some(Content::Text("Keep going. [EMAIL]".into()));
+        let before = crate::providers::anthropic::AnthropicProvider
+            .build_body(&request, "claude-sonnet-4-6");
+        assert!(
+            !serde_json::to_string(&before).unwrap().contains("4111"),
+            "{before}"
+        );
+
+        // And a redaction that *does* fire marks the request directly, even when every
+        // digest still matches.
+        let mut request = parse({
+            let mut sent = claude_code_turn();
+            sent["messages"][1]["content"][0] = serde_json::json!({
+                "type": "thinking",
+                "thinking": "the card is 4111 1111 1111 1111",
+                "signature": "sig-1"
+            });
+            sent["messages"][2]["content"][2]["text"] = serde_json::json!("mail me at a@b.com");
+            sent
+        });
+        assert!(crate::engine::pii::redact_request_pii(&mut request) > 0);
+        let body = crate::providers::anthropic::AnthropicProvider
+            .build_body(&request, "claude-sonnet-4-6");
+        let wire = serde_json::to_string(&body).unwrap();
+        assert!(!wire.contains("4111"), "{wire}");
+        assert!(!wire.contains("a@b.com"), "{wire}");
+        assert!(body.get("thinking").is_none(), "{wire}");
+    }
+
     /// A request the client marked for prompt caching keeps a breakpoint even once a
     /// change stops the originals being replayed. Judging cacheability by the originals
     /// left the rebuilt body with none at all, so the whole prompt was billed at the full

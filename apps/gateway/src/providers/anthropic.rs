@@ -86,7 +86,8 @@ pub fn build_body(request: &NormalizedRequest, model: &str) -> serde_json::Value
         .iter()
         .filter(|m| !matches!(m.role, Role::System | Role::Developer))
         .collect();
-    let messages = build_messages(&conversation, original, system_intact && tools_intact);
+    let built = build_messages(&conversation, original, system_intact && tools_intact);
+    let messages = built.values;
 
     // Whether the client's own breakpoints survive is a property of the body being built,
     // not of the request as it arrived. `cache_control` rides along only where the
@@ -163,9 +164,28 @@ pub fn build_body(request: &NormalizedRequest, model: &str) -> serde_json::Value
     // Parameters only a `/v1/messages` client can have set, passed on as sent.
     if let Some(original) = original {
         for (key, value) in &original.params {
-            if key != "tool_choice" {
-                map.insert(key.clone(), value.clone());
+            if key == "tool_choice" {
+                continue;
             }
+            // `thinking` and the messages are one decision, not two. Every replayed
+            // assistant turn loses its `thinking` block as soon as the history is not
+            // exactly what the client sent (`build_messages` / `strip_thinking`), and an
+            // enabled `thinking` in front of an assistant `tool_use` turn with no
+            // thinking block is what Anthropic answers 400 to ("Expected `thinking` or
+            // `redacted_thinking`") — and a provider 400 ends the fallback chain, the
+            // failure class LQ-035 exists to prevent. Routine causes: the compressor
+            // eliding a stale tool result, `collapse_whitespace` on the system prompt,
+            // PII redaction of any turn. Omitted, the model answers without the replayed
+            // reasoning (Anthropic's documented recovery) and the trait's `build_body`
+            // puts `REASONING_ALLOWANCE_TOKENS` on top of `max_tokens` so the thinking it
+            // still does by default has room.
+            if key == "thinking" && !built.intact {
+                tracing::info!(
+                    "thinking omitted: the history upstream is not the one the client sent"
+                );
+                continue;
+            }
+            map.insert(key.clone(), value.clone());
         }
     }
     if request.stream {
@@ -252,14 +272,38 @@ fn build_tool_choice(
     Some(choice)
 }
 
+/// The `messages` array, and whether the request upstream is the one the client sent.
+struct BuiltMessages {
+    values: Vec<serde_json::Value>,
+    /// `system`, `tools` and every message are exactly as the client sent them, nothing
+    /// was redacted, and no `thinking` block was dropped: the one condition under which a
+    /// replayed `thinking` block is still valid upstream, and so the one condition under
+    /// which `thinking` may be enabled on the body.
+    intact: bool,
+}
+
+/// Where one entry of the body's `messages` array comes from.
+enum Piece {
+    /// The client's own message, `originals[index]`.
+    Sent(usize),
+    /// Rebuilt from the canonical message `conversation[index]`.
+    Rebuilt(usize),
+}
+
 /// The `messages` array. A client's original message is used whenever the canonical
 /// messages it became are all still there and unchanged; everything else is built from
 /// the canonical form. `prefix_intact` says whether `system` and `tools` are as sent.
+///
+/// Decided in two passes, because whether a replayed `thinking` block is valid is a
+/// property of the *whole* history, not of the messages before it: an edit anywhere
+/// invalidates every signed block in the request, and a block kept in front of an edit
+/// would be a 400 that ends the fallback chain. So nothing is emitted until the verdict
+/// for the whole conversation is known.
 fn build_messages(
     conversation: &[&Message],
     original: Option<&AnthropicOriginal>,
     prefix_intact: bool,
-) -> Vec<serde_json::Value> {
+) -> BuiltMessages {
     let originals: &[OriginalMessage] = original.map(|o| o.messages.as_slice()).unwrap_or(&[]);
     let digests: Vec<String> = if originals.is_empty() {
         Vec::new()
@@ -267,8 +311,13 @@ fn build_messages(
         conversation.iter().map(|m| m.digest()).collect()
     };
 
-    let mut out: Vec<serde_json::Value> = Vec::new();
-    let mut intact = prefix_intact;
+    let mut plan: Vec<Piece> = Vec::new();
+    // A redaction is an edit the digests cannot show: a PAN inside a `thinking` block has
+    // no canonical form to redact, so the canonical message still matches and the
+    // original would be replayed with the PAN in it. Treating any redaction as an edit
+    // strips every thinking block instead, which is both what the policy requires
+    // (LQ-023/LQ-024, A-031) and what Anthropic's history-editing check requires.
+    let mut intact = prefix_intact && !original.is_some_and(|o| o.redactions_applied);
     let mut cursor = 0;
     let mut index = 0;
     while index < conversation.len() {
@@ -279,29 +328,44 @@ fn build_messages(
                     .is_some_and(|run| run == o.digests.as_slice())
         });
         if let Some((position, original)) = matched {
-            // An original skipped over was removed (by compression): what follows no
-            // longer has its exact history.
+            // An original skipped over was removed (by compression): the history is no
+            // longer the client's exact history.
             intact &= position == cursor;
-            let mut message = original.message.clone();
-            if !intact {
-                strip_thinking(&mut message);
-            }
-            if message_has_content(&message) {
-                push_merged(&mut out, message);
-            }
+            plan.push(Piece::Sent(position));
             cursor = position + 1;
             index += original.digests.len();
             continue;
         }
-        // Built from the canonical form, so from here on the history differs from what
-        // any replayed thinking block was produced against.
+        // Built from the canonical form, so the history differs from what any replayed
+        // thinking block was produced against.
         intact = intact && originals.is_empty();
-        if let Some(message) = canonical_message(conversation[index], &out) {
-            push_merged(&mut out, message);
-        }
+        plan.push(Piece::Rebuilt(index));
         index += 1;
     }
-    out
+
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    for piece in plan {
+        match piece {
+            Piece::Sent(position) => {
+                let mut message = originals[position].message.clone();
+                if !intact {
+                    strip_thinking(&mut message);
+                }
+                if message_has_content(&message) {
+                    push_merged(&mut out, message);
+                }
+            }
+            Piece::Rebuilt(index) => {
+                if let Some(message) = canonical_message(conversation[index], &out) {
+                    push_merged(&mut out, message);
+                }
+            }
+        }
+    }
+    BuiltMessages {
+        values: out,
+        intact,
+    }
 }
 
 /// Remove `thinking` / `redacted_thinking` blocks. Sent after a history edit they are a
@@ -880,6 +944,43 @@ pub fn thinks_by_default(native: &str) -> bool {
 /// The largest `max_tokens` Claude 5 models accept (128K, Anthropic's model reference).
 pub const CLAUDE_MAX_OUTPUT_TOKENS: u32 = 128_000;
 
+/// Anthropic's floor for `thinking.budget_tokens`. A smaller budget is a 400.
+pub const MIN_THINKING_BUDGET: u32 = 1024;
+
+/// Whether a Claude model predates extended thinking and so takes no `thinking` block at
+/// all (Anthropic introduced it with Claude 3.7).
+fn predates_extended_thinking(native: &str) -> bool {
+    claude_version(native).is_some_and(|version| version < (3, 7))
+}
+
+/// Whether `native` is the model the caller actually asked for, rather than one routing
+/// chose in its place. Compared bare, because the caller names it with a provider prefix
+/// (`anthropic/claude-opus-5-5`) and the adapter is given the provider-native id (LQ-001).
+fn is_the_requested_model(request: &NormalizedRequest, native: &str) -> bool {
+    request.model.rsplit('/').next() == Some(native)
+}
+
+/// Whether a `/v1/messages` client's own `thinking.budget_tokens` still fits the
+/// `max_tokens` the operator's clamp left — the condition under which [`build_body`]
+/// keeps the client's `thinking` as a budget rather than dropping it for the default
+/// allowance. [`crate::middleware::budget`] reserves against the same answer, so a
+/// request whose budget no longer fits is reserved with the allowance included.
+pub fn client_thinking_budget_fits(request: &NormalizedRequest) -> bool {
+    let max_tokens = u64::from(request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS));
+    let budget = request
+        .anthropic
+        .as_deref()
+        .and_then(|original| original.params.get("thinking"))
+        .and_then(|thinking| thinking.get("budget_tokens"))
+        .and_then(|budget| budget.as_u64());
+    match budget {
+        Some(budget) if budget >= max_tokens => max_tokens
+            .checked_sub(u64::from(MIN_THINKING_BUDGET))
+            .is_some_and(|fitted| fitted >= u64::from(MIN_THINKING_BUDGET)),
+        _ => true,
+    }
+}
+
 /// The Anthropic adapter.
 pub struct AnthropicProvider;
 
@@ -924,8 +1025,6 @@ impl Provider for AnthropicProvider {
         // The budget is lowered to fit rather than the operator's ceiling lifted; below
         // Anthropic's 1024 floor there is no budget that fits, so `thinking` is omitted
         // and the default allowance below applies instead.
-        const MIN_THINKING_BUDGET: u64 = 1024;
-        let mut thinking_omitted = false;
         if let (Some(max_tokens), Some(budget)) = (
             map.get("max_tokens").and_then(|v| v.as_u64()),
             map.get("thinking")
@@ -933,8 +1032,8 @@ impl Provider for AnthropicProvider {
                 .and_then(|v| v.as_u64()),
         ) {
             if budget >= max_tokens {
-                match max_tokens.checked_sub(MIN_THINKING_BUDGET) {
-                    Some(fitted) if fitted >= MIN_THINKING_BUDGET => {
+                match max_tokens.checked_sub(u64::from(MIN_THINKING_BUDGET)) {
+                    Some(fitted) if fitted >= u64::from(MIN_THINKING_BUDGET) => {
                         tracing::info!(
                             model = %native,
                             "thinking budget lowered to fit the request's max_tokens"
@@ -947,11 +1046,35 @@ impl Provider for AnthropicProvider {
                             "max_tokens leaves no room for a thinking budget; thinking omitted"
                         );
                         map.remove("thinking");
-                        thinking_omitted = true;
                     }
                 }
             }
         }
+        // The client configured `thinking` for the model it *named*. Routing may serve a
+        // different one, and `thinking` is not a parameter every Claude model accepts in
+        // every shape: `{"type": "adaptive"}` is the Claude 5 mode, and nothing before
+        // 3.7 takes a `thinking` block at all. Sent to a model that does not know it the
+        // request is a 400 — which ends the fallback chain, when on the requested model it
+        // would have worked. So a *substituted* model is served without the client's
+        // thinking configuration, and the default allowance below covers the reasoning
+        // budget instead. The requested model keeps the request exactly as sent even where
+        // the gateway cannot tell whether that model takes the mode: dropping it there
+        // would silently reduce reasoning the client asked for by name (CLAUDE.md: never
+        // silently downgrade; when unsure, keep the request as sent).
+        if map.contains_key("thinking")
+            && (predates_extended_thinking(native) || !is_the_requested_model(request, native))
+        {
+            tracing::info!(
+                model = %native,
+                "thinking omitted: not the model the client configured it for"
+            );
+            map.remove("thinking");
+        }
+        // Whether the client's own thinking configuration survived into the body. Every
+        // path that drops it — the clamp reconciliation above, a substituted model, a
+        // history that is no longer the client's (`build_body`) — lands here, so the
+        // allowance covers the thinking the model still does on its own.
+        let thinking_omitted = request.configures_thinking() && !map.contains_key("thinking");
         if thinks_by_default(native) && (!request.configures_thinking() || thinking_omitted) {
             if let Some(answer) = map.get("max_tokens").and_then(|v| v.as_u64()) {
                 let answer = answer.min(u64::from(u32::MAX)) as u32;
@@ -1752,6 +1875,151 @@ mod tests {
         let body = AnthropicProvider.build_body(&configured, "claude-haiku-5-5");
         assert_eq!(body["max_tokens"], 300);
         assert_eq!(body["thinking"]["type"], "adaptive");
+    }
+
+    /// The digest gate is the only thing between a `redact_pii` policy and the client's
+    /// own unredacted blocks: `AnthropicOriginal` holds a `/v1/messages` request's
+    /// messages byte-for-byte and they are replayed upstream wherever a message's digest
+    /// still matches. Redaction rewrites the canonical message, the digest stops
+    /// matching, and the turn is rebuilt from the redacted form — but nothing used to
+    /// pin that, so a `#[serde(skip)]` field on `Message`, a `digest()` over text alone
+    /// or a looser run match in `build_messages` would send the PAN upstream with all
+    /// 1374 lib tests green (A-031, LQ-023/LQ-024).
+    #[test]
+    fn a031_a_redacted_tool_block_is_rebuilt_rather_than_replayed_as_sent() {
+        const PAN: &str = "4111 1111 1111 1111";
+        let sent = serde_json::json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 1024,
+            "system": "You are a payments assistant.",
+            "tools": [{"name": "charge", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "user", "content": "charge this card"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "charge",
+                     "input": {"content": format!("card {PAN}")}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1",
+                     "content": format!("charged card {PAN}")}
+                ]}
+            ]
+        });
+        let normalize = |body: &serde_json::Value| {
+            serde_json::from_value::<crate::routes::anthropic_compat::AnthropicRequest>(
+                body.clone(),
+            )
+            .unwrap()
+            .normalize()
+        };
+
+        // Nothing redacted: the client's own blocks are what goes upstream.
+        let request = normalize(&sent);
+        let verbatim = AnthropicProvider.build_body(&request, "claude-sonnet-5-5");
+        assert_eq!(verbatim["messages"], sent["messages"]);
+        assert_eq!(verbatim["system"], sent["system"]);
+
+        // Redacted: every copy of the PAN is gone from the body, including the one in the
+        // `tool_use` input and the one in the `tool_result`.
+        let mut request = normalize(&sent);
+        assert!(crate::engine::pii::redact_request_pii(&mut request) >= 2);
+        let body = AnthropicProvider.build_body(&request, "claude-sonnet-5-5");
+        let wire = serde_json::to_string(&body).unwrap();
+        assert!(!wire.contains("4111"), "{wire}");
+        assert!(wire.contains("REDACTED"), "{wire}");
+    }
+
+    /// The same gate on the `system` block: a redacted system prompt is rebuilt, not
+    /// replayed from `AnthropicOriginal::system`.
+    #[test]
+    fn a031_a_redacted_system_prompt_is_rebuilt_rather_than_replayed_as_sent() {
+        let sent = serde_json::json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 1024,
+            "system": [{"type": "text", "text": "The operator is ops@example.com."}],
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        let normalize = |body: &serde_json::Value| {
+            serde_json::from_value::<crate::routes::anthropic_compat::AnthropicRequest>(
+                body.clone(),
+            )
+            .unwrap()
+            .normalize()
+        };
+        assert_eq!(
+            AnthropicProvider.build_body(&normalize(&sent), "claude-sonnet-5-5")["system"],
+            sent["system"]
+        );
+
+        let mut request = normalize(&sent);
+        assert!(crate::engine::pii::redact_request_pii(&mut request) >= 1);
+        let body = AnthropicProvider.build_body(&request, "claude-sonnet-5-5");
+        let wire = serde_json::to_string(&body).unwrap();
+        assert!(!wire.contains("ops@example.com"), "{wire}");
+        assert!(wire.contains("REDACTED"), "{wire}");
+    }
+
+    /// A client configures `thinking` for the model it *named*. Routing may serve a
+    /// different one, and `{"type": "adaptive"}` is the Claude 5 mode — sent to a model
+    /// that predates it the request is a 400 that ends the fallback chain, when on the
+    /// requested model it would have worked.
+    #[test]
+    fn lq035_a_substituted_model_is_not_sent_the_clients_thinking_configuration() {
+        let request = NormalizedRequest {
+            max_tokens: Some(2048),
+            anthropic: Some(Box::new(AnthropicOriginal {
+                params: [(
+                    "thinking".to_string(),
+                    serde_json::json!({"type": "adaptive"}),
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            })),
+            ..NormalizedRequest::simple("anthropic/claude-opus-5-5", "hi")
+        };
+        // The model the client named keeps the request exactly as sent.
+        let body = AnthropicProvider.build_body(&request, "claude-opus-5-5");
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert_eq!(body["max_tokens"], 2048);
+
+        // Anything routing substituted is served without it, and the default allowance
+        // covers the reasoning budget instead.
+        for substituted in ["claude-haiku-4-5", "claude-sonnet-4-6", "claude-haiku-5-5"] {
+            let body = AnthropicProvider.build_body(&request, substituted);
+            assert!(body.get("thinking").is_none(), "{substituted}: {body}");
+        }
+        // Claude 5 thinks anyway, so it gets the room; a pre-5 model does not think.
+        assert_eq!(
+            AnthropicProvider.build_body(&request, "claude-haiku-5-5")["max_tokens"],
+            2048 + u64::from(super::super::REASONING_ALLOWANCE_TOKENS)
+        );
+        assert_eq!(
+            AnthropicProvider.build_body(&request, "claude-sonnet-4-6")["max_tokens"],
+            2048
+        );
+    }
+
+    /// Nothing before Claude 3.7 takes a `thinking` block at all.
+    #[test]
+    fn lq035_a_model_predating_extended_thinking_is_never_sent_thinking() {
+        let request = NormalizedRequest {
+            max_tokens: Some(512),
+            anthropic: Some(Box::new(AnthropicOriginal {
+                params: [(
+                    "thinking".to_string(),
+                    serde_json::json!({"type": "enabled", "budget_tokens": 2048}),
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            })),
+            ..NormalizedRequest::simple("anthropic/claude-3-5-sonnet-20241022", "hi")
+        };
+        assert!(AnthropicProvider
+            .build_body(&request, "claude-3-5-sonnet-20241022")
+            .get("thinking")
+            .is_none());
     }
 
     #[test]
