@@ -40,7 +40,10 @@ use uuid::Uuid;
 ///
 /// What is shared process-wide is the *work*, not the pool: migrations and partition
 /// maintenance run once ([`SCHEMA_READY`]) instead of once per test, and each pool holds at
-/// most two connections and none while idle, so a whole suite's worth of concurrent tests
+/// most four connections and none while idle — four because
+/// `a008_turning_reveal_off_during_an_in_flight_create_leaves_no_copy` needs three at the
+/// same time (an open transaction, a statement queued behind its lock, and the query
+/// watching them) — so a whole suite's worth of concurrent tests
 /// fits well inside the ceiling of either CI's Postgres (`.gitlab-ci.yml` and
 /// `.github/workflows/ci.yml` both raise it; the GitHub runner's default is 100 — track R
 /// review round 1).

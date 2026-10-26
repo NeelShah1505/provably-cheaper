@@ -541,8 +541,9 @@ impl Planner<'_> {
     /// incident into an outright outage for the customer — and, for a named model whose
     /// substitutes are all on the same downed provider, into an error the client cannot
     /// act on (LQ-004, `lq004_the_fallback_chain_never_ends_on_a_named_model_...`). The
-    /// call is then attempted, rationed to one in flight by
-    /// [`HealthBook::claim_last_resort_probe`] and with no retries, so a provider that is
+    /// call is then attempted, rationed to one call per probe interval (20s) on that
+    /// credential by [`HealthBook::claim_last_resort_probe`] — whatever that call's own
+    /// outcome — and with no retries, so a provider that is
     /// already down is probed rather than hammered (track R review round 1).
     fn plan_or_last_resort(
         &self,
@@ -759,15 +760,26 @@ impl Planner<'_> {
             // not named here (a future `Unreachable` variant, `NotChat`) must substitute
             // instead of being dispatched (track R review round 1).
             use reachability::Unreachable;
-            let passthroughable = [
-                Unreachable::NotListedByProvider,
-                Unreachable::Unpriced,
-                Unreachable::Retired,
-            ];
+            //
+            // `Unreachable::Retired` covers two different situations, because
+            // `reachability` produces it from `!is_active` alone: a provider retirement
+            // (RETIRED_MODEL_IDS, which every loader forces inactive) and a catalogue row
+            // an operator deliberately deactivated. A caller may still name a model its
+            // provider retired — legacy `router::passthrough_capped` serves it, so the
+            // client sees the provider's own 404 rather than a silent substitute (A-029).
+            // A row an operator switched off (a wrong price, a vendor withdrawing it) is
+            // different: brief behaviour (d) says an inactive row is priced but never
+            // dispatched, and serving it would pay the real price and meter the stale one,
+            // so v2 substitutes like for like instead (track R review round 2).
+            let passthroughable = |reason: Unreachable| match reason {
+                Unreachable::NotListedByProvider | Unreachable::Unpriced => true,
+                Unreachable::Retired => RETIRED_MODEL_IDS.contains(&named.model_id.as_str()),
+                _ => false,
+            };
             if !Unreachable::ORDER
                 .into_iter()
                 .filter(|reason| reasons.contains(*reason))
-                .all(|reason| passthroughable.contains(&reason))
+                .all(passthroughable)
             {
                 return Ok(None);
             }
@@ -906,7 +918,8 @@ const MAX_SUBSTITUTE_ALTERNATES: usize = 2;
 /// returns an error with nothing attempted — the client cannot tell a dead provider from
 /// a gateway that refused to try, and a named model whose like-for-like substitutes are
 /// all on the same provider gets no answer at all (LQ-004). One attempt is made instead,
-/// rationed to one in flight by [`HealthBook::claim_last_resort_probe`] and given no
+/// rationed by [`HealthBook::claim_last_resort_probe`] to one call per probe interval
+/// (20s) on that credential, whatever that call's own outcome, and given no
 /// retries, and a `Retry-After` cooldown is still obeyed (track R review round 1).
 fn breaker_bypassed(state: &AppState, ctx: &RouteContext, plan: &RoutePlan) -> bool {
     let now = Instant::now();
@@ -1004,6 +1017,25 @@ pub fn route_request(
                     }
                 }
             }
+            // The caller named a model this deployment prices, and `named_model_route`
+            // could neither serve it nor find a reachable like-for-like substitute, so the
+            // generic plan below is a downgrade nobody chose: an outage or a credential gap
+            // forced it, and it claims no savings and carries no savings fee, exactly as
+            // the substitution branch does. Without this the savings share was invoiced on
+            // an outage downgrade the response itself reported as `x-aegis-degraded`
+            // (LQ-004, A-020; track R review round 2).
+            //
+            // A named model that *was* servable and was planned around by a cheaper equal
+            // is not this case: `objective_for` pins `epsilon` and `max_ability_drop` to
+            // zero, so such a plan meets the bar and carries `degraded == false`, and the
+            // measured savings story for named-model traffic is unchanged.
+            let named_floor =
+                !is_virtual_model(&request.model) && planner.pricing.get(&request.model).is_some();
+            let forced_downgrade = |plan: &RoutePlan, last_resort: bool| {
+                named_floor
+                    && (plan.degraded || last_resort)
+                    && plan.primary.model_id != request.model
+            };
             match planner.plan_or_last_resort(request, mode, tier_ceiling, &|_| true) {
                 Ok((plan, last_resort)) => {
                     if last_resort {
@@ -1019,6 +1051,7 @@ pub fn route_request(
                         ));
                     }
                     Ok(Route {
+                        forced_substitution: forced_downgrade(&plan, last_resort),
                         plan,
                         exact: false,
                         scored: true,
@@ -1026,7 +1059,6 @@ pub fn route_request(
                         mode,
                         tier_ceiling,
                         notes,
-                        forced_substitution: false,
                     })
                 }
                 Err(PlanError::NoCapableModel) => {
@@ -1063,6 +1095,9 @@ pub fn route_request(
                         .plan(&compacted, mode, tier_ceiling, &fits_compacted)
                         .map_err(|_| context_too_large(tokens, request.max_tokens, window))?;
                     Ok(Route {
+                        // The compacted re-plan is still a plan over what is left, so a
+                        // named model it could not serve is the same forced downgrade.
+                        forced_substitution: forced_downgrade(&plan, false),
                         plan,
                         exact: false,
                         scored: true,
@@ -1070,7 +1105,6 @@ pub fn route_request(
                         mode,
                         tier_ceiling,
                         notes,
-                        forced_substitution: false,
                     })
                 }
             }
@@ -1987,12 +2021,18 @@ pub async fn execute(
     // `anthropic/claude-haiku-4-5-20251001` and reported no cache or compression saving
     // at all for it (track R review round 1).
     let served_pricing = pricing.billing_row(&served_model);
+    // Priced on `tokens`, the same total the bill uses, not on the served answer alone:
+    // an escalated request's earlier attempts are billed (and their cached reads
+    // discounted), so pricing the cache component on `answer.tokens` reported $0 of cache
+    // discount for a discount the customer was charged for, and the residual moved
+    // silently into `routing_savings_mc`. The legacy path prices on the full `tokens`
+    // (`openai_compat`); this was a v2 divergence (track R review round 2).
     let cache_savings_raw = served_pricing
-        .map(|m| m.cache_discount_of(&answer.tokens))
+        .map(|m| m.cache_discount_of(&tokens))
         .unwrap_or(MicroCents::ZERO);
     let compression_estimate = served_pricing
         .map(|m| {
-            let (input_rate, _) = m.rates_for(answer.tokens.total_input());
+            let (input_rate, _) = m.rates_for(tokens.total_input());
             MicroCents::cost_for_tokens(input_rate, fitted.tokens_saved())
         })
         .unwrap_or(MicroCents::ZERO);
@@ -2574,6 +2614,13 @@ pub struct PlannedStream {
     pub affinity_key: Option<String>,
     pub affinity: Option<Affinity>,
     pub deadline: Deadline,
+    /// What is left of the organisation's budget, from the same reservation the
+    /// non-streaming path threads through `execute_with_headroom`. The planner steers to a
+    /// model whose expected cost fits it, so a stream close to a hard cap is routed
+    /// cheaper instead of being planned as if the budget were unlimited and then refused
+    /// with a 402 (stage 1: "never exceed the budget headroom"; track R review round 2 —
+    /// legacy streaming passes `None`, so this is the one place the two paths differ).
+    pub budget_headroom_mc: Option<i64>,
 }
 
 /// Regret, PII redaction, routing context and the plan for a streaming request — the same
@@ -2583,6 +2630,7 @@ pub async fn plan_stream(
     auth: &AuthContext,
     mut request: NormalizedRequest,
     hint: RoutingHint,
+    budget_headroom_mc: Option<i64>,
 ) -> Result<PlannedStream> {
     let started = Instant::now();
     let deadline = Deadline::new(&state.config);
@@ -2600,7 +2648,7 @@ pub async fn plan_stream(
             auth,
             ctx: &ctx,
             pricing: &pricing,
-            headroom_mc: None,
+            headroom_mc: budget_headroom_mc,
             affinity: affinity.clone(),
         };
         route_request(&planner, &request, hint)?
@@ -2617,6 +2665,7 @@ pub async fn plan_stream(
         affinity_key,
         affinity,
         deadline,
+        budget_headroom_mc,
     })
 }
 
@@ -2724,6 +2773,7 @@ pub async fn open_planned(
         redact_pii,
         affinity,
         deadline,
+        budget_headroom_mc,
         ..
     } = planned;
     let planner = Planner {
@@ -2731,7 +2781,7 @@ pub async fn open_planned(
         auth,
         ctx: &ctx,
         pricing: &pricing,
-        headroom_mc: None,
+        headroom_mc: budget_headroom_mc,
         affinity,
     };
     let fitted = fit(&planner, request, &mut route)?;
@@ -3251,10 +3301,11 @@ pub async fn stream_chat(
     hint: RoutingHint,
     reservation: budget::Reservation,
     choice: StrategyChoice,
+    budget_headroom_mc: Option<i64>,
 ) -> Result<axum::response::Response> {
     use crate::routes::openai_compat::{serve_openai_stream, stream_cache_lookup, StreamLookup};
 
-    let planned = match plan_stream(state, auth, request, hint).await {
+    let planned = match plan_stream(state, auth, request, hint, budget_headroom_mc).await {
         Ok(planned) => planned,
         Err(e) => {
             reservation.release(state.store.as_ref()).await;

@@ -324,7 +324,7 @@ async fn handle_messages(
     }
 
     if request.stream {
-        return stream_messages(state, &auth_context, request, hint, reservation).await;
+        return stream_messages(state, &auth_context, request, hint, reservation, headroom).await;
     }
 
     // [5]-[9] The same pipeline as the OpenAI endpoint.
@@ -563,6 +563,10 @@ async fn stream_messages(
     request: NormalizedRequest,
     hint: RoutingHint,
     reservation: crate::middleware::budget::Reservation,
+    // The reservation's remaining headroom, as the non-streaming path passes it to
+    // `execute_with_headroom`; routing v2 plans a stream within it (track R review round
+    // 2). The legacy branch ignores it, as it did before.
+    headroom: Option<i64>,
 ) -> Result<Response> {
     // A-051: the free-tier monthly allowance holds on `/v1/messages` streams too; only the
     // non-streaming OpenAI path used to check it.
@@ -573,7 +577,16 @@ async fn stream_messages(
     let choice =
         crate::routes::pipeline_v2::choose_strategy(&state.config, auth_context.org_id, &request);
     if choice.serve_v2 {
-        return stream_messages_v2(state, auth_context, request, hint, reservation, choice).await;
+        return stream_messages_v2(
+            state,
+            auth_context,
+            request,
+            hint,
+            reservation,
+            choice,
+            headroom,
+        )
+        .await;
     }
     legacy_stream_messages(state, auth_context, request, hint, reservation, choice).await
 }
@@ -697,11 +710,12 @@ async fn stream_messages_v2(
     hint: RoutingHint,
     reservation: crate::middleware::budget::Reservation,
     choice: crate::routes::pipeline_v2::StrategyChoice,
+    headroom: Option<i64>,
 ) -> Result<Response> {
     use crate::routes::openai_compat::StreamLookup;
     use crate::routes::pipeline_v2::{open_planned, plan_stream};
 
-    let planned = match plan_stream(state, auth_context, request, hint).await {
+    let planned = match plan_stream(state, auth_context, request, hint, headroom).await {
         Ok(planned) => planned,
         Err(e) => {
             reservation.release(state.store.as_ref()).await;
@@ -1501,7 +1515,7 @@ mod tests {
             stream: true,
             ..NormalizedRequest::simple("mock/mock-unpriced", "hello")
         };
-        match stream_messages(&state, &auth, request, RoutingHint::Auto, reservation).await {
+        match stream_messages(&state, &auth, request, RoutingHint::Auto, reservation, None).await {
             Err(crate::error::AegisError::ModelNotAllowed(_)) => {}
             Err(other) => panic!("refused for the wrong reason: {other:?}"),
             Ok(_) => panic!("the stream was opened"),

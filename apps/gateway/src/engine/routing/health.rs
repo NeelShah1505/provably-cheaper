@@ -57,6 +57,17 @@ struct State {
     opens: u32,
     open_until: Option<Instant>,
     probe_lease_until: Option<Instant>,
+    /// The last-resort bypass's own ration, held by
+    /// [`HealthBook::claim_last_resort_probe`] and read by nothing else.
+    ///
+    /// It cannot share `probe_lease_until`, because [`HealthBook::record`] must clear that
+    /// one whenever the circuit (re)opens — a stale lease would otherwise hold off
+    /// [`HealthBook::admit`]'s first real half-open probe for up to `PROBE_LEASE`. On the
+    /// bypass path the circuit is already open and every error clears the lease, so a
+    /// shared field re-armed the bypass on each failure and the ration became "one call in
+    /// flight" instead of one per interval: at 100 rps that is 100 calls/s into a provider
+    /// known to be down (track R review round 2).
+    last_resort_until: Option<Instant>,
     cooldown_until: Option<Instant>,
 }
 
@@ -101,10 +112,16 @@ impl HealthBook {
     /// [`HealthBook::admit`] answers `Rejected` for the whole open window, which is
     /// exactly the state a last-resort call is in: there is no other model the caller may
     /// use, so refusing before trying turns one provider's incident into an outage
-    /// (CLAUDE.md rule 4, LQ-004). This admits one such call at a time — the same lease
-    /// `admit`'s half-open arm takes, so 50 concurrent requests make one upstream call and
-    /// 49 fast refusals rather than 50 x (1 + retries) calls into a provider that is
-    /// already down (track R review round 1).
+    /// (CLAUDE.md rule 4, LQ-004). This admits one such call per `PROBE_LEASE` (20s) on
+    /// that credential, whatever the probe's own outcome: 50 concurrent requests, and
+    /// sustained load at any rate, make one upstream call and refuse the rest fast, rather
+    /// than 50 x (1 + retries) calls into a provider that is already down (track R review
+    /// rounds 1 and 2). Within one request it also means a second candidate on the same
+    /// downed provider is refused instead of making its own call.
+    ///
+    /// The ration is its own field, not `admit`'s probe lease: [`HealthBook::record`]
+    /// clears that lease every time the circuit reopens, which on this path is every failed
+    /// probe, so sharing it meant each failure re-armed the bypass immediately.
     ///
     /// A cooldown is still honoured: it comes from the provider's own 429 `Retry-After`,
     /// which is an instruction, not a guess about the provider's health.
@@ -116,9 +133,13 @@ impl HealthBook {
         if state.cooldown_until.is_some_and(|until| now < until) {
             return false;
         }
+        if state.last_resort_until.is_some_and(|until| now < until) {
+            return false;
+        }
         if state.probe_lease_until.is_some_and(|lease| now < lease) {
             return false;
         }
+        state.last_resort_until = Some(now + PROBE_LEASE);
         state.probe_lease_until = Some(now + PROBE_LEASE);
         true
     }
@@ -294,6 +315,47 @@ mod tests {
         );
         let after_lease = during_open + PROBE_LEASE + Duration::from_millis(1);
         assert!(book.claim_last_resort_probe("google", "pool", after_lease));
+    }
+
+    #[test]
+    fn a_last_resort_probe_that_fails_does_not_re_arm_the_bypass_until_its_lease_expires() {
+        // Track R review round 2: `record`'s ProviderError arm clears `probe_lease_until`
+        // whenever the circuit reopens, which on this path is every failed probe. While the
+        // bypass shared that field, each failure re-armed it, so sustained load made one
+        // upstream call per request into a provider already known to be down.
+        let book = HealthBook::new();
+        let t = Instant::now();
+        for _ in 0..OPEN_AFTER {
+            book.record("openai", "pool", CallOutcome::ProviderError, t);
+        }
+        let during_open = t + Duration::from_secs(1);
+        assert!(book.claim_last_resort_probe("openai", "pool", during_open));
+        book.record("openai", "pool", CallOutcome::ProviderError, during_open);
+        assert!(
+            !book.claim_last_resort_probe("openai", "pool", during_open + Duration::from_millis(1)),
+            "the next request must be refused, not sent to the provider that just failed"
+        );
+        let after_lease = during_open + PROBE_LEASE + Duration::from_millis(1);
+        assert!(
+            book.claim_last_resort_probe("openai", "pool", after_lease),
+            "one probe per lease interval is still allowed"
+        );
+    }
+
+    #[test]
+    fn a_recovered_provider_releases_the_last_resort_ration() {
+        let book = HealthBook::new();
+        let t = Instant::now();
+        for _ in 0..OPEN_AFTER {
+            book.record("groq", "pool", CallOutcome::ProviderError, t);
+        }
+        let during_open = t + Duration::from_secs(1);
+        assert!(book.claim_last_resort_probe("groq", "pool", during_open));
+        book.record("groq", "pool", CallOutcome::Success, during_open);
+        assert!(
+            book.claim_last_resort_probe("groq", "pool", during_open + Duration::from_millis(1)),
+            "a success clears the circuit, so nothing is being rationed any more"
+        );
     }
 
     #[test]

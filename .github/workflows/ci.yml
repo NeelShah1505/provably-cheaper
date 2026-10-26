@@ -84,8 +84,11 @@ jobs:
       # A service container's command cannot be overridden in workflow syntax, so the
       # ceiling `.gitlab-ci.yml` sets with `-c max_connections=500` is applied here after
       # the container is up. Best effort: the suite also fits inside the default 100 now
-      # that each test pool holds at most two connections (track R review round 1), so a
-      # failure here must not fail the job.
+      # that each test pool holds at most four connections and none while idle (four, not
+      # two, because a008_turning_reveal_off_during_an_in_flight_create_leaves_no_copy
+      # holds three at once: an open transaction, a statement queued on its lock, and the
+      # query watching them — track R review rounds 1 and 2), so a failure here must not
+      # fail the job.
       - name: Raise the test Postgres connection ceiling
         continue-on-error: true
         run: |

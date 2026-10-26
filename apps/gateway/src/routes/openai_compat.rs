@@ -2852,7 +2852,7 @@ async fn handle_chat(
     );
 
     if request.stream {
-        return stream_chat(state, &auth_context, request, hint, reservation).await;
+        return stream_chat(state, &auth_context, request, hint, reservation, headroom).await;
     }
 
     // ---- [5]-[9] Pipeline --------------------------------------------------------
@@ -2941,6 +2941,11 @@ async fn stream_chat(
     request: NormalizedRequest,
     hint: RoutingHint,
     reservation: budget::Reservation,
+    // Budget headroom from the reservation, as the non-streaming branch passes it to
+    // `execute_with_headroom`: routing v2 steers a stream near a hard cap to a model whose
+    // expected cost fits, rather than planning as if the budget were unlimited (track R
+    // review round 2). The legacy branch below ignores it, exactly as before.
+    headroom: Option<i64>,
 ) -> Result<Response> {
     // A-051: the free-tier monthly allowance holds on streams too. It was checked only in
     // `execute_with_headroom`, so a Free organisation past its allowance kept being served
@@ -2959,6 +2964,7 @@ async fn stream_chat(
             hint,
             reservation,
             choice,
+            headroom,
         )
         .await;
     }
@@ -5006,7 +5012,7 @@ mod tests {
             stream: true,
             ..NormalizedRequest::simple("mock/mock-unpriced", "hello")
         };
-        match stream_chat(&state, &auth, request, RoutingHint::Auto, reservation).await {
+        match stream_chat(&state, &auth, request, RoutingHint::Auto, reservation, None).await {
             Err(AegisError::ModelNotAllowed(_)) => {}
             Err(other) => panic!("refused for the wrong reason: {other:?}"),
             Ok(_) => panic!("the stream was opened"),
