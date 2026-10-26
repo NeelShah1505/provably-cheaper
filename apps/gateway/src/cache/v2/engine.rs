@@ -109,15 +109,21 @@ fn epoch_key(org_id: Uuid) -> String {
 /// request where a read would do. Only `bump_epoch` needs `INCRBY`, and that creates the
 /// key on its first use anyway, so nothing is lost (track R review round 3).
 ///
-/// A store that cannot answer yields epoch 0: a cache is best-effort, and the
-/// alternative — failing the request — would turn a Redis blip into an outage.
-pub async fn read_epoch(state: &AppState, org_id: Uuid) -> u64 {
+/// An absent key is epoch 0, the pre-purge namespace, and that is correct: an
+/// organisation that has never purged has never left it. A store that cannot *answer* is
+/// different and yields `None`, which switches the cache off for this request
+/// (`skip_epoch_unavailable`): defaulting to 0 moved the keys into the one namespace that
+/// a purge was meant to leave behind, and `purge_org` explicitly tolerates failing to
+/// delete the content it orphaned (it answers 207 with `failed_tiers`), so a purged answer
+/// could be served after an eviction or a Redis blip. CLAUDE.md rule 4 — when unsure, skip
+/// the cache — and the cost is one provider call (track R review round 3).
+pub async fn read_epoch(state: &AppState, org_id: Uuid) -> Option<u64> {
     match state.store.get(&epoch_key(org_id)).await {
-        Ok(Some(value)) => value.trim().parse::<i64>().unwrap_or(0).max(0) as u64,
-        Ok(None) => 0,
+        Ok(Some(value)) => Some(value.trim().parse::<i64>().unwrap_or(0).max(0) as u64),
+        Ok(None) => Some(0),
         Err(e) => {
-            tracing::debug!(%org_id, error = %e, "cache v2 epoch unreadable, using 0");
-            0
+            tracing::warn!(%org_id, error = %e, "cache v2 epoch unreadable; cache skipped");
+            None
         }
     }
 }
@@ -350,7 +356,15 @@ pub async fn decide(
             semantic,
             ttl,
         } => {
-            let epoch = read_epoch(state, auth.org_id).await;
+            let Some(epoch) = read_epoch(state, auth.org_id).await else {
+                return Decided {
+                    epoch: 0,
+                    control,
+                    allowed: None,
+                    skipped: Some(rules::NoCache::EpochUnavailable),
+                    embedding: None,
+                };
+            };
             let exact = Fingerprint::v2(&key::exact_key(auth.org_id, epoch, &scope, request));
             // The semantic tier is a Pro/Enterprise feature, judged on the effective plan
             // as every plan gate is (`Config::effective_plan`): free-tier traffic already
@@ -832,6 +846,7 @@ fn skip_label(reason: rules::NoCache) -> &'static str {
         rules::NoCache::Creative => "skip_creative",
         rules::NoCache::TimeSensitive => "skip_time_sensitive",
         rules::NoCache::PersonalWithoutUser => "skip_personal_without_user",
+        rules::NoCache::EpochUnavailable => "skip_epoch_unavailable",
     }
 }
 

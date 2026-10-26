@@ -31,6 +31,10 @@ pub enum NoCache {
     TimeSensitive,
     /// Personal, and no user identity to scope it to.
     PersonalWithoutUser,
+    /// The organisation's cache epoch could not be read, so the key this request would
+    /// compute is known to be wrong. Decided in [`super::engine::decide`] rather than
+    /// here, because it is a property of the store and not of the request.
+    EpochUnavailable,
 }
 
 /// The cache decision for one request.

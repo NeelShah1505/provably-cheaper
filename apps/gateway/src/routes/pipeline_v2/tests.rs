@@ -2145,6 +2145,111 @@ async fn a_refusal_is_never_stored() {
     );
 }
 
+/// A store that answers every read but refuses the cache epoch key, to stand in for a
+/// Redis blip or an eviction of a key written with no TTL under `allkeys-lru`.
+struct EpochUnreadableStore {
+    inner: crate::store::MemoryStore,
+}
+
+#[async_trait::async_trait]
+impl crate::store::KvStore for EpochUnreadableStore {
+    async fn get(&self, key: &str) -> crate::error::Result<Option<String>> {
+        if key.starts_with("aegis:cache-v2-epoch:") {
+            return Err(crate::error::AegisError::Store("redis is away".into()));
+        }
+        self.inner.get(key).await
+    }
+    async fn set_ex(
+        &self,
+        key: &str,
+        value: &str,
+        ttl: std::time::Duration,
+    ) -> crate::error::Result<()> {
+        self.inner.set_ex(key, value, ttl).await
+    }
+    async fn del(&self, key: &str) -> crate::error::Result<bool> {
+        self.inner.del(key).await
+    }
+    async fn del_prefix(&self, prefix: &str) -> crate::error::Result<u64> {
+        self.inner.del_prefix(prefix).await
+    }
+    async fn incr_by(
+        &self,
+        key: &str,
+        by: i64,
+        ttl: Option<std::time::Duration>,
+    ) -> crate::error::Result<i64> {
+        self.inner.incr_by(key, by, ttl).await
+    }
+    async fn rate_limit(
+        &self,
+        key: &str,
+        limit: u32,
+        window: std::time::Duration,
+    ) -> crate::error::Result<crate::store::RateLimitOutcome> {
+        self.inner.rate_limit(key, limit, window).await
+    }
+    async fn stream_append(
+        &self,
+        stream: &str,
+        payload: &str,
+        max_len: usize,
+    ) -> crate::error::Result<String> {
+        self.inner.stream_append(stream, payload, max_len).await
+    }
+    async fn stream_read(
+        &self,
+        stream: &str,
+        after: &str,
+        count: usize,
+    ) -> crate::error::Result<Vec<crate::store::StreamEntry>> {
+        self.inner.stream_read(stream, after, count).await
+    }
+    async fn ping(&self) -> crate::error::Result<()> {
+        self.inner.ping().await
+    }
+    fn backend_name(&self) -> &'static str {
+        "memory"
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_cache_epoch_skips_the_cache_rather_than_reading_the_old_namespace() {
+    // Track R review round 3 (both lenses), CLAUDE.md rule 4. `read_epoch` used to answer
+    // 0 on a store error, which is not "no epoch" but *the pre-purge namespace*: after a
+    // purge that bumped the epoch and failed to delete the durable rows (a 207 with
+    // `failed_tiers`), a later Redis blip or an eviction of the no-TTL epoch key put every
+    // key back where the purged content still lives. An unreadable epoch now switches the
+    // cache off for that request: the key being computed is known to be wrong, and one
+    // provider call is the cheaper mistake.
+    let live = Live::new(PriceSheet::Production20261025);
+    let live = Live {
+        state: AppState {
+            store: Arc::new(EpochUnreadableStore {
+                inner: crate::store::MemoryStore::new(),
+            }),
+            ..live.state.clone()
+        },
+        ..live
+    };
+    let (token, _) = live.key("pro");
+
+    for attempt in 1..=2 {
+        let response = live.chat(&token, "auto", STABLE).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            cache_header(&response),
+            Some("skipped"),
+            "attempt {attempt}: neither read nor written under a guessed epoch"
+        );
+    }
+    assert_eq!(
+        live.calls().len(),
+        2,
+        "the repeat really did reach a provider"
+    );
+}
+
 #[tokio::test]
 async fn no_cache_skips_the_lookup_but_still_stores_while_no_store_does_neither() {
     // LQ-022: the live QA had no way to ask one request for a fresh answer.
