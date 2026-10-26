@@ -185,10 +185,10 @@ fn tool_config(choice: Option<&serde_json::Value>) -> Option<serde_json::Value> 
             "none" => serde_json::json!({"mode": "NONE"}),
             _ => serde_json::json!({"mode": "AUTO"}),
         },
-        named => match named.pointer("/function/name").and_then(|n| n.as_str()) {
-            Some(name) => serde_json::json!({"mode": "ANY", "allowedFunctionNames": [name]}),
-            None => return None,
-        },
+        named => {
+            let name = named.pointer("/function/name").and_then(|n| n.as_str())?;
+            serde_json::json!({"mode": "ANY", "allowedFunctionNames": [name]})
+        }
     };
     Some(serde_json::json!({ "functionCallingConfig": config }))
 }
