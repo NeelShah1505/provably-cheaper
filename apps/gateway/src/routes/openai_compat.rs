@@ -1457,6 +1457,14 @@ pub(crate) struct OrgReach {
     /// clear the one it disproves: under `pool` a mark names one pooled key, and a model
     /// is in `evidence.unavailable` only once every pooled key has been told.
     pub marks: std::collections::HashSet<String>,
+    /// Whether the credentials lookup actually answered.
+    ///
+    /// `false` means the reach is *unknown*, not "no own keys": no database is configured,
+    /// or the query failed. A check that refuses a request because the org has no key of
+    /// its own must not fire on an unknown reach — that turns a brief Postgres hiccup into
+    /// a permanent-sounding refusal of a request the gateway could have served (CLAUDE.md:
+    /// when unsure, keep the requested model).
+    pub credentials_known: bool,
 }
 
 impl Default for OrgReach {
@@ -1468,6 +1476,7 @@ impl Default for OrgReach {
             scope: "pool".to_string(),
             evidence: Default::default(),
             marks: Default::default(),
+            credentials_known: false,
         }
     }
 }
@@ -1511,9 +1520,20 @@ fn pooled_key_fingerprints(
 pub(crate) async fn load_org_reach(state: &AppState, org_id: Uuid, plan: &str) -> OrgReach {
     let mut org_providers = std::collections::HashSet::new();
     let mut evidence = crate::engine::reachability::Evidence::default();
+    let mut credentials_known = false;
     if let Some(pool) = state.db.as_ref() {
-        if let Ok(creds) = crate::db::repo::list_credentials(pool, org_id).await {
-            org_providers.extend(creds.into_iter().map(|c| c.provider));
+        match crate::db::repo::list_credentials(pool, org_id).await {
+            Ok(creds) => {
+                credentials_known = true;
+                org_providers.extend(creds.into_iter().map(|c| c.provider));
+            }
+            // An empty set now means "we do not know", not "the org has none": a caller
+            // that refuses on the absence of an own key must not refuse on this.
+            Err(e) => tracing::warn!(
+                org_id = %org_id,
+                error = %e,
+                "credentials could not be read; the org's reach is unknown"
+            ),
         }
         if !org_providers.is_empty() {
             match crate::db::repo::list_provider_model_discovery(pool, org_id).await {
@@ -1563,6 +1583,7 @@ pub(crate) async fn load_org_reach(state: &AppState, org_id: Uuid, plan: &str) -
         scope,
         evidence,
         marks,
+        credentials_known,
     }
 }
 

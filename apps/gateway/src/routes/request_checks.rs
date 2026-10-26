@@ -131,6 +131,13 @@ fn own_google_key_may_serve(
     pricing: &PricingTable,
     model: &str,
 ) -> bool {
+    // An unknown reach is not a known-pooled reach: the credentials lookup did not answer
+    // (no database, or a failed query), so whether the org has its own Google key is not
+    // known and the request goes upstream, where a 404 decides. Refusing here would turn a
+    // Postgres hiccup into a 410 naming a replacement the caller never asked for.
+    if !reach.credentials_known {
+        return true;
+    }
     let byok_google = reach.scope.starts_with("byok:")
         && reach
             .configured_providers
@@ -263,6 +270,7 @@ mod tests {
         let mut reach = OrgReach {
             scope: scope.to_string(),
             configured_providers: Some(providers.iter().map(|p| p.to_string()).collect()),
+            credentials_known: true,
             ..OrgReach::default()
         };
         reach.evidence.unavailable = unavailable.iter().map(|m| m.to_string()).collect();
@@ -297,5 +305,13 @@ mod tests {
             &pricing,
             model
         ));
+        // The credentials lookup did not answer (no database, or a failed query): the
+        // reach is unknown, so the request is not refused — the upstream 404 decides.
+        let mut unknown = reach("pool", &[], &[]);
+        unknown.credentials_known = false;
+        assert!(
+            own_google_key_may_serve(&unknown, &pricing, model),
+            "an unknown reach must never be read as a known pooled one"
+        );
     }
 }
