@@ -21,6 +21,7 @@ use aegis_gateway::db::pool;
 use aegis_gateway::store::RedisStore;
 use aegis_gateway::AppState;
 use sqlx::PgPool;
+use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 /// Connect to the test database, or return `None` when one is not configured.
@@ -31,15 +32,22 @@ use uuid::Uuid;
 /// deadlocks: every `#[tokio::test]` runs on a runtime of its own, and a `PgPool` keeps its
 /// connections and reaper on the runtime that created it, so the first test to finish takes
 /// that runtime down and every later acquire waits forever on I/O that can no longer
-/// complete (CI hung here for 46 minutes on 2026-10-26, commits c9f387a and 576e100). The
-/// cost of per-test pools is connections, so the CI Postgres runs with
-/// `max_connections=500` (`.gitlab-ci.yml`); `pool::migrate` is idempotent and serialised by
-/// sqlx's own advisory lock.
+/// complete (CI hung here for 46 minutes on 2026-10-26, commits c9f387a and 576e100).
+///
+/// What a shared pool was trying to solve — running out of connections — is handled without
+/// sharing one: a pool of two connections that keeps none idle, and the migrations run once
+/// per process rather than once per test. `cargo test` runs one test binary at a time and
+/// parallelises tests inside it up to the core count, so the ceiling is a few cores' worth of
+/// pools, well inside Postgres's default 100 (the CI Postgres allows 500 anyway). Five is the
+/// floor, not a guess: `a008_a_new_key_reports_the_copy_it_stored_not_the_one_it_offered` and
+/// its two siblings hold one connection on an INSERT queued behind a row lock while polling
+/// `pg_stat_activity` on another, and time out with fewer.
 pub async fn test_pool() -> Option<PgPool> {
     let url = std::env::var("AEGIS_TEST_DATABASE_URL").ok()?;
 
     let pool = match sqlx::postgres::PgPoolOptions::new()
         .max_connections(5)
+        .min_connections(0)
         .connect(&url)
         .await
     {
@@ -50,10 +58,18 @@ pub async fn test_pool() -> Option<PgPool> {
         }
     };
 
-    pool::migrate(&pool).await.expect("migrations must apply");
-    pool::maintain_partitions(&pool)
-        .await
-        .expect("usage partitions must exist");
+    // Once per process, not once per test: the schema is the same for all of them, and
+    // sqlx serialises concurrent migrations behind an advisory lock anyway. The cell holds
+    // a unit, never the pool, so nothing outlives the runtime that created it.
+    static MIGRATED: OnceCell<()> = OnceCell::const_new();
+    MIGRATED
+        .get_or_init(|| async {
+            pool::migrate(&pool).await.expect("migrations must apply");
+            pool::maintain_partitions(&pool)
+                .await
+                .expect("usage partitions must exist");
+        })
+        .await;
 
     Some(pool)
 }
