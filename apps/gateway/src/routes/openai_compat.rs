@@ -430,16 +430,37 @@ pub(crate) fn conversation_affinity_key(
 /// (both shapes) and `/v1/messages` streaming, so the endpoints cannot drift apart.
 pub(crate) fn savings_for_decision(
     decision: &RoutingDecision,
+    used_fallback: bool,
     baseline_cost: MicroCents,
     actual_cost: MicroCents,
     savings_share_bp: u32,
 ) -> SavingsBreakdown {
     savings_for(
-        decision.forced_substitution,
+        decision.forced_substitution
+            || fallback_answered_for_a_named_model(decision, used_fallback),
         baseline_cost,
         actual_cost,
         savings_share_bp,
     )
+}
+
+/// An alternate answered for a model the caller named by its own id: a substitution nobody
+/// chose, whatever the decision's own flag says.
+///
+/// `RoutingReason::Passthrough` is set by exactly the three branches of
+/// `engine::router::route` that keep the caller's own model (`passthrough_capped` among
+/// them), and each sets `forced_substitution: false` because at decision time the named
+/// model *was* what the request would be served by. When its provider then fails, the
+/// chain's same-tier alternates serve the request — and `alternates_for` orders them by
+/// price, so the alternate can cost less than the model the caller named and the savings
+/// share was invoiced on a downgrade an upstream outage forced (track R review round 5,
+/// LQ-004, A-020). The v2 pipeline applies the same rule through
+/// `pipeline_v2::Route::claims_no_savings`.
+pub(crate) fn fallback_answered_for_a_named_model(
+    decision: &RoutingDecision,
+    used_fallback: bool,
+) -> bool {
+    used_fallback && decision.reason == RoutingReason::Passthrough
 }
 
 /// [`savings_for_decision`] for a caller that kept only the decision's flag (a stream's
@@ -1412,8 +1433,13 @@ pub async fn execute_with_headroom(
             MicroCents::ZERO
         });
 
-    let savings =
-        savings_for_decision(&decision, baseline_cost, actual_cost, auth.savings_share_bp);
+    let savings = savings_for_decision(
+        &decision,
+        used_fallback,
+        baseline_cost,
+        actual_cost,
+        auth.savings_share_bp,
+    );
     state.metrics.record_savings(savings.gross_savings.as_i64());
 
     // A routing decision that cost more than the requested model is a bug in our
@@ -3745,7 +3771,8 @@ async fn legacy_stream_chat(
         finish: StreamFinish::Legacy,
         annotations,
         regret_v2: None,
-        forced_substitution: decision.forced_substitution,
+        forced_substitution: decision.forced_substitution
+            || fallback_answered_for_a_named_model(&decision, used_fallback),
         abandoned,
         request,
     };
@@ -5658,12 +5685,56 @@ mod tests {
             explanation: Vec::new(),
         };
         assert_eq!(
-            savings_for_decision(&decision(true), baseline, actual, 2_000),
+            savings_for_decision(&decision(true), false, baseline, actual, 2_000),
             forced
         );
         assert_eq!(
-            savings_for_decision(&decision(false), baseline, actual, 2_000),
+            savings_for_decision(&decision(false), false, baseline, actual, 2_000),
             chosen
+        );
+
+        // Track R review round 5: an alternate that answered for a model the caller named
+        // is a substitution nobody chose too. `passthrough_capped` sets
+        // `forced_substitution: false` (at decision time the named model *was* the answer),
+        // and the chain's alternates are ordered by price, so without this the savings
+        // share was invoiced whenever a named model's provider failed over to a cheaper
+        // same-tier alternate — on the kill switch as well as on v2.
+        let named = |reason| crate::engine::router::RoutingDecision {
+            reason,
+            ..decision(false)
+        };
+        assert_eq!(
+            savings_for_decision(
+                &named(RoutingReason::Passthrough),
+                true,
+                baseline,
+                actual,
+                2_000
+            ),
+            forced,
+            "a fallback answered for the model the caller named"
+        );
+        assert_eq!(
+            savings_for_decision(
+                &named(RoutingReason::Passthrough),
+                false,
+                baseline,
+                actual,
+                2_000
+            ),
+            chosen,
+            "the named model itself answering is still a passthrough with its own price"
+        );
+        assert_eq!(
+            savings_for_decision(
+                &named(RoutingReason::Complexity),
+                true,
+                baseline,
+                actual,
+                2_000
+            ),
+            chosen,
+            "a planned route's own fallbacks are part of the routing decision"
         );
     }
 

@@ -1410,7 +1410,13 @@ async fn legacy_stream_messages(
         finish: StreamFinish::Legacy,
         annotations,
         regret_v2: None,
-        forced_substitution: decision.forced_substitution,
+        // As on the OpenAI-shaped legacy stream: an alternate that answered for a model
+        // the caller named claims no savings (track R review round 5).
+        forced_substitution: decision.forced_substitution
+            || crate::routes::openai_compat::fallback_answered_for_a_named_model(
+                &decision,
+                opened.used_fallback,
+            ),
         abandoned: opened.abandoned,
         request,
     };
