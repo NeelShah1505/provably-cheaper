@@ -412,7 +412,18 @@ pub async fn lookup(
     decided.embedding = Some(embedding);
 
     for candidate in candidates {
-        let expires_at = candidate.entry.stored_at + allowed.ttl.as_secs() as i64;
+        // The stored entry's own expiry wins, never the asking request's TTL. Two
+        // questions sharing a namespace can classify as different tasks with different
+        // TTLs; judging the entry by the asker's would let a 1-day answer be served for 7
+        // and re-extended on every hit, which is A-011's sliding life (track R review
+        // round 3). The asker's TTL still caps it, so a shorter-lived task cannot be
+        // served a longer-lived answer either, and an entry written before `expires_at`
+        // existed falls back to the previous behaviour.
+        let expires_at = hit_expires_at(
+            candidate.entry.stored_at,
+            candidate.entry.expires_at,
+            allowed.ttl,
+        );
         if expires_at < chrono::Utc::now().timestamp() {
             continue;
         }
@@ -697,6 +708,9 @@ async fn admit_and_write(
             embedding_model: state.embedder.model_id().to_string(),
             namespace: namespace.clone(),
             question: allowed.question.clone(),
+            // The entry's own life, so a later hit from a differently-classified question
+            // in the same namespace cannot extend it (A-011).
+            expires_at: now + allowed.ttl.as_secs() as i64,
         };
         if let Err(e) = state
             .semantic_store
@@ -785,6 +799,28 @@ fn reject_label(reject: admission::Reject) -> &'static str {
     }
 }
 
+/// The expiry a semantic hit is judged by, and back-filled into the exact tiers with: the
+/// stored entry's **own** life, capped by the asking request's TTL.
+///
+/// Never the asker's TTL alone. Two questions can share a `context_key` namespace and
+/// still classify as different tasks — "How do I reset my password?" is FactualQa and
+/// lives a day, "Write the curl command to reset my password" is Coding and lives a week.
+/// Judging the stored answer by the asker's TTL let the day-old answer pass a seven-day
+/// freshness check and then wrote that longer expiry into the exact tiers, re-extended by
+/// every hit up to `rules::MAX_AGE`. That is the sliding life A-011 is about, and the
+/// brief forbids it: the TTL comes from `decide()` and is never extended on a hit.
+///
+/// `entry_expires_at == 0` means an entry written before the field existed; it falls back
+/// to the previous behaviour rather than being treated as expired at the epoch.
+fn hit_expires_at(entry_stored_at: i64, entry_expires_at: i64, asker_ttl: Duration) -> i64 {
+    let by_asker = entry_stored_at + asker_ttl.as_secs() as i64;
+    if entry_expires_at > 0 {
+        entry_expires_at.min(by_asker)
+    } else {
+        by_asker
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -813,6 +849,36 @@ mod tests {
             CacheControl::default()
         );
         assert_eq!(control("x-aegis-cache", "exact"), CacheControl::default());
+    }
+
+    #[test]
+    fn a_semantic_hit_never_extends_the_stored_answers_own_life() {
+        // Track R review round 3, the A-011 class. The numbers are the review's scenario:
+        // a FactualQa answer stored with a 1-day life, matched three days later by a
+        // Coding question in the same namespace whose own TTL is 7 days.
+        let day = 86_400i64;
+        let stored_at = 1_000_000i64;
+        let one_day = stored_at + day;
+        let seven_days = Duration::from_secs(7 * 86_400);
+
+        // The stored entry's own expiry wins: still one day, not seven.
+        assert_eq!(hit_expires_at(stored_at, one_day, seven_days), one_day);
+        // ... so three days later it is expired, and the candidate is skipped.
+        assert!(hit_expires_at(stored_at, one_day, seven_days) < stored_at + 3 * day);
+
+        // And the reverse: a long-lived answer is not served past a short-lived asker's
+        // TTL either, so the cap holds in both directions.
+        let week_old_entry = stored_at + 7 * day;
+        assert_eq!(
+            hit_expires_at(stored_at, week_old_entry, Duration::from_secs(86_400)),
+            one_day
+        );
+
+        // A legacy entry with no expiry of its own behaves exactly as before.
+        assert_eq!(
+            hit_expires_at(stored_at, 0, seven_days),
+            stored_at + 7 * day
+        );
     }
 
     #[test]

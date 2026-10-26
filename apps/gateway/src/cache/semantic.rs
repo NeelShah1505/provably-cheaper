@@ -89,6 +89,20 @@ pub struct SemanticEntry {
     /// entries.
     #[serde(default)]
     pub question: String,
+    /// When this entry's own life ends: `stored_at + ttl_for(task)` as `rules::decide`
+    /// set it at store time, as an absolute unix timestamp.
+    ///
+    /// Carried on the entry because the TTL belongs to the answer, not to the asker. A
+    /// semantic hit used to be judged fresh against the *asking* request's TTL, and the
+    /// exact-key back-fill then wrote that expiry into the exact tiers: two questions in
+    /// one namespace that classify differently (a 1-day FactualQa answer, a 7-day Coding
+    /// question) let a one-day answer be served for seven, re-extended by each hit up to
+    /// `rules::MAX_AGE`. That is the sliding-life defect A-011 exists about, and the brief
+    /// forbids it ("TTL from decide(), never extended on hit"). `0` on entries written
+    /// before this field existed, which fall back to the asker's TTL as before (track R
+    /// review round 3).
+    #[serde(default)]
+    pub expires_at: i64,
 }
 
 /// The identity a stored entry must match, beyond cosine similarity, to be served.
@@ -615,11 +629,19 @@ impl QdrantVectorStore {
     /// an index lookup rather than a scan of the organisation's whole collection. Called
     /// on every write and idempotent: Qdrant treats an existing index as a conflict, which
     /// is as good as success here.
+    ///
+    /// The collection is remembered only *after* a response arrives. It used to be
+    /// inserted into `indexed` before the PUT, with the result discarded, so a Qdrant that
+    /// was briefly unreachable on the first write to a new collection left that replica
+    /// believing the index existed for the rest of the process's life. Correctness was
+    /// unaffected (Qdrant filters without an index) — it was a silent latency cliff, every
+    /// v2 semantic search scanning the organisation's whole collection (track R review
+    /// round 3).
     async fn ensure_namespace_index(&self, collection: &str) {
-        if !self.indexed.insert(collection.to_string()) {
+        if self.indexed.contains(collection) {
             return;
         }
-        let _ = self
+        let response = self
             .http
             .put(self.url(&format!("/collections/{collection}/index")))
             .json(&serde_json::json!({
@@ -627,6 +649,22 @@ impl QdrantVectorStore {
             }))
             .send()
             .await;
+        match response {
+            // 409 included: an index that already exists is the state we wanted.
+            Ok(r) if r.status().is_success() || r.status() == reqwest::StatusCode::CONFLICT => {
+                self.indexed.insert(collection.to_string());
+            }
+            Ok(r) => tracing::debug!(
+                collection,
+                status = %r.status(),
+                "namespace payload index not created; retrying on the next write"
+            ),
+            Err(e) => tracing::debug!(
+                collection,
+                error = %e,
+                "namespace payload index not created; retrying on the next write"
+            ),
+        }
     }
 }
 
@@ -1013,6 +1051,9 @@ impl<'a> SemanticCache<'a> {
             // question, so its entries are never returned by a namespace search.
             namespace: String::new(),
             question: String::new(),
+            // The legacy tier has no per-task TTL either: it expires on the collection's
+            // own `semantic_cache_ttl`, as it always has.
+            expires_at: 0,
             id: Uuid::new_v4(),
             response: response.clone(),
             served_model: served_model.to_string(),
@@ -1685,6 +1726,7 @@ mod tests {
         let legacy = SemanticEntry {
             namespace: String::new(),
             question: String::new(),
+            expires_at: 0,
             id: Uuid::new_v4(),
             response: response("old world"),
             served_model: "m".into(),
@@ -1840,6 +1882,7 @@ mod tests {
         let entry = |embedding_model: &str| SemanticEntry {
             namespace: String::new(),
             question: String::new(),
+            expires_at: 0,
             id: Uuid::new_v4(),
             response: response("x"),
             served_model: "m".into(),
@@ -1888,6 +1931,7 @@ mod tests {
                 SemanticEntry {
                     namespace: String::new(),
                     question: String::new(),
+                    expires_at: 0,
                     id: Uuid::new_v4(),
                     response: response("old world"),
                     served_model: "m".into(),

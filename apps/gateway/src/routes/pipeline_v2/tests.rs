@@ -1828,24 +1828,16 @@ async fn a_cache_hit_charges_the_savings_share_fee_on_its_measured_saving() {
         request
     };
 
-    let miss = crate::routes::openai_compat::execute(
-        &live.state,
-        &auth,
-        request(),
-        RoutingHint::Auto,
-    )
-    .await
-    .expect("the first request is served by a provider");
+    let miss =
+        crate::routes::openai_compat::execute(&live.state, &auth, request(), RoutingHint::Auto)
+            .await
+            .expect("the first request is served by a provider");
     assert_eq!(miss.cache, crate::types::CacheOutcome::Miss);
 
-    let hit = crate::routes::openai_compat::execute(
-        &live.state,
-        &auth,
-        request(),
-        RoutingHint::Auto,
-    )
-    .await
-    .expect("the repeat is served from the cache");
+    let hit =
+        crate::routes::openai_compat::execute(&live.state, &auth, request(), RoutingHint::Auto)
+            .await
+            .expect("the repeat is served from the cache");
     assert_eq!(hit.cache, crate::types::CacheOutcome::Exact);
     assert_eq!(live.calls().len(), 1, "the repeat called no provider");
 
@@ -1902,10 +1894,12 @@ async fn a_cache_hit_on_a_substituted_plan_still_reports_the_degradation() {
 
         let now = Instant::now();
         for _ in 0..5 {
-            live.state
-                .routing_v2
-                .health
-                .record("anthropic", "pool", CallOutcome::ProviderError, now);
+            live.state.routing_v2.health.record(
+                "anthropic",
+                "pool",
+                CallOutcome::ProviderError,
+                now,
+            );
         }
         let route = plan_for(&live, &token, named, C1);
         assert!(
