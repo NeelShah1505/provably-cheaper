@@ -665,7 +665,7 @@ impl GeminiStream {
         let usage = json.get("usageMetadata").map(parse_usage);
 
         let response_id = self.response_id.clone().unwrap_or_default();
-        let mut tool_calls: Vec<ToolCallDelta> =
+        let tool_calls: Vec<ToolCallDelta> =
             calls
                 .into_iter()
                 .map(|call| {
@@ -692,24 +692,30 @@ impl GeminiStream {
             return Vec::new();
         }
 
-        let first_call = if tool_calls.is_empty() {
-            None
-        } else {
-            Some(tool_calls.remove(0))
-        };
-        let mut chunks = vec![StreamChunk {
-            delta,
-            raw: Some(data.to_string()),
-            source_shape: Some(WireShape::Google),
-            tool_call: first_call,
-            ..Default::default()
-        }];
+        // Text and a function call never share a chunk. Gemini routinely answers with both
+        // in one payload (`[{"text": "I'll read the file first."}, {"functionCall": …}]`),
+        // and a renderer opens one content block per chunk — `BlockTracker::events_for` on
+        // `/v1/messages` emits a chunk's tool call *or* its text — so the prose was dropped
+        // from the stream entirely. One chunk per piece, in the order Gemini sent them.
+        let mut chunks: Vec<StreamChunk> = Vec::with_capacity(1 + tool_calls.len());
+        if !delta.is_empty() || tool_calls.is_empty() {
+            chunks.push(StreamChunk {
+                delta,
+                source_shape: Some(WireShape::Google),
+                ..Default::default()
+            });
+        }
         for call in tool_calls {
             chunks.push(StreamChunk {
                 source_shape: Some(WireShape::Google),
                 tool_call: Some(call),
                 ..Default::default()
             });
+        }
+        // The payload itself rides on the first chunk only, so a surface that forwards raw
+        // data (never this one: no client speaks Gemini's wire shape) cannot send it twice.
+        if let Some(first) = chunks.first_mut() {
+            first.raw = Some(data.to_string());
         }
         if let Some(last) = chunks.last_mut() {
             last.finish_reason = finish_reason;
@@ -1078,19 +1084,30 @@ mod tests {
 
     #[test]
     fn a_function_call_alongside_text_in_the_same_chunk_keeps_both() {
-        let chunk = parse_stream_chunk(
+        // Both pieces survive, in separate chunks: a renderer opens one content block per
+        // chunk, so text sharing a chunk with a call was dropped on `/v1/messages`.
+        let chunks = GeminiStream::default().chunks_for(
             r#"{"candidates":[{"content":{"parts":[
                 {"text":"Let me check that."},
                 {"functionCall":{"name":"get_weather","args":{"location":"Paris"}}}
-            ]}}]}"#,
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(chunk.delta, "Let me check that.");
+            ],"role":"model"},"finishReason":"STOP"}]}"#,
+        );
+        assert_eq!(chunks.len(), 2, "one chunk for the text, one for the call");
+        assert_eq!(chunks[0].delta, "Let me check that.");
+        assert!(
+            chunks[0].tool_call.is_none(),
+            "the text chunk carries no call"
+        );
         assert_eq!(
-            chunk.tool_call.unwrap().name.as_deref(),
+            chunks[0].finish_reason, None,
+            "the finish rides on the last"
+        );
+        assert_eq!(chunks[1].delta, "");
+        assert_eq!(
+            chunks[1].tool_call.as_ref().unwrap().name.as_deref(),
             Some("get_weather")
         );
+        assert_eq!(chunks[1].finish_reason.as_deref(), Some("tool_calls"));
     }
 
     #[test]
@@ -1409,10 +1426,15 @@ mod tests {
         let first = stream.chunks_for(
             r#"{"responseId":"r","candidates":[{"content":{"parts":[{"text":"On it."},{"functionCall":{"name":"a","args":{}},"thoughtSignature":"sig"},{"functionCall":{"name":"b","args":{"k":2}}}]}}]}"#,
         );
-        assert_eq!(first.len(), 2, "two calls in one payload, two chunks");
+        assert_eq!(
+            first.len(),
+            3,
+            "one chunk for the text and one per call, so no piece shares a content block"
+        );
         assert_eq!(first[0].delta, "On it.");
-        let a = first[0].tool_call.as_ref().unwrap();
-        let b = first[1].tool_call.as_ref().unwrap();
+        assert!(first[0].tool_call.is_none());
+        let a = first[1].tool_call.as_ref().unwrap();
+        let b = first[2].tool_call.as_ref().unwrap();
         assert_eq!((a.index, b.index), (0, 1));
         assert_eq!(
             a.extra_content.as_ref().unwrap()["google"]["thought_signature"],

@@ -698,6 +698,23 @@ fn gemini_streamed_tool_calls() -> Vec<String> {
     .collect()
 }
 
+/// Gemini's usual shape when the model says something before calling a tool: the prose and
+/// the call arrive as two parts of one payload. The gateway must not have to choose between
+/// them — a renderer opens one content block per chunk, so the text used to be dropped.
+fn gemini_streamed_text_and_call_together() -> Vec<String> {
+    [
+        json!({"candidates": [{"content": {"role": "model", "parts": [
+            {"text": "I'll read the file first."},
+            {"functionCall": {"name": "read_file", "args": {"path": "stats.py"}}}
+        ]}, "finishReason": "STOP"}],
+        "usageMetadata": {"promptTokenCount": 40, "candidatesTokenCount": 9},
+        "responseId": "resp-t"}),
+    ]
+    .iter()
+    .map(|payload| format!("data: {payload}\n\n"))
+    .collect()
+}
+
 fn streaming(mut body: Value, include_usage: bool) -> Value {
     body["stream"] = json!(true);
     if include_usage {
@@ -959,6 +976,89 @@ async fn a_gemini_stream_reaches_an_anthropic_client_as_tool_use_blocks() {
         upstream["contents"][2]["parts"][0]["functionResponse"]["name"],
         "Read"
     );
+}
+
+#[tokio::test]
+async fn a_gemini_chunk_with_text_and_a_call_keeps_both_on_the_anthropic_surface() {
+    let stand_in = StandIn::start(vec![Reply::Sse(gemini_streamed_text_and_call_together())]).await;
+    let (state, token) = gateway(
+        Arc::new(GoogleProvider),
+        &stand_in,
+        "google/gemini-3.8-flash",
+    );
+    let (status, body) = send(
+        &state,
+        &token,
+        "/v1/messages",
+        &streaming(claude_code_loop("google/gemini-3.8-flash"), false),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let payloads = sse_payloads(&body);
+    let starts: Vec<&Value> = payloads
+        .iter()
+        .filter(|p| p["type"] == "content_block_start")
+        .collect();
+    assert_eq!(
+        starts.len(),
+        2,
+        "a text block and a tool_use block, not one of them: {body}"
+    );
+    assert_eq!(starts[0]["content_block"]["type"], "text");
+    assert_eq!(starts[1]["content_block"]["type"], "tool_use");
+    assert_eq!(starts[1]["content_block"]["name"], "read_file");
+    let text: String = payloads
+        .iter()
+        .filter(|p| p["delta"]["type"] == "text_delta")
+        .map(|p| p["delta"]["text"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(text, "I'll read the file first.", "{body}");
+    let fragments: Vec<&str> = payloads
+        .iter()
+        .filter(|p| p["delta"]["type"] == "input_json_delta")
+        .map(|p| p["delta"]["partial_json"].as_str().unwrap())
+        .collect();
+    assert_eq!(fragments, ["{\"path\":\"stats.py\"}"]);
+    let stop = payloads
+        .iter()
+        .find(|p| p["type"] == "message_delta")
+        .unwrap();
+    assert_eq!(stop["delta"]["stop_reason"], "tool_use");
+}
+
+#[tokio::test]
+async fn a_gemini_chunk_with_text_and_a_call_keeps_both_on_the_openai_surface() {
+    let stand_in = StandIn::start(vec![Reply::Sse(gemini_streamed_text_and_call_together())]).await;
+    let (state, token) = gateway(
+        Arc::new(GoogleProvider),
+        &stand_in,
+        "google/gemini-3.8-flash",
+    );
+    let (status, body) = send(
+        &state,
+        &token,
+        "/v1/chat/completions",
+        &streaming(cline_loop("google/gemini-3.8-flash"), false),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let payloads = sse_payloads(&body);
+    let text: String = payloads
+        .iter()
+        .filter_map(|p| p.pointer("/choices/0/delta/content"))
+        .filter_map(|c| c.as_str())
+        .collect();
+    assert_eq!(text, "I'll read the file first.", "{body}");
+    let calls = streamed_calls(&payloads);
+    assert_eq!(calls.len(), 1, "{body}");
+    assert_eq!(calls[0].2, "read_file");
+    assert_eq!(calls[0].3, "{\"path\":\"stats.py\"}");
+    let finish: Vec<&str> = payloads
+        .iter()
+        .filter_map(|p| p.pointer("/choices/0/finish_reason"))
+        .filter_map(|f| f.as_str())
+        .collect();
+    assert_eq!(finish, ["tool_calls"], "{body}");
 }
 
 #[tokio::test]
