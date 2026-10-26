@@ -286,8 +286,13 @@ impl VectorStore for QdrantGrpcVectorStore {
         Ok(0)
     }
 
-    async fn purge_expired_sweep(&self, cutoff_unix: i64) -> Result<u64> {
-        // One listing for the whole sweep (A-055).
+    async fn purge_expired_sweep(
+        &self,
+        cutoff_unix: i64,
+        own_orgs: &std::collections::HashSet<Uuid>,
+    ) -> Result<u64> {
+        // One listing for the whole sweep (A-055), restricted to this deployment's own
+        // tenants so a shared Qdrant is safe (see the trait's note).
         let collections = self
             .client
             .list_collections()
@@ -296,7 +301,9 @@ impl VectorStore for QdrantGrpcVectorStore {
             .collections
             .into_iter()
             .map(|collection| collection.name)
-            .filter(|name| name.starts_with("aegis_cache_"));
+            .filter(|name| {
+                crate::cache::semantic::owning_org(name).is_some_and(|org| own_orgs.contains(&org))
+            });
         for collection in collections {
             if is_legacy_collection(&collection) {
                 let _ = self.client.delete_collection(collection).await;

@@ -104,13 +104,17 @@ fn epoch_key(org_id: Uuid) -> String {
 
 /// Read the organisation's cache epoch, once per request.
 ///
-/// `incr_by(.., 0, ..)` both reads and creates it, so there is no separate initialisation
-/// and no window in which two replicas disagree. A store that cannot answer yields epoch
-/// 0: a cache is best-effort, and the alternative — failing the request — would turn a
-/// Redis blip into an outage.
+/// A plain `GET`, missing key meaning epoch 0. It used to be `incr_by(.., 0, ..)`, which
+/// reads *and* creates the key — a Redis **write** round trip on the hot path of every
+/// request where a read would do. Only `bump_epoch` needs `INCRBY`, and that creates the
+/// key on its first use anyway, so nothing is lost (track R review round 3).
+///
+/// A store that cannot answer yields epoch 0: a cache is best-effort, and the
+/// alternative — failing the request — would turn a Redis blip into an outage.
 pub async fn read_epoch(state: &AppState, org_id: Uuid) -> u64 {
-    match state.store.incr_by(&epoch_key(org_id), 0, None).await {
-        Ok(value) => value.max(0) as u64,
+    match state.store.get(&epoch_key(org_id)).await {
+        Ok(Some(value)) => value.trim().parse::<i64>().unwrap_or(0).max(0) as u64,
+        Ok(None) => 0,
         Err(e) => {
             tracing::debug!(%org_id, error = %e, "cache v2 epoch unreadable, using 0");
             0
@@ -119,18 +123,22 @@ pub async fn read_epoch(state: &AppState, org_id: Uuid) -> u64 {
 }
 
 /// Bump the organisation's cache epoch, orphaning every entry in every tier at once.
-pub async fn bump_epoch(state: &AppState, org_id: Uuid) -> u64 {
+///
+/// `None` when the store could not be reached. It used to return `0` on an error, which
+/// is indistinguishable from a successful first bump, so a purge that invalidated nothing
+/// reported the same body as one that worked (track R review round 3).
+pub async fn bump_epoch(state: &AppState, org_id: Uuid) -> Option<u64> {
     match state.store.incr_by(&epoch_key(org_id), 1, None).await {
-        Ok(value) => value.max(0) as u64,
+        Ok(value) => Some(value.max(0) as u64),
         Err(e) => {
             tracing::error!(%org_id, error = %e, "cache epoch could not be bumped");
-            0
+            None
         }
     }
 }
 
 /// What one purge removed, for the response body and the audit line.
-#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct Purged {
     /// The organisation's new cache epoch: every key computed before it is unreachable.
     pub epoch: u64,
@@ -140,6 +148,24 @@ pub struct Purged {
     pub durable_rows: u64,
     /// Whether the organisation's vector collections were dropped.
     pub vectors_dropped: bool,
+    /// The tiers that could not be invalidated, if any.
+    ///
+    /// Every tier is best-effort so that one dependency being down cannot leave the
+    /// others untouched — but "best-effort" used to mean the failure was logged and the
+    /// handler answered 200 with a `cache.purged` audit row regardless. An owner who
+    /// purged after a privacy complaint while Redis was down got a success, every other
+    /// replica kept serving the purged answers from its own L1, and the audit trail said
+    /// the purge worked. The operator has to know to retry (track R review round 3).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failed_tiers: Vec<&'static str>,
+}
+
+impl Purged {
+    /// True when nothing at all was invalidated beyond this replica's own L1: the epoch
+    /// did not move, so no other replica learned of the purge.
+    pub fn nothing_invalidated(&self) -> bool {
+        self.failed_tiers.contains(&"epoch")
+    }
 }
 
 /// Drop everything cached for one organisation, in every tier.
@@ -149,38 +175,61 @@ pub struct Purged {
 /// mean the content is gone rather than merely unreachable (audit A-033). Each tier is
 /// best-effort and independent: a Qdrant that is down must not leave Postgres rows behind.
 pub async fn purge_org(state: &AppState, org_id: Uuid) -> Purged {
-    let mut purged = Purged {
-        epoch: bump_epoch(state, org_id).await,
-        ..Purged::default()
-    };
+    let mut purged = Purged::default();
+    match bump_epoch(state, org_id).await {
+        Some(epoch) => purged.epoch = epoch,
+        // Listed first and checked first: the epoch is the one step that reaches the other
+        // replicas, so without it nothing outside this process was invalidated at all.
+        None => purged.failed_tiers.push("epoch"),
+    }
 
     state.l1_cache.invalidate_org(org_id);
 
     let redis = ExactCache::new(state.store.as_ref(), state.config.cache_ttl);
     match redis.invalidate_org(org_id).await {
         Ok(count) => purged.redis_entries = count,
-        Err(e) => tracing::error!(%org_id, error = %e, "cache purge: Redis tier failed"),
+        Err(e) => {
+            tracing::error!(%org_id, error = %e, "cache purge: Redis tier failed");
+            purged.failed_tiers.push("redis");
+        }
     }
 
     if let Some(pool) = state.db.as_ref() {
         match crate::db::repo::delete_cache_entries_for_org(pool, org_id).await {
             Ok(rows) => purged.durable_rows = rows,
-            Err(e) => tracing::error!(%org_id, error = %e, "cache purge: durable tier failed"),
+            Err(e) => {
+                tracing::error!(%org_id, error = %e, "cache purge: durable tier failed");
+                purged.failed_tiers.push("durable");
+            }
         }
     }
 
     match state.semantic_store.drop_collection(org_id).await {
         Ok(()) => purged.vectors_dropped = true,
-        Err(e) => tracing::error!(%org_id, error = %e, "cache purge: vector tier failed"),
+        Err(e) => {
+            tracing::error!(%org_id, error = %e, "cache purge: vector tier failed");
+            purged.failed_tiers.push("semantic");
+        }
     }
 
-    tracing::info!(
-        %org_id,
-        epoch = purged.epoch,
-        redis_entries = purged.redis_entries,
-        durable_rows = purged.durable_rows,
-        "organisation cache purged"
-    );
+    if purged.failed_tiers.is_empty() {
+        tracing::info!(
+            %org_id,
+            epoch = purged.epoch,
+            redis_entries = purged.redis_entries,
+            durable_rows = purged.durable_rows,
+            "organisation cache purged"
+        );
+    } else {
+        tracing::error!(
+            %org_id,
+            epoch = purged.epoch,
+            failed_tiers = ?purged.failed_tiers,
+            nothing_invalidated = purged.nothing_invalidated(),
+            "organisation cache purge incomplete — retry it; cached answers may still be \
+             served"
+        );
+    }
     purged
 }
 
@@ -282,11 +331,15 @@ pub async fn decide(
             embedding: None,
         };
     }
-    let epoch = read_epoch(state, auth.org_id).await;
     let user = user_scope(auth, request);
+    // The epoch is read *after* the rules decide, not before: it only ever goes into a
+    // key, and a request the rules refuse to cache computes no keys. A zero-retention
+    // organisation, or one whose traffic is mostly time-sensitive, was paying an extra
+    // Redis round trip per request for an epoch nothing would read (track R review
+    // round 3).
     match rules::decide(request, task, user.as_deref(), auth.zero_retention) {
         rules::Decision::Skip(reason) => Decided {
-            epoch,
+            epoch: 0,
             control,
             allowed: None,
             skipped: Some(reason),
@@ -297,6 +350,7 @@ pub async fn decide(
             semantic,
             ttl,
         } => {
+            let epoch = read_epoch(state, auth.org_id).await;
             let exact = Fingerprint::v2(&key::exact_key(auth.org_id, epoch, &scope, request));
             // The semantic tier is a Pro/Enterprise feature, judged on the effective plan
             // as every plan gate is (`Config::effective_plan`): free-tier traffic already
@@ -849,6 +903,40 @@ mod tests {
             CacheControl::default()
         );
         assert_eq!(control("x-aegis-cache", "exact"), CacheControl::default());
+    }
+
+    #[test]
+    fn a_purge_that_failed_says_which_tiers_and_whether_anything_moved() {
+        // Track R review round 3: every tier failure was logged and the handler answered
+        // 200 with a `cache.purged` audit row regardless, so an owner purging after a
+        // privacy complaint while Redis was down got a success and every other replica
+        // kept serving the purged answers.
+        let complete = Purged::default();
+        assert!(complete.failed_tiers.is_empty() && !complete.nothing_invalidated());
+
+        // The epoch moved but a tier's content survived: unaddressable, still stored.
+        let partial = Purged {
+            epoch: 4,
+            failed_tiers: vec!["semantic"],
+            ..Purged::default()
+        };
+        assert!(!partial.nothing_invalidated());
+
+        // The epoch did not move, so no other replica learned of the purge at all.
+        let nothing = Purged {
+            failed_tiers: vec!["epoch", "redis"],
+            ..Purged::default()
+        };
+        assert!(nothing.nothing_invalidated());
+
+        // And the failure reaches the response body and the audit payload.
+        let body = serde_json::to_value(&nothing).expect("serializes");
+        assert_eq!(body["failed_tiers"], serde_json::json!(["epoch", "redis"]));
+        // Absent, not an empty list, on the overwhelmingly common success.
+        assert!(serde_json::to_value(&complete)
+            .unwrap()
+            .get("failed_tiers")
+            .is_none());
     }
 
     #[test]

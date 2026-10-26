@@ -2361,6 +2361,10 @@ async fn purging_an_organisations_cache_makes_every_stored_answer_unreachable() 
 
     let purged = crate::cache::v2::engine::purge_org(&live.state, org_id).await;
     assert_eq!(purged.epoch, 1, "the epoch moved");
+    // A purge reports what it actually managed to do: the handler answers 200 only when
+    // this is empty, 500 when the epoch itself did not move (track R review round 3).
+    assert!(purged.failed_tiers.is_empty(), "{:?}", purged.failed_tiers);
+    assert!(!purged.nothing_invalidated());
 
     let after = live.chat(&token, "auto", STABLE).await;
     assert_eq!(cache_header(&after), Some("miss"));
@@ -2382,7 +2386,7 @@ async fn bumping_the_epoch_alone_orphans_every_stored_key() {
 
     assert_eq!(
         crate::cache::v2::engine::bump_epoch(&live.state, org_id).await,
-        1
+        Some(1)
     );
     let after = live.chat(&token, "auto", STABLE).await;
     assert_eq!(

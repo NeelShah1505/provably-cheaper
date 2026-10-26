@@ -327,6 +327,20 @@ pub(crate) fn is_legacy_collection(name: &str) -> bool {
     }
 }
 
+/// The organisation a collection name belongs to, if it is one of ours at all.
+///
+/// Every Aegis collection name starts `aegis_cache_<org id as 32 hex chars>`
+/// ([`org_collection_prefix`]), so this both identifies the tenant and rejects a
+/// collection that merely happens to share the prefix.
+pub(crate) fn owning_org(name: &str) -> Option<Uuid> {
+    let rest = name.strip_prefix("aegis_cache_")?;
+    let (hex, tail) = rest.split_at_checked(32)?;
+    if !(tail.is_empty() || tail.starts_with('_')) {
+        return None;
+    }
+    Uuid::parse_str(hex).ok()
+}
+
 /// Whether a collection belongs to `org_id` — one of its per-model collections, or its
 /// pre-A-036 one. Org ids are fixed-width hex, so one organisation's prefix can never be
 /// the start of another organisation's collection name.
@@ -387,8 +401,9 @@ pub trait VectorStore: Send + Sync {
     /// Number of stored vectors for an organisation, across all of its collections.
     async fn count(&self, org_id: Uuid) -> Result<usize>;
 
-    /// Physically delete entries stored before `cutoff_unix` across **every**
-    /// organisation, and drop any pre-A-036 collection outright (audit A-055).
+    /// Physically delete entries stored before `cutoff_unix` in every collection
+    /// belonging to one of `own_orgs`, and drop any pre-A-036 collection of theirs
+    /// outright (audit A-055).
     ///
     /// One sweep, not one call per organisation: `purge_expired` has to list Qdrant's
     /// collections to find an organisation's, and the nightly job ran it once per tenant,
@@ -396,7 +411,19 @@ pub trait VectorStore: Send + Sync {
     /// not depend on which organisation an entry belongs to, so one pass over the
     /// collections does the whole job. Returns entries removed where the backend can
     /// report it; best-effort by design, like `purge_expired`.
-    async fn purge_expired_sweep(&self, cutoff_unix: i64) -> Result<u64>;
+    ///
+    /// `own_orgs` is what keeps that one pass safe on a **shared Qdrant**, which is a
+    /// supported self-hosted shape: filtering on the `aegis_cache_` prefix alone, as the
+    /// first cut of this sweep did, let whichever deployment ran its nightly job first
+    /// range-delete another deployment's points at its own `semantic_cache_ttl` and drop
+    /// another deployment's pre-A-036 collections outright. The replaced per-org loop was
+    /// accidentally safe because it only ever named a known org's collections (track R
+    /// review round 3).
+    async fn purge_expired_sweep(
+        &self,
+        cutoff_unix: i64,
+        own_orgs: &std::collections::HashSet<Uuid>,
+    ) -> Result<u64>;
 
     /// Physically delete entries stored before `cutoff_unix`, in every collection the
     /// organisation has — the pre-A-036 one included, whose entries are never read again
@@ -526,13 +553,18 @@ impl VectorStore for MemoryVectorStore {
         Ok(removed)
     }
 
-    async fn purge_expired_sweep(&self, cutoff_unix: i64) -> Result<u64> {
+    async fn purge_expired_sweep(
+        &self,
+        cutoff_unix: i64,
+        own_orgs: &std::collections::HashSet<Uuid>,
+    ) -> Result<u64> {
+        let ours = |name: &str| owning_org(name).is_some_and(|org| own_orgs.contains(&org));
         let mut removed = 0u64;
         let legacy: Vec<String> = self
             .collections
             .iter()
             .map(|c| c.key().clone())
-            .filter(|name| is_legacy_collection(name))
+            .filter(|name| is_legacy_collection(name) && ours(name))
             .collect();
         for name in legacy {
             if let Some((_, entries)) = self.collections.remove(&name) {
@@ -540,6 +572,9 @@ impl VectorStore for MemoryVectorStore {
             }
         }
         for mut collection in self.collections.iter_mut() {
+            if !ours(collection.key()) {
+                continue;
+            }
             let before = collection.len();
             collection.retain(|(_, entry)| entry.stored_at >= cutoff_unix);
             removed += (before - collection.len()) as u64;
@@ -912,9 +947,17 @@ impl VectorStore for QdrantVectorStore {
         Ok(0)
     }
 
-    async fn purge_expired_sweep(&self, cutoff_unix: i64) -> Result<u64> {
-        // One listing for the whole sweep (A-055).
+    async fn purge_expired_sweep(
+        &self,
+        cutoff_unix: i64,
+        own_orgs: &std::collections::HashSet<Uuid>,
+    ) -> Result<u64> {
+        // One listing for the whole sweep (A-055), restricted to this deployment's own
+        // tenants so a shared Qdrant is safe (see the trait's note).
         for collection in self.all_aegis_collections().await? {
+            if !owning_org(&collection).is_some_and(|org| own_orgs.contains(&org)) {
+                continue;
+            }
             if is_legacy_collection(&collection) {
                 let _ = self
                     .http
@@ -1713,6 +1756,70 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn the_nightly_sweep_only_touches_this_deployments_own_organisations() {
+        // Track R review round 3: the sweep filtered on the `aegis_cache_` prefix alone,
+        // so on a Qdrant shared between two Aegis deployments (a supported self-hosted
+        // shape) whichever ran its nightly job first range-deleted the *other*
+        // deployment's points at its own TTL, and dropped its pre-A-036 collections
+        // outright. The per-org loop it replaced was accidentally safe because it only
+        // ever named a known org's collections.
+        let store = MemoryVectorStore::new();
+        let ours = Uuid::new_v4();
+        let theirs = Uuid::new_v4();
+        let stale = chrono::Utc::now().timestamp() - 90 * 86_400;
+        let entry = |org: Uuid| SemanticEntry {
+            namespace: String::new(),
+            question: String::new(),
+            expires_at: 0,
+            id: Uuid::new_v4(),
+            response: response("old"),
+            served_model: "m".into(),
+            stored_at: stale,
+            requested_model: format!("{org}"),
+            params_digest: String::new(),
+            conversation: None,
+            embedding_model: TEST_EMBEDDING_MODEL.into(),
+        };
+        for org in [ours, theirs] {
+            store
+                .upsert(org, vec![1.0, 0.0, 0.0], entry(org))
+                .await
+                .unwrap();
+        }
+
+        let own_orgs = std::collections::HashSet::from([ours]);
+        let removed = store
+            .purge_expired_sweep(chrono::Utc::now().timestamp(), &own_orgs)
+            .await
+            .unwrap();
+        assert_eq!(removed, 1, "only our own expired entry went");
+        assert_eq!(store.count(ours).await.unwrap(), 0);
+        assert_eq!(
+            store.count(theirs).await.unwrap(),
+            1,
+            "another deployment's entries are not this sweep's to delete"
+        );
+    }
+
+    #[test]
+    fn a_collection_name_identifies_the_organisation_that_owns_it() {
+        let org = Uuid::new_v4();
+        assert_eq!(owning_org(&org_collection_prefix(org)), Some(org));
+        assert_eq!(
+            owning_org(&collection_name(org, TEST_EMBEDDING_MODEL, 384)),
+            Some(org)
+        );
+        // Not ours, however much it looks like it.
+        assert_eq!(owning_org("aegis_cache_not_a_uuid_at_all_really"), None);
+        assert_eq!(owning_org("other_product_cache_abc"), None);
+        // A longer hex run is a different name, not this org's with a suffix.
+        assert_eq!(
+            owning_org(&format!("{}deadbeef", org_collection_prefix(org))),
+            None
+        );
     }
 
     #[tokio::test]

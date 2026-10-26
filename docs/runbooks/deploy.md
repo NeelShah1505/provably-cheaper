@@ -97,7 +97,15 @@ Add through Coolify, in this order:
    `pg_stat_statements` (Part 4 requires both).
 2. **Redis 7** with AOF persistence. The usage stream is the only copy of a metered
    request between emission and persistence — losing it on restart loses revenue.
-3. **Qdrant** with a volume.
+3. **Qdrant** with a volume, on the private Docker network with **encryption at rest on
+   that volume** and no published port. The semantic cache tier stores the redacted
+   question and the answer as plaintext payload (the durable Postgres tier encrypts the
+   same class of content per tenant; a vector store has nowhere to put a per-tenant key).
+   PII redaction runs before anything is stored, so this is not a secrets exposure, but
+   anyone who can read the Qdrant volume can read customers' questions. If this Qdrant is
+   **shared with another Aegis install**, that is supported: the nightly expiry sweep only
+   touches collections belonging to org ids in this deployment's own `organizations`
+   table.
 4. **aegis-gateway** from the GitHub repository, Dockerfile at `apps/gateway/Dockerfile`.
 5. **aegis-web** from `apps/web/Dockerfile`.
 

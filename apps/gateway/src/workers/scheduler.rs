@@ -183,7 +183,20 @@ async fn purge_expired_semantic_entries(state: &AppState) -> Result<()> {
     // query, so the old per-org loop re-listed every collection in the deployment for
     // every tenant it purged (audit A-055). The sweep also drops any pre-A-036
     // collection, whose vectors can never be searched again.
-    let purged = state.semantic_store.purge_expired_sweep(cutoff).await?;
+    //
+    // The org ids are listed once and passed in so the sweep only ever touches this
+    // deployment's own collections: a self-hosted install may share a Qdrant with
+    // another Aegis, and the `aegis_cache_` prefix alone does not distinguish them
+    // (track R review round 3). No database means no tenants to sweep.
+    let own_orgs: std::collections::HashSet<uuid::Uuid> =
+        crate::db::repo::list_org_ids(state.db()?)
+            .await?
+            .into_iter()
+            .collect();
+    let purged = state
+        .semantic_store
+        .purge_expired_sweep(cutoff, &own_orgs)
+        .await?;
     if purged > 0 {
         tracing::info!(purged, "purged expired semantic cache entries");
     }

@@ -260,11 +260,29 @@ The response's `x-aegis-cache` header reports `exact`, `semantic`, `miss`, `skip
 rules refused this request) or `bypass` (the caller asked for it).
 
 `POST /api/cache/purge` (owner/admin) clears everything an organisation has cached. It
-bumps an org-level **cache epoch** — a Redis counter read once per request and folded into
-every key, so one increment orphans every entry in every tier, including the in-process L1
-of replicas this process cannot reach — and then deletes the content itself: L1, Redis, the
-encrypted durable rows and the organisation's vector collections. Turning zero retention on
-runs the same purge (A-033).
+bumps an org-level **cache epoch** — a Redis counter read once per cacheable request (a
+`GET`, after the rules decide, so a request nothing will cache pays nothing for it) and
+folded into every key, so one increment orphans every entry in every tier, including the
+in-process L1 of replicas this process cannot reach — and then deletes the content itself:
+L1, Redis, the encrypted durable rows and the organisation's vector collections. Turning
+zero retention on runs the same purge (A-033).
+
+Each tier is best-effort so one dependency being down cannot leave the others untouched,
+but a failure is **reported**, never swallowed: the response names the tiers that failed
+and answers `207` (the epoch moved, so the answers are unaddressable but some content
+survives) or `500` (the epoch did not move — nothing outside this replica was invalidated,
+so the operator must retry). The `cache.purged` audit row records the same, so the trail
+matches what happened.
+
+**Data at rest in the two durable tiers differs, deliberately.** The durable Postgres tier
+encrypts the stored answer per tenant (`KeyScope::Tenant`, `cache/durable.rs`). The
+semantic tier stores the redacted question *and* the answer unencrypted in Qdrant, because
+a vector store has nowhere to put a per-tenant key and the payload is what the salient-token
+guard compares. PII redaction runs before either (LQ-023), so this is not a secrets
+exposure — but an operator with Qdrant access, or a Qdrant compromise, can read customers'
+questions as text. **Qdrant must therefore be on a private network with encryption at
+rest**; see the deploy runbook. The nightly expiry sweep is also scoped to the org ids this
+deployment knows, so a Qdrant shared with another Aegis install is safe.
 
 ### Alternatives considered
 
