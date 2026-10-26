@@ -36,7 +36,8 @@ use crate::engine::policy::{PolicyContext, RoutingPolicy};
 use crate::engine::reachability;
 use crate::engine::regret::{RegretSubject, RegretV2};
 use crate::engine::router::{
-    infer_provider, is_allowed_model, refuse_unpriced_model_on_the_pool, RoutingInputs,
+    budget_pressure_mc, infer_provider, is_allowed_model, refuse_unpriced_model_on_the_pool,
+    BudgetPressure, RoutingInputs,
 };
 use crate::engine::routing::{
     self, checks, health::retry_delay, Admission, Affinity, CallOutcome, CheckFailure, Mode,
@@ -448,6 +449,29 @@ pub struct Route {
     pub forced_substitution: bool,
 }
 
+/// What [`Planner::named_model_route`] decided about a model the caller named by its own
+/// id, so the caller does not have to infer it from the plan (track R review round 3).
+///
+/// The billing difference between the two `None` cases is the whole point: deriving it
+/// from `plan.degraded` billed a downgrade an outage forced as a routing win whenever the
+/// prompt was easy, because `degraded` is `best_p < target - 0.005` and predicted
+/// acceptance saturates near 1.0 on a simple prompt (LQ-004, A-020).
+enum NamedRoute {
+    /// Serve the named model as named, or serve the like-for-like substitute an outage or
+    /// a credential gap forced. `Box` because [`Route`] is much larger than the other two
+    /// variants.
+    Routed(Box<Route>),
+    /// The named model could have served this request, so v2 plans around it — never
+    /// below its own predicted quality (`Planner::objective_for`). That plan is a real
+    /// routing decision and may claim savings.
+    PlanFreely,
+    /// The named model could not be served *and* nothing at its tier or above was
+    /// reachable, so the generic plan below is a downgrade nobody chose: it claims no
+    /// savings, carries no savings-share fee and reports `x-aegis-degraded`, whatever the
+    /// planner's own `degraded` says about the prompt's difficulty.
+    NoSubstitute,
+}
+
 /// Planning for one request: the eligibility rule and the planner's inputs.
 pub struct Planner<'a> {
     pub state: &'a AppState,
@@ -515,11 +539,83 @@ impl Planner<'_> {
             objective.epsilon = 0.0;
             objective.max_ability_drop = 0.0;
         }
-        // With a hard budget, prefer acceptable models whose expected cost fits what is
-        // left. The planner ignores the cap when nothing acceptable fits under it, so a
-        // tight budget never buys a worse answer here — the budget check refuses instead.
-        objective.max_cost_mc = self.headroom_mc.map(|headroom| headroom.max(0));
+        // The headroom deliberately does *not* become `max_cost_mc` on any path. In this
+        // planner a cost cap nothing acceptable fits is not steering but re-selection
+        // among the best-quality candidates, which measured *dearer* on the live catalogue
+        // (gpt-4o-mini -> gpt-4.1-mini, 92 -> 247 micro-cents on S4; gpt-5 ->
+        // claude-fable-5-1, 3449 -> 4555 on C2) — the opposite of what a near-cap request
+        // needs. Budget pressure is applied the way legacy applies it instead, as a tier
+        // ceiling that filters eligibility ([`Planner::budget_tier_ceiling`]); keeping the
+        // cap out of the objective also means `shadow_plan` and `execute` plan under the
+        // same rules, so the agreement counter compares like with like (track R review
+        // rounds 2 and 3).
+        objective.max_cost_mc = None;
         objective
+    }
+
+    /// Legacy's budget-pressure steering, as a tier ceiling.
+    ///
+    /// An organisation two dollars from a hard cap is steered toward cheaper capable
+    /// models *before* the budget check starts refusing requests, "a far better outcome
+    /// than a wall of 402s at 4pm on the last day of the month"
+    /// (`engine::router::budget_pressure`, applied in `select_at_tier`'s caller). v2 took
+    /// the headroom only to bound escalation, so a switch that defaults to v2 silently
+    /// dropped the steering from the only paths that have the headroom (track R review
+    /// round 3).
+    ///
+    /// A ceiling rather than `Objective::max_cost_mc`: a ceiling filters eligibility,
+    /// where a cost cap nothing acceptable fits re-selects among the best-quality
+    /// candidates and measured dearer (see [`Planner::objective_for`]).
+    ///
+    /// Legacy returns before the tightening for a complex prompt, and for a medium one
+    /// under `quality` (`RoutingHint::target_tier` answers `None`), so neither is steered
+    /// here either: saving money by downgrading a hard request is the one trade this
+    /// product never makes (CLAUDE.md rule 4).
+    fn budget_tier_ceiling(
+        &self,
+        request: &NormalizedRequest,
+        mode: Mode,
+        ceiling: Option<ModelTier>,
+    ) -> Option<ModelTier> {
+        let Some(headroom) = self.headroom_mc else {
+            return ceiling;
+        };
+        // What one request costs is judged on the model the caller asked for, as legacy
+        // does; a virtual name is judged on the same anchor legacy resolves it to.
+        let Some(reference) = self
+            .pricing
+            .get(&request.model)
+            .or_else(|| self.pricing.anchor_model_for(&request.model, ceiling))
+        else {
+            return ceiling;
+        };
+        let profile = routing::analyze(
+            request,
+            self.state.routing_v2.difficulty_model,
+            ProfileHints {
+                critical: false,
+                requested_top_tier: reference.tier >= ModelTier::Premium,
+            },
+        );
+        let complexity = Complexity::from_score(profile.difficulty as f32);
+        if profile.critical.is_some()
+            || complexity == Complexity::Complex
+            || (complexity == Complexity::Medium && mode == Mode::Quality)
+        {
+            return ceiling;
+        }
+        let tightened = match budget_pressure_mc(Some(headroom), reference, request) {
+            BudgetPressure::Critical => ModelTier::Cheap,
+            BudgetPressure::Tight => ModelTier::Mid,
+            BudgetPressure::Comfortable => return ceiling,
+        };
+        // Only ever downward: never above the caller's own model's tier, and never above
+        // a ceiling a policy or the plan already set.
+        Some(
+            ceiling
+                .map_or(tightened, |ceiling| ceiling.min(tightened))
+                .min(reference.tier),
+        )
     }
 
     /// Plan `request` with `mode`, over every eligible model that also passes `extra`.
@@ -692,8 +788,10 @@ impl Planner<'_> {
 
     /// What a request that names `named` by its own id may be served by (LQ-004).
     ///
-    /// `Ok(None)` when the named model can be served and v2 may plan around it, and an
-    /// error only when the name may not be served at all on the platform's pooled keys
+    /// [`NamedRoute::PlanFreely`] when the named model can be served and v2 may plan
+    /// around it, [`NamedRoute::NoSubstitute`] when it cannot be served and nothing at its
+    /// tier or above is reachable (a downgrade nobody chose, so the caller bills it as
+    /// one), and an error only when the name may not be served at all on the pooled keys
     /// (an unpriced row: `router::refuse_unpriced_model_on_the_pool`). Otherwise the
     /// legacy router's rule for a named model it cannot serve as asked
     /// (`router::passthrough_capped`), reproduced so both routers answer the same way:
@@ -714,7 +812,7 @@ impl Planner<'_> {
         mode: Mode,
         tier_ceiling: Option<ModelTier>,
         notes: &[String],
-    ) -> Result<Option<Route>> {
+    ) -> Result<NamedRoute> {
         let inputs = RoutingInputs {
             allowed_models: self.auth.allowed_models.clone(),
             ..Default::default()
@@ -746,15 +844,72 @@ impl Planner<'_> {
         let servable = allowed_by_plan && allowed_by_list && provider_up && gap.is_none();
         let has_adapter = self.state.providers.for_model(&named.model_id).is_some();
 
+        // The permitted set, used both for a passthrough's redundancy and for a
+        // substitution: what this key and plan allow, with the capabilities the request
+        // needs, reachable and not circuit-broken. The legacy router's set
+        // (`router::alternates_for`, `router::passthrough_capped`).
+        let required_context = request
+            .estimated_input_tokens()
+            .saturating_add(request.max_tokens.map(u64::from).unwrap_or(0))
+            .min(u32::MAX as u64) as u32;
+        let requirements = Requirements {
+            tools: request.requires_tools(),
+            vision: request.requires_vision(),
+            min_context: required_context,
+            chat: true,
+        };
+        let permitted = || {
+            self.pricing
+                .all()
+                .filter(|m| m.model_id != named.model_id)
+                .filter(move |m| PricingTable::satisfies(m, requirements))
+                .filter(|m| self.eligible(m, tier_ceiling, &inputs, now))
+                // The process-wide breaker the legacy pipeline, embeddings and the
+                // provider sweeps all feed. A substitute is chosen because something is
+                // already wrong, so an outage either health book has seen takes its
+                // provider out of the substitute set: the open circuit of a whole
+                // provider used to be served by the dearest model the org could reach,
+                // and serving it from the same downed provider is no better.
+                .filter(|m| self.state.health.is_available(&m.provider))
+        };
+        // The cheapest permitted models at the named model's tier or above, in price
+        // order: a substitution's chain, and a passthrough's same-tier redundancy.
+        let same_tier_or_better = |exclude: Option<&str>| {
+            let mut models: Vec<ModelPricing> = permitted()
+                .filter(|m| m.tier >= named.tier)
+                .filter(|m| exclude.is_none_or(|id| m.model_id != id))
+                .cloned()
+                .collect();
+            models.sort_by(|a, b| {
+                a.blended_per_mtok()
+                    .cmp(&b.blended_per_mtok())
+                    .then_with(|| a.model_id.cmp(&b.model_id))
+            });
+            models
+        };
+        let planned_of = |models: &[ModelPricing]| -> Vec<PlannedModel> {
+            models
+                .iter()
+                .take(MAX_SUBSTITUTE_ALTERNATES)
+                .map(|m| PlannedModel {
+                    model_id: m.model_id.clone(),
+                    provider: m.provider.clone(),
+                    p_accept: 0.0,
+                    expected_cost_mc: 0,
+                    expected_latency_ms: 0.0,
+                })
+                .collect()
+        };
+
         if servable {
             if reasons.is_empty() && has_adapter {
                 // v2 plans, holding the named model as the quality it may not fall below.
-                return Ok(None);
+                return Ok(NamedRoute::PlanFreely);
             }
             if !has_adapter {
                 // No adapter can call it: the planner would have excluded it anyway, and
                 // there is nothing to pass through to.
-                return Ok(None);
+                return Ok(NamedRoute::PlanFreely);
             }
             // Which reasons a passthrough may override, listed rather than left residual:
             // the branch is reached precisely when `reasons` is non-empty, so anything
@@ -782,7 +937,7 @@ impl Planner<'_> {
                 .filter(|reason| reasons.contains(*reason))
                 .all(passthroughable)
             {
-                return Ok(None);
+                return Ok(NamedRoute::PlanFreely);
             }
             // On the platform's pooled keys a model with no verified price is refused, not
             // passed through: Aegis would pay the provider and meter the request at $0
@@ -795,62 +950,42 @@ impl Planner<'_> {
                 self.pricing,
                 self.ctx.reach.on_pooled_keys(),
             )?;
-            let (plan, scored) = self.exact_plan(request, &named.model_id, &named.provider, mode);
+            let (mut plan, scored) =
+                self.exact_plan(request, &named.model_id, &named.provider, mode);
+            // Not an exact decision. `exact` clears the fallbacks and reserves the plan
+            // for one model, which LQ-002 requires of a passthrough *hint*, a policy
+            // passthrough and a pin — a request that merely named a model is not one of
+            // those. This branch is reached precisely when the named model carries weaker
+            // evidence against it (a provider listing that can be hours old, an unpriced
+            // row, a provider retirement), so it is the likeliest of all named requests to
+            // be answered with a 404 or a 503: planning it alone meant no failover at all,
+            // while legacy gives it two same-tier-or-better alternates on another provider
+            // (`router::passthrough_capped`: "requests the router merely keeps on their
+            // requested model still get same-tier redundancy"). Track R review round 3.
+            plan.fallbacks = planned_of(&same_tier_or_better(None));
             let mut notes = notes.to_vec();
             notes.push(format!(
                 "{} is the model you named; it is served by it unchanged",
                 named.model_id
             ));
-            return Ok(Some(Route {
+            return Ok(NamedRoute::Routed(Box::new(Route {
                 plan,
-                exact: true,
+                exact: false,
                 scored,
                 reason: RoutingReason::Passthrough,
                 mode,
                 tier_ceiling,
                 notes,
                 forced_substitution: false,
-            }));
+            })));
         }
 
-        // Substitution. The permitted set is the legacy router's: what this key and plan
-        // allow, with the capabilities the request needs, reachable and not circuit-broken.
-        let required_context = request
-            .estimated_input_tokens()
-            .saturating_add(request.max_tokens.map(u64::from).unwrap_or(0))
-            .min(u32::MAX as u64) as u32;
-        let requirements = Requirements {
-            tools: request.requires_tools(),
-            vision: request.requires_vision(),
-            min_context: required_context,
-            chat: true,
-        };
-        let permitted = || {
-            self.pricing
-                .all()
-                .filter(|m| m.model_id != named.model_id)
-                .filter(move |m| PricingTable::satisfies(m, requirements))
-                .filter(|m| self.eligible(m, tier_ceiling, &inputs, now))
-                // The process-wide breaker the legacy pipeline, embeddings and the
-                // provider sweeps all feed. A substitute is chosen because something is
-                // already wrong, so an outage either health book has seen takes its
-                // provider out of the substitute set: the open circuit of a whole
-                // provider used to be served by the dearest model the org could reach,
-                // and serving it from the same downed provider is no better.
-                .filter(|m| self.state.health.is_available(&m.provider))
-        };
-        let like_for_like = permitted()
-            .filter(|m| m.tier >= named.tier)
-            .min_by(|a, b| {
-                a.blended_per_mtok()
-                    .cmp(&b.blended_per_mtok())
-                    .then_with(|| a.model_id.cmp(&b.model_id))
-            })
-            .cloned();
+        let candidates = same_tier_or_better(None);
         // Nothing at the named model's tier or above is reachable: v2 plans over what is
-        // left and flags the result degraded, rather than inventing a substitute.
-        let Some(substitute) = like_for_like else {
-            return Ok(None);
+        // left, and the caller bills that plan as the downgrade nobody chose
+        // ([`NamedRoute::NoSubstitute`]), rather than inventing a substitute.
+        let Some(substitute) = candidates.first().cloned() else {
+            return Ok(NamedRoute::NoSubstitute);
         };
         let (mut plan, scored) =
             self.exact_plan(request, &substitute.model_id, &substitute.provider, mode);
@@ -858,26 +993,7 @@ impl Planner<'_> {
         // price order, but never the named model itself: ending the chain on it made one
         // more call that 404s, refreshed the 24 h mark and hid the real error from the
         // client (track Q review round 3).
-        let mut alternates: Vec<ModelPricing> = permitted()
-            .filter(|m| m.tier >= named.tier && m.model_id != substitute.model_id)
-            .cloned()
-            .collect();
-        alternates.sort_by(|a, b| {
-            a.blended_per_mtok()
-                .cmp(&b.blended_per_mtok())
-                .then_with(|| a.model_id.cmp(&b.model_id))
-        });
-        plan.fallbacks = alternates
-            .iter()
-            .take(MAX_SUBSTITUTE_ALTERNATES)
-            .map(|m| PlannedModel {
-                model_id: m.model_id.clone(),
-                provider: m.provider.clone(),
-                p_accept: 0.0,
-                expected_cost_mc: 0,
-                expected_latency_ms: 0.0,
-            })
-            .collect();
+        plan.fallbacks = planned_of(&same_tier_or_better(Some(&substitute.model_id)));
         let mut notes = notes.to_vec();
         notes.push(crate::engine::router::substitution_explanation(
             named,
@@ -888,7 +1004,7 @@ impl Planner<'_> {
             gap,
             self.ctx.reach.on_pooled_keys(),
         ));
-        Ok(Some(Route {
+        Ok(NamedRoute::Routed(Box::new(Route {
             plan,
             exact: false,
             scored,
@@ -902,7 +1018,7 @@ impl Planner<'_> {
             forced_substitution: allowed_by_plan
                 && allowed_by_list
                 && (!provider_up || gap.is_some()),
-        }))
+        })))
     }
 }
 
@@ -1009,32 +1125,61 @@ pub fn route_request(
             // freely around a named model only when that model could have served the
             // request, and then never below its own predicted quality
             // (`Planner::objective_for`).
+            //
+            // Which of the two "v2 may plan" answers it gave is what decides whether the
+            // plan below may claim savings, and `named_model_route` says so itself: the
+            // flag used to be inferred from `plan.degraded`, which is
+            // `best_p < target - 0.005` and therefore false on an easy prompt however bad
+            // the downgrade, so an outage substitution with no like-for-like replacement
+            // was billed as a routing win and charged the savings share (track R review
+            // round 3, LQ-004, A-020).
+            let mut named_unservable = false;
             if let Some(named) = planner.pricing.get(&request.model) {
                 if !is_virtual_model(&request.model) {
-                    if let Some(route) =
-                        planner.named_model_route(request, named, mode, tier_ceiling, &notes)?
-                    {
-                        return Ok(route);
+                    match planner.named_model_route(request, named, mode, tier_ceiling, &notes)? {
+                        NamedRoute::Routed(route) => return Ok(*route),
+                        NamedRoute::NoSubstitute => named_unservable = true,
+                        NamedRoute::PlanFreely => {}
                     }
                 }
             }
             // The caller named a model this deployment prices, and `named_model_route`
-            // could neither serve it nor find a reachable like-for-like substitute, so the
-            // generic plan below is a downgrade nobody chose: an outage or a credential gap
-            // forced it, and it claims no savings and carries no savings fee, exactly as
-            // the substitution branch does. Without this the savings share was invoiced on
-            // an outage downgrade the response itself reported as `x-aegis-degraded`
-            // (LQ-004, A-020; track R review round 2).
+            // could neither serve it nor find a reachable like-for-like substitute
+            // (`NoSubstitute`), so the generic plan below is a downgrade nobody chose: an
+            // outage or a credential gap forced it, and it claims no savings and carries
+            // no savings fee, exactly as the substitution branch does. Without this the
+            // savings share was invoiced on an outage downgrade the response itself
+            // reported as `x-aegis-degraded` (LQ-004, A-020; track R review rounds 2
+            // and 3). `plan.degraded` and `last_resort` stay in the test for the cases
+            // `named_model_route` never saw — a virtual name is excluded by
+            // `named_floor`, but a plan that ends up below its own bar, or one planned
+            // with the breakers set aside, is a downgrade nobody chose either.
             //
             // A named model that *was* servable and was planned around by a cheaper equal
             // is not this case: `objective_for` pins `epsilon` and `max_ability_drop` to
             // zero, so such a plan meets the bar and carries `degraded == false`, and the
             // measured savings story for named-model traffic is unchanged.
+            // Budget-pressure steering, after the named-model decision exactly as legacy
+            // applies it after `passthrough_capped` (track R review round 3).
+            let tier_ceiling = {
+                let steered = planner.budget_tier_ceiling(request, mode, tier_ceiling);
+                if steered != tier_ceiling {
+                    if let Some(ceiling) = steered {
+                        notes.push(format!(
+                            "this organisation is close to its budget, so this request \
+                             is limited to {} tier models or below rather than being \
+                             refused later in the month",
+                            ceiling.as_str()
+                        ));
+                    }
+                }
+                steered
+            };
             let named_floor =
                 !is_virtual_model(&request.model) && planner.pricing.get(&request.model).is_some();
             let forced_downgrade = |plan: &RoutePlan, last_resort: bool| {
                 named_floor
-                    && (plan.degraded || last_resort)
+                    && (named_unservable || plan.degraded || last_resort)
                     && plan.primary.model_id != request.model
             };
             match planner.plan_or_last_resort(request, mode, tier_ceiling, &|_| true) {
@@ -1049,6 +1194,17 @@ pub fn route_request(
                              circuit is open; {} was tried rather than refusing the \
                              request",
                             plan.primary.model_id
+                        ));
+                    }
+                    if named_unservable && plan.primary.model_id != request.model {
+                        // Written with continuations so no source indentation is captured:
+                        // the note is stored on the usage record and shown in the
+                        // dashboard's request log (LQ-039).
+                        notes.push(format!(
+                            "{} is unavailable to this request and no model at its tier \
+                             or above could be reached; {} served it instead, so no \
+                             savings are claimed",
+                            request.model, plan.primary.model_id
                         ));
                     }
                     Ok(Route {
@@ -1095,6 +1251,17 @@ pub fn route_request(
                     let plan = planner
                         .plan(&compacted, mode, tier_ceiling, &fits_compacted)
                         .map_err(|_| context_too_large(tokens, request.max_tokens, window))?;
+                    if named_unservable && plan.primary.model_id != request.model {
+                        // Written with continuations so no source indentation is captured:
+                        // the note is stored on the usage record and shown in the
+                        // dashboard's request log (LQ-039).
+                        notes.push(format!(
+                            "{} is unavailable to this request and no model at its tier \
+                             or above could be reached; {} served it instead, so no \
+                             savings are claimed",
+                            request.model, plan.primary.model_id
+                        ));
+                    }
                     Ok(Route {
                         // The compacted re-plan is still a plan over what is left, so a
                         // named model it could not serve is the same forced downgrade.
@@ -1790,8 +1957,13 @@ pub async fn execute(
         auth,
         ctx: &ctx,
         pricing: &pricing,
-        // As in `plan_stream`: see the note there.
-        headroom_mc: None,
+        // The non-streaming paths are the ones that have the headroom, and this is where
+        // legacy's budget-pressure steering lives: a near-cap organisation is steered to
+        // cheaper capable models instead of hitting a wall of 402s
+        // (`Planner::budget_tier_ceiling`). It is a tier ceiling, never
+        // `Objective::max_cost_mc` — see `Planner::objective_for` for why. Streaming stays
+        // at parity with legacy streaming, which has no headroom either (`plan_stream`).
+        headroom_mc: budget_headroom_mc,
         affinity,
     };
     let mut route = route_request(&planner, &request, hint)?;
@@ -2105,9 +2277,16 @@ pub async fn execute(
 
     // ---- Decision, explanation, metrics ----------------------------------------------
     let fallback_served = answer.role == "fallback";
-    let degraded = !route.exact
-        && (route.plan.degraded
-            || (fallback_served && answer.planned.p_accept < route.plan.bar - 1e-9));
+    // A forced substitution is degraded on the wire too. `exact_plan` sets
+    // `plan.degraded = false` unconditionally (a named or pinned model is the caller's own
+    // choice), and the substitution branch builds its route from it, so a caller who named
+    // model A and was served model B by an outage used to get an HTTP 200 that said
+    // nothing — and `aegis_routing_degraded_total` under-counted every outage
+    // substitution (track R review round 3, LQ-004).
+    let degraded = route.forced_substitution
+        || (!route.exact
+            && (route.plan.degraded
+                || (fallback_served && answer.planned.p_accept < route.plan.bar - 1e-9)));
     let escalated = !earlier.is_empty();
     // Stored only now, because admission refuses a fallback or degraded answer and both
     // are only known here. `request` is the fitted, re-redacted request, so the answer is
@@ -2686,14 +2865,11 @@ pub async fn plan_stream(
             auth,
             ctx: &ctx,
             pricing: &pricing,
-            // Deliberately unset on both streaming paths, as on legacy streaming: in this
-            // planner a cost cap nothing acceptable fits is not steering but re-selection
-            // among the best-quality candidates, which measured *dearer* on the live
-            // catalogue (gpt-4o-mini -> gpt-4.1-mini, 92 -> 247 micro-cents on S4;
-            // gpt-5 -> claude-fable-5-1, 3449 -> 4555 on C2), i.e. the opposite of what a
-            // near-cap request needs. Threading the headroom in waits on `within_cap`'s
-            // fallback preferring the cheapest capable model (track R review round 2;
-            // follow-up for the lead).
+            // Deliberately unset on both streaming paths, which keeps them at parity
+            // with legacy streaming: `legacy_stream_messages` has no headroom to steer
+            // with either, so the two strategies answer a streaming request the same way.
+            // The non-streaming paths do steer, as a tier ceiling (`execute`,
+            // `Planner::budget_tier_ceiling`).
             headroom_mc: None,
             affinity: affinity.clone(),
         };
@@ -2850,8 +3026,11 @@ pub async fn open_planned(
         engine.registry.task_prior(task).detectable_failure_share * STREAMING_DETECTABLE_SCALE;
     let escalated = role == "escalation";
     let fallback_served = role == "fallback";
-    let degraded = !route.exact
-        && (route.plan.degraded || (fallback_served && served.p_accept < route.plan.bar - 1e-9));
+    // As on the non-streaming path: a forced substitution is degraded on the wire.
+    let degraded = route.forced_substitution
+        || (!route.exact
+            && (route.plan.degraded
+                || (fallback_served && served.p_accept < route.plan.bar - 1e-9)));
     let routing_reason = if fallback_served {
         RoutingReason::Fallback
     } else if route.reason == RoutingReason::Complexity

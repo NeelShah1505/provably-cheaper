@@ -1288,18 +1288,90 @@ async fn a_named_retired_model_is_served_as_named_and_never_chosen_for_anyone_el
         .find(|id| live.state.pricing().get(id).is_some())
         .expect("a retired row is priced");
     let route = plan_for(&live, &token, retired, S2);
-    assert!(route.exact, "{:?}", route.notes);
     assert_eq!(route.plan.primary.model_id, **retired);
-    assert!(
-        route.plan.fallbacks.is_empty(),
-        "{:?}",
-        route.plan.fallbacks
-    );
     assert!(
         route.notes.iter().any(|n| n.contains("you named")),
         "{:?}",
         route.notes
     );
+    // Not an exact decision, and not a plan of one model either: `exact` clears the
+    // fallbacks, and LQ-002 reserves it for a passthrough hint, a policy passthrough and
+    // a pin — never for a request that merely named a model. A retirement flag or a stale
+    // provider listing is exactly the case most likely to 404, so legacy gives it
+    // same-tier redundancy (`router::passthrough_capped`) and so does v2 (track R review
+    // round 3).
+    assert!(!route.exact, "{:?}", route.notes);
+    assert!(
+        !route.plan.fallbacks.is_empty(),
+        "a named model the provider may 404 keeps its same-tier redundancy"
+    );
+    assert!(
+        route
+            .plan
+            .fallbacks
+            .iter()
+            .all(|f| f.model_id != **retired),
+        "the chain never ends on the named model again: {:?}",
+        route.plan.fallbacks
+    );
+    let tier = live.tier(retired);
+    for fallback in &route.plan.fallbacks {
+        assert!(
+            live.tier(&fallback.model_id) >= tier,
+            "{} is below {retired}",
+            fallback.model_id
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_named_model_the_provider_no_longer_serves_is_failed_over_rather_than_404ed() {
+    // Track R review round 3: the passthrough branch returned `exact: true`, which clears
+    // the fallbacks, so a named model whose only problem was a retirement flag, an
+    // unpriced row or a provider listing that can be hours old was planned alone. Its
+    // provider's 404 is a client error and is never retried
+    // (`a_client_error_from_the_provider_is_not_retried`), so the caller got the 404 with
+    // nothing else tried, where legacy served the request from one of two same-tier
+    // alternates on another provider.
+    for status in [404u16, 503] {
+        let live = Live::new(PriceSheet::Production20261025);
+        let (token, _) = live.key("pro");
+        let retired = LIVE_KEY_RETIRED_MODELS
+            .iter()
+            .find(|id| live.state.pricing().get(id).is_some())
+            .expect("a retired row is priced");
+        let provider = live
+            .state
+            .pricing()
+            .get(retired)
+            .expect("priced")
+            .provider
+            .clone();
+        live.mock(&provider).set_behavior(MockBehavior::Fail {
+            status,
+            message: format!("model {retired} is not available"),
+        });
+
+        let response = live.chat(&token, retired, S2).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "status={status}: an alternate answers instead of the provider's error"
+        );
+        let answered_by = served(&response);
+        assert_ne!(answered_by, **retired, "status={status}");
+        assert!(
+            live.tier(&answered_by) >= live.tier(retired),
+            "status={status}: {answered_by} is weaker than the model named"
+        );
+        // The model the caller named is still the plan's primary and is really dispatched
+        // (`live.calls()` groups by provider, so it is membership that is asserted here).
+        let calls = live.calls();
+        assert!(
+            calls.iter().any(|(_, call)| call.model == **retired),
+            "status={status}: the named model was never tried: {calls:?}"
+        );
+    }
 }
 
 #[tokio::test]

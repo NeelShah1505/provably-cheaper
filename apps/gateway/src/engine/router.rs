@@ -984,7 +984,7 @@ impl Router {
 
 /// How close an organisation is to running out of budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BudgetPressure {
+pub(crate) enum BudgetPressure {
     /// Plenty of headroom, or no hard limit at all.
     Comfortable,
     /// Fewer than ten of this request left before the cap.
@@ -1003,7 +1003,18 @@ fn budget_pressure(
     requested: &crate::metering::pricing::ModelPricing,
     request: &NormalizedRequest,
 ) -> BudgetPressure {
-    let Some(headroom) = inputs.budget_headroom_mc else {
+    budget_pressure_mc(inputs.budget_headroom_mc, requested, request)
+}
+
+/// [`budget_pressure`] over a headroom figure on its own, so routing v2 steers a near-cap
+/// request by the same judgement rather than losing it to a switch that defaults to v2
+/// (track R review round 3; `routes::pipeline_v2::Planner::budget_tier_ceiling`).
+pub(crate) fn budget_pressure_mc(
+    headroom_mc: Option<i64>,
+    requested: &crate::metering::pricing::ModelPricing,
+    request: &NormalizedRequest,
+) -> BudgetPressure {
+    let Some(headroom) = headroom_mc else {
         return BudgetPressure::Comfortable;
     };
     if headroom <= 0 {
