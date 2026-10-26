@@ -1306,11 +1306,7 @@ async fn a_named_retired_model_is_served_as_named_and_never_chosen_for_anyone_el
         "a named model the provider may 404 keeps its same-tier redundancy"
     );
     assert!(
-        route
-            .plan
-            .fallbacks
-            .iter()
-            .all(|f| f.model_id != **retired),
+        route.plan.fallbacks.iter().all(|f| f.model_id != **retired),
         "the chain never ends on the named model again: {:?}",
         route.plan.fallbacks
     );
@@ -1759,6 +1755,13 @@ async fn the_named_model_quality_floor_is_measured_on_the_live_logs_named_reques
 // ---------------------------------------------------------------------------
 
 /// A stable, cacheable question: no "now", nothing personal, nothing creative.
+/// A high-stakes request (`TaskProfile::critical` = `HighStakes("production-incident")`),
+/// for the budget-steering parity test: neither strategy may downgrade it.
+const INCIDENT: &str = "Production incident: our payment service is dropping 3% of Stripe \
+     webhooks under load. Here is the handler, the Postgres advisory-lock code and the Kafka \
+     consumer config. Diagnose the race, prove the fix is correct under concurrent retries, \
+     and give the migration plan.";
+
 const STABLE: &str = "What does HTTP status 409 mean? Answer in one sentence.";
 
 impl Live {
@@ -2700,4 +2703,205 @@ async fn an_answer_whose_stream_never_reported_a_finish_reason_is_not_stored() {
     assert!(v2::lookup(&live.state, &auth, &mut probe, serving)
         .await
         .is_some());
+}
+
+#[tokio::test]
+async fn lq004_a_substitution_nobody_chose_claims_no_savings_however_easy_the_prompt() {
+    // Track R review round 3, LQ-004/A-020. The round-2 fix inferred "nobody chose this
+    // substitution" from `plan.degraded`, which is `best_p < target - 0.005`
+    // (`engine::routing::planner`). Predicted acceptance saturates near 1.0 on an easy
+    // prompt, so the flag stayed false exactly when the planner's empty-acceptable
+    // fallback had already thrown away the named model's ability floor: a model the
+    // registry scores 0.07 lower was served silently, `x-aegis-degraded` was absent, and
+    // the savings share was invoiced on a "saving" the customer never asked for.
+    // `named_model_route` now reports which answer it gave, so the billing does not depend
+    // on the prompt's difficulty at all.
+    let named = "anthropic/claude-opus-4-5";
+    for prompt in [S1, S2, S4, C1] {
+        let live = Live::new(PriceSheet::Production20261025);
+        // Only the named frontier model and one cheap model on another provider: nothing
+        // at the named model's tier is reachable once its own provider's circuit opens.
+        let (token, _) = live.key_with("pro", Some(&[named, "google/gemini-3.8-flash"]), false);
+        let now = Instant::now();
+        for _ in 0..5 {
+            live.state.routing_v2.health.record(
+                "anthropic",
+                "pool",
+                CallOutcome::ProviderError,
+                now,
+            );
+        }
+        let route = plan_for(&live, &token, named, prompt);
+        assert_ne!(
+            route.plan.primary.model_id, named,
+            "the fixture must actually downgrade: {:?}",
+            route.notes
+        );
+        assert!(
+            route.forced_substitution,
+            "an outage forced this downgrade, so it claims no savings: {:?}",
+            route.notes
+        );
+        assert!(
+            route.notes.iter().any(|n| n.contains("is unavailable")),
+            "the explanation says so: {:?}",
+            route.notes
+        );
+
+        // The money, not just the flag: no savings, and therefore no savings-share fee.
+        let auth = live.auth(&token);
+        let mut request = NormalizedRequest::simple(named, &format!("{prompt}{QA_TAG}"));
+        request.max_tokens = Some(1024);
+        let outcome =
+            crate::routes::openai_compat::execute(&live.state, &auth, request, RoutingHint::Auto)
+                .await
+                .expect("the substitute serves the request");
+        assert_ne!(outcome.served_model, named);
+        assert_eq!(
+            outcome.savings.gross_savings,
+            MicroCents::ZERO,
+            "prompt {prompt:?}: a downgrade nobody chose claims no savings"
+        );
+        assert_eq!(
+            outcome.savings.aegis_fee,
+            MicroCents::ZERO,
+            "prompt {prompt:?}: and therefore carries no savings-share fee"
+        );
+        assert!(
+            outcome.annotations.degraded,
+            "prompt {prompt:?}: the response reports the degradation"
+        );
+
+        let response = live.chat(&token, named, prompt).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            header_of(&response, "x-aegis-degraded"),
+            Some("true"),
+            "prompt {prompt:?}"
+        );
+        let savings = header_of(&response, "x-aegis-savings").expect("x-aegis-savings");
+        assert!(is_zero_usd(savings), "prompt {prompt:?}: {savings}");
+    }
+}
+
+#[tokio::test]
+async fn a_named_model_that_was_servable_is_a_real_routing_decision_and_carries_the_fee() {
+    // The other branch of the same change (`NamedRoute::PlanFreely`), asserted so the
+    // billing fix above cannot be read as "a named model never saves anything": when the
+    // named model *could* have served the request and v2 planned a cheaper equal around it
+    // — never below its own predicted quality (`Planner::objective_for`) — that is a real
+    // routing decision, it claims its measured saving, and the savings share applies
+    // (A-038). Track R review round 3.
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, _) = live.key("pro");
+    let auth = live.auth(&token);
+    let bp = auth.savings_share_bp;
+    assert_eq!(bp, 2_000, "the Pro share this test's arithmetic assumes");
+    let named = "google/gemini-pro-latest";
+
+    let route = plan_for(&live, &token, named, S2);
+    assert_ne!(
+        route.plan.primary.model_id, named,
+        "the fixture must route off the named model: {:?}",
+        route.notes
+    );
+    assert!(
+        !route.forced_substitution,
+        "nothing forced this: the named model was servable: {:?}",
+        route.notes
+    );
+
+    let mut request = NormalizedRequest::simple(named, &format!("{S2}{QA_TAG}"));
+    request.max_tokens = Some(1024);
+    let outcome =
+        crate::routes::openai_compat::execute(&live.state, &auth, request, RoutingHint::Auto)
+            .await
+            .expect("a provider serves the request");
+    assert!(
+        outcome.savings.gross_savings > MicroCents::ZERO,
+        "a free plan around a servable named model is a measured saving"
+    );
+    assert_eq!(
+        outcome.savings.aegis_fee,
+        outcome.savings.gross_savings.mul_basis_points(bp),
+        "and it carries the savings share"
+    );
+    assert!(!outcome.annotations.degraded);
+}
+
+#[tokio::test]
+async fn a_near_cap_organisation_is_steered_the_same_way_on_both_strategies() {
+    // Track R review round 3 / brief step 2: `execute` took the budget headroom but built
+    // its planner with `headroom_mc: None`, so legacy's budget-pressure steering —
+    // "a far better outcome than a wall of 402s at 4pm on the last day of the month"
+    // (`engine::router::budget_pressure`) — was dropped by a switch that defaults to v2.
+    // It is a tier ceiling in v2 too, so a near-cap organisation is steered to cheaper
+    // capable models on either strategy, and a high-stakes request is steered by neither.
+    //
+    // One request's worth of headroom is `Critical` pressure, which legacy answers with a
+    // Cheap ceiling.
+    for strategy in [RoutingStrategy::V2, RoutingStrategy::Legacy] {
+        let live = Live::new(PriceSheet::Production20261025).strategy(strategy);
+        let (token, _) = live.key("pro");
+        let auth = live.auth(&token);
+        let serve = |prompt: &str, headroom: Option<i64>, tag: &str| {
+            let mut request =
+                NormalizedRequest::simple("auto", &format!("{prompt}{QA_TAG} [{tag}]"));
+            request.max_tokens = Some(1024);
+            crate::routes::openai_compat::execute_with_headroom(
+                &live.state,
+                &auth,
+                request,
+                RoutingHint::Auto,
+                headroom,
+                crate::cache::v2::CacheControl::default(),
+            )
+        };
+
+        // With headroom to spare the two strategies disagree about this medium prompt —
+        // v2 takes it upmarket, legacy's own Medium ceiling keeps it at Mid or below —
+        // which is what makes the steering observable on v2 at all.
+        let comfortable = serve(C1, None, "comfortable")
+            .await
+            .expect("a provider serves it");
+        if strategy == RoutingStrategy::V2 {
+            assert!(
+                live.tier(&comfortable.served_model) > ModelTier::Mid,
+                "the fixture needs a prompt v2 takes upmarket, got {}",
+                comfortable.served_model
+            );
+        }
+
+        // One request's worth from the cap, both strategies serve it cheaply instead.
+        let tight = serve(C1, Some(1), "tight").await.expect("still served");
+        assert!(
+            live.tier(&tight.served_model) <= ModelTier::Cheap,
+            "{strategy:?}: a near-cap request is steered to a cheaper capable model, got {}",
+            tight.served_model
+        );
+        assert!(
+            live.tier(&tight.served_model) <= live.tier(&comfortable.served_model),
+            "{strategy:?}: budget pressure never routes a request *up*"
+        );
+
+        // A high-stakes request is not steered at all on v2: saving money by downgrading
+        // a production incident is the trade this product never makes (CLAUDE.md rule 4),
+        // so `budget_tier_ceiling` leaves a critical profile alone.
+        //
+        // Legacy is deliberately *not* held to this. Its gate is its classifier's own
+        // band, which calls this prompt Medium rather than Complex, so a near-cap legacy
+        // request is downgraded to a cheap model — pre-existing behaviour on the kill
+        // switch, recorded for the lead rather than changed here. v2 is the stricter of
+        // the two, which is the direction rule 4 asks for.
+        let critical = serve(INCIDENT, Some(1), "tight")
+            .await
+            .expect("still served");
+        if strategy == RoutingStrategy::V2 {
+            assert!(
+                live.tier(&critical.served_model) > ModelTier::Mid,
+                "a production incident must not be downgraded by budget pressure, got {}",
+                critical.served_model
+            );
+        }
+    }
 }

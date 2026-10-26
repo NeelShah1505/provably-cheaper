@@ -592,9 +592,15 @@ impl Planner<'_> {
         let profile = routing::analyze(
             request,
             self.state.routing_v2.difficulty_model,
+            // The same hints the plan itself is analysed under, so the band this gate
+            // reads is the band the plan will report (`Planner::exact_plan`,
+            // `routing::plan`).
             ProfileHints {
                 critical: false,
-                requested_top_tier: reference.tier >= ModelTier::Premium,
+                requested_top_tier: self
+                    .pricing
+                    .get(&request.model)
+                    .is_some_and(|m| m.tier >= ModelTier::Premium),
             },
         );
         let complexity = Complexity::from_score(profile.difficulty as f32);
