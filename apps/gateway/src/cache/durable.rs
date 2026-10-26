@@ -116,15 +116,37 @@ impl<'a> DurableCache<'a> {
             response: response.clone(),
             served_model: served_model.to_string(),
             stored_at: chrono::Utc::now().timestamp(),
+            expires_at: None,
         };
-        let plaintext = serde_json::to_vec(&entry)
+        self.store_entry(fingerprint, org_id, zero_retention, &entry, self.ttl_days)
+            .await
+    }
+
+    /// Write an entry as it stands, under an explicit row lifetime in days.
+    ///
+    /// Cache v2's own store comes here: the entry carries the absolute expiry
+    /// `v2::rules::decide` set, and `ttl_days` is that same bound as a row lifetime, so
+    /// the sliding `expires_at` the upsert refreshes can never outlive the answer
+    /// (audit A-011).
+    pub async fn store_entry(
+        &self,
+        fingerprint: &str,
+        org_id: Uuid,
+        zero_retention: bool,
+        entry: &CachedResponse,
+        ttl_days: i64,
+    ) -> Result<()> {
+        if zero_retention {
+            return Ok(());
+        }
+        let plaintext = serde_json::to_vec(entry)
             .map_err(|e| AegisError::Internal(format!("durable cache encode: {e}")))?;
 
         let ciphertext = self
             .keys
             .encrypt(KeyScope::Tenant(&org_id.to_string()), &plaintext)?;
 
-        repo::upsert_cache_entry(self.pool, org_id, fingerprint, &ciphertext, self.ttl_days).await
+        repo::upsert_cache_entry(self.pool, org_id, fingerprint, &ciphertext, ttl_days).await
     }
 }
 

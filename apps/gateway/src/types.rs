@@ -530,6 +530,9 @@ pub enum CacheOutcome {
     Miss,
     /// Caching was not attempted (non-deterministic request, or zero-retention org).
     Skipped,
+    /// The caller asked for the cache to be skipped — `Cache-Control: no-store` or
+    /// `x-aegis-cache: bypass` (LQ-022).
+    Bypass,
 }
 
 impl CacheOutcome {
@@ -540,6 +543,7 @@ impl CacheOutcome {
             CacheOutcome::Semantic => "semantic",
             CacheOutcome::Miss => "miss",
             CacheOutcome::Skipped => "skipped",
+            CacheOutcome::Bypass => "bypass",
         }
     }
 

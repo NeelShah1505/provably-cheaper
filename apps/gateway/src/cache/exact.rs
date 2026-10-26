@@ -23,12 +23,26 @@ pub struct CachedResponse {
     pub served_model: String,
     /// When it was stored, as a Unix timestamp.
     pub stored_at: i64,
+    /// Absolute Unix time past which this entry must not be served, whatever a tier's own
+    /// TTL says. Cache v2 sets it from `v2::rules::decide`, capped at `rules::MAX_AGE`, so
+    /// a hot-tier refill or a durable upsert cannot slide an entry's life forward for ever
+    /// (audit A-011). `None` on legacy entries, which keep the per-tier TTLs they always
+    /// had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
 }
 
 impl CachedResponse {
     /// Age in seconds.
     pub fn age_seconds(&self) -> i64 {
         (chrono::Utc::now().timestamp() - self.stored_at).max(0)
+    }
+
+    /// Has this entry passed its absolute expiry? Always false for a legacy entry, which
+    /// carries none.
+    pub fn is_past_absolute_expiry(&self) -> bool {
+        self.expires_at
+            .is_some_and(|at| at < chrono::Utc::now().timestamp())
     }
 }
 
@@ -93,6 +107,7 @@ impl<'a> ExactCache<'a> {
             response: response.clone(),
             served_model: served_model.to_string(),
             stored_at: chrono::Utc::now().timestamp(),
+            expires_at: None,
         };
 
         let payload = serde_json::to_string(&entry)
@@ -146,6 +161,7 @@ impl<'a> ExactCache<'a> {
             response: response.clone(),
             served_model: served_model.to_string(),
             stored_at: chrono::Utc::now().timestamp(),
+            expires_at: None,
         };
 
         let payload = serde_json::to_string(&entry)
@@ -154,6 +170,25 @@ impl<'a> ExactCache<'a> {
         let key = fingerprint.cache_key(org_id);
         self.store.set_ex(&key, &payload, self.ttl).await?;
         Ok(true)
+    }
+
+    /// Store an entry exactly as it stands, keeping its `stored_at` and absolute expiry.
+    ///
+    /// Cache v2 writes and refills this tier with the entry itself rather than rebuilding
+    /// one, so neither a refill from the durable tier nor a semantic hit's exact-key
+    /// back-fill restarts an answer's clock (audit A-011). `zero_retention` is the
+    /// caller's gate here — cache v2 decides it once, in `v2::rules::decide`.
+    pub async fn put_entry_by_fingerprint(
+        &self,
+        fingerprint: &Fingerprint,
+        org_id: Uuid,
+        entry: &CachedResponse,
+    ) -> Result<()> {
+        let payload = serde_json::to_string(entry)
+            .map_err(|e| crate::error::AegisError::Internal(format!("cache encode: {e}")))?;
+        self.store
+            .set_ex(&fingerprint.cache_key(org_id), &payload, self.ttl)
+            .await
     }
 
     /// Drop every entry for one organisation.

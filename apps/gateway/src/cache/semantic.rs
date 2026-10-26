@@ -77,6 +77,18 @@ pub struct SemanticEntry {
     /// entries written before this field existed, which therefore never match.
     #[serde(default)]
     pub embedding_model: String,
+    /// Cache v2's context key for this entry ([`crate::cache::v2::key::context_key`]):
+    /// same system prompt, same earlier turns, same documents, images, tools and format.
+    /// A v2 semantic match is only ever looked for inside one namespace, so a paraphrase
+    /// of a question can hit while the same question about another document cannot. Empty
+    /// on legacy entries, which a namespace search therefore never returns.
+    #[serde(default)]
+    pub namespace: String,
+    /// The question that produced this entry, which cache v2's salient-token guard
+    /// compares against the asker's ([`crate::cache::v2::guard::check`]). Empty on legacy
+    /// entries.
+    #[serde(default)]
+    pub question: String,
 }
 
 /// The identity a stored entry must match, beyond cosine similarity, to be served.
@@ -320,6 +332,24 @@ pub trait VectorStore: Send + Sync {
         threshold: f32,
     ) -> Result<Option<SemanticHit>>;
 
+    /// Up to `limit` nearest neighbours at or above `threshold`, best first, restricted to
+    /// one cache v2 namespace ([`SemanticEntry::namespace`]).
+    ///
+    /// Cache v2 needs several candidates, not one: the nearest neighbour may fail the
+    /// salient-token guard while the second passes it, and the single-best `search` would
+    /// turn that into a miss. An entry with no namespace is never returned, and an empty
+    /// `namespace` matches nothing — a request whose context is unknown must not see
+    /// everyone else's answers.
+    async fn search_namespace(
+        &self,
+        org_id: Uuid,
+        embedding_model: &str,
+        embedding: &[f32],
+        threshold: f32,
+        namespace: &str,
+        limit: usize,
+    ) -> Result<Vec<SemanticHit>>;
+
     /// Store an entry in the collection of the model that embedded it
     /// (`entry.embedding_model`) at this embedding's dimension, so a vector can only ever
     /// land among vectors from its own space.
@@ -388,6 +418,36 @@ impl VectorStore for MemoryVectorStore {
         }))
     }
 
+    async fn search_namespace(
+        &self,
+        org_id: Uuid,
+        embedding_model: &str,
+        embedding: &[f32],
+        threshold: f32,
+        namespace: &str,
+        limit: usize,
+    ) -> Result<Vec<SemanticHit>> {
+        if namespace.is_empty() {
+            return Ok(Vec::new());
+        }
+        let name = collection_name(org_id, embedding_model, embedding.len());
+        let Some(collection) = self.collections.get(&name) else {
+            return Ok(Vec::new());
+        };
+        let mut hits: Vec<SemanticHit> = collection
+            .iter()
+            .filter(|(_, entry)| entry.namespace == namespace)
+            .map(|(vector, entry)| SemanticHit {
+                similarity: cosine_similarity(vector, embedding),
+                entry: entry.clone(),
+            })
+            .filter(|hit| hit.similarity >= threshold)
+            .collect();
+        hits.sort_by(|a, b| b.similarity.total_cmp(&a.similarity));
+        hits.truncate(limit);
+        Ok(hits)
+    }
+
     async fn upsert(&self, org_id: Uuid, embedding: Embedding, entry: SemanticEntry) -> Result<()> {
         let name = collection_name(org_id, &entry.embedding_model, embedding.len());
         let mut collection = self.collections.entry(name).or_default();
@@ -434,6 +494,10 @@ impl VectorStore for MemoryVectorStore {
 pub struct QdrantVectorStore {
     base_url: String,
     http: reqwest::Client,
+    /// Collections whose `namespace` payload index this process has already created, so
+    /// the idempotent index call costs one round trip per collection per process rather
+    /// than one per write.
+    indexed: dashmap::DashSet<String>,
 }
 
 impl QdrantVectorStore {
@@ -442,6 +506,7 @@ impl QdrantVectorStore {
         QdrantVectorStore {
             base_url: base_url.into(),
             http,
+            indexed: dashmap::DashSet::new(),
         }
     }
 
@@ -470,6 +535,24 @@ impl QdrantVectorStore {
             .await
             .map_err(|e| AegisError::Store(format!("qdrant decode: {e}")))?;
         Ok(org_collections_in(&listing, org_id))
+    }
+
+    /// Index the `namespace` payload field as a keyword, so cache v2's namespace filter is
+    /// an index lookup rather than a scan of the organisation's whole collection. Called
+    /// on every write and idempotent: Qdrant treats an existing index as a conflict, which
+    /// is as good as success here.
+    async fn ensure_namespace_index(&self, collection: &str) {
+        if !self.indexed.insert(collection.to_string()) {
+            return;
+        }
+        let _ = self
+            .http
+            .put(self.url(&format!("/collections/{collection}/index")))
+            .json(&serde_json::json!({
+                "field_name": "namespace", "field_schema": "keyword"
+            }))
+            .send()
+            .await;
     }
 }
 
@@ -544,6 +627,72 @@ impl VectorStore for QdrantVectorStore {
         }
     }
 
+    async fn search_namespace(
+        &self,
+        org_id: Uuid,
+        embedding_model: &str,
+        embedding: &[f32],
+        threshold: f32,
+        namespace: &str,
+        limit: usize,
+    ) -> Result<Vec<SemanticHit>> {
+        if namespace.is_empty() {
+            return Ok(Vec::new());
+        }
+        let collection = collection_name(org_id, embedding_model, embedding.len());
+        // The namespace is a keyword payload filter, indexed on first write
+        // (`ensure_namespace_index`), so Qdrant narrows to one context before scoring
+        // rather than after.
+        let body = serde_json::json!({
+            "vector": embedding,
+            "limit": limit,
+            "score_threshold": threshold,
+            "with_payload": true,
+            "filter": {"must": [{"key": "namespace", "match": {"value": namespace}}]},
+        });
+
+        let response = self
+            .http
+            .post(self.url(&format!("/collections/{collection}/points/search")))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| AegisError::Store(format!("qdrant search: {e}")))?;
+
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        if !response.status().is_success() {
+            return Err(AegisError::Store(format!(
+                "qdrant search returned {}",
+                response.status()
+            )));
+        }
+
+        let json: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| AegisError::Store(format!("qdrant decode: {e}")))?;
+
+        Ok(json
+            .pointer("/result")
+            .and_then(|r| r.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|point| {
+                let similarity = point.get("score").and_then(|s| s.as_f64())? as f32;
+                let payload = point.get("payload")?;
+                match serde_json::from_value::<SemanticEntry>(payload.clone()) {
+                    Ok(entry) => Some(SemanticHit { entry, similarity }),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "discarding malformed semantic cache payload");
+                        None
+                    }
+                }
+            })
+            .collect())
+    }
+
     async fn upsert(&self, org_id: Uuid, embedding: Embedding, entry: SemanticEntry) -> Result<()> {
         let collection = collection_name(org_id, &entry.embedding_model, embedding.len());
         // Create on first write; Qdrant treats an existing collection as a conflict,
@@ -557,6 +706,7 @@ impl VectorStore for QdrantVectorStore {
             }))
             .send()
             .await;
+        self.ensure_namespace_index(&collection).await;
 
         let body = serde_json::json!({
             "points": [{
@@ -752,6 +902,10 @@ impl<'a> SemanticCache<'a> {
             return Ok(false);
         }
         let entry = SemanticEntry {
+            // The legacy semantic tier has no notion of a cache v2 namespace or a stored
+            // question, so its entries are never returned by a namespace search.
+            namespace: String::new(),
+            question: String::new(),
             id: Uuid::new_v4(),
             response: response.clone(),
             served_model: served_model.to_string(),

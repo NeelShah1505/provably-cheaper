@@ -1,0 +1,683 @@
+//! Cache v2 in the request path: the policy of [`super`] over the existing storage tiers.
+//!
+//! The order is fixed by what each question needs to know, and it is not the legacy order:
+//!
+//! 1. the request is **planned** first, because admission ([`admission::serves`]) compares
+//!    a stored answer's model with the model this request would be served by — a question
+//!    the legacy cache answered before routing had run, and therefore not at all (A-009);
+//! 2. PII redaction has already happened (LQ-023/LQ-024), so no key and no embedding is
+//!    ever computed over a secret;
+//! 3. [`rules::decide`] says whether this request may be cached at all, for whom, for how
+//!    long, and whether a *similar* question may serve it;
+//! 4. the **exact** tiers (L1 → Redis → durable Postgres) are read under
+//!    [`key::exact_key`], which covers images, tool blocks and every sampling parameter,
+//!    with an organisation-level epoch folded in so a purge invalidates every tier at once;
+//! 5. only then, and only if the rules allow it, the **semantic** tier, restricted to the
+//!    request's own [`key::context_key`] namespace, up to three candidates above
+//!    [`super::SEMANTIC_THRESHOLD`], each checked by [`guard::check`] and
+//!    [`admission::serves`].
+//!
+//! Keys live under their own `v2:` stem ([`Fingerprint::v2`]), so a legacy entry is never
+//! read here and a v2 entry is never read by the legacy path.
+
+use super::{admission, guard, key, rules, SEMANTIC_THRESHOLD};
+use crate::cache::durable::DurableCache;
+use crate::cache::exact::{CachedResponse, ExactCache};
+use crate::cache::fingerprint::Fingerprint;
+use crate::cache::semantic::SemanticEntry;
+use crate::engine::routing::checks::ResponseView;
+use crate::engine::routing::profile::{TaskProfile, TaskType};
+use crate::middleware::auth::AuthContext;
+use crate::types::{CacheOutcome, NormalizedRequest, NormalizedResponse};
+use crate::AppState;
+use std::time::Duration;
+use uuid::Uuid;
+
+/// How many namespace neighbours are examined before giving up. The nearest one may fail
+/// the salient-token guard while the next passes it; past three, similarity is no longer
+/// evidence of the same question.
+const SEMANTIC_CANDIDATES: usize = 3;
+
+/// Per-request cache control (LQ-022: the live QA had no way to ask for a fresh answer).
+///
+/// * `Cache-Control: no-cache` — do not read the cache, but the answer may be stored.
+/// * `Cache-Control: no-store` — do not read it and do not store this answer.
+/// * `x-aegis-cache: bypass` — the same as `no-store`, for clients that cannot set
+///   `Cache-Control` (some SDKs own that header).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheControl {
+    pub skip_lookup: bool,
+    pub skip_store: bool,
+}
+
+impl CacheControl {
+    /// Read the control headers. Unknown values are ignored: a cache the caller did not
+    /// manage to switch off is a cost question, never a correctness one, and guessing at
+    /// `Cache-Control: max-age=0` would make it one.
+    pub fn from_headers(headers: &axum::http::HeaderMap) -> CacheControl {
+        let mut control = CacheControl::default();
+        if let Some(value) = headers
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+        {
+            for directive in value.split(',') {
+                match directive.trim().to_ascii_lowercase().as_str() {
+                    "no-cache" => control.skip_lookup = true,
+                    "no-store" => {
+                        control.skip_lookup = true;
+                        control.skip_store = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if headers
+            .get("x-aegis-cache")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("bypass"))
+        {
+            control.skip_lookup = true;
+            control.skip_store = true;
+        }
+        control
+    }
+
+    /// Whether the caller asked for the cache to be skipped entirely, which is what the
+    /// `x-aegis-cache: bypass` response header reports back.
+    pub fn is_bypass(self) -> bool {
+        self.skip_lookup && self.skip_store
+    }
+}
+
+/// The epoch key for one organisation. Bumped by `POST /api/cache/purge` and by turning
+/// zero retention on, which invalidates every tier at once because the epoch is part of
+/// every key (audit A-033).
+fn epoch_key(org_id: Uuid) -> String {
+    format!("aegis:cache-v2-epoch:{org_id}")
+}
+
+/// Read the organisation's cache epoch, once per request.
+///
+/// `incr_by(.., 0, ..)` both reads and creates it, so there is no separate initialisation
+/// and no window in which two replicas disagree. A store that cannot answer yields epoch
+/// 0: a cache is best-effort, and the alternative — failing the request — would turn a
+/// Redis blip into an outage.
+pub async fn read_epoch(state: &AppState, org_id: Uuid) -> u64 {
+    match state.store.incr_by(&epoch_key(org_id), 0, None).await {
+        Ok(value) => value.max(0) as u64,
+        Err(e) => {
+            tracing::debug!(%org_id, error = %e, "cache v2 epoch unreadable, using 0");
+            0
+        }
+    }
+}
+
+/// Bump the organisation's cache epoch, orphaning every entry in every tier at once.
+pub async fn bump_epoch(state: &AppState, org_id: Uuid) -> u64 {
+    match state.store.incr_by(&epoch_key(org_id), 1, None).await {
+        Ok(value) => value.max(0) as u64,
+        Err(e) => {
+            tracing::error!(%org_id, error = %e, "cache epoch could not be bumped");
+            0
+        }
+    }
+}
+
+/// What may be cached for this request, and under which keys.
+#[derive(Debug, Clone)]
+pub struct Allowed {
+    /// The exact key, as a tier key.
+    pub exact: Fingerprint,
+    /// The context key a semantic match must share, when the rules allow semantic matching
+    /// at all.
+    pub namespace: Option<String>,
+    /// The last user question: embedded for the semantic tier and compared by the guard.
+    pub question: String,
+    /// How long an answer to this request may live, from [`rules::decide`].
+    pub ttl: Duration,
+}
+
+/// Cache v2's decision for one request, before any tier is touched.
+#[derive(Debug, Clone)]
+pub struct Decided {
+    pub epoch: u64,
+    pub control: CacheControl,
+    /// `None` when this request may not be cached at all.
+    pub allowed: Option<Allowed>,
+    /// Why not, when it may not.
+    pub skipped: Option<rules::NoCache>,
+    /// The embedding the semantic lookup paid for, reused by the store so a novel question
+    /// costs one embedding call rather than two.
+    embedding: Option<Vec<f32>>,
+}
+
+impl Decided {
+    /// The `x-aegis-cache` value for a request that was never looked up.
+    pub fn miss_outcome(&self) -> CacheOutcome {
+        if self.control.is_bypass() {
+            CacheOutcome::Bypass
+        } else if self.allowed.is_none() {
+            CacheOutcome::Skipped
+        } else {
+            CacheOutcome::Miss
+        }
+    }
+}
+
+/// The model a stored answer has to be good enough for: the plan's primary, and whether
+/// the routing decision was exact (a passthrough, a policy pin — served only by that
+/// model, LQ-002), in which case only that model's own answers may serve it.
+#[derive(Debug, Clone, Copy)]
+pub struct Serving<'a> {
+    pub task: TaskType,
+    pub model: &'a str,
+    pub exact: bool,
+}
+
+/// A cached answer that may be served.
+pub struct Hit {
+    pub response: NormalizedResponse,
+    pub served_model: String,
+    pub outcome: CacheOutcome,
+    pub explanation: String,
+}
+
+/// The end user a personal request is scoped to.
+///
+/// The organisation's own identity for the caller wins — the key's assignee or the session
+/// user — and carries a prefix of its own, so a caller who sets OpenAI's `user` field by
+/// hand can never name someone else's key-scoped entries (engineering rule 2). With no
+/// internal identity, the caller-declared `user` is all there is, and it is theirs to
+/// partition.
+fn user_scope(auth: &AuthContext, request: &NormalizedRequest) -> Option<String> {
+    if let Some(id) = auth.user_id {
+        return Some(format!("key:{id}"));
+    }
+    request
+        .user
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(|u| format!("declared:{u}"))
+}
+
+/// Decide whether and how this request may be cached, and compute its keys.
+pub async fn decide(
+    state: &AppState,
+    auth: &AuthContext,
+    request: &NormalizedRequest,
+    task: TaskType,
+    control: CacheControl,
+) -> Decided {
+    let epoch = read_epoch(state, auth.org_id).await;
+    let user = user_scope(auth, request);
+    match rules::decide(request, task, user.as_deref(), auth.zero_retention) {
+        rules::Decision::Skip(reason) => Decided {
+            epoch,
+            control,
+            allowed: None,
+            skipped: Some(reason),
+            embedding: None,
+        },
+        rules::Decision::Cache {
+            scope,
+            semantic,
+            ttl,
+        } => {
+            let exact = Fingerprint::v2(&key::exact_key(auth.org_id, epoch, &scope, request));
+            // The semantic tier is a Pro/Enterprise feature, judged on the effective plan
+            // as every plan gate is (`Config::effective_plan`): free-tier traffic already
+            // runs on Aegis's own pooled keys, so there is no revenue case for spending
+            // embedding calls on it.
+            let paid = state.config.effective_plan(&auth.plan) != "free";
+            let namespace = (semantic && paid)
+                .then(|| key::context_key(auth.org_id, epoch, &scope, request));
+            Decided {
+                epoch,
+                control,
+                allowed: Some(Allowed {
+                    exact,
+                    namespace,
+                    question: request.last_user_message().unwrap_or_default(),
+                    ttl: ttl.min(rules::MAX_AGE),
+                }),
+                skipped: None,
+                embedding: None,
+            }
+        }
+    }
+}
+
+/// Record the lookup result once, on the v2 series and on the shared `aegis_cache_events`
+/// one the dashboards already read.
+fn record_lookup(state: &AppState, result: &str, shared: &str) {
+    state.metrics.record_cache_v2_lookup(result);
+    state.metrics.record_cache(shared);
+}
+
+/// Look for an answer to this request across the exact tiers and then, if the rules allow
+/// it, the semantic tier.
+///
+/// Never fails: every tier error is a miss, because a cache that can break a request is
+/// worse than no cache (engineering rule 4).
+pub async fn lookup(
+    state: &AppState,
+    auth: &AuthContext,
+    decided: &mut Decided,
+    serving: Serving<'_>,
+) -> Option<Hit> {
+    if decided.control.skip_lookup {
+        record_lookup(
+            state,
+            if decided.control.is_bypass() {
+                "bypass"
+            } else {
+                "no_cache"
+            },
+            "skipped",
+        );
+        return None;
+    }
+    let Some(allowed) = decided.allowed.clone() else {
+        let reason = decided
+            .skipped
+            .map(skip_label)
+            .unwrap_or("skip_unspecified");
+        record_lookup(state, reason, "skipped");
+        return None;
+    };
+
+    // ---- Exact tiers: L1 → Redis → durable Postgres -------------------------------
+    if let Some((entry, tier)) = exact_lookup(state, auth, &allowed).await {
+        if serves(state, serving, &entry.served_model) {
+            record_lookup(state, "exact", "exact");
+            return Some(Hit {
+                response: entry.response,
+                served_model: entry.served_model,
+                outcome: CacheOutcome::Exact,
+                explanation: tier.explanation().to_string(),
+            });
+        }
+        // A stored answer from a model this request may not be served by is not a hit.
+        // The legacy cache had no such rule, so an answer economy routing produced on a
+        // nano model was replayed to a caller who had asked for no downgrade (A-009).
+        state
+            .metrics
+            .record_cache_v2_admission_rejection("ability");
+    }
+
+    // ---- Semantic tier: this request's namespace only ------------------------------
+    let Some(namespace) = allowed.namespace.clone() else {
+        record_lookup(state, "miss", "miss");
+        return None;
+    };
+    // Embedded on this organisation's behalf: a remote embedder may only ever spend a
+    // credential the organisation is entitled to (A-004).
+    let Some(embedding) = state.embedder.embed(auth.org_id, &allowed.question).await else {
+        record_lookup(state, "miss", "miss");
+        return None;
+    };
+    let candidates = state
+        .semantic_store
+        .search_namespace(
+            auth.org_id,
+            state.embedder.model_id(),
+            &embedding,
+            SEMANTIC_THRESHOLD,
+            &namespace,
+            SEMANTIC_CANDIDATES,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            tracing::debug!(org_id = %auth.org_id, error = %e, "semantic lookup failed");
+            Vec::new()
+        });
+    // Paid for; reused by the store on a true miss.
+    decided.embedding = Some(embedding);
+
+    for candidate in candidates {
+        let expires_at = candidate.entry.stored_at + allowed.ttl.as_secs() as i64;
+        if expires_at < chrono::Utc::now().timestamp() {
+            continue;
+        }
+        if let Err(mismatch) = guard::check(&allowed.question, &candidate.entry.question) {
+            state
+                .metrics
+                .record_cache_v2_guard_rejection(mismatch_label(mismatch));
+            continue;
+        }
+        if !serves(state, serving, &candidate.entry.served_model) {
+            state
+                .metrics
+                .record_cache_v2_admission_rejection("ability");
+            continue;
+        }
+        record_lookup(state, "semantic", "semantic");
+        // This wording's own exact key now points at the answer too, so the next repeat of
+        // this phrasing costs no embedding call. The entry keeps the semantic entry's own
+        // `stored_at` and expiry, so the back-fill cannot extend the answer's life, and
+        // the matched vector is deliberately not re-upserted (audit A-011).
+        write_exact_tiers(
+            state,
+            auth,
+            &allowed,
+            CachedResponse {
+                response: candidate.entry.response.clone(),
+                served_model: candidate.entry.served_model.clone(),
+                stored_at: candidate.entry.stored_at,
+                expires_at: Some(expires_at),
+            },
+        )
+        .await;
+        return Some(Hit {
+            response: candidate.entry.response,
+            served_model: candidate.entry.served_model,
+            outcome: CacheOutcome::Semantic,
+            explanation: format!(
+                "served from Aegis's semantic cache — a differently-worded version of this \
+                 request was already answered ({:.0}% similar) and checked for matching \
+                 numbers, names and negations, so no provider was called and this request \
+                 cost nothing",
+                candidate.similarity * 100.0
+            ),
+        });
+    }
+
+    record_lookup(state, "miss", "miss");
+    None
+}
+
+/// Whether an answer from `cached_model` may serve this request.
+fn serves(state: &AppState, serving: Serving<'_>, cached_model: &str) -> bool {
+    if serving.exact {
+        // An exact routing decision is served by its own model and no other (LQ-002), so
+        // only that model's answers may replay for it — ability is beside the point.
+        return cached_model == serving.model;
+    }
+    admission::serves(
+        &state.routing_v2.registry,
+        &state.pricing(),
+        serving.task,
+        cached_model,
+        serving.model,
+    )
+}
+
+/// Which exact tier answered, for the customer-facing explanation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tier {
+    L1,
+    Redis,
+    Durable,
+}
+
+impl Tier {
+    fn explanation(self) -> &'static str {
+        match self {
+            Tier::L1 => {
+                "served from Aegis's in-process L1 cache — an identical request was \
+                 answered moments ago on this gateway instance, so neither a provider nor \
+                 even a Redis lookup was needed and this request cost nothing"
+            }
+            Tier::Redis => {
+                "served from Aegis's exact-match cache — an identical request was answered \
+                 within the cache window, so no provider was called and this request cost \
+                 nothing"
+            }
+            Tier::Durable => {
+                "served from Aegis's durable cache — this exact request has been answered \
+                 before and is kept encrypted past the usual cache window, so this request \
+                 cost nothing"
+            }
+        }
+    }
+}
+
+/// Is this entry still servable? Its own absolute expiry wins over any tier's TTL, so a
+/// refill or a durable upsert cannot slide an answer's life forward (A-011).
+fn still_fresh(entry: &CachedResponse, allowed: &Allowed) -> bool {
+    !entry.is_past_absolute_expiry() && entry.age_seconds() <= allowed.ttl.as_secs() as i64
+}
+
+/// L1 → Redis → durable, refilling the tiers above a hit with the entry as it stands.
+async fn exact_lookup(
+    state: &AppState,
+    auth: &AuthContext,
+    allowed: &Allowed,
+) -> Option<(CachedResponse, Tier)> {
+    if let Some(entry) = state
+        .l1_cache
+        .get(&allowed.exact, auth.org_id, auth.zero_retention)
+    {
+        if still_fresh(&entry, allowed) {
+            return Some((entry, Tier::L1));
+        }
+    }
+
+    let redis = ExactCache::new(state.store.as_ref(), state.config.cache_ttl);
+    if let Ok(Some(entry)) = redis
+        .get_by_fingerprint(&allowed.exact, auth.org_id, auth.zero_retention)
+        .await
+    {
+        if still_fresh(&entry, allowed) {
+            state
+                .l1_cache
+                .put_entry(&allowed.exact, auth.org_id, entry.clone());
+            return Some((entry, Tier::Redis));
+        }
+    }
+
+    // The durable tier is Pro/Enterprise and worth a database round trip only once both
+    // hot tiers have missed.
+    if state.config.effective_plan(&auth.plan) == "free" || auth.zero_retention {
+        return None;
+    }
+    let pool = state.db.as_ref()?;
+    let durable = DurableCache::new(
+        pool,
+        state.config.master_keys(),
+        state.config.durable_cache_ttl_days,
+    );
+    let entry = durable
+        .get(
+            allowed.exact.as_str(),
+            auth.org_id,
+            auth.zero_retention,
+        )
+        .await
+        .ok()
+        .flatten()?;
+    if !still_fresh(&entry, allowed) {
+        return None;
+    }
+    // Refill both hot tiers with the entry itself, so the next repeat skips the database
+    // without the answer's expiry moving.
+    state
+        .l1_cache
+        .put_entry(&allowed.exact, auth.org_id, entry.clone());
+    let _ = redis
+        .put_entry_by_fingerprint(&allowed.exact, auth.org_id, &entry)
+        .await;
+    Some((entry, Tier::Durable))
+}
+
+/// Store an answer, if [`admission::admit`] lets it in.
+///
+/// Nothing here is allowed to slow a served request down: the hot tiers are a lock and a
+/// Redis `SET`, and the durable write — the only Postgres statement in sight — is spawned
+/// (audit A-023).
+#[allow(clippy::too_many_arguments)]
+pub async fn store(
+    state: &AppState,
+    auth: &AuthContext,
+    decided: &Decided,
+    request: &NormalizedRequest,
+    profile: &TaskProfile,
+    response: &NormalizedResponse,
+    served_model: &str,
+    via_fallback: bool,
+) {
+    if decided.control.skip_store {
+        return;
+    }
+    let Some(allowed) = decided.allowed.as_ref() else {
+        return;
+    };
+    let view = ResponseView {
+        content: &response.content,
+        finish_reason: response.finish_reason.as_deref(),
+        tool_calls: response.tool_calls.as_ref(),
+    };
+    if let Err(reject) = admission::admit(request, profile, &view, via_fallback) {
+        state
+            .metrics
+            .record_cache_v2_admission_rejection(reject_label(reject));
+        return;
+    }
+
+    let now = chrono::Utc::now().timestamp();
+    let entry = CachedResponse {
+        response: response.clone(),
+        served_model: served_model.to_string(),
+        stored_at: now,
+        expires_at: Some(now + allowed.ttl.as_secs() as i64),
+    };
+    write_exact_tiers(state, auth, allowed, entry).await;
+
+    // The semantic tier, only when the rules allowed it and the lookup already paid for
+    // the embedding — never a second embedding call for one request.
+    if let (Some(namespace), Some(embedding)) = (&allowed.namespace, &decided.embedding) {
+        let entry = SemanticEntry {
+            id: Uuid::new_v4(),
+            response: response.clone(),
+            served_model: served_model.to_string(),
+            stored_at: now,
+            requested_model: request.model.clone(),
+            params_digest: crate::cache::semantic::params_digest(request),
+            conversation: None,
+            embedding_model: state.embedder.model_id().to_string(),
+            namespace: namespace.clone(),
+            question: allowed.question.clone(),
+        };
+        if let Err(e) = state
+            .semantic_store
+            .upsert(auth.org_id, embedding.clone(), entry)
+            .await
+        {
+            tracing::debug!(org_id = %auth.org_id, error = %e, "semantic cache store failed");
+        }
+    }
+}
+
+/// L1 and Redis synchronously, durable Postgres spawned (A-023).
+async fn write_exact_tiers(
+    state: &AppState,
+    auth: &AuthContext,
+    allowed: &Allowed,
+    entry: CachedResponse,
+) {
+    if auth.zero_retention {
+        return;
+    }
+    state
+        .l1_cache
+        .put_entry(&allowed.exact, auth.org_id, entry.clone());
+    let redis = ExactCache::new(state.store.as_ref(), state.config.cache_ttl);
+    let _ = redis
+        .put_entry_by_fingerprint(&allowed.exact, auth.org_id, &entry)
+        .await;
+
+    if state.config.effective_plan(&auth.plan) == "free" {
+        return;
+    }
+    let Some(pool) = state.db.clone() else {
+        return;
+    };
+    // Spawned, not awaited: a durable write must never be in a customer's latency path,
+    // and losing one costs at most one later provider call.
+    let config = state.config.clone();
+    let fingerprint = allowed.exact.as_str().to_string();
+    let org_id = auth.org_id;
+    let ttl_days = ttl_days_for(allowed.ttl);
+    tokio::spawn(async move {
+        let durable = DurableCache::new(&pool, config.master_keys(), config.durable_cache_ttl_days);
+        if let Err(e) = durable
+            .store_entry(&fingerprint, org_id, false, &entry, ttl_days)
+            .await
+        {
+            tracing::debug!(%org_id, error = %e, "durable cache store failed");
+        }
+    });
+}
+
+/// The decided TTL as whole days, at least one: the durable row's own lifetime, so the
+/// sliding `expires_at` of an upsert can never outlive the answer.
+fn ttl_days_for(ttl: Duration) -> i64 {
+    let days = (ttl.as_secs() as i64 + 86_399) / 86_400;
+    days.max(1)
+}
+
+/// The `skip_<reason>` label for the lookups metric.
+fn skip_label(reason: rules::NoCache) -> &'static str {
+    match reason {
+        rules::NoCache::ZeroRetention => "skip_zero_retention",
+        rules::NoCache::NonDeterministic => "skip_non_deterministic",
+        rules::NoCache::Creative => "skip_creative",
+        rules::NoCache::TimeSensitive => "skip_time_sensitive",
+        rules::NoCache::PersonalWithoutUser => "skip_personal_without_user",
+    }
+}
+
+fn mismatch_label(mismatch: guard::Mismatch) -> &'static str {
+    match mismatch {
+        guard::Mismatch::Numbers => "numbers",
+        guard::Mismatch::Negation => "negation",
+        guard::Mismatch::Opposites => "opposites",
+        guard::Mismatch::Entities => "entities",
+        guard::Mismatch::Substitution => "substitution",
+    }
+}
+
+fn reject_label(reject: admission::Reject) -> &'static str {
+    match reject {
+        admission::Reject::Unfinished => "unfinished",
+        admission::Reject::Failed => "failed",
+        admission::Reject::Fallback => "fallback",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderMap;
+
+    #[test]
+    fn the_control_headers_say_what_they_mean() {
+        let control = |name: &'static str, value: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, value.parse().unwrap());
+            CacheControl::from_headers(&headers)
+        };
+        assert_eq!(CacheControl::from_headers(&HeaderMap::new()).skip_lookup, false);
+        let no_cache = control("cache-control", "no-cache");
+        assert!(no_cache.skip_lookup && !no_cache.skip_store && !no_cache.is_bypass());
+        let no_store = control("cache-control", "no-store");
+        assert!(no_store.skip_lookup && no_store.skip_store && no_store.is_bypass());
+        // Directive lists and case are both the caller's choice, not ours.
+        let listed = control("cache-control", "max-age=0, No-Store");
+        assert!(listed.is_bypass());
+        assert!(control("x-aegis-cache", "bypass").is_bypass());
+        assert!(control("x-aegis-cache", " BYPASS ").is_bypass());
+        // An unrecognised directive leaves the cache alone rather than guessing.
+        assert_eq!(control("cache-control", "max-age=60"), CacheControl::default());
+        assert_eq!(control("x-aegis-cache", "exact"), CacheControl::default());
+    }
+
+    #[test]
+    fn a_decided_ttl_becomes_at_least_one_whole_durable_day() {
+        assert_eq!(ttl_days_for(Duration::from_secs(3600)), 1);
+        assert_eq!(ttl_days_for(Duration::from_secs(86_400)), 1);
+        assert_eq!(ttl_days_for(Duration::from_secs(86_401)), 2);
+        assert_eq!(ttl_days_for(Duration::from_secs(7 * 86_400)), 7);
+    }
+}

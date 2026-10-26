@@ -256,6 +256,9 @@ pub struct Metrics {
     routing_degraded_total: CounterVec,
     routing_shadow_agreement_total: CounterVec,
     compression_v2_total: CounterVec,
+    cache_v2_lookups_total: CounterVec,
+    cache_v2_guard_rejections_total: CounterVec,
+    cache_v2_admission_rejections_total: CounterVec,
     overhead: Histogram,
     latency: Histogram,
     provider_latency: HistogramVec,
@@ -292,6 +295,9 @@ impl Metrics {
             routing_degraded_total: CounterVec::default(),
             routing_shadow_agreement_total: CounterVec::default(),
             compression_v2_total: CounterVec::default(),
+            cache_v2_lookups_total: CounterVec::default(),
+            cache_v2_guard_rejections_total: CounterVec::default(),
+            cache_v2_admission_rejections_total: CounterVec::default(),
             overhead: Histogram::new(OVERHEAD_BUCKETS_MS),
             latency: Histogram::new(LATENCY_BUCKETS_MS),
             provider_latency: HistogramVec::default(),
@@ -401,6 +407,27 @@ impl Metrics {
     pub fn record_compression_v2(&self, action: &str) {
         self.compression_v2_total
             .inc(&format!("action=\"{action}\""), 1);
+    }
+
+    /// Record a cache v2 lookup result: `exact`, `semantic`, `miss`, `bypass` or
+    /// `skip_<reason>` ([`crate::cache::v2::rules::NoCache`]).
+    pub fn record_cache_v2_lookup(&self, result: &str) {
+        self.cache_v2_lookups_total
+            .inc(&format!("result=\"{result}\""), 1);
+    }
+
+    /// Record a semantic candidate the salient-token guard refused
+    /// ([`crate::cache::v2::guard::Mismatch`]).
+    pub fn record_cache_v2_guard_rejection(&self, reason: &str) {
+        self.cache_v2_guard_rejections_total
+            .inc(&format!("reason=\"{reason}\""), 1);
+    }
+
+    /// Record an answer cache v2 refused to store, or a stored answer it refused to serve
+    /// ([`crate::cache::v2::admission::Reject`], plus `ability` for the quality rule).
+    pub fn record_cache_v2_admission_rejection(&self, reason: &str) {
+        self.cache_v2_admission_rejections_total
+            .inc(&format!("reason=\"{reason}\""), 1);
     }
 
     /// Record a circuit breaker transition.
@@ -617,6 +644,21 @@ impl Metrics {
         self.compression_v2_total.render(
             "aegis_compression_v2_total",
             "Compression v2 outcomes by action",
+            &mut out,
+        );
+        self.cache_v2_lookups_total.render(
+            "aegis_cache_v2_lookups_total",
+            "Cache v2 lookups by result: exact, semantic, miss, bypass or skip_<reason>",
+            &mut out,
+        );
+        self.cache_v2_guard_rejections_total.render(
+            "aegis_cache_v2_guard_rejections_total",
+            "Semantic candidates refused by the cache v2 salient-token guard, by reason",
+            &mut out,
+        );
+        self.cache_v2_admission_rejections_total.render(
+            "aegis_cache_v2_admission_rejections_total",
+            "Answers cache v2 refused to store, by reason",
             &mut out,
         );
         self.provider_latency.render(
