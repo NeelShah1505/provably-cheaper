@@ -116,12 +116,21 @@ impl Provider for CustomProvider {
         })?;
 
         let status = response.status();
+        // The provider's own `Retry-After` on a 429, so `HealthBook::record` cools this
+        // credential for as long as the provider asked rather than the 2s default. The
+        // shared `Provider::call` already did this; the adapters that build the error
+        // themselves were missed (track R review round 3).
+        let retry_after = super::retry_after_header(response.headers());
         let body = response.text().await.unwrap_or_default();
         if !status.is_success() {
             return Err(AegisError::Provider {
                 provider: "custom".to_string(),
                 status: status.as_u16(),
-                message: super::extract_provider_error(&body),
+                message: super::with_retry_after(
+                    super::extract_provider_error(&body),
+                    status,
+                    retry_after,
+                ),
             });
         }
 

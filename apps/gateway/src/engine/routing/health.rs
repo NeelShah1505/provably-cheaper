@@ -139,8 +139,14 @@ impl HealthBook {
         if state.probe_lease_until.is_some_and(|lease| now < lease) {
             return false;
         }
+        // Only its own ration. Taking `admit`'s probe lease as well held off the half-open
+        // arm — and `is_available`, so planning too — for up to PROBE_LEASE *after* the
+        // open window had expired, keeping a provider that had recovered out of planning
+        // and pushing other requests onto the rationed bypass instead of an ordinary
+        // probe. The two rations compose without that: the bypass already refuses while
+        // `probe_lease_until` is held (the check just above), so a probe in flight still
+        // blocks a last-resort call (track R review round 3).
         state.last_resort_until = Some(now + PROBE_LEASE);
-        state.probe_lease_until = Some(now + PROBE_LEASE);
         true
     }
 
@@ -220,6 +226,31 @@ mod tests {
         assert_eq!(book.admit("openai", "org-a", t), Admission::Rejected);
         assert_eq!(book.admit("openai", "pool", t), Admission::Allowed);
         assert_eq!(book.admit("openai", "org-b", t), Admission::Allowed);
+    }
+
+    #[test]
+    fn a_last_resort_claim_does_not_hold_off_the_half_open_probe_once_the_window_passes() {
+        // Track R review round 3: the claim also took `admit`'s probe lease, so a provider
+        // whose open window had expired stayed unavailable — to `admit` and to planning —
+        // for the rest of that 20s lease, and other requests took the rationed bypass path
+        // rather than probing normally.
+        let book = HealthBook::new();
+        let t = Instant::now();
+        for _ in 0..OPEN_AFTER {
+            book.record("openai", "pool", CallOutcome::ProviderError, t);
+        }
+        // Claimed late in the open window (BASE_OPEN is 15s), so the lease would have
+        // outlived it by 19s.
+        let claimed_at = t + Duration::from_secs(14);
+        assert!(book.claim_last_resort_probe("openai", "pool", claimed_at));
+        assert!(!book.is_available("openai", "pool", claimed_at));
+
+        // One second later the window has passed: this is a half-open probe's moment.
+        let after_window = t + BASE_OPEN + Duration::from_millis(1);
+        assert!(book.is_available("openai", "pool", after_window));
+        assert_eq!(book.admit("openai", "pool", after_window), Admission::Probe);
+        // And that probe now holds the lease, so a second last-resort call is refused.
+        assert!(!book.claim_last_resort_probe("openai", "pool", after_window));
     }
 
     #[test]
