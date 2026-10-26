@@ -21,42 +21,41 @@ use aegis_gateway::db::pool;
 use aegis_gateway::store::RedisStore;
 use aegis_gateway::AppState;
 use sqlx::PgPool;
-use tokio::sync::OnceCell;
 use uuid::Uuid;
-
-static SHARED_POOL: OnceCell<Option<PgPool>> = OnceCell::const_new();
 
 /// Connect to the test database, or return `None` when one is not configured.
 ///
 /// Prints a clearly marked notice so a skipped run is visible in the output rather than
 /// looking like a pass.
+/// Each test builds its own small pool on purpose. A `static` pool shared between tests
+/// deadlocks: every `#[tokio::test]` runs on a runtime of its own, and a `PgPool` keeps its
+/// connections and reaper on the runtime that created it, so the first test to finish takes
+/// that runtime down and every later acquire waits forever on I/O that can no longer
+/// complete (CI hung here for 46 minutes on 2026-10-26, commits c9f387a and 576e100). The
+/// cost of per-test pools is connections, so the CI Postgres runs with
+/// `max_connections=500` (`.gitlab-ci.yml`); `pool::migrate` is idempotent and serialised by
+/// sqlx's own advisory lock.
 pub async fn test_pool() -> Option<PgPool> {
-    SHARED_POOL
-        .get_or_init(|| async {
-            let url = std::env::var("AEGIS_TEST_DATABASE_URL").ok()?;
+    let url = std::env::var("AEGIS_TEST_DATABASE_URL").ok()?;
 
-            let pool = match sqlx::postgres::PgPoolOptions::new()
-                .max_connections(8)
-                .acquire_timeout(std::time::Duration::from_secs(60))
-                .connect(&url)
-                .await
-            {
-                Ok(pool) => pool,
-                Err(e) => {
-                    // A configured-but-unreachable database is a real failure, not a skip.
-                    panic!("AEGIS_TEST_DATABASE_URL is set but unreachable: {e}");
-                }
-            };
-
-            pool::migrate(&pool).await.expect("migrations must apply");
-            pool::maintain_partitions(&pool)
-                .await
-                .expect("usage partitions must exist");
-
-            Some(pool)
-        })
+    let pool = match sqlx::postgres::PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&url)
         .await
-        .clone()
+    {
+        Ok(pool) => pool,
+        Err(e) => {
+            // A configured-but-unreachable database is a real failure, not a skip.
+            panic!("AEGIS_TEST_DATABASE_URL is set but unreachable: {e}");
+        }
+    };
+
+    pool::migrate(&pool).await.expect("migrations must apply");
+    pool::maintain_partitions(&pool)
+        .await
+        .expect("usage partitions must exist");
+
+    Some(pool)
 }
 
 /// Connect to a real Redis instance, or return `None` when one is not configured.

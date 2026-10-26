@@ -407,8 +407,44 @@ def phase_feedback():
         _log(rec, "PASS" if status in (want, 201 if want == 200 else want, 204 if want == 200 else want) else "FAIL", f"status {status}, want {want}")
 
 
+
+def phase_reach():
+    """Release 2a: the catalogue and /v1/models offer only models a request can be served by."""
+    off = official()
+    status, _, body, _ = aegis_qa._raw("GET", "/models", None, {})
+    keyed = json.loads(body).get("data", [])
+    ids = {m["id"] for m in keyed}
+    problems = []
+    for mid in RETIRED:
+        if mid in ids:
+            problems.append(f"{mid}: retired by its provider but still listed for this key")
+    for mid in ids:
+        o = off.get(mid)
+        if o and o.get("status") == "retired":
+            problems.append(f"{mid}: retired in the official record but listed")
+        if not (m := next((x for x in keyed if x["id"] == mid), None)):
+            continue
+        if m.get("aegis", {}).get("supports_chat") is False:
+            problems.append(f"{mid}: not a chat model but listed on a chat surface")
+    with urllib.request.urlopen(aegis_qa.BASE + "/models", timeout=60) as resp:
+        public = json.loads(resp.read().decode()).get("data", [])
+    non_chat = [m["id"] for m in public if m.get("aegis", {}).get("supports_chat") is False]
+    verdict = "PASS" if not problems and not non_chat else "FAIL"
+    rec = {"n": aegis_qa._next_n(), "ts_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+           "phase": "P6-reach", "test": "P6-reach-only-serveable-models-are-offered", "status": status,
+           "verdict": verdict, "cost": None,
+           "reason": f"{len(ids)} models for this key, {len(public)} public; {len(problems)} wrong, {len(non_chat)} non-chat public",
+           "details": {"problems": problems[:60], "non_chat_public": non_chat[:60]}}
+    with aegis_qa.LOG.open("a") as f:
+        f.write(json.dumps(rec) + "\n")
+    print(rec["n"], rec["test"], verdict, rec["reason"])
+    for line in problems[:30]:
+        print("   ", line)
+    if non_chat:
+        print("    non-chat on the public list:", ", ".join(non_chat[:30]))
+
 PHASES = {
-    "catalogue": phase_catalogue, "cost": phase_cost, "claude": phase_claude, "retired": phase_retired,
+    "catalogue": phase_catalogue, "reach": phase_reach, "cost": phase_cost, "claude": phase_claude, "retired": phase_retired,
     "stream": phase_stream, "validation": phase_validation, "tools": phase_tools,
     "anthropic_tools": phase_anthropic_tools, "cache2": phase_cache2, "strategy": phase_strategy,
     "feedback": phase_feedback,
