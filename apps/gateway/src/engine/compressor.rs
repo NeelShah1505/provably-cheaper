@@ -544,7 +544,38 @@ fn truncate_history(
     if start == 0 {
         return 0;
     }
-    let removed = start;
+    // A user turn that carries something other than text — a screenshot, a document — is
+    // kept the way a system message is kept. An image is routinely what the whole thread
+    // is *about*, and unlike prose it is not restated by the turns that follow it: drop
+    // the 4th user turn's screenshot out of the middle of a 50-turn conversation and the
+    // model answers with confidence about something it was never shown. That is audit
+    // A-012's class of silent quality loss arriving by truncation rather than by
+    // flattening, and it was the whole of the remaining `images kept` gap in the
+    // compression eval.
+    //
+    // Only the caller's own user turns are carried: hoisting an assistant turn would make
+    // the first non-system message an assistant one, which Anthropic and Gemini answer
+    // 400 to, and hoisting a `tool_result` orphans it from its call, which is the A-014
+    // 400. Both would end the fallback chain.
+    let carried: Vec<Message> = conversation[..start]
+        .iter()
+        .filter(|message| {
+            message.role == Role::User
+                && !is_tool_result(message)
+                && message
+                    .content
+                    .as_ref()
+                    .is_some_and(carries_a_non_text_part)
+        })
+        .cloned()
+        .collect();
+    let removed = start - carried.len();
+    if removed == 0 {
+        // Everything the window would have dropped is content that cannot be dropped, so
+        // there is nothing to truncate and no reason to tell the model its history is
+        // partial.
+        return 0;
+    }
     let recent = &conversation[start..];
 
     let mut rebuilt = system;
@@ -552,10 +583,22 @@ fn truncate_history(
     // began at the first message it can see and answer with false confidence about what
     // was already discussed.
     rebuilt.push(Message::text(Role::System, TRUNCATION_MARKER));
+    rebuilt.extend(carried);
     rebuilt.extend_from_slice(recent);
 
     *messages = rebuilt;
     removed
+}
+
+/// Whether `content` carries a part no text transformation can preserve — an image, a
+/// document, audio. Text parts are excluded: those survive truncation as prose anyway.
+fn carries_a_non_text_part(content: &Content) -> bool {
+    match content {
+        Content::Text(_) => false,
+        Content::Parts(parts) => parts
+            .iter()
+            .any(|part| part.get("type").and_then(|t| t.as_str()) != Some("text")),
+    }
 }
 
 /// Whether a conversation is long enough to warrant an LLM-generated summary of the
@@ -1427,6 +1470,63 @@ mod tests {
             .unwrap();
         assert_eq!(first_turn.role, Role::User);
         assert!(!is_tool_result(first_turn), "and not a tool result");
+    }
+
+    /// A-012, by truncation rather than by flattening: the screenshot the whole thread is
+    /// about sat in an early user turn, truncation dropped it out of the middle of the
+    /// window, and the model answered confidently about an image it was never shown.
+    #[test]
+    fn a012_truncation_keeps_a_user_turn_that_carries_an_image() {
+        let image = || Message {
+            role: Role::User,
+            content: Some(Content::Parts(vec![
+                serde_json::json!({"type": "text", "text": "what is wrong in this screenshot?"}),
+                serde_json::json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}),
+            ])),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+        };
+        let mut messages = vec![message(Role::System, "agent")];
+        for i in 0..25 {
+            // The 4th user turn carries the image the conversation is about.
+            messages.push(if i == 3 {
+                image()
+            } else {
+                message(Role::User, &format!("ask {i}"))
+            });
+            messages.push(message(Role::Assistant, &format!("answer {i}")));
+        }
+        let mut request = NormalizedRequest {
+            messages,
+            ..NormalizedRequest::simple("gpt-4o", "")
+        };
+        let config = CompressorConfig {
+            keep_recent: 10,
+            ..CompressorConfig::default()
+        };
+        let result = compress(&mut request, &config);
+        assert!(result.messages_truncated > 0, "still truncates");
+        assert!(
+            request
+                .messages
+                .iter()
+                .any(|m| m.content.as_ref().is_some_and(carries_a_non_text_part)),
+            "the image survived: {:?}",
+            request.messages
+        );
+        // And it is carried ahead of the window, so the first turn the model sees is
+        // still a user turn (Anthropic and Gemini answer 400 to anything else).
+        let first_turn = request
+            .messages
+            .iter()
+            .find(|m| !matches!(m.role, Role::System))
+            .unwrap();
+        assert_eq!(first_turn.role, Role::User);
+        assert!(first_turn
+            .content
+            .as_ref()
+            .is_some_and(carries_a_non_text_part));
     }
 
     #[test]
