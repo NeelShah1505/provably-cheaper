@@ -17,14 +17,19 @@ import {
   DisclosureMeter,
   EmptyState,
   ErrorState,
+  LoadFailureState,
+  LoadingState,
   SectionHeader,
   TableShell,
   Td,
   Th,
   UpgradeRequired,
+  focusField,
+  LinkButton,
 } from "@/components/ui";
 import { formatTokens, formatUsd } from "@/lib/format";
 import { useAuth } from "@/lib/auth-context";
+import { describeLoadFailure, type LoadFailure } from "@/lib/load-failure";
 
 // "weekly" is deliberately absent: the gateway only recognises daily and monthly, so
 // offering it here was a form that could only ever fail on submit.
@@ -72,6 +77,9 @@ export default function BudgetsPage() {
   const [rosters, setRosters] = useState<Record<string, TeamMember[] | null>>({});
   const [anomaly, setAnomaly] = useState<AnomalyReport | null>(null);
   const [loading, setLoading] = useState(true);
+  // A failed *load* (the list could not be fetched) is a different thing from a failed
+  // *action* below (`error`): the first replaces the list, the second sits above it.
+  const [failure, setFailure] = useState<LoadFailure | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -84,6 +92,7 @@ export default function BudgetsPage() {
   const [hardLimit, setHardLimit] = useState(true);
 
   async function load() {
+    setFailure(null);
     try {
       // The anomaly report is advisory: if it fails, the budgets still matter and the
       // page should still render. So it is settled separately rather than rejecting the
@@ -123,9 +132,7 @@ export default function BudgetsPage() {
         setAnomaly(null);
       }
     } catch (caught) {
-      setError(
-        caught instanceof ApiError ? caught.message : "Could not load budgets.",
-      );
+      setFailure(describeLoadFailure(caught, "Could not load budgets."));
     } finally {
       setLoading(false);
     }
@@ -348,13 +355,19 @@ export default function BudgetsPage() {
   const projectsWithBudgets = teams.filter((team) =>
     budgets.some((b) => b.team_id === team.id),
   );
+  // Before the detector has enough history it reports a zero mean and spread. Showing
+  // "Usual daily $0.00 · Deviation 0.0σ" and a full meter next to "not enough history"
+  // (live QA, 2026-10-25) put three made-up-looking numbers beside the sentence that says
+  // there is no baseline yet - so only today's figure and the explanation are shown.
+  const anomalyHasBaseline =
+    anomaly !== null && (anomaly.baseline_mean_mc > 0 || anomaly.baseline_stddev_mc > 0);
 
   return (
     <>
       <SectionHeader
         eyebrow="Governance"
         title="Budgets and spend alerts"
-        description="The organisation ceiling bounds everything under it. Each project can carry its own cap, and each person inside a project their own token share - all evaluated before a request reaches a provider, so a hard limit costs nothing to enforce."
+        description="The organisation ceiling bounds everything under it. Each project can carry its own cap, and each person inside a project their own token share. Limits are checked before a request reaches a provider."
       />
 
       {error && (
@@ -369,8 +382,14 @@ export default function BudgetsPage() {
           className="mb-6 p-5"
         >
           <div className="flex flex-wrap items-start gap-3">
+            {/* "Spend normal" beside "not enough history" (live QA) claimed a verdict
+                the detector cannot make yet. */}
             <Badge tone={anomaly.is_anomalous ? "warn" : "neutral"}>
-              {anomaly.is_anomalous ? "Unusual spend" : "Spend normal"}
+              {anomaly.is_anomalous
+                ? "Unusual spend"
+                : anomalyHasBaseline
+                  ? "Spend normal"
+                  : "Not enough history"}
             </Badge>
             <div className="min-w-0 flex-1">
               <p className="text-xs font-medium leading-relaxed text-[var(--color-muted)]">
@@ -385,48 +404,57 @@ export default function BudgetsPage() {
                     {formatUsd(anomaly.observed_mc)}
                   </dd>
                 </div>
-                <div>
-                  <dt className="text-[10px] font-bold uppercase tracking-wider text-[var(--color-muted-light)]">
-                    Usual daily
-                  </dt>
-                  <dd className="font-mono text-sm font-bold text-[var(--color-muted)]">
-                    {formatUsd(anomaly.baseline_mean_mc)}
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-[10px] font-bold uppercase tracking-wider text-[var(--color-muted-light)]">
-                    Deviation
-                  </dt>
-                  <dd className="font-mono text-sm font-bold text-[var(--color-muted)]">
-                    {anomaly.z_score.toFixed(1)}&sigma;
-                  </dd>
-                </div>
+                {anomalyHasBaseline && (
+                  <>
+                    <div>
+                      <dt className="text-[10px] font-bold uppercase tracking-wider text-[var(--color-muted-light)]">
+                        Usual daily
+                      </dt>
+                      <dd className="font-mono text-sm font-bold text-[var(--color-muted)]">
+                        {formatUsd(anomaly.baseline_mean_mc)}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[10px] font-bold uppercase tracking-wider text-[var(--color-muted-light)]">
+                        Deviation
+                      </dt>
+                      <dd className="font-mono text-sm font-bold text-[var(--color-muted)]">
+                        {anomaly.z_score.toFixed(1)}&sigma;
+                      </dd>
+                    </div>
+                  </>
+                )}
               </dl>
-              <div className="mt-4 max-w-xs">
-                <DisclosureMeter
-                  label="Today vs. usual daily spend"
-                  tone={anomaly.is_anomalous ? "pending" : "verdict"}
-                  committedPct={
-                    anomaly.observed_mc > 0
-                      ? Math.min(100, (Math.min(anomaly.observed_mc, anomaly.baseline_mean_mc) / anomaly.observed_mc) * 100)
-                      : 100
-                  }
-                  reservedPct={
-                    anomaly.observed_mc > anomaly.baseline_mean_mc
-                      ? ((anomaly.observed_mc - anomaly.baseline_mean_mc) / anomaly.observed_mc) * 100
-                      : 0
-                  }
-                />
-                <p className="mt-1 text-[10px] text-[var(--color-muted-light)]">
-                  Solid = normal range. Hatched = spend above the usual baseline.
-                </p>
-              </div>
+              {anomalyHasBaseline && (
+                <div className="mt-4 max-w-xs">
+                  <DisclosureMeter
+                    label="Today vs. usual daily spend"
+                    tone={anomaly.is_anomalous ? "pending" : "verdict"}
+                    committedPct={
+                      anomaly.observed_mc > 0
+                        ? Math.min(100, (Math.min(anomaly.observed_mc, anomaly.baseline_mean_mc) / anomaly.observed_mc) * 100)
+                        : 100
+                    }
+                    reservedPct={
+                      anomaly.observed_mc > anomaly.baseline_mean_mc
+                        ? ((anomaly.observed_mc - anomaly.baseline_mean_mc) / anomaly.observed_mc) * 100
+                        : 0
+                    }
+                  />
+                  <p className="mt-1 text-[10px] text-[var(--color-muted-light)]">
+                    Solid = normal range. Hatched = spend above the usual baseline.
+                  </p>
+                </div>
+              )}
             </div>
           </div>
         </Card>
       )}
 
-      {canWrite ? (
+      {/* The form waits for the load: its scope list is built from the projects and
+          people it fetches, and offering it half-filled invited a budget on the wrong
+          scope. */}
+      {loading || failure ? null : canWrite ? (
         <Card className="mb-8 p-5">
           <form onSubmit={handleCreate} className="space-y-4">
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -441,7 +469,7 @@ export default function BudgetsPage() {
                   id="scope"
                   value={scope}
                   onChange={(event) => setScope(event.target.value)}
-                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)]"
+                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-ink)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)] focus:border-[var(--color-accent)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
                 >
                   <option value="org">Whole organisation</option>
                   <optgroup label="Project">
@@ -472,7 +500,7 @@ export default function BudgetsPage() {
                   id="period"
                   value={period}
                   onChange={(event) => setPeriod(event.target.value)}
-                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)] capitalize"
+                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-ink)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)] capitalize focus:border-[var(--color-accent)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
                 >
                   {PERIODS.map((option) => (
                     <option key={option} value={option}>
@@ -496,7 +524,7 @@ export default function BudgetsPage() {
                   step="1"
                   value={limitUsd}
                   onChange={(event) => setLimitUsd(event.target.value)}
-                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 font-mono text-sm text-[var(--color-ink)]"
+                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-ink)] bg-[var(--color-surface2)] px-3 py-2 font-mono text-sm text-[var(--color-ink)] focus:border-[var(--color-accent)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
                 />
               </div>
 
@@ -515,7 +543,7 @@ export default function BudgetsPage() {
                   placeholder="Uncapped"
                   value={limitTokens}
                   onChange={(event) => setLimitTokens(event.target.value)}
-                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 font-mono text-sm text-[var(--color-ink)]"
+                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-ink)] bg-[var(--color-surface2)] px-3 py-2 font-mono text-sm text-[var(--color-ink)] focus:border-[var(--color-accent)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
                 />
               </div>
             </div>
@@ -555,27 +583,46 @@ export default function BudgetsPage() {
             <svg className="w-4 h-4 shrink-0 text-[var(--color-muted-light)]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v2h8z" />
             </svg>
-            <span>Read-only view: Only organization owners and admins can configure budgets and spending ceilings.</span>
+            <span>Read-only: only an organisation owner or admin can set or remove budgets.</span>
           </div>
         </Card>
       )}
 
       {loading ? (
-        <Card className="p-10 text-center text-xs font-bold text-[var(--color-muted-light)]">
-          Loading budgets…
-        </Card>
+        <LoadingState label="Loading budgets…" rows={4} />
+      ) : failure ? (
+        <LoadFailureState
+          failure={failure}
+          onRetry={() => {
+            setLoading(true);
+            void load();
+          }}
+          feature="Budgets"
+          requiredPlan="Team"
+        />
       ) : budgets.length === 0 ? (
         <EmptyState
           title="No budgets set"
-          description="Spend is currently uncapped. A monthly organisation budget is the single cheapest piece of protection you can add - it costs nothing to enforce and turns an unbounded bill into a bounded one."
+          description={
+            canWrite
+              ? "Spend is currently uncapped. A monthly organisation budget puts an upper bound on the bill."
+              : "Spend is currently uncapped. An owner or admin can add a monthly organisation budget to put an upper bound on the bill."
+          }
+          action={
+            canWrite ? (
+              <Button onClick={() => focusField("limit")}>Set a monthly budget</Button>
+            ) : (
+              <LinkButton href="/team" variant="secondary">See who can</LinkButton>
+            )
+          }
         />
       ) : (
         <div className="space-y-10">
           {orgBudgets.length > 0 && (
             <section>
-              <h3 className="mb-1 text-sm font-bold text-[var(--color-ink)]">
+              <h2 className="mb-1 text-sm font-bold text-[var(--color-ink)]">
                 Whole organisation
-              </h3>
+              </h2>
               <p className="mb-3 text-xs font-medium text-[var(--color-muted-light)]">
                 The ceiling everything else is counted under. Projects and their members
                 can be capped more tightly below it, never more loosely.
@@ -586,9 +633,9 @@ export default function BudgetsPage() {
 
           {projectsWithBudgets.map((team) => (
             <section key={team.id}>
-              <h3 className="mb-1 text-sm font-bold text-[var(--color-ink)]">
+              <h2 className="mb-1 text-sm font-bold text-[var(--color-ink)]">
                 {team.name}
-              </h3>
+              </h2>
               <p className="mb-3 text-xs font-medium text-[var(--color-muted-light)]">
                 The project&rsquo;s own cap, then each member&rsquo;s share inside it.
                 Meters are month-to-date from attributed usage.
@@ -602,9 +649,9 @@ export default function BudgetsPage() {
 
           {otherBudgets.length > 0 && (
             <section>
-              <h3 className="mb-1 text-sm font-bold text-[var(--color-ink)]">
+              <h2 className="mb-1 text-sm font-bold text-[var(--color-ink)]">
                 Other scopes
-              </h3>
+              </h2>
               <p className="mb-3 text-xs font-medium text-[var(--color-muted-light)]">
                 Caps that sit outside the project hierarchy - a single key, a region, or a
                 person across every project.

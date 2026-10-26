@@ -1,5 +1,7 @@
 # ADR-010: Qdrant over gRPC, preferred when configured, REST kept as a fallback
 
+Status: superseded in part (2026-10-25) — collections are no longer one per organisation: `cache::semantic::collection_name` gives one per (org, embedding model, dimension), `aegis_cache_{org}_{model-slug}_{dims}_{sha8}`, and every entry records the model that embedded it (D-014, A-036). The gRPC → REST → in-process selection in `main.rs` still holds.
+
 - **Status:** Accepted — compiled, linked, and the full test suite passes with this
   dependency active by default (unlike ADR-009's `ort`, this needed no native binary and
   no model file, so this one got the verification that one couldn't). **Not yet exercised

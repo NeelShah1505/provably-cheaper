@@ -474,7 +474,10 @@ def phase_stream():
     import urllib.request
     key = aegis_qa._key()
     for mode in ["auto", "openai/gpt-4o-mini", "anthropic/claude-haiku-5-5"]:
-        body = {"model": mode, "stream": True, "messages": [{"role": "user", "content": "Count from 1 to 5, separated by commas."}], "max_tokens": 512}
+        # Tagged so the provider's stream is measured, not a cached replay (run 253-255 were
+        # 2-chunk exact-cache replays at $0).
+        body = tag_unique({"model": mode, "stream": True, "stream_options": {"include_usage": True},
+                           "messages": [{"role": "user", "content": "Count from 1 to 5, separated by commas."}], "max_tokens": 512})
         req = urllib.request.Request(aegis_qa.BASE + "/chat/completions", data=json.dumps(body).encode(), method="POST")
         req.add_header("authorization", f"Bearer {key}")
         req.add_header("content-type", "application/json")

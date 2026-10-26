@@ -22,16 +22,20 @@ import {
   EmptyState,
   ErrorState,
   Field,
+  LoadFailureState,
+  LoadingState,
   SectionHeader,
   Stat,
   TableShell,
   Td,
   Th,
+  LinkButton,
 } from "@/components/ui";
 import { AllocationMeters } from "@/components/allocation-meters";
 import { formatRelative, formatTokens, formatUsd } from "@/lib/format";
 import { useAuth } from "@/lib/auth-context";
 import { copyToClipboard } from "@/lib/clipboard";
+import { describeLoadFailure, type LoadFailure } from "@/lib/load-failure";
 
 /**
  * One project: its lead, its members, their allocations, and what it spent.
@@ -62,6 +66,8 @@ export default function ProjectPage() {
   // endpoint of its own, since the visibility rule already lives in one place.
   const [projectKeys, setProjectKeys] = useState<ApiKey[] | null>(null);
   const [loading, setLoading] = useState(true);
+  // A failed *load* replaces the page (`failure`); a failed *action* is a banner (`error`).
+  const [failure, setFailure] = useState<LoadFailure | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notFound, setNotFound] = useState(false);
 
@@ -94,6 +100,7 @@ export default function ProjectPage() {
 
   const load = useCallback(async () => {
     setLoading(true);
+    setFailure(null);
     try {
       // The project itself comes from the org's project list rather than a dedicated
       // endpoint: the gateway has no GET /api/org/teams/{id}, and inventing one here
@@ -110,14 +117,13 @@ export default function ProjectPage() {
       }
       setTeam(found);
       setRoster(rosterResponse.members);
-      setError(null);
     } catch (caught) {
       // A 404 here is the honest answer for a caller with no standing in this project,
       // not an error state - say so plainly rather than showing a scary failure.
       if (caught instanceof ApiError && caught.status === 404) {
         setNotFound(true);
       } else {
-        setError(getErrorMessage(caught, "Could not load this project."));
+        setFailure(describeLoadFailure(caught, "Could not load this project."));
       }
     }
     setLoading(false);
@@ -350,24 +356,32 @@ export default function ProjectPage() {
   if (notFound) {
     return (
       <>
-        <SectionHeader
-          title="Project not found"
-          description="Either this project does not exist, or you have not been added to it yet. Ask an organisation admin or owner to add you to this project."
+        <SectionHeader title="Project not found" />
+        <EmptyState
+          icon="lock"
+          title="This project doesn't exist, or you aren't in it"
+          description="Ask an organisation owner or admin to add you to it, or open a project you belong to."
+          action={
+            <LinkButton href="/team">Back to Projects &amp; People</LinkButton>
+          }
         />
-        <Card>
-          <EmptyState
-            title="Nothing to show"
-            description="Ask an organisation admin or owner to add you to this project, or select a project you belong to."
-          />
-        </Card>
-        <div className="mt-4">
+      </>
+    );
+  }
+
+  if (failure) {
+    return (
+      <>
+        <div className="mb-2">
           <Link
             href="/team"
-            className="text-xs font-bold text-[var(--color-accent)] hover:underline"
+            className="text-xs font-bold text-[var(--color-muted)] hover:text-[var(--color-accent)] hover:underline"
           >
-            ← Back to Projects &amp; People
+            ← Projects &amp; People
           </Link>
         </div>
+        <SectionHeader title={team?.name ?? "Project"} />
+        <LoadFailureState failure={failure} onRetry={() => void load()} />
       </>
     );
   }
@@ -485,11 +499,7 @@ export default function ProjectPage() {
       )}
 
       {loading ? (
-        <Card>
-          <p className="px-6 py-10 text-center text-sm text-[var(--color-muted-light)]">
-            Loading…
-          </p>
-        </Card>
+        <LoadingState label="Loading project…" rows={4} />
       ) : (
         <>
           {usage && (
@@ -514,7 +524,7 @@ export default function ProjectPage() {
 
           <Card className="mb-6 p-5">
             <div className="mb-1 flex items-center gap-2">
-              <h3 className="text-sm font-bold text-[var(--color-ink)]">Project lead</h3>
+              <h2 className="text-sm font-bold text-[var(--color-ink)]">Project lead</h2>
               {lead && (
                 <Badge tone="accent" size="sm">
                   lead
@@ -539,9 +549,9 @@ export default function ProjectPage() {
           </Card>
 
           <Card className="mb-6 p-5">
-            <h3 className="mb-1 text-sm font-bold text-[var(--color-ink)]">
+            <h2 className="mb-1 text-sm font-bold text-[var(--color-ink)]">
               People in this project
-            </h3>
+            </h2>
             <p className="mb-4 text-xs font-medium text-[var(--color-muted-light)]">
               Each person&rsquo;s allocation is their own cap inside this project,
               enforced at the gateway under the project&rsquo;s budget and the
@@ -828,9 +838,9 @@ export default function ProjectPage() {
           {projectKeys && (
             <Card className="mb-6 p-5">
               <div className="mb-1 flex items-center justify-between gap-3">
-                <h3 className="text-sm font-bold text-[var(--color-ink)]">
+                <h2 className="text-sm font-bold text-[var(--color-ink)]">
                   Keys in this project
-                </h3>
+                </h2>
                 <Link
                   href="/keys"
                   className="text-xs font-bold text-[var(--color-accent)] hover:underline"
@@ -902,9 +912,9 @@ export default function ProjectPage() {
 
           {tokensByMember && tokensByMember.length > 0 && (
             <Card className="p-5">
-              <h3 className="mb-1 text-sm font-bold text-[var(--color-ink)]">
+              <h2 className="mb-1 text-sm font-bold text-[var(--color-ink)]">
                 Tokens by member
-              </h3>
+              </h2>
               <p className="mb-4 text-xs font-medium text-[var(--color-muted-light)]">
                 What each person actually sent and received in this project. Includes
                 traffic from shared project keys with nobody assigned, so these rows sum

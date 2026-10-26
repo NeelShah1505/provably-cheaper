@@ -153,10 +153,14 @@ The application runs a **self-check at startup** (`init()`) that asserts redacti
 ### Inbound Prompt DLP Shield (`engine::pii`)
 For enterprise compliance (e.g. GDPR, DPDP Act 2023, HIPAA, PCI-DSS), organisations can enforce routing policies with `redact_pii: true`. The gateway inspects prompt messages across both OpenAI-compatible and Anthropic-compatible endpoints, replacing sensitive entities with typed redaction tokens (e.g., `[REDACTED:AADHAAR]`, `[REDACTED:PAN]`, `[REDACTED:CARD]`, `[REDACTED:PHONE]`, `[REDACTED:EMAIL]`) before dispatching payloads to external AI model providers.
 
-**Known limits (audit A-031, open):** redaction currently runs after the cache lookup and
-the semantic-cache embedding, so unredacted text is hashed and, if remote embeddings are
-enabled, embedded; it applies the first rule with `redact_pii` regardless of that rule's
-conditions; and it does not yet inspect multi-part (image + text, tool-block) content.
+Redaction runs before every cache tier and again after compression, applies only the
+policy rules whose conditions match, and covers text and multi-part content, tool results, and
+`/v1/embeddings` input (audit A-031, fixed).
+
+**Known limit (LQ-025, open):** tool-call arguments are not yet redacted — an assistant
+message's `tool_calls[].function.arguments` (OpenAI shape), and values inside an Anthropic
+`tool_use.input` other than its text fields, reach the provider unchanged. The fix is on a
+separate track not in this release.
 
 ## 7. Transport and network
 
@@ -218,7 +222,7 @@ find them here.
 | Seeded demo accounts shipped in a migration (A-001) | Account takeover on deployments that have not applied the fix | Disabled by migration 0024 on next deploy; manual SQL until then |
 | Org email settings store SMTP / Resend secrets in plaintext (A-056) | Database read exposes them | Fix in progress |
 | Qdrant runs without an API key (A-046) | Reachable only on the internal network | Open |
-| PII redaction ordering and coverage (A-031) | See §6 | Open |
+| Tool-call arguments not redacted (LQ-025) | PII in tool-call arguments reaches the provider | See §6; fix not in this release |
 | New CI gate never run on the production runner | Deploy gate unproven | Operator action |
 
 The full list, with evidence and status for every finding, is `docs/audit.md`.

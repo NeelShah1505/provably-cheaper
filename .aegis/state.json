@@ -1,5 +1,5 @@
 {
-  "$comment": "Machine-readable project state. The human-readable companion is MEMORY.md; keep the two in agreement. Validated by scripts/check-memory-freshness.sh in CI.",
+  "$comment": "Historical machine-readable project state, frozen together with MEMORY.md (decision D-005): docs/progress.md and docs/roadmap.md are the handoff now, and CI no longer validates this file.",
   "schema_version": 1,
   "project": "aegis",
   "last_updated": "2026-10-12",

@@ -1,5 +1,7 @@
 # ADR-006: Classifier versions and sign-constrained training
 
+Status: superseded in part (2026-10-25) — no runtime flag or setting selects V2: every request path builds `Classifier::new()`, so production always scores with `ClassifierVersion::V1` (`#[default]` in `engine/classifier.rs`; `routes/openai_compat.rs`, `routes/anthropic_compat.rs`), and V2 runs only in tests (`engine/classifier.rs` tests, `tests/characterization_routing.rs`); the audit records its weights as dead code (A-028). The Known Limitations list this record cites is in the historical `MEMORY.md`; current state is `docs/progress.md` (A-048). The shared feature vector, the no-ONNX choice and the sign-constrained fit from `dump_features` still hold.
+
 - **Status:** Accepted
 - **Date:** 2026-08-20
 - **Reframes:** `MASTER_BUILD.md` P5.3 ("ONNX in-process logistic model") and the

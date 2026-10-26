@@ -151,60 +151,124 @@ pub async fn routing_intelligence(State(state): State<AppState>, headers: Header
 /// without a database session. Also the staleness banner's data source: `loaded_at` is
 /// when *this table* was last read into memory (from the database, or — if
 /// `source: "seed_fallback"` — the hardcoded development bootstrap in `pricing.rs`), and
-/// `unverified_count` is how many rows still carry the `UNVERIFIED` marker
+/// `unverified_count` is how many *active* rows still carry the `UNVERIFIED` marker
 /// `docs/runbooks/pricing-update.md` looks for. Neither of those is "how old is this
 /// price relative to what the provider actually charges" — nothing can answer that
 /// without a human reading the provider's page, which is the whole point of the runbook.
-pub async fn pricing_table(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    match async {
-        require_admin(&state, &headers).await?;
-
-        let snapshot = state.pricing_snapshot();
-        let mut models: Vec<serde_json::Value> = snapshot
-            .table
-            .all()
-            .map(|m| {
-                serde_json::json!({
-                    "model_id": m.model_id,
-                    "provider": m.provider,
-                    "tier": m.tier.as_str(),
-                    "input_per_mtok_mc": m.input_per_mtok.as_i64(),
-                    "output_per_mtok_mc": m.output_per_mtok.as_i64(),
-                    "blended_per_mtok_mc": m.blended_per_mtok().as_i64(),
-                    "context_window": m.context_window,
-                    "source": m.source,
-                    "unverified": m.source.contains(crate::metering::pricing::UNVERIFIED),
-                })
-            })
-            .collect();
-        models.sort_by(|a, b| {
-            a["model_id"]
-                .as_str()
-                .unwrap_or_default()
-                .cmp(b["model_id"].as_str().unwrap_or_default())
-        });
-
-        let unverified_count = models
-            .iter()
-            .filter(|m| m["unverified"].as_bool().unwrap_or(false))
-            .count();
-        let count = models.len();
-        Ok::<_, AegisError>(
-            Json(serde_json::json!({
-                "models": models,
-                "count": count,
-                "unverified_count": unverified_count,
-                "loaded_at": snapshot.loaded_at.to_rfc3339(),
-                "loaded_from": snapshot.source.as_str(),
-            }))
-            .into_response(),
-        )
-    }
-    .await
-    {
-        Ok(response) => response,
+///
+/// Inactive rows are listed too, flagged `is_active: false`. They are never offered or
+/// routed, but a request that names one explicitly is billed at its price (audit PQ-003),
+/// so the console has to show that price; it used to list active rows only.
+///
+/// `discovered_unpriced` lists the ids a provider's `/models` returned that have no
+/// official price (`engine::reachability::DISCOVERED_UNPRICED`). They are not in the
+/// table at all — discovery no longer guesses a price for them — so this is where an
+/// operator finds what to price.
+///
+/// The discovered list is paged: at most [`DISCOVERED_PAGE_SIZE`] rows, from
+/// `?discovered_offset=N`; `discovered_unpriced_count` is the total and
+/// `discovered_unpriced_next_offset` the next page's offset, or null on the last page.
+pub async fn pricing_table(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(page): Query<DiscoveredPage>,
+) -> Response {
+    match require_admin(&state, &headers).await {
+        Ok(_) => {
+            let mut body = pricing_table_json(&state.pricing_snapshot());
+            let offset = page.discovered_offset.unwrap_or(0).max(0);
+            let (discovered, total) = match state.db.as_ref() {
+                Some(pool) => {
+                    let listed =
+                        repo::list_discovered_unpriced_models(pool, DISCOVERED_PAGE_SIZE, offset)
+                            .await;
+                    let total = repo::count_discovered_unpriced_models(pool, None).await;
+                    match (listed, total) {
+                        (Ok(listed), Ok(total)) => (listed, total),
+                        (Err(e), _) | (_, Err(e)) => {
+                            tracing::warn!(error = %e, "discovered, unpriced models could not be listed");
+                            (Vec::new(), 0)
+                        }
+                    }
+                }
+                None => (Vec::new(), 0),
+            };
+            let next = offset + discovered.len() as i64;
+            body["discovered_unpriced_count"] = total.into();
+            body["discovered_unpriced_next_offset"] = if next < total {
+                next.into()
+            } else {
+                serde_json::Value::Null
+            };
+            body["discovered_unpriced"] = serde_json::json!(discovered);
+            Json(body).into_response()
+        }
         Err(e) => e.into_response(),
     }
+}
+
+/// Rows of the discovered-unpriced list one `GET /api/admin/pricing` returns.
+pub const DISCOVERED_PAGE_SIZE: i64 = 500;
+
+/// `GET /api/admin/pricing`'s paging of the discovered-unpriced list.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct DiscoveredPage {
+    pub discovered_offset: Option<i64>,
+}
+
+/// The body of [`pricing_table`]: every row the table can bill, sorted by id.
+fn pricing_table_json(snapshot: &crate::metering::pricing::PricingSnapshot) -> serde_json::Value {
+    let mut models: Vec<serde_json::Value> = snapshot
+        .table
+        .all_including_inactive()
+        .map(|m| {
+            serde_json::json!({
+                "model_id": m.model_id,
+                "display_name": m.display_name,
+                "provider": m.provider,
+                "is_active": m.is_active,
+                "tier": m.tier.as_str(),
+                "input_per_mtok_mc": m.input_per_mtok.as_i64(),
+                "output_per_mtok_mc": m.output_per_mtok.as_i64(),
+                // The audit surface shows every rate that bills, not two of them
+                // (pricing audit PQ-007).
+                "cached_input_per_mtok_mc": m.cached_input_per_mtok().as_i64(),
+                "cache_write_per_mtok_mc": m.cache_write_per_mtok().as_i64(),
+                "long_context": m.price_fields()["long_context"],
+                "blended_per_mtok_mc": m.blended_per_mtok().as_i64(),
+                "context_window": m.context_window,
+                "source": m.source,
+                "unverified": m.source.contains(crate::metering::pricing::UNVERIFIED),
+            })
+        })
+        .collect();
+    models.sort_by(|a, b| {
+        a["model_id"]
+            .as_str()
+            .unwrap_or_default()
+            .cmp(b["model_id"].as_str().unwrap_or_default())
+    });
+
+    // What matters for billing is an unverified price the router can choose; an inactive
+    // unverified row is listed, but not counted here.
+    let unverified_count = models
+        .iter()
+        .filter(|m| m["unverified"].as_bool().unwrap_or(false))
+        .filter(|m| m["is_active"].as_bool().unwrap_or(false))
+        .count();
+    let active_count = models
+        .iter()
+        .filter(|m| m["is_active"].as_bool().unwrap_or(false))
+        .count();
+    let count = models.len();
+    serde_json::json!({
+        "models": models,
+        "count": count,
+        "active_count": active_count,
+        "unverified_count": unverified_count,
+        "loaded_at": snapshot.loaded_at.to_rfc3339(),
+        "loaded_from": snapshot.source.as_str(),
+    })
 }
 
 /// `POST /api/admin/pricing/reload` — re-read `model_pricing` from the database now,
@@ -524,7 +588,14 @@ pub async fn org_detail(
         // `default_routing_mode` — the fields staff actually need to answer "which
         // project is this key scoped to, and what's its limit," which the org's own
         // `/keys` page narrows away for anyone who isn't an owner or admin.
-        let keys = repo::list_api_keys(pool, org_id).await?;
+        let mut keys = repo::list_api_keys(pool, org_id).await?;
+        // `list_api_keys` sets `can_reveal` wherever a copy is stored: a fact about the
+        // row, not a permission. Staff can never reveal a customer's key (reveal belongs
+        // to the key's assignee, or the organisation's own owners and admins for a shared
+        // key, audit A-008), so the console is never told otherwise.
+        for key in &mut keys {
+            key.can_reveal = false;
+        }
 
         Ok::<_, AegisError>(
             Json(serde_json::json!({
@@ -660,6 +731,27 @@ pub async fn update_org(
 mod tests {
     use super::*;
 
+    #[test]
+    fn pq003_the_admin_pricing_table_shows_inactive_rows_at_the_price_they_bill() {
+        // An inactive model is never routed, but a request naming it is billed at its
+        // price; the console listed active rows only, so an admin could not see that price.
+        let body = pricing_table_json(&crate::metering::pricing::PricingSnapshot::seed());
+        let models = body["models"].as_array().unwrap();
+        let row = |id: &str| models.iter().find(|m| m["model_id"] == id).cloned();
+        let turbo = row("openai/gpt-4-turbo").expect("a retired model is listed");
+        assert_eq!(turbo["is_active"], false);
+        assert_eq!(turbo["input_per_mtok_mc"], 10_000_000);
+        assert_eq!(turbo["output_per_mtok_mc"], 30_000_000);
+        let alias = row("google/gemini-pro-latest").expect("a price alias is listed");
+        assert_eq!(alias["is_active"], false);
+        assert_eq!(alias["input_per_mtok_mc"], 2_000_000);
+        assert_eq!(row("openai/gpt-6-astra").unwrap()["is_active"], true);
+        assert_eq!(body["count"].as_u64().unwrap() as usize, models.len());
+        let active = models.iter().filter(|m| m["is_active"] == true).count();
+        assert_eq!(body["active_count"].as_u64().unwrap() as usize, active);
+        assert!(active < models.len());
+    }
+
     #[tokio::test]
     async fn admin_endpoints_reject_unauthenticated_callers() {
         let state = AppState::for_tests();
@@ -688,7 +780,12 @@ mod tests {
         for response in [
             system_metrics(State(state.clone()), headers.clone()).await,
             routing_intelligence(State(state.clone()), headers.clone()).await,
-            pricing_table(State(state.clone()), headers.clone()).await,
+            pricing_table(
+                State(state.clone()),
+                headers.clone(),
+                Query(DiscoveredPage::default()),
+            )
+            .await,
             reload_pricing(State(state.clone()), headers.clone()).await,
             refresh_openrouter_reference(State(state.clone()), headers.clone()).await,
             audit_log(

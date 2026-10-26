@@ -505,7 +505,10 @@ pub async fn send_email_for_org(
     // 1. Try DB-stored organisation email settings
     if let Some(id) = org_id {
         if let Ok(pool) = state.db() {
-            if let Ok(Some(db_settings)) = crate::db::repo::get_org_email_settings(pool, id).await {
+            // Secrets come back decrypted from the tenant key (audit A-056).
+            if let Ok(Some(db_settings)) =
+                crate::db::repo::get_org_email_settings(pool, state.config.master_keys(), id).await
+            {
                 let provider = db_settings.provider.as_deref().unwrap_or("none");
                 if provider == "smtp" {
                     if let Some(ref host) = db_settings.smtp_host {

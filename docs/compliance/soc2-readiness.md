@@ -47,7 +47,7 @@ close and the one most likely to be left until last.
 
 | Criterion | Status | Evidence / gap |
 |---|---|---|
-| CC4.1 Ongoing evaluation | ⚠️ | CI runs 696 tests, clippy with warnings-as-errors, and a memory-freshness gate on every commit. No periodic control self-assessment. |
+| CC4.1 Ongoing evaluation | ⚠️ | CI runs 696 tests, clippy with warnings-as-errors, and the dashboard's security-header check (two build configurations) on every commit. No periodic control self-assessment. |
 | CC4.2 Deficiency communication | ❌ | No formal process. |
 
 ### CC5 — Control activities

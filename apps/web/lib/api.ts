@@ -13,11 +13,27 @@
  * "Request failed with status 402".
  */
 
+/**
+ * `NEXT_PUBLIC_AEGIS_API_URL` without trailing slashes, or `undefined` when it is unset or
+ * empty.
+ *
+ * Every caller appends a path that starts with `/`, so `https://api.example.com/` would
+ * send every call to `//api/...`, which the gateway's router does not match, and the
+ * dashboard would look logged out (ST11 review). A trailing slash is an easy thing to
+ * paste and harmless once dropped, so it is normalised here rather than refused; values
+ * that cannot be repaired (whitespace, a query string, an IPv6 host) fail the build in
+ * `gatewayUrlProblem()` (lib/security-headers.ts).
+ */
+function configuredApiUrl(): string | undefined {
+  return process.env.NEXT_PUBLIC_AEGIS_API_URL?.replace(/\/+$/, "") || undefined;
+}
+
 /** Base URL of the gateway. */
 export function getApiUrl(): string {
   if (typeof window !== "undefined") {
-    if (process.env.NEXT_PUBLIC_AEGIS_API_URL) {
-      return process.env.NEXT_PUBLIC_AEGIS_API_URL;
+    const configured = configuredApiUrl();
+    if (configured) {
+      return configured;
     }
     const hostname = window.location.hostname;
     const protocol = window.location.protocol;
@@ -25,11 +41,10 @@ export function getApiUrl(): string {
     // This ensures requests remain same-site so SameSite=Lax session cookies are preserved.
     return `${protocol}//${hostname}:8080`;
   }
-  return process.env.NEXT_PUBLIC_AEGIS_API_URL ?? "http://localhost:8080";
+  return configuredApiUrl() ?? "http://localhost:8080";
 }
 
-export const API_URL =
-  process.env.NEXT_PUBLIC_AEGIS_API_URL ?? "http://localhost:8080";
+export const API_URL = configuredApiUrl() ?? "http://localhost:8080";
 
 /** The gateway error envelope, per MASTER_BUILD.md Part 12. */
 export interface ApiErrorBody {
@@ -604,6 +619,28 @@ export interface TestEmailResponse {
   recipient: string;
 }
 
+/** Why `/api/models` says a model cannot serve this organisation's requests
+ *  (gateway `engine::reachability`). */
+export type UnreachableReason =
+  | "not_configured"
+  | "not_listed_by_provider"
+  | "retired"
+  | "unpriced"
+  | "unavailable"
+  | "above_plan_tier"
+  | "not_chat";
+
+/** A short label for each reason, for badges. */
+export const UNREACHABLE_LABELS: Record<UnreachableReason, string> = {
+  not_configured: "Key needed",
+  not_listed_by_provider: "Not on your key",
+  retired: "Retired",
+  unpriced: "Unpriced",
+  unavailable: "Unavailable (24 h)",
+  above_plan_tier: "Above your plan",
+  not_chat: "Not a chat model",
+};
+
 export interface ModelPrice {
   model_id: string;
   provider: string;
@@ -619,11 +656,13 @@ export interface ModelPrice {
   supports_chat?: boolean;
   modality?: string;
   is_active: boolean;
-  /** Whether the caller's organisation has active provider credentials to reach this model.
-   *  Independent of {@link within_plan_tier} — a Free-plan org has shared credentials for
-   *  every provider (so most models are "reachable" in this sense) but is still capped at
-   *  cheap-tier models by its plan; a model can be reachable and still above the plan. */
+  /** Whether a request from the caller's organisation can actually be served by this model:
+   *  current, priced, a chat model, its provider configured, listed by that provider for the
+   *  org's own key, not answered "no such model" in the last 24 h, and within the plan's
+   *  tier. It used to mean only "some credential reaches the provider". */
   is_reachable?: boolean;
+  /** Why not, when {@link is_reachable} is false; `null` when it is reachable. */
+  unreachable_reason?: UnreachableReason | null;
   /** Whether the caller's organisation's plan ceiling permits routing here directly. A
    *  real request to a model with this `false` is not refused — it is silently served by
    *  the best model the ceiling allows instead, the same substitution `/api/models`'s own
@@ -898,8 +937,11 @@ export const api = {
     }),
 
   /**
-   * `api_key` is the new key's plaintext (null for a budget top-up). Unless the
-   * organisation allows key reveal, this response is the only place it ever appears.
+   * `api_key` is the new key's plaintext only when the organisation kept no recoverable
+   * copy of it (key reveal off): this response is then the only place it ever appears, and
+   * the approver hands it over. With key reveal on it is null, because the key is the
+   * requester's to reveal from their own Keys page (audit A-008); `warning` says so. Null
+   * for a budget top-up too, which mints no key.
    */
   approveKeyRequest: (id: string) =>
     apiRequest<{

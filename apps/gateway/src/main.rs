@@ -133,8 +133,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let rows = db::repo::load_pricing(&pool).await?;
             let table = if rows.is_empty() {
                 tracing::warn!(
-                    "model_pricing is empty — falling back to seed data. Run \
-                     scripts/seed.sql and verify prices before billing anyone."
+                    "model_pricing is empty — falling back to seed data. The migrations \
+                     write this table, so check they ran, and verify prices before billing \
+                     anyone (docs/runbooks/pricing-update.md)."
                 );
                 PricingSnapshot::seed()
             } else {

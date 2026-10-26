@@ -854,9 +854,11 @@ pub enum RoutingReason {
     ///
     /// Distinct from `Policy`, which is what this used to be recorded as. An outage and a
     /// deliberate policy decision look identical on a usage record labelled `policy`, and
-    /// the difference is exactly what an incident timeline needs. Note this substitution
-    /// picks the *best available* model rather than the cheapest, so it can cost more than
-    /// the requested one — see `x-aegis-cost` against `x-aegis-baseline-cost`.
+    /// the difference is exactly what an incident timeline needs. Within the plan and the
+    /// allow-list this substitution picks the cheapest available model at the requested
+    /// tier or above (like for like, never routed up to the dearest model the org can
+    /// reach); its price can still differ from the requested one — see `x-aegis-cost`
+    /// against `x-aegis-baseline-cost`.
     ProviderUnavailable,
     /// Served from cache.
     Cache,

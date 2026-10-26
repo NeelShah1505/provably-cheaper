@@ -230,7 +230,7 @@ function SignupContent() {
                       <span
                         className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded border ${
                           isSelected
-                            ? "bg-[var(--color-accent)] text-white border-[var(--color-accent)]"
+                            ? "bg-[var(--color-accent)] text-[var(--color-surface)] border-[var(--color-accent)]"
                             : "bg-[var(--color-surface2)] text-[var(--color-muted)] border-[var(--color-line-dark)]"
                         }`}
                       >

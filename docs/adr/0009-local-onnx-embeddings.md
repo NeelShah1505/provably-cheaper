@@ -1,5 +1,7 @@
 # ADR-009: Local ONNX embeddings for the semantic cache, feature-gated and off by default
 
+Status: superseded in part (2026-10-25) — `local-embeddings` has been built and run with the real bge-small-en-v1.5 files: the offline cache eval uses it (`scripts/eval.sh cache`, `docs/evals/results/2026-10-25-cache-v2/`; D-008), and `apps/gateway/Cargo.toml` enables `ort`'s `download-binaries`, which this record says is excluded (D-008). `scripts/download_bge_model.sh` now refuses model files that do not match pinned SHA-256s (the review of the legacy `scripts/` helpers that accompanied A-042; no audit id of its own). The live semantic threshold is not 0.95 (see ADR-0008's status; A-048). The default gateway build and image (`CARGO_FEATURES` empty) still leave the feature off.
+
 - **Status:** Proposed — code written and type-checked, **not yet compiled with a real
   model or run**, see Consequences. Promote to Accepted once that verification happens.
 - **Date:** 2026-08-27

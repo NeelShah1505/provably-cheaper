@@ -26,7 +26,7 @@ use crate::engine::classifier::Classifier;
 use crate::engine::compressor::{self, CompressorConfig};
 use crate::engine::fallback::{self, FallbackChain};
 use crate::engine::policy::RoutingPolicy;
-use crate::engine::router::{Router, RoutingInputs};
+use crate::engine::router::{Router, RoutingDecision, RoutingInputs};
 use crate::enterprise::residency;
 use crate::error::{AegisError, Result};
 use crate::metering::savings::SavingsBreakdown;
@@ -347,6 +347,64 @@ pub(crate) fn conversation_affinity_key(
     }
     let hash = format!("{:x}", hasher.finalize());
     Some(format!("aegis:affinity:{org_id}:{hash}"))
+}
+
+/// The savings attribution for a request a provider served under `decision`.
+///
+/// A substitution the router made only because the named model could not be served as
+/// asked — its provider's circuit open, or the organisation's credentials unable to reach
+/// it ([`RoutingDecision::forced_substitution`]) — claims no savings and so carries no
+/// fee: the cheaper like-for-like substitute is not a cost optimisation the caller chose
+/// (integration review, release 2; ASSUMPTION, for the founder). Everything else is
+/// attributed against the requested model as usual. Shared by `/v1/chat/completions`
+/// (both shapes) and `/v1/messages` streaming, so the endpoints cannot drift apart.
+pub(crate) fn savings_for_decision(
+    decision: &RoutingDecision,
+    baseline_cost: MicroCents,
+    actual_cost: MicroCents,
+    savings_share_bp: u32,
+) -> SavingsBreakdown {
+    savings_for(
+        decision.forced_substitution,
+        baseline_cost,
+        actual_cost,
+        savings_share_bp,
+    )
+}
+
+/// [`savings_for_decision`] for a caller that kept only the decision's flag (a stream's
+/// metering closure).
+pub(crate) fn savings_for(
+    forced_substitution: bool,
+    baseline_cost: MicroCents,
+    actual_cost: MicroCents,
+    savings_share_bp: u32,
+) -> SavingsBreakdown {
+    if forced_substitution {
+        SavingsBreakdown::passthrough(actual_cost)
+    } else {
+        SavingsBreakdown::compute(baseline_cost, actual_cost, savings_share_bp)
+    }
+}
+
+/// The longest `model` a request may name, in bytes. Real ids are far shorter (the
+/// longest, Bedrock inference-profile ARNs, are about 100 characters); the cap exists
+/// because the name is tenant-chosen and flows into process-wide state every tenant
+/// shares — the unpriced-model report set and the routing metrics' `served_model` label —
+/// and into log lines, so a 1 MB name per request grew all three without bound
+/// (integration review, release 2).
+pub(crate) const MAX_MODEL_NAME_BYTES: usize = 256;
+
+/// Refuses a request whose `model` is longer than [`MAX_MODEL_NAME_BYTES`]. Shared by
+/// `/v1/chat/completions` and `/v1/messages`, as [`clamp_max_tokens`] is.
+pub(crate) fn check_model_name(model: &str) -> Result<()> {
+    if model.len() > MAX_MODEL_NAME_BYTES {
+        return Err(AegisError::BadRequest(format!(
+            "model must be at most {MAX_MODEL_NAME_BYTES} bytes; got {}",
+            model.len()
+        )));
+    }
+    Ok(())
 }
 
 /// The token circuit breaker — stage [4b].
@@ -862,16 +920,13 @@ pub async fn execute_with_headroom(
         None
     };
 
-    let configured_providers = get_configured_providers(state, auth.org_id).await;
     // Lift the free-tier model ceiling only when the org has BYOK credentials stored in
     // the database. Shared pooled keys (config-sourced) do NOT qualify — those are Aegis
     // platform keys and the ceiling still protects platform economics on the free plan.
-    let byok_configured = has_byok_credentials(state, auth.org_id).await;
-    let plan_ceiling = if byok_configured {
-        None
-    } else {
-        plan_tier_ceiling(state.config.effective_plan(&auth.plan))
-    };
+    // The same load carries what the org's keys can reach (engine::reachability).
+    let reach = load_org_reach(state, auth.org_id, &auth.plan).await;
+    let configured_providers = reach.configured_providers.clone();
+    let plan_ceiling = reach.plan_ceiling;
     let inputs = RoutingInputs {
         hint,
         policy: policy.as_ref(),
@@ -887,6 +942,8 @@ pub async fn execute_with_headroom(
         bandit: Some(state.bandit.as_ref()),
         affinity_model: affinity_model.clone(),
         configured_providers: configured_providers.clone(),
+        evidence: Some(&reach.evidence),
+        pooled_keys: reach.on_pooled_keys(),
     };
 
     let router = Router::with_classifier(Classifier::new());
@@ -903,7 +960,7 @@ pub async fn execute_with_headroom(
     let chain = FallbackChain::build_scoped(
         &decision.served_model,
         &decision.provider,
-        &chain_tail(state, &decision, &requested_model),
+        &chain_tail(state, &decision, &requested_model, &reach),
         &requested_provider,
         &alternates_for(
             state,
@@ -911,12 +968,13 @@ pub async fn execute_with_headroom(
             &decision,
             configured_providers.as_ref(),
             auth.allowed_models.as_ref(),
+            Some(&reach.evidence),
         ),
         auth.allowed_models.as_deref(),
     );
 
     clock.enter_provider();
-    let attempt = execute_with_fallback(state, auth, &request, &chain).await;
+    let attempt = execute_with_fallback(state, auth, &request, &chain, &reach).await;
     clock.exit_provider();
 
     let (response, served_model, provider_id, used_fallback) = attempt?;
@@ -943,9 +1001,8 @@ pub async fn execute_with_headroom(
         }
     }
 
-    let actual_cost = pricing
-        .cost_of(&served_model, &tokens)
-        .unwrap_or(MicroCents::ZERO);
+    // Zero for a model the table cannot price, but logged rather than silent (PQ-006).
+    let actual_cost = pricing.metered_cost(&served_model, &tokens);
 
     // If compression reduced input tokens, baseline what the customer would have paid
     // without Aegis includes the tokens that were saved by compression.
@@ -982,7 +1039,8 @@ pub async fn execute_with_headroom(
             MicroCents::ZERO
         });
 
-    let savings = SavingsBreakdown::compute(baseline_cost, actual_cost, auth.savings_share_bp);
+    let savings =
+        savings_for_decision(&decision, baseline_cost, actual_cost, auth.savings_share_bp);
     state.metrics.record_savings(savings.gross_savings.as_i64());
 
     // A routing decision that cost more than the requested model is a bug in our
@@ -1109,14 +1167,17 @@ pub async fn execute_with_headroom(
         .metrics
         .record_routing(routing_reason.as_str(), &served_model);
 
+    // The split of the bill, from the row the bill itself uses (`billing_row`): a dated
+    // snapshot without a row of its own showed "in $0 / out $0" beside a non-zero total
+    // (integration review, release 2).
     let input_cost = state
         .pricing()
-        .get(&served_model)
+        .billing_row(&served_model)
         .map(|m| m.input_cost_of(&tokens))
         .unwrap_or(MicroCents::ZERO);
     let output_cost = state
         .pricing()
-        .get(&served_model)
+        .billing_row(&served_model)
         .map(|m| m.output_cost_of(&tokens))
         .unwrap_or(MicroCents::ZERO);
 
@@ -1125,7 +1186,7 @@ pub async fn execute_with_headroom(
     // Routing absorbs whatever of `gross_savings` those two do not explain — see
     // `SavingsComponents::compute`'s own doc comment for why that is the honest way to do
     // this without a second, harder-to-verify hypothetical price lookup.
-    let served_pricing = state.pricing().get(&served_model).cloned();
+    let served_pricing = state.pricing().billing_row(&served_model).cloned();
     let compression_savings_raw = served_pricing
         .as_ref()
         .map(|m| {
@@ -1175,6 +1236,7 @@ async fn execute_with_fallback(
     auth: &AuthContext,
     request: &NormalizedRequest,
     chain: &FallbackChain,
+    reach: &OrgReach,
 ) -> Result<(NormalizedResponse, String, String, bool)> {
     let mut last_error = None;
 
@@ -1228,6 +1290,15 @@ async fn execute_with_fallback(
         {
             Ok(response) => {
                 let elapsed_ms = attempt_started.elapsed().as_secs_f64() * 1_000.0;
+                learn_availability(
+                    state,
+                    reach,
+                    &attempt.model_id,
+                    actual_provider.id(),
+                    &credential,
+                    Ok(()),
+                )
+                .await;
                 // Feeds both the graded health the router now reads and the per-provider
                 // latency series the Grafana panel always promised but could not deliver.
                 state
@@ -1252,6 +1323,15 @@ async fn execute_with_fallback(
             }
             Err(e) => {
                 record_provider_failure(state, actual_provider.id(), &e);
+                learn_availability(
+                    state,
+                    reach,
+                    &attempt.model_id,
+                    actual_provider.id(),
+                    &credential,
+                    Err(&e),
+                )
+                .await;
 
                 // Client-level 400 Bad Request will fail identically everywhere; other errors
                 // (e.g. 404 model not found, 401 unauthorized, 429 rate limited, 5xx) should
@@ -1284,57 +1364,354 @@ pub(crate) struct StreamAttempt {
     /// responsiveness — total_latency_ms includes the full generation time and cannot
     /// distinguish a slow start from a long answer.
     pub ttft_ms: f64,
+    /// Candidates the time-to-first-token gate opened and then abandoned for a refusal.
+    pub abandoned: AbandonedAttempts,
 }
 
-/// Providers for which credentials exist for this org or in the shared pool.
+/// The candidates a stream opened and abandoned before one served it, and what they cost.
 ///
-/// If the organisation has configured their own BYOK credentials, ONLY their configured
-/// providers are reachable: requests must not bleed into or route to server shared keys.
-/// Only when the organisation has zero BYOK credentials configured (e.g. Free plan) does
-/// it fall back to the platform's shared provider keys.
-pub(crate) async fn get_configured_providers(
-    state: &AppState,
-    org_id: Uuid,
-) -> Option<std::collections::HashSet<String>> {
+/// When the TTFT gate in [`open_stream_with_fallback`] sees a refusal in a candidate's
+/// first chunk it drops that stream and opens the next candidate. The provider billed the
+/// refused attempt — its whole prompt, and whatever it generated — but only the attempt
+/// that served was metered, so on BYOK keys the customer's provider bill ran above what
+/// Aegis reported, and on the pooled keys the platform paid for the first call
+/// (integration review, release 2). Each abandoned attempt is priced at its own model, on
+/// the request's estimated input and the output its first chunk carried, and added to the
+/// served request's usage event, flagged as an estimate.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct AbandonedAttempts {
+    /// The abandoned candidates, in order.
+    pub models: Vec<String>,
+    pub input_cost: MicroCents,
+    pub output_cost: MicroCents,
+}
+
+impl AbandonedAttempts {
+    /// Price one abandoned attempt on `model`: the provider's reported usage where its
+    /// first chunk carried any, otherwise `estimated_input` and the first chunk's output.
+    pub fn record(
+        &mut self,
+        pricing: &crate::metering::pricing::PricingTable,
+        model: &str,
+        estimated_input: u64,
+        first_chunk: &crate::types::StreamChunk,
+    ) {
+        let usage = usage::stream_usage_or_estimate(
+            &first_chunk.usage.unwrap_or_default(),
+            estimated_input,
+            first_chunk.delta.chars().count() as u64,
+        );
+        if let Some(row) = pricing.billing_row(model) {
+            self.input_cost += row.input_cost_of(&usage);
+            self.output_cost += row.output_cost_of(&usage);
+        }
+        self.models.push(model.to_string());
+    }
+
+    /// What every abandoned attempt cost together.
+    pub fn cost(&self) -> MicroCents {
+        self.input_cost + self.output_cost
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.models.is_empty()
+    }
+
+    /// Fold the abandoned attempts into the served request's usage event.
+    pub fn add_to(&self, event: &mut UsageEvent) {
+        if self.is_empty() {
+            return;
+        }
+        event.actual_cost_mc += self.cost().as_i64();
+        event.input_cost_mc += self.input_cost.as_i64();
+        event.output_cost_mc += self.output_cost.as_i64();
+        event.tokens_estimated = true;
+        event.explanation.push(format!(
+            "{} declined the request before it was served; its estimated cost ({}) is \
+             included",
+            self.models.join(", "),
+            self.cost().to_usd_string()
+        ));
+    }
+}
+
+/// What an organisation's credentials can reach, loaded once per request for routing and
+/// the catalogues ([`crate::engine::reachability`]).
+#[derive(Debug, Clone)]
+pub(crate) struct OrgReach {
+    /// The providers the org may use. If it has BYOK credentials, ONLY those providers:
+    /// requests must not bleed into the platform's shared keys. Only an org with none
+    /// (e.g. Free plan) falls back to the pooled keys. `None` when neither exists.
+    pub configured_providers: Option<std::collections::HashSet<String>>,
+    /// [`plan_tier_ceiling`] of the effective plan, lifted once the org has a BYOK
+    /// credential: a free org on its own keys pays for those calls, so the platform's
+    /// quality cap no longer applies. Pooled keys do NOT lift it — they are Aegis's keys,
+    /// and the ceiling protects platform economics on the free plan.
+    pub plan_ceiling: Option<crate::types::ModelTier>,
+    /// The credential scope dispatch uses: `byok:<org>` or `pool`.
+    pub scope: String,
+    /// Provider listings for the org's own keys and models learned unavailable under
+    /// `scope`.
+    pub evidence: crate::engine::reachability::Evidence,
+    /// The marks under `scope` as stored (`reachability::mark_entry`), so a success can
+    /// clear the one it disproves: under `pool` a mark names one pooled key, and a model
+    /// is in `evidence.unavailable` only once every pooled key has been told.
+    pub marks: std::collections::HashSet<String>,
+}
+
+impl Default for OrgReach {
+    /// Restricts nothing: no credentials known, no ceiling, the pool's scope.
+    fn default() -> OrgReach {
+        OrgReach {
+            configured_providers: None,
+            plan_ceiling: None,
+            scope: "pool".to_string(),
+            evidence: Default::default(),
+            marks: Default::default(),
+        }
+    }
+}
+
+impl OrgReach {
+    /// Whether dispatch spends the platform's pooled keys rather than the organisation's
+    /// own (`resolve_credential`).
+    pub fn is_pool_scope(&self) -> bool {
+        !self.scope.starts_with("byok:")
+    }
+
+    /// Whether this organisation's requests go out on keys the platform pays for: it has
+    /// none of its own and the deployment pools some. The router then refuses a model the
+    /// table cannot price ([`RoutingInputs::pooled_keys`]).
+    pub fn on_pooled_keys(&self) -> bool {
+        self.is_pool_scope() && self.configured_providers.is_some()
+    }
+}
+
+/// The fingerprints of the pooled keys dispatch may spend on `provider`'s models: its own
+/// pooled keys, or OpenRouter's when it has none (`execute_with_fallback` falls back to an
+/// OpenRouter credential). What a model must be marked on, under the `pool` scope, to be
+/// unavailable (`reachability::models_marked_on_every_key`).
+fn pooled_key_fingerprints(
+    config: &crate::config::Config,
+    provider: &str,
+) -> std::collections::HashSet<String> {
+    let keys = match config.shared_keys(provider) {
+        [] => config.shared_keys("openrouter"),
+        keys => keys,
+    };
+    keys.iter()
+        .map(|key| crate::engine::reachability::key_fingerprint(key))
+        .collect()
+}
+
+/// Load [`OrgReach`] for `org_id`. One credentials query decides both which providers are
+/// configured and whether the org is BYOK (the two helpers below used to run it twice);
+/// the org's provider listings are read only when it has keys of its own, since a listing
+/// only ever speaks for those. A failed read restricts nothing rather than everything.
+pub(crate) async fn load_org_reach(state: &AppState, org_id: Uuid, plan: &str) -> OrgReach {
     let mut org_providers = std::collections::HashSet::new();
+    let mut evidence = crate::engine::reachability::Evidence::default();
     if let Some(pool) = state.db.as_ref() {
         if let Ok(creds) = crate::db::repo::list_credentials(pool, org_id).await {
-            for c in creds {
-                org_providers.insert(c.provider);
+            org_providers.extend(creds.into_iter().map(|c| c.provider));
+        }
+        if !org_providers.is_empty() {
+            match crate::db::repo::list_provider_model_discovery(pool, org_id).await {
+                Ok(listings) => {
+                    for (provider, ids) in listings {
+                        evidence.add_listing(&provider, ids);
+                    }
+                }
+                Err(e) => tracing::warn!(
+                    org_id = %org_id,
+                    error = %e,
+                    "provider model listings could not be read; reachability not narrowed by them"
+                ),
             }
         }
     }
-
-    if !org_providers.is_empty() {
-        return Some(org_providers);
-    }
-
-    let mut shared = std::collections::HashSet::new();
-    for (p, keys) in &state.config.shared_provider_keys {
-        if !keys.is_empty() {
-            shared.insert(p.clone());
-        }
-    }
-    if shared.is_empty() {
+    let byok = !org_providers.is_empty();
+    let configured_providers = if byok {
+        Some(org_providers)
+    } else {
+        let shared: std::collections::HashSet<String> = state
+            .config
+            .shared_provider_keys
+            .iter()
+            .filter(|(_, keys)| !keys.is_empty())
+            .map(|(provider, _)| provider.clone())
+            .collect();
+        (!shared.is_empty()).then_some(shared)
+    };
+    let plan_ceiling = if byok {
         None
     } else {
-        Some(shared)
+        plan_tier_ceiling(state.config.effective_plan(plan))
+    };
+    let scope = crate::engine::reachability::credential_scope(org_id, byok);
+    let marks = crate::engine::reachability::load_unavailable(state.store.as_ref(), &scope).await;
+    evidence.unavailable = if byok {
+        crate::engine::reachability::models_marked(&marks)
+    } else {
+        crate::engine::reachability::models_marked_on_every_key(&marks, |provider| {
+            pooled_key_fingerprints(&state.config, provider)
+        })
+    };
+    OrgReach {
+        configured_providers,
+        plan_ceiling,
+        scope,
+        evidence,
+        marks,
     }
 }
 
-/// True when the org has at least one BYOK credential stored in the database.
+/// After a provider call for `model_id`, sent to `provider_id` on `credential`, under
+/// `reach`'s scope: a "no such model" answer keeps the model out of routing for 24 h; a
+/// success clears an earlier one. Never a circuit event — a 4xx is the credential's
+/// business, not the provider's health (LQ-003).
 ///
-/// This is the correct gate for lifting the free-tier model-tier ceiling: a free user
-/// who has added their own API keys pays for those calls themselves, so the platform's
-/// quality cap no longer applies. Shared pooled keys (config-sourced) do NOT qualify —
-/// those are Aegis platform keys and the ceiling still protects platform economics.
-pub(crate) async fn has_byok_credentials(state: &AppState, org_id: Uuid) -> bool {
-    let Some(pool) = state.db.as_ref() else {
-        return false;
+/// Only a model the catalogue has a row for is marked. An unknown id is passed straight
+/// through (the router's unknown-model path) and is never a routing candidate or listed,
+/// so a mark for it achieves nothing — and since the `pool` scope is shared by every
+/// organisation without keys of its own, marking whatever id a request names let any
+/// tenant grow the map every pooled request reads (fix round 2 review).
+///
+/// The mark is the model's provider and native id (`reachability::availability_id`), so a
+/// bare-name twin row of the same model is covered by it, and under `pool` it names the
+/// pooled key that was told (track Q review round 3).
+///
+/// Only the provider's own not-found answer about the id it was sent counts
+/// (`reachability::is_model_unavailable`). Under an organisation's own scope that answer
+/// marks the model at once: whatever its requests make the provider say, only that
+/// organisation's routing hears it. Under `pool` it does not: every organisation without
+/// keys of its own shares the scope, and an answer to a tenant's request is shaped by what
+/// that tenant sent. It is a reason to ask, and the gateway then asks the pooled key itself
+/// ([`confirm_on_pooled_key`]); only the provider's answer to that probe marks the model
+/// for every pooled organisation (track Q review round 3).
+async fn learn_availability(
+    state: &AppState,
+    reach: &OrgReach,
+    model_id: &str,
+    provider_id: &str,
+    credential: &Credential,
+    outcome: std::result::Result<(), &AegisError>,
+) {
+    let pricing = state.pricing();
+    let Some(model) = pricing.get_exact(model_id) else {
+        return;
     };
-    match crate::db::repo::list_credentials(pool, org_id).await {
-        Ok(creds) => !creds.is_empty(),
-        Err(_) => false,
+    let fingerprint = reach
+        .is_pool_scope()
+        .then(|| crate::engine::reachability::key_fingerprint(&credential.api_key));
+    let entry = crate::engine::reachability::mark_entry(
+        &crate::engine::reachability::availability_id(model, &pricing),
+        fingerprint.as_deref(),
+    );
+    // The id the adapter put in this attempt's request (LQ-001): the answer must be
+    // about exactly this one.
+    let sent = crate::providers::native_model_id(provider_id, model_id);
+    match outcome {
+        Ok(()) => {
+            // A mark stored under the canonical id (before marks were named by native
+            // id) is cleared by a success too.
+            let legacy = (model_id != entry).then_some(model_id);
+            for marked in std::iter::once(entry.as_str()).chain(legacy) {
+                if reach.marks.contains(marked) {
+                    crate::engine::reachability::clear_unavailable(
+                        state.store.as_ref(),
+                        &reach.scope,
+                        marked,
+                    )
+                    .await;
+                }
+            }
+        }
+        Err(e) if crate::engine::reachability::is_model_unavailable(e, sent) => {
+            if reach.is_pool_scope() {
+                confirm_on_pooled_key(
+                    state,
+                    &reach.scope,
+                    &entry,
+                    model_id,
+                    provider_id,
+                    credential,
+                )
+                .await;
+            } else {
+                crate::engine::reachability::mark_unavailable(
+                    state.store.as_ref(),
+                    &reach.scope,
+                    &entry,
+                )
+                .await;
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+/// Ask the pooled key a request was sent on, with the gateway's own probe
+/// (`reachability::confirmation_probe`), whether it can call `model_id`, after the provider
+/// answered that request "no such model". Only the probe's own not-found answer places the
+/// `pool` mark `entry`; a success clears it.
+///
+/// Why a probe, and not a second organisation's 404 or a shorter mark: a second
+/// organisation is one more free sign-up, and a short mark that anyone can renew is still a
+/// mark anyone can place. The probe carries nothing a tenant wrote, so the provider's reply
+/// is evidence about the key and the model alone: a forged answer is never confirmed, and a
+/// model the pooled key genuinely cannot call is confirmed by the provider at once and kept
+/// out of routing for [`crate::engine::reachability::UNAVAILABLE_TTL`], as before.
+///
+/// One probe per model and pooled key per `POOL_PROBE_INTERVAL`, across replicas
+/// (`reachability::claim_pool_probe`), so what a tenant can make the platform spend is a
+/// one-word request per model every ten minutes. It awaits the probe, bounded by
+/// `POOL_PROBE_TIMEOUT`, so the mark exists before the request moves on; it runs only
+/// after a not-found answer, which ends that attempt anyway. Never a circuit event and
+/// never metered: the platform asked, not the tenant.
+async fn confirm_on_pooled_key(
+    state: &AppState,
+    scope: &str,
+    entry: &str,
+    model_id: &str,
+    provider_id: &str,
+    credential: &Credential,
+) {
+    use crate::engine::reachability;
+    let Some(adapter) = state.providers.get(provider_id) else {
+        return;
+    };
+    if !reachability::claim_pool_probe(state.store.as_ref(), entry).await {
+        return;
+    }
+    let probe = reachability::confirmation_probe(model_id);
+    let answer = adapter
+        .chat(
+            &state.http,
+            &probe,
+            model_id,
+            credential,
+            reachability::POOL_PROBE_TIMEOUT,
+            None,
+        )
+        .await;
+    match answer {
+        Err(e)
+            if reachability::is_model_unavailable(
+                &e,
+                crate::providers::native_model_id(provider_id, model_id),
+            ) =>
+        {
+            reachability::mark_unavailable(state.store.as_ref(), scope, entry).await;
+        }
+        Ok(_) => {
+            tracing::info!(
+                model = %model_id,
+                "a pooled request's not-found answer was not confirmed by the pooled key; the model stays routable"
+            );
+            reachability::clear_unavailable(state.store.as_ref(), scope, entry).await;
+        }
+        Err(_) => {}
     }
 }
 
@@ -1349,8 +1726,9 @@ pub(crate) async fn open_stream_for(
     request: &NormalizedRequest,
     decision: &crate::engine::router::RoutingDecision,
     requested_model: &str,
+    reach: &OrgReach,
 ) -> Result<StreamAttempt> {
-    let configured = get_configured_providers(state, auth.org_id).await;
+    let configured = reach.configured_providers.clone();
     let requested_provider = state
         .pricing()
         .get(requested_model)
@@ -1359,7 +1737,7 @@ pub(crate) async fn open_stream_for(
     let chain = FallbackChain::build_scoped(
         &decision.served_model,
         &decision.provider,
-        &chain_tail(state, decision, requested_model),
+        &chain_tail(state, decision, requested_model, reach),
         &requested_provider,
         &alternates_for(
             state,
@@ -1367,10 +1745,11 @@ pub(crate) async fn open_stream_for(
             decision,
             configured.as_ref(),
             auth.allowed_models.as_ref(),
+            Some(&reach.evidence),
         ),
         auth.allowed_models.as_deref(),
     );
-    open_stream_with_fallback(state, auth, request, &chain).await
+    open_stream_with_fallback(state, auth, request, &chain, reach).await
 }
 
 /// Open an upstream stream, retrying and failing over until the first byte is sent.
@@ -1393,10 +1772,12 @@ async fn open_stream_with_fallback(
     auth: &AuthContext,
     request: &NormalizedRequest,
     chain: &FallbackChain,
+    reach: &OrgReach,
 ) -> Result<StreamAttempt> {
     let mut last_error = None;
     let max_opens = chain.max_upstream_calls();
     let mut opens = 0usize;
+    let mut abandoned = AbandonedAttempts::default();
 
     'candidates: for (index, attempt) in chain.attempts.iter().enumerate() {
         let Some(provider) = state.providers.for_model(&attempt.model_id) else {
@@ -1503,6 +1884,14 @@ async fn open_stream_with_fallback(
                                         actual_provider.id(),
                                         elapsed_ms,
                                     );
+                                    // The provider billed this attempt; it is metered with
+                                    // the one that serves (`AbandonedAttempts`).
+                                    abandoned.record(
+                                        &state.pricing(),
+                                        &attempt.model_id,
+                                        request.estimated_input_tokens(),
+                                        &first_chunk,
+                                    );
                                     last_error = Some(AegisError::AllProvidersFailed(format!(
                                         "{} declined the request and no later fallback \
                                          candidate could serve it",
@@ -1550,6 +1939,15 @@ async fn open_stream_with_fallback(
                     state
                         .health
                         .record_success_with_latency(actual_provider.id(), elapsed_ms);
+                    learn_availability(
+                        state,
+                        reach,
+                        &attempt.model_id,
+                        actual_provider.id(),
+                        &credential,
+                        Ok(()),
+                    )
+                    .await;
                     // For a stream, time-to-open *is* time-to-first-token from the
                     // client's point of view — the number a streaming client experiences
                     // as responsiveness, which total latency cannot express because a long
@@ -1570,6 +1968,7 @@ async fn open_stream_with_fallback(
                         provider_id: actual_provider.id().to_string(),
                         used_fallback: index > 0,
                         ttft_ms: elapsed_ms,
+                        abandoned,
                     });
                 }
                 Err(e) => {
@@ -1583,6 +1982,15 @@ async fn open_stream_with_fallback(
                         continue;
                     }
                     record_provider_failure(state, actual_provider.id(), &e);
+                    learn_availability(
+                        state,
+                        reach,
+                        &attempt.model_id,
+                        actual_provider.id(),
+                        &credential,
+                        Err(&e),
+                    )
+                    .await;
                     // Client-level 400 Bad Request will fail identically everywhere; other errors
                     // should proceed down the fallback chain.
                     if let AegisError::Provider { status, .. } = &e {
@@ -1597,6 +2005,16 @@ async fn open_stream_with_fallback(
         }
     }
 
+    if !abandoned.is_empty() {
+        // Nothing served, so there is no usage event to fold these into; said, not lost
+        // silently. The caller gives the reservation back.
+        tracing::warn!(
+            models = %abandoned.models.join(","),
+            estimated_cost_mc = abandoned.cost().as_i64(),
+            "a stream's every candidate failed after one declined; the declined attempts \
+             were billed by their providers and are not metered"
+        );
+    }
     Err(last_error.unwrap_or_else(|| {
         AegisError::AllProvidersFailed(
             "no configured provider could serve this request".to_string(),
@@ -1648,16 +2066,39 @@ fn canonical_model_id(state: &AppState, model: &str) -> String {
 /// passthrough or pin) it is the decided model itself: ending a pinned request on the
 /// model the policy pinned it away from was the last way a pin could still be answered
 /// by a different model (hotfix re-review of LQ-002).
+///
+/// Also the decided model when the organisation's credentials cannot serve the requested
+/// one at all (`reachability::credential_gap`: no key for its provider, or the provider
+/// answered "no such model" for it under this scope). The router substituted it for that
+/// reason, and `build_scoped` appended it anyway as the last attempt: during an outage of
+/// the substitute and its alternates the chain made one more call, to a model that 404s,
+/// refreshed the 24 h mark, and gave the client that 404 instead of the real 503 (track Q
+/// review round 3). The decided model is already the chain's first attempt, so
+/// `build_scoped` adds nothing for it.
 fn chain_tail(
     state: &AppState,
     decision: &crate::engine::router::RoutingDecision,
     requested_model: &str,
+    reach: &OrgReach,
 ) -> String {
     if decision.exact {
-        decision.served_model.clone()
-    } else {
-        canonical_model_id(state, requested_model)
+        return decision.served_model.clone();
     }
+    let pricing = state.pricing();
+    if let Some(requested) = pricing.get(requested_model) {
+        let reasons = crate::engine::reachability::reasons(
+            requested,
+            &pricing,
+            reach.configured_providers.as_ref(),
+            Some(&reach.evidence),
+            None,
+            crate::engine::reachability::Surface::Chat,
+        );
+        if crate::engine::reachability::credential_gap(reasons).is_some() {
+            return decision.served_model.clone();
+        }
+    }
+    canonical_model_id(state, requested_model)
 }
 
 /// Cross-provider substitutes for the selected model, cheapest first.
@@ -1681,6 +2122,7 @@ fn alternates_for(
     decision: &crate::engine::router::RoutingDecision,
     configured_providers: Option<&std::collections::HashSet<String>>,
     allowed_models: Option<&Vec<String>>,
+    evidence: Option<&crate::engine::reachability::Evidence>,
 ) -> Vec<(String, String)> {
     // A passthrough hint, a policy passthrough or a policy pin names one model and no
     // other. Answering it from another provider's model turned a provider error into a
@@ -1722,6 +2164,21 @@ fn alternates_for(
             None => true,
         })
         .filter(|m| crate::metering::pricing::PricingTable::satisfies(m, requirements))
+        // The same reachability the router's candidates pass (engine::reachability): an
+        // alternate the org's key is not listed for, or that answered "no such model" a
+        // minute ago, is a guaranteed failure spent on a request already failing over.
+        // Provider configuration is the stricter filter above.
+        .filter(|m| {
+            crate::engine::reachability::reasons(
+                m,
+                &pricing,
+                None,
+                evidence,
+                None,
+                crate::engine::reachability::Surface::Chat,
+            )
+            .is_empty()
+        })
         .collect();
 
     // Cheapest first, then by id: a deterministic order means the same outage produces the
@@ -1856,6 +2313,18 @@ fn is_reasoning_model(model: &str) -> bool {
         || crate::providers::google::is_thinking_model(last)
 }
 
+/// The organisation's key that dispatch spends for `provider_id`: its first for that
+/// provider in `repo::list_credentials` order (oldest first). One function, so the
+/// credential test records a provider listing only for the key requests actually go out
+/// on (`management::test_provider`; fix round 2 review): an org can hold several keys per
+/// provider, from projects with access to different models.
+pub(crate) fn dispatch_credential<'a>(
+    creds: &'a [crate::db::repo::ProviderCredential],
+    provider_id: &str,
+) -> Option<&'a crate::db::repo::ProviderCredential> {
+    creds.iter().find(|c| c.provider == provider_id)
+}
+
 /// Find a credential for a provider: the organisation's own key first, ours second.
 /// If the organisation has configured BYOK provider credentials, requests are strictly
 /// scoped to their configured providers: missing credentials fail with a helpful error
@@ -1874,7 +2343,7 @@ pub(crate) async fn resolve_credential(
                 for c in &creds {
                     configured_list.push(c.provider.clone());
                 }
-                if let Some(stored) = creds.into_iter().find(|c| c.provider == provider_id) {
+                if let Some(stored) = dispatch_credential(&creds, provider_id).cloned() {
                     // Current master key first, then any previous one, so a rotation in
                     // progress never breaks a BYOK request (audit A-039).
                     let plaintext = state
@@ -2117,6 +2586,7 @@ async fn handle_chat(
             "messages must contain at least one message".into(),
         ));
     }
+    check_model_name(&request.model)?;
 
     // ---- [4a] Validation and retired models (LQ-040, LQ-036) -------------------------
     // The caller's mistake, refused before any budget is reserved or provider called.
@@ -2222,9 +2692,11 @@ async fn handle_chat(
 /// Streaming variant.
 ///
 /// Chunks are forwarded to the client as they arrive; usage is captured from the final
-/// chunk and metered after the stream completes. Principle 2 holds for streams too — the
-/// usage event is emitted from inside the stream, so a client that disconnects mid-stream
-/// is still billed for the tokens the provider produced.
+/// chunk and metered after the stream completes. Principle 2 holds for streams too: the
+/// usage event is owned by a `routes::stream_meter::StreamMeter`, not by code after the
+/// stream's loop, so a client that disconnects mid-stream — which drops the body before
+/// that code runs — is still billed for its prompt and for the output delivered, flagged
+/// as an estimate with `error_type: client_disconnected`.
 ///
 /// # Where failover is and is not possible
 ///
@@ -2504,13 +2976,9 @@ async fn stream_chat(
         }
     }
 
-    let configured_providers = get_configured_providers(state, auth_context.org_id).await;
-    let byok_configured = has_byok_credentials(state, auth_context.org_id).await;
-    let plan_ceiling = if byok_configured {
-        None
-    } else {
-        plan_tier_ceiling(state.config.effective_plan(&auth_context.plan))
-    };
+    let reach = load_org_reach(state, auth_context.org_id, &auth_context.plan).await;
+    let configured_providers = reach.configured_providers.clone();
+    let plan_ceiling = reach.plan_ceiling;
     let inputs = RoutingInputs {
         hint,
         policy: policy.as_ref(),
@@ -2522,9 +2990,22 @@ async fn stream_chat(
         bandit: Some(state.bandit.as_ref()),
         affinity_model,
         configured_providers: configured_providers.clone(),
+        evidence: Some(&reach.evidence),
+        pooled_keys: reach.on_pooled_keys(),
     };
     let router = Router::with_classifier(Classifier::new());
-    let decision = router.route(&request, &state.pricing(), &state.health, &inputs)?;
+    let decision = match router.route(&request, &state.pricing(), &state.health, &inputs) {
+        Ok(decision) => decision,
+        Err(e) => {
+            // Refused before anything was sent (a policy deny, the key's allow-list, an
+            // unpriced model on the pooled keys): give the projection back, as a failure to
+            // open the stream does. A `?` here kept the token reservation held until
+            // reconciliation, shrinking the scope's headroom with every refusal (track Q
+            // review round 3).
+            reservation.release(state.store.as_ref()).await;
+            return Err(e);
+        }
+    };
 
     let requested_provider = state
         .pricing()
@@ -2534,7 +3015,7 @@ async fn stream_chat(
     let chain = FallbackChain::build_scoped(
         &decision.served_model,
         &decision.provider,
-        &chain_tail(state, &decision, &requested_model),
+        &chain_tail(state, &decision, &requested_model, &reach),
         &requested_provider,
         &alternates_for(
             state,
@@ -2542,18 +3023,20 @@ async fn stream_chat(
             &decision,
             configured_providers.as_ref(),
             auth_context.allowed_models.as_ref(),
+            Some(&reach.evidence),
         ),
         auth_context.allowed_models.as_deref(),
     );
 
-    let opened = match open_stream_with_fallback(state, auth_context, &request, &chain).await {
-        Ok(opened) => opened,
-        Err(e) => {
-            // Nothing was streamed, so nothing is billable. Give the projection back.
-            reservation.release(state.store.as_ref()).await;
-            return Err(e);
-        }
-    };
+    let opened =
+        match open_stream_with_fallback(state, auth_context, &request, &chain, &reach).await {
+            Ok(opened) => opened,
+            Err(e) => {
+                // Nothing was streamed, so nothing is billable. Give the projection back.
+                reservation.release(state.store.as_ref()).await;
+                return Err(e);
+            }
+        };
 
     let overhead_ms = started.elapsed().as_secs_f64() * 1_000.0;
 
@@ -2563,6 +3046,7 @@ async fn stream_chat(
         provider_id,
         used_fallback,
         ttft_ms,
+        abandoned,
     } = opened;
     // The model that actually opened, which after a failover is not the router's pick.
     // The header used `decision.served_model` while the usage record used this, so the two
@@ -2607,140 +3091,41 @@ async fn stream_chat(
         .metrics
         .record_routing(routing_reason.as_str(), &served_model);
 
-    // Accumulated as the stream runs, then metered when it ends.
-    let mut final_usage: Option<TokenUsage> = None;
-    let mut output_chars: u64 = 0;
-    // Set the moment the upstream stream itself reports an error. Without this, a
-    // provider that dies mid-stream was metered and counted in `/metrics` as a clean
-    // 200 — the response the client actually saw *was* an SSE error event, but nothing
-    // downstream of this function could tell the two apart. Found in the enterprise
-    // readiness audit: a support engineer given a customer's request_id could not
-    // distinguish "this failed" from "this succeeded" in the usage record it produced.
-    let mut stream_error: Option<String> = None;
     let requested_model_header = requested_model.clone();
     // LQ-034: whether the client asked for OpenAI's final usage chunk, and whether the
     // provider already sent it one in OpenAI's shape (so it is never sent twice).
     let client_wants_usage = request.wants_stream_usage();
     let mut usage_chunk_sent = false;
 
-    let sse = async_stream::stream! {
-        let mut upstream = upstream;
-        let mut accumulator = crate::cache::streaming::StreamAccumulator::new();
-        while let Some(chunk) = upstream.next().await {
-            match chunk {
-                Ok(chunk) => {
-                    output_chars += chunk.delta.chars().count() as u64;
-                    accumulator.push_chunk(&chunk);
-                    if let Some(usage) = chunk.usage {
-                        let merged = final_usage.get_or_insert(TokenUsage::default());
-                        if usage.input_tokens > 0 {
-                            merged.input_tokens = usage.input_tokens;
-                        }
-                        if usage.output_tokens > 0 {
-                            merged.output_tokens = usage.output_tokens;
-                        }
-                        // Cache reads and writes are billed at their own rates; merging
-                        // only the two counts above dropped them from every stream.
-                        if usage.cached_input_tokens > 0 {
-                            merged.cached_input_tokens = usage.cached_input_tokens;
-                        }
-                        if usage.cache_write_tokens > 0 {
-                            merged.cache_write_tokens = usage.cache_write_tokens;
-                        }
-                        if client_wants_usage
-                            && chunk.source_shape == Some(crate::types::WireShape::OpenAiCompatible)
-                            && chunk.raw.is_some()
-                        {
-                            usage_chunk_sent = true;
-                        }
-                    }
-                    // `raw` is the literal bytes the *serving* provider sent, in that
-                    // provider's own wire format — safe to forward verbatim only when the
-                    // router happened to pick a provider that already speaks the shape
-                    // this caller connected with (OpenAI-
-                    //
-                    // compatible). The router chooses a
-                    // model independently of which endpoint the caller used, so a request
-                    // to this OpenAI-shaped endpoint can just as easily be served by the
-                    // Anthropic adapter or Gemini — forwarding *their* raw SSE bytes here
-                    // would hand an OpenAI-SDK client JSON it cannot parse. Reconstruct
-                    // from the normalised fields instead whenever the shapes don't match.
-                    if let Some(payload) = openai_stream_payload(
-                        &request_id,
-                        &served_model,
-                        &chunk,
-                        client_wants_usage,
-                    ) {
-                        yield Ok::<_, std::convert::Infallible>(
-                            axum::body::Bytes::from(format!("data: {payload}\n\n"))
-                        );
-                    }
-                }
-                Err(e) => {
-                    stream_error = Some(e.error_type().to_string());
-                    let payload = serde_json::json!({
-                        "error": {"type": e.error_type(), "message": e.to_string()}
-                    });
-                    yield Ok(axum::body::Bytes::from(format!("data: {payload}\n\n")));
-                    break;
-                }
-            }
-        }
-
-        // Store the completed response in the hot tiers (L1 + Redis) BEFORE yielding [DONE]
-        // so that even if the client disconnects immediately on [DONE], the cache entry
-        // is guaranteed to be saved.
-        let cache_outcome = if stream_error.is_none() {
-            if fingerprint::cacheability(&request_for_stream, auth_for_stream.zero_retention)
-                .is_cacheable()
-            {
-                let assembled = accumulator.finish(
-                    format!("chatcmpl-{request_id}"),
-                    served_model.clone(),
-                    estimated_input,
-                );
-                tiered_exact_store(
-                    &state_for_stream,
-                    &auth_for_stream,
-                    &request_for_stream,
-                    &request_fingerprint_for_stream,
-                    &assembled,
-                    &served_model,
-                )
-                .await;
-            }
-            CacheOutcome::Miss
-        } else {
-            CacheOutcome::Skipped
-        };
-
-        // `[DONE]` tells the client the answer is complete, so a stream that failed partway
-        // ends on its error event without one. That covers an upstream error and a stream
-        // cut off by the idle or maximum-duration limit (A-016). Sending it anyway made a
-        // truncated answer look finished to any client that does not inspect the error
-        // payload.
-        // Meter after the stream closes. This runs even when the client has already
-        // disconnected, because the provider tokens were produced and are billable.
-        let tokens = final_usage.unwrap_or(TokenUsage {
-            input_tokens: estimated_input,
-            output_tokens: (output_chars / 4).max(1),
-            estimated: true,
-            ..Default::default()
-        });
-
-        if stream_error.is_none() {
-            // The same figures the usage record gets, whichever provider served.
-            if client_wants_usage && !usage_chunk_sent {
-                let usage_chunk = openai_usage_chunk(&request_id, &served_model, &tokens);
-                yield Ok(axum::body::Bytes::from(format!("data: {usage_chunk}\n\n")));
-            }
-            yield Ok(axum::body::Bytes::from_static(b"data: [DONE]\n\n"));
-        }
+    // Metered however the body ends (`routes::stream_meter`): when the stream finishes, or
+    // when the client disconnects and hyper drops the body mid-stream — which used to skip
+    // the metering below entirely, so the provider billed tokens Aegis never recorded and
+    // the reservation leaked (integration review, release 2). A provider that dies
+    // mid-stream is told apart from both: `stream_error` is set the moment the upstream
+    // stream itself reports an error, so a support engineer given a request_id can tell
+    // "this failed" from "this succeeded" (enterprise readiness audit).
+    let state_for_cache = state_for_stream.clone();
+    let auth_for_cache = auth_for_stream.clone();
+    let served_model_for_meter = served_model.clone();
+    let last_user_message = request_for_stream.last_user_message();
+    let forced_substitution = decision.forced_substitution;
+    let meter = crate::routes::stream_meter::StreamMeter::new(move |progress| async move {
+        let served_model = served_model_for_meter;
+        let disconnected = progress.disconnected();
+        let cache_outcome = progress.cache_outcome.unwrap_or(CacheOutcome::Skipped);
+        // Whatever the provider did not report is estimated and flagged — a stream whose
+        // usage was all zeros used to be metered at $0 as exact (pricing audit PQ-006), and
+        // a stream the client left partway usually has no usage chunk yet: it is billed
+        // for its prompt and for what was delivered.
+        let tokens = usage::stream_usage_or_estimate(
+            &progress.usage.unwrap_or_default(),
+            estimated_input,
+            progress.output_chars,
+        );
 
         let actual_cost = state_for_stream
             .pricing()
-            .cost_of(&served_model, &tokens)
-            .unwrap_or(MicroCents::ZERO);
+            .metered_cost(&served_model, &tokens);
         let baseline_cost = state_for_stream
             .pricing()
             .anchor_model_for_scoped(
@@ -2762,7 +3147,8 @@ async fn stream_chat(
                 );
                 MicroCents::ZERO
             });
-        let savings = SavingsBreakdown::compute(
+        let savings = savings_for(
+            forced_substitution,
             baseline_cost,
             actual_cost,
             auth_for_stream.savings_share_bp,
@@ -2770,21 +3156,24 @@ async fn stream_chat(
 
         // Record downgrade in regret detector
         if served_model != requested_model {
-            if let Some(user_msg) = request_for_stream.last_user_message() {
-                state_for_stream.regret_detector.record_downgrade_distributed(
-                    Some(state_for_stream.store.as_ref()),
-                    &crate::engine::regret::RegretSubject::of(
-                        auth_for_stream.org_id,
-                        auth_for_stream.user_id,
-                        auth_for_stream.api_key_id,
-                    ),
-                    auth_for_stream.zero_retention,
-                    &user_msg,
-                    &requested_model,
-                    &served_model,
-                    decision_complexity_band,
-                    actual_cost,
-                ).await;
+            if let Some(user_msg) = last_user_message {
+                state_for_stream
+                    .regret_detector
+                    .record_downgrade_distributed(
+                        Some(state_for_stream.store.as_ref()),
+                        &crate::engine::regret::RegretSubject::of(
+                            auth_for_stream.org_id,
+                            auth_for_stream.user_id,
+                            auth_for_stream.api_key_id,
+                        ),
+                        auth_for_stream.zero_retention,
+                        &user_msg,
+                        &requested_model,
+                        &served_model,
+                        decision_complexity_band,
+                        actual_cost,
+                    )
+                    .await;
             }
         }
 
@@ -2824,12 +3213,19 @@ async fn stream_chat(
             // cannot express.
             200,
         );
+        if disconnected {
+            full_explanation.push(
+                "the client disconnected before the stream finished; billed for the prompt \
+                 and the output delivered until then"
+                    .to_string(),
+            );
+        }
         event.explanation = full_explanation;
         // A stream that died partway still failed, and the circuit breaker has to hear
         // about it or the next request routes straight back into the same provider. This
         // is the only place a mid-stream failure can be observed — by the time the error
         // chunk arrives, `open_stream_with_fallback` has long since returned success.
-        if let Some(error_type) = stream_error.as_deref() {
+        if let Some(error_type) = progress.stream_error.as_deref() {
             let after = state_for_stream.health.record_failure(&provider_id);
             state_for_stream
                 .metrics
@@ -2848,19 +3244,21 @@ async fn stream_chat(
                 "stream failed after content was already sent; cannot fail over, \
                  recorded against the provider's circuit"
             );
-        } else {
+        } else if !disconnected {
+            // A client leaving says nothing about the provider's health.
             state_for_stream.health.record_success(&provider_id);
         }
 
         event.tokens_saved_by_compression = compression.tokens_saved();
         event.techniques_fired = techniques_fired_json(&compression);
-        if let Some(pricing) = state_for_stream.pricing().get(&served_model) {
+        if let Some(pricing) = state_for_stream.pricing().billing_row(&served_model) {
             event.input_cost_mc = pricing.input_cost_of(&tokens).as_i64();
             event.output_cost_mc = pricing.output_cost_of(&tokens).as_i64();
         }
         event.user_id = auth_for_stream.user_id;
 
-        event.error_type = stream_error;
+        event.error_type = progress.error_type();
+        abandoned.add_to(&mut event);
         // Convert the held projection into the real cost, exactly as the non-streaming
         // path does. Without this the reservation would sit on the counter until it
         // expired, and every subsequent request would see inflated spend.
@@ -2885,13 +3283,137 @@ async fn stream_chat(
                  could not be persisted"
             ),
         }
-        let status = if event.error_type.is_some() { 502 } else { 200 };
-        state_for_stream.metrics.record_request("/v1/chat/completions", status);
-        state_for_stream.metrics.record_savings(savings.gross_savings.as_i64());
-        state_for_stream.metrics.record_latency_ms(
-            effective_latency_ms as f64,
-        );
+        // 499, nginx's "client closed request", for a client that left mid-stream.
+        let status = if disconnected {
+            499
+        } else if event.error_type.is_some() {
+            502
+        } else {
+            200
+        };
+        state_for_stream
+            .metrics
+            .record_request("/v1/chat/completions", status);
+        state_for_stream
+            .metrics
+            .record_savings(savings.gross_savings.as_i64());
+        state_for_stream
+            .metrics
+            .record_latency_ms(effective_latency_ms as f64);
         state_for_stream.metrics.record_overhead_ms(overhead_ms);
+    });
+
+    let sse = async_stream::stream! {
+        let mut upstream = upstream;
+        let mut meter = meter;
+        let mut accumulator = crate::cache::streaming::StreamAccumulator::new();
+        while let Some(chunk) = upstream.next().await {
+            match chunk {
+                Ok(chunk) => {
+                    meter.progress().output_chars += chunk.delta.chars().count() as u64;
+                    accumulator.push_chunk(&chunk);
+                    if let Some(usage) = chunk.usage {
+                        // Every token class the provider reports, cache reads and writes
+                        // included — copying only input and output dropped them from
+                        // every streamed bill (pricing audit PQ-005).
+                        usage::merge_stream_usage(
+                            meter.progress().usage.get_or_insert(TokenUsage::default()),
+                            &usage,
+                        );
+                        if client_wants_usage
+                            && chunk.source_shape == Some(crate::types::WireShape::OpenAiCompatible)
+                            && chunk.raw.is_some()
+                        {
+                            usage_chunk_sent = true;
+                        }
+                    }
+                    // `raw` is the literal bytes the *serving* provider sent, in that
+                    // provider's own wire format — safe to forward verbatim only when the
+                    // router happened to pick a provider that already speaks the shape
+                    // this caller connected with (OpenAI-
+                    //
+                    // compatible). The router chooses a
+                    // model independently of which endpoint the caller used, so a request
+                    // to this OpenAI-shaped endpoint can just as easily be served by the
+                    // Anthropic adapter or Gemini — forwarding *their* raw SSE bytes here
+                    // would hand an OpenAI-SDK client JSON it cannot parse. Reconstruct
+                    // from the normalised fields instead whenever the shapes don't match.
+                    if let Some(payload) = openai_stream_payload(
+                        &request_id,
+                        &served_model,
+                        &chunk,
+                        client_wants_usage,
+                    ) {
+                        yield Ok::<_, std::convert::Infallible>(
+                            axum::body::Bytes::from(format!("data: {payload}\n\n"))
+                        );
+                    }
+                }
+                Err(e) => {
+                    meter.progress().stream_error = Some(e.error_type().to_string());
+                    let payload = serde_json::json!({
+                        "error": {"type": e.error_type(), "message": e.to_string()}
+                    });
+                    yield Ok(axum::body::Bytes::from(format!("data: {payload}\n\n")));
+                    break;
+                }
+            }
+        }
+
+        // Everything the provider sent has been forwarded; only `[DONE]` is left. A client
+        // that leaves from here on is not a disconnect mid-answer.
+        meter.progress().finished = true;
+        let stream_failed = meter.progress().stream_error.is_some();
+
+        // Store the completed response in the hot tiers (L1 + Redis) BEFORE yielding [DONE]
+        // so that even if the client disconnects immediately on [DONE], the cache entry
+        // is guaranteed to be saved.
+        let cache_outcome = if !stream_failed {
+            if fingerprint::cacheability(&request_for_stream, auth_for_cache.zero_retention)
+                .is_cacheable()
+            {
+                let assembled = accumulator.finish(
+                    format!("chatcmpl-{request_id}"),
+                    served_model.clone(),
+                    estimated_input,
+                );
+                tiered_exact_store(
+                    &state_for_cache,
+                    &auth_for_cache,
+                    &request_for_stream,
+                    &request_fingerprint_for_stream,
+                    &assembled,
+                    &served_model,
+                )
+                .await;
+            }
+            CacheOutcome::Miss
+        } else {
+            CacheOutcome::Skipped
+        };
+
+        // `[DONE]` tells the client the answer is complete, so a stream that failed partway
+        // ends on its error event without one. That covers an upstream error and a stream
+        // cut off by the idle or maximum-duration limit (A-016). Sending it anyway made a
+        // truncated answer look finished to any client that does not inspect the error
+        // payload.
+        meter.progress().cache_outcome = Some(cache_outcome);
+        if !stream_failed {
+            // LQ-034: the same figures the usage record gets, whichever provider served.
+            if client_wants_usage && !usage_chunk_sent {
+                let tokens = usage::stream_usage_or_estimate(
+                    &meter.progress().usage.unwrap_or_default(),
+                    estimated_input,
+                    meter.progress().output_chars,
+                );
+                let usage_chunk = openai_usage_chunk(&request_id, &served_model, &tokens);
+                yield Ok(axum::body::Bytes::from(format!("data: {usage_chunk}\n\n")));
+            }
+            yield Ok(axum::body::Bytes::from_static(b"data: [DONE]\n\n"));
+        }
+
+        // Metered in a task of its own, which a client leaving now cannot cancel.
+        meter.finish().await;
     };
 
     let mut response = Response::new(Body::from_stream(sse));
@@ -2962,20 +3484,43 @@ async fn stream_chat(
 /// Returns `Ok(Ok(reservation))` to proceed, `Ok(Err(error))` when a hard limit refuses the
 /// request (already metered and counted), and `Err` only for a genuine internal failure.
 ///
-/// Shared by `/v1/chat/completions`, `/v1/messages`, and `/v1/embeddings` so all three
-/// enforce identically — before this existed each passed `None` for every limit, which
-/// meant org, team, and regional budgets were configurable, listed on the dashboard, and
-/// enforced nowhere.
+/// Shared by `/v1/chat/completions` and `/v1/messages`, and through
+/// [`reserve_projection`] by `/v1/embeddings`, so all three enforce identically — before
+/// this existed each passed `None` for every limit, which meant org, team, and regional
+/// budgets were configurable, listed on the dashboard, and enforced nowhere. (The doc said
+/// embeddings shared it before it did; it did not call it at all — integration review,
+/// release 2.)
 pub(crate) async fn reserve_budget(
     state: &AppState,
     auth: &AuthContext,
     request: &NormalizedRequest,
     path: &str,
 ) -> Result<std::result::Result<(budget::Reservation, Option<i64>), AegisError>> {
-    let region = Some(state.config.region.as_str());
-    let limits = budget::load_limits(state.store.as_ref(), state.db.as_ref(), auth, region).await;
     let projected = budget::project_cost(request, &state.pricing());
     let projected_tokens = budget::project_tokens(request);
+    reserve_projection(
+        state,
+        auth,
+        projected,
+        projected_tokens,
+        &request.model,
+        path,
+    )
+    .await
+}
+
+/// [`reserve_budget`] for a projection the caller made itself: `projected` money and
+/// `projected_tokens` tokens, refusing as `model` on `path`.
+pub(crate) async fn reserve_projection(
+    state: &AppState,
+    auth: &AuthContext,
+    projected: MicroCents,
+    projected_tokens: i64,
+    model: &str,
+    path: &str,
+) -> Result<std::result::Result<(budget::Reservation, Option<i64>), AegisError>> {
+    let region = Some(state.config.region.as_str());
+    let limits = budget::load_limits(state.store.as_ref(), state.db.as_ref(), auth, region).await;
 
     match budget::check_and_reserve(
         state.store.as_ref(),
@@ -3009,8 +3554,7 @@ pub(crate) async fn reserve_budget(
                 projected_mc = projected.as_i64(),
                 "request refused: hard budget would be exceeded"
             );
-            record_rejection_for_model(state, auth, &request.model, path, 402, "budget_exceeded")
-                .await;
+            record_rejection_for_model(state, auth, model, path, 402, "budget_exceeded").await;
             Ok(Err(budget::denial_to_error(&breaches)))
         }
     }
@@ -3239,85 +3783,54 @@ fn to_openai_stream_chunk(
     })
 }
 
-/// `GET /v1/models` (and `GET /models`) — models available to the caller or the platform catalog.
-pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
+/// `GET /v1/models` (and `GET /models`) — the models a caller's requests can be served by.
+///
+/// What Cline, Continue and Cursor fetch to fill their model pickers, so a model listed
+/// here must work when chosen. With an API key: the models reachable for that key's
+/// organisation (`engine::reachability`: priced, current, its provider configured, listed
+/// for the org's own key, not learned unavailable, within the plan) that the key's
+/// allow-list permits, chat models only. Without one: the public priced catalogue of current
+/// chat models. `?all=true` adds the non-chat rows (embeddings, moderation) to either. It
+/// used to list every active row of the table, TTS, image and legacy completion rows
+/// discovery had added included, to anyone.
+pub async fn list_models(
+    State(state): State<AppState>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> Response {
     let auth_context_opt = match auth::extract_bearer(&headers) {
         Some(token) => auth::authenticate_api_key(&state, &token).await.ok(),
         None => None,
     };
-
-    let (ceiling, allowlist) = if let Some(ref auth_context) = auth_context_opt {
-        let byok_configured = has_byok_credentials(&state, auth_context.org_id).await;
-        let c = if byok_configured {
-            None
-        } else {
-            plan_tier_ceiling(state.config.effective_plan(&auth_context.plan))
-        };
-        (c, auth_context.allowed_models.clone())
+    let all = query
+        .as_deref()
+        .unwrap_or_default()
+        .split('&')
+        .any(|pair| matches!(pair, "all=true" | "all=1"));
+    let surface = if all {
+        crate::engine::reachability::Surface::Any
     } else {
-        (None, None)
+        crate::engine::reachability::Surface::Chat
+    };
+
+    let (reach, allowlist) = match &auth_context_opt {
+        Some(auth_context) => (
+            Some(load_org_reach(&state, auth_context.org_id, &auth_context.plan).await),
+            auth_context.allowed_models.clone(),
+        ),
+        None => (None, None),
     };
 
     let now = chrono::Utc::now().timestamp();
     let mut seen_ids = std::collections::HashSet::new();
-    let mut models: Vec<serde_json::Value> = Vec::new();
-
-    for m in state
-        .pricing()
-        .all()
-        .filter(|m| ceiling.is_none_or(|ceiling| m.tier <= ceiling))
-        .filter(|m| match &allowlist {
-            None => true,
-            Some(allowed) => allowed.iter().any(|a| {
-                let a = a.trim();
-                a == "*"
-                    || a == m.model_id
-                    || a == m.bare_name()
-                    || a == m.provider
-                    || a == format!("{}/*", m.provider)
-                    || (a.ends_with("/*") && m.model_id.starts_with(&a[..a.len() - 1]))
-            }),
-        })
-    {
-        if seen_ids.insert(m.model_id.clone()) {
-            models.push(serde_json::json!({
-                "id": m.model_id,
-                "object": "model",
-                "owned_by": m.provider,
-                "created": now,
-                "aegis": {
-                    "tier": m.tier.as_str(),
-                    "display_name": m.display_name,
-                    "context_window": m.context_window,
-                    "supports_tools": m.supports_tools,
-                    "supports_vision": m.supports_vision,
-                    "input_cost_per_mtok_micro_cents": m.input_per_mtok.as_i64(),
-                    "output_cost_per_mtok_micro_cents": m.output_per_mtok.as_i64(),
-                }
-            }));
-        }
-
-        // Also expose bare names (e.g. "gpt-4o", "claude-3-5-sonnet") so tools like Cline
-        // that query without provider prefixes see and autocomplete them directly.
-        let bare = m.bare_name().to_string();
-        if bare != m.model_id && seen_ids.insert(bare.clone()) {
-            models.push(serde_json::json!({
-                "id": bare,
-                "object": "model",
-                "owned_by": m.provider,
-                "created": now,
-                "aegis": {
-                    "tier": m.tier.as_str(),
-                    "display_name": m.display_name,
-                    "context_window": m.context_window,
-                    "supports_tools": m.supports_tools,
-                    "supports_vision": m.supports_vision,
-                    "input_cost_per_mtok_micro_cents": m.input_per_mtok.as_i64(),
-                    "output_cost_per_mtok_micro_cents": m.output_per_mtok.as_i64(),
-                }
-            }));
-        }
-    }
+    let mut models = catalogue_models(
+        &state.pricing(),
+        reach.as_ref(),
+        allowlist,
+        surface,
+        now,
+        &mut seen_ids,
+    );
 
     // Virtual routing tier models
     let virtual_models = [
@@ -3374,12 +3887,118 @@ pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> R
     Json(serde_json::json!({"object": "list", "data": models})).into_response()
 }
 
+/// The models of `GET /v1/models` a caller may use: reachable on `surface` for `reach`'s
+/// organisation (`None`: the public catalogue, which only needs a model to be current,
+/// priced and of the surface's kind) and on the key's `allowlist` (`None`: unrestricted),
+/// plus any price alias the allowlist names itself. Ids it lists are added to `seen_ids`.
+fn catalogue_models(
+    pricing: &crate::metering::pricing::PricingTable,
+    reach: Option<&OrgReach>,
+    allowlist: Option<Vec<String>>,
+    surface: crate::engine::reachability::Surface,
+    now: i64,
+    seen_ids: &mut std::collections::HashSet<String>,
+) -> Vec<serde_json::Value> {
+    let mut models: Vec<serde_json::Value> = Vec::new();
+    // The allowlist is read exactly as the router enforces it, aliases resolved
+    // (`is_allowed_model`). A literal match here listed nothing for a key allowed
+    // `claude-3-5-sonnet` while its requests routed.
+    let allowlist_inputs = crate::engine::router::RoutingInputs {
+        allowed_models: allowlist,
+        ..Default::default()
+    };
+    // A price alias (`gemini-flash-latest`) is never offered, but a key whose allowlist
+    // names one is served it, so that key is shown it, with the prices it bills. The QA
+    // member's key allows `gemini-flash-latest` and `gemini-pro-latest`; once both were
+    // inactive its catalogue showed neither while its requests for them still worked
+    // (2026-10-25 review).
+    let named_by_allowlist = |m: &crate::metering::pricing::ModelPricing| {
+        crate::metering::pricing::is_price_alias(&m.model_id)
+            && allowlist_inputs
+                .allowed_models
+                .as_ref()
+                .is_some_and(|allowed| {
+                    allowed.iter().any(|a| {
+                        let a = a.trim();
+                        a == m.model_id || a == m.bare_name()
+                    })
+                })
+    };
+
+    let reachable = |m: &crate::metering::pricing::ModelPricing| {
+        let reasons = crate::engine::reachability::reasons(
+            m,
+            pricing,
+            reach.and_then(|r| r.configured_providers.as_ref()),
+            reach.map(|r| &r.evidence),
+            reach.and_then(|r| r.plan_ceiling),
+            surface,
+        );
+        // A price alias is never offered (so it reads as retired), but one the allow-list
+        // names is served; everything else about reaching it still has to hold.
+        reasons.is_empty()
+            || (named_by_allowlist(m)
+                && reasons
+                    .without(crate::engine::reachability::Unreachable::Retired)
+                    .is_empty())
+    };
+
+    for m in pricing
+        .all_including_inactive()
+        .filter(|m| reachable(m))
+        .filter(|m| {
+            crate::engine::router::is_allowed_model(&m.model_id, &allowlist_inputs, Some(pricing))
+        })
+    {
+        // Every price the invoice uses — cached input, cache writes, the long-context band
+        // — not just the two headline rates (pricing audit PQ-007).
+        let mut aegis = serde_json::Map::new();
+        aegis.insert("tier".into(), m.tier.as_str().into());
+        aegis.insert("display_name".into(), m.display_name.clone().into());
+        aegis.insert("context_window".into(), m.context_window.into());
+        aegis.insert("supports_tools".into(), m.supports_tools.into());
+        aegis.insert("supports_vision".into(), m.supports_vision.into());
+        aegis.extend(m.price_fields());
+        let aegis = serde_json::Value::Object(aegis);
+
+        if seen_ids.insert(m.model_id.clone()) {
+            models.push(serde_json::json!({
+                "id": m.model_id,
+                "object": "model",
+                "owned_by": m.provider,
+                "created": now,
+                "aegis": aegis,
+            }));
+        }
+
+        // Also expose bare names (e.g. "gpt-4o", "claude-3-5-sonnet") so tools like Cline
+        // that query without provider prefixes see and autocomplete them directly. Only
+        // when the bare name actually resolves to this model: a bare name another row
+        // owns would list one model's price under a name that bills another's.
+        let bare = m.bare_name().to_string();
+        if bare != m.model_id
+            && pricing.resolve(&bare) == Some(m.model_id.as_str())
+            && seen_ids.insert(bare.clone())
+        {
+            models.push(serde_json::json!({
+                "id": bare,
+                "object": "model",
+                "owned_by": m.provider,
+                "created": now,
+                "aegis": aegis,
+            }));
+        }
+    }
+    models
+}
+
 /// `POST /v1/embeddings` — routed to the cheapest embedding model.
 pub async fn embeddings(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    let started = Instant::now();
     let token = match auth::extract_bearer(&headers) {
         Some(token) => token,
         None => return AegisError::Unauthorized("missing API key".into()).into_response(),
@@ -3401,12 +4020,66 @@ pub async fn embeddings(
         return e.into_response();
     }
 
-    let request: serde_json::Value = match serde_json::from_slice(&body) {
+    // Rate limit, free-tier allowance and budget, as for chat completions. Embeddings
+    // skipped all three: an organisation at or over its hard budget, or a free one on the
+    // pooled keys, could send unlimited embedding requests, each added to spend only after
+    // it was served (integration review, release 2).
+    let limit = match rate_limit::check(state.store.as_ref(), &auth_context, &state.config).await {
+        Ok(limit) => limit,
+        Err(e) => return e.into_response(),
+    };
+    if !limit.allowed {
+        state.metrics.record_rate_limited(limit.scope);
+        record_rejection(
+            &state,
+            &auth_context,
+            "/v1/embeddings",
+            429,
+            "rate_limit_exceeded",
+        )
+        .await;
+        return limit.into_error().into_response();
+    }
+
+    if body.len() > state.config.max_body_bytes {
+        return AegisError::PayloadTooLarge.into_response();
+    }
+    let mut request: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
         Err(e) => {
             return AegisError::BadRequest(format!("invalid request body: {e}")).into_response()
         }
     };
+
+    match budget::check_free_tier_allowance(state.store.as_ref(), &auth_context, &state.config)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            record_rejection(
+                &state,
+                &auth_context,
+                "/v1/embeddings",
+                402,
+                "free_tier_exhausted",
+            )
+            .await;
+            return AegisError::BudgetExceeded {
+                spend_micro_cents: usage::current_spend(state.store.as_ref(), auth_context.org_id)
+                    .await
+                    .as_i64(),
+                limit_micro_cents: 0,
+                also_exceeded: Vec::new(),
+            }
+            .into_response();
+        }
+        Err(e) => return e.into_response(),
+    }
+
+    // The organisation's PII policy covers what it embeds, as it covers what it chats:
+    // embedding input went to the provider unredacted even with `redact_pii` on
+    // (integration review, release 2).
+    let pii_redacted = redact_embedding_pii_if_required(&state, &auth_context, &mut request).await;
 
     let model = state
         .pricing()
@@ -3436,32 +4109,215 @@ pub async fn embeddings(
         map.insert("model".into(), serde_json::json!(bare));
     }
 
+    // Projected at the served model's price on the input's estimated tokens: embeddings
+    // bill input only, and the estimate is the one the usage event falls back to.
+    let projected_tokens = (embedding_input_chars(&request["input"]) / 4).max(1);
+    let projected = state
+        .pricing()
+        .cost(&model, projected_tokens, 0)
+        .unwrap_or(MicroCents::ZERO);
+    let reservation = match reserve_projection(
+        &state,
+        &auth_context,
+        projected,
+        projected_tokens as i64,
+        &model,
+        "/v1/embeddings",
+    )
+    .await
+    {
+        Ok(Ok((reservation, _))) => reservation,
+        Ok(Err(refusal)) => return refusal.into_response(),
+        Err(e) => return e.into_response(),
+    };
+
     let mut builder = state.http.post(&url).json(&payload);
     for (name, value) in provider.auth_headers(&credential) {
         builder = builder.header(name, value);
     }
 
+    let provider_started = Instant::now();
     match builder.send().await {
         Ok(upstream) => {
             let status =
                 StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             let text = upstream.text().await.unwrap_or_default();
+            let provider_ms = provider_started.elapsed().as_secs_f64() * 1000.0;
             match serde_json::from_str::<serde_json::Value>(&text) {
-                Ok(json) => (status, Json(json)).into_response(),
-                Err(_) => AegisError::Provider {
-                    provider: provider.id().to_string(),
-                    status: 502,
-                    message: crate::providers::extract_provider_error(&text),
+                Ok(json) => {
+                    // The provider billed this call, so it is metered like a chat
+                    // completion. `/v1/embeddings` used to emit no usage event at all:
+                    // every embedding was free to the customer and invisible to budgets
+                    // (2026-10-25 pricing review).
+                    if status.is_success() {
+                        let mut event = embedding_usage_event(
+                            &state,
+                            &auth_context,
+                            &request,
+                            &json,
+                            &model,
+                            provider.id(),
+                            started.elapsed().as_secs_f64() * 1000.0,
+                            provider_ms,
+                        );
+                        if pii_redacted {
+                            event.explanation.push(
+                                "the organisation's PII policy redacted the input before the \
+                                 provider received it"
+                                    .to_string(),
+                            );
+                        }
+                        // The held projection becomes the real cost, as for a chat
+                        // completion.
+                        event.reserved_tokens = reservation.reserved_tokens();
+                        event.reserved_mc = reservation.commit();
+                        match usage::emit(state.store.as_ref(), &event).await {
+                            Ok(_) => state.metrics.record_usage_event(),
+                            Err(e) => tracing::error!(
+                                request_id = %event.request_id,
+                                org_id = %auth_context.org_id,
+                                error = %e,
+                                "usage event lost: an embedding request was served and is \
+                                 billable, but could not be persisted"
+                            ),
+                        }
+                    } else {
+                        // Refused by the provider: nothing to bill, so the projection goes
+                        // back.
+                        reservation.release(state.store.as_ref()).await;
+                    }
+                    (status, Json(json)).into_response()
                 }
-                .into_response(),
+                Err(_) => {
+                    reservation.release(state.store.as_ref()).await;
+                    AegisError::Provider {
+                        provider: provider.id().to_string(),
+                        status: 502,
+                        message: crate::providers::extract_provider_error(&text),
+                    }
+                    .into_response()
+                }
             }
         }
-        Err(e) => AegisError::Provider {
-            provider: provider.id().to_string(),
-            status: 502,
-            message: e.to_string(),
+        Err(e) => {
+            reservation.release(state.store.as_ref()).await;
+            AegisError::Provider {
+                provider: provider.id().to_string(),
+                status: 502,
+                message: e.to_string(),
+            }
+            .into_response()
         }
-        .into_response(),
+    }
+}
+
+/// Apply the organisation's PII policy to an embeddings request's `input`, in place: a
+/// string, an array of strings, or anything nested — token-id arrays are numbers and pass
+/// untouched. True when the policy required redaction for this request.
+async fn redact_embedding_pii_if_required(
+    state: &AppState,
+    auth: &AuthContext,
+    request: &mut serde_json::Value,
+) -> bool {
+    let Some(policy) = load_policy(state, auth).await else {
+        return false;
+    };
+    let context = crate::engine::policy::PolicyContext {
+        complexity: None,
+        model_requested: request["model"].as_str().unwrap_or_default().to_string(),
+        team: auth.team_name.clone(),
+        user: auth.user_email.clone(),
+        routing_mode: None,
+        requires_tools: false,
+        estimated_input_tokens: embedding_input_chars(&request["input"]) / 4,
+    };
+    if !policy.redacts_pii_for(&context) {
+        return false;
+    }
+    if let Some(input) = request.get_mut("input") {
+        redact_embedding_input(input);
+    }
+    true
+}
+
+/// Redact every string in an embeddings `input`; returns how many changed.
+fn redact_embedding_input(input: &mut serde_json::Value) -> usize {
+    match input {
+        serde_json::Value::String(text) => usize::from(crate::engine::pii::redact_in_place(text)),
+        serde_json::Value::Array(items) => items.iter_mut().map(redact_embedding_input).sum(),
+        _ => 0,
+    }
+}
+
+/// The usage event for one served embedding request.
+///
+/// Tokens are the provider's `usage.prompt_tokens` (OpenAI's and Mistral's shape). A
+/// response without them is billed as an estimate from the input text, flagged as one,
+/// exactly as a chat completion without usage is: never $0. Embeddings bill input only.
+///
+/// The endpoint serves the cheapest embedding model whatever the caller named, so the
+/// savings baseline is the served model's own cost: claiming the difference as savings,
+/// and a fee on it, for a substitution the caller never chose would bill them for it
+/// (ASSUMPTION, recorded for the lead).
+#[allow(clippy::too_many_arguments)]
+fn embedding_usage_event(
+    state: &AppState,
+    auth: &AuthContext,
+    request: &serde_json::Value,
+    response: &serde_json::Value,
+    served_model: &str,
+    provider: &str,
+    total_ms: f64,
+    provider_ms: f64,
+) -> UsageEvent {
+    let reported = response
+        .pointer("/usage/prompt_tokens")
+        .or_else(|| response.pointer("/usage/total_tokens"))
+        .and_then(|v| v.as_u64())
+        .filter(|&tokens| tokens > 0);
+    let tokens = TokenUsage {
+        input_tokens: reported
+            .unwrap_or_else(|| embedding_input_chars(&request["input"]) / 4)
+            .max(1),
+        estimated: reported.is_none(),
+        ..Default::default()
+    };
+    let cost = state.pricing().metered_cost(served_model, &tokens);
+    let requested_model = request["model"]
+        .as_str()
+        .unwrap_or(served_model)
+        .to_string();
+    let mut event = UsageEvent::new(
+        Uuid::new_v4(),
+        auth.org_id,
+        auth.api_key_id,
+        auth.team_id,
+        requested_model,
+        served_model.to_string(),
+        provider.to_string(),
+        tokens,
+        SavingsBreakdown::passthrough(cost),
+        total_ms.round() as u32,
+        (total_ms - provider_ms).max(0.0),
+        CacheOutcome::Skipped,
+        RoutingReason::Passthrough,
+        None,
+        200,
+    );
+    event.input_cost_mc = cost.as_i64();
+    event.region = Some(state.config.region.clone());
+    event.user_id = auth.user_id;
+    event
+}
+
+/// Characters of text in an embeddings `input`: a string or an array of strings. A token-id
+/// array counts four characters, so one estimated token, per id.
+fn embedding_input_chars(input: &serde_json::Value) -> u64 {
+    match input {
+        serde_json::Value::String(text) => text.chars().count() as u64,
+        serde_json::Value::Array(items) => items.iter().map(embedding_input_chars).sum(),
+        serde_json::Value::Number(_) => 4,
+        _ => 0,
     }
 }
 
@@ -3690,6 +4546,343 @@ mod tests {
         assert_eq!(outcome.routing_reason, RoutingReason::UserOverride);
     }
 
+    #[tokio::test]
+    async fn on_pooled_keys_an_unpriced_model_is_refused_rather_than_served_at_no_cost() {
+        // This state's organisation has no key of its own, so it is served on the pooled
+        // keys. An unpriced model used to pass through here, metered at $0 on a key the
+        // platform pays for (this test asserted exactly that); it is refused before any
+        // provider call now (track Q review round 3). An organisation on its own keys
+        // still gets the passthrough without an invented cost:
+        // `security_regressions::pq015_a_discovered_unpriced_id_is_recorded_but_never_billed_listed_or_routed`
+        // and `router::tests::on_pooled_keys_a_model_the_table_cannot_price_is_refused`.
+        let mock = Arc::new(MockProvider::returning("answer"));
+        let state = test_state(Arc::clone(&mock));
+        for (plan, model) in [("free", "mock/mock-unpriced"), ("pro", "mock-model")] {
+            let auth = auth_context(plan);
+            let request = NormalizedRequest::simple(model, "hello");
+            match execute(&state, &auth, request, RoutingHint::Auto).await {
+                Err(AegisError::ModelNotAllowed(message)) => {
+                    assert!(message.contains("no price on this platform"), "{message}")
+                }
+                Err(other) => panic!("{model}: refused for the wrong reason: {other:?}"),
+                Ok(outcome) => panic!("{model}: served on {}", outcome.served_model),
+            }
+        }
+        assert_eq!(mock.call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_stream_the_router_refuses_gives_its_budget_reservation_back() {
+        // Track Q review round 3: `stream_chat` returned a routing error with `?`, so a
+        // refused stream (here an unpriced model on the pooled keys) kept its projection
+        // reserved until reconciliation, and each refusal shrank the scope's headroom.
+        let mock = Arc::new(MockProvider::returning("answer"));
+        let state = test_state(Arc::clone(&mock));
+        let auth = auth_context("free");
+        let budget::BudgetOutcome::Allowed(reservation) = budget::check_and_reserve(
+            state.store.as_ref(),
+            &auth,
+            &budget::BudgetLimits::default(),
+            None,
+            250_000,
+            0,
+        )
+        .await
+        .unwrap() else {
+            panic!("no limit is configured");
+        };
+        let spend = || async {
+            crate::metering::usage::current_spend(state.store.as_ref(), auth.org_id)
+                .await
+                .as_i64()
+        };
+        assert_eq!(spend().await, 250_000);
+
+        let request = NormalizedRequest {
+            stream: true,
+            ..NormalizedRequest::simple("mock/mock-unpriced", "hello")
+        };
+        match stream_chat(&state, &auth, request, RoutingHint::Auto, reservation).await {
+            Err(AegisError::ModelNotAllowed(_)) => {}
+            Err(other) => panic!("refused for the wrong reason: {other:?}"),
+            Ok(_) => panic!("the stream was opened"),
+        }
+        assert_eq!(spend().await, 0, "the projection is given back");
+        assert_eq!(mock.call_count(), 0);
+    }
+
+    /// [`test_state`] with two pooled keys for the mock provider, so the gateway's
+    /// confirmation probe goes to the in-process mock and never leaves the process.
+    fn two_pooled_mock_keys(mock: Arc<MockProvider>) -> AppState {
+        let mut config = crate::config::Config::for_tests();
+        config.shared_provider_keys.insert(
+            "mock".into(),
+            vec!["sk-pool-one".into(), "sk-pool-two".into()],
+        );
+        AppState {
+            config: Arc::new(config),
+            ..test_state(mock)
+        }
+    }
+
+    fn mock_not_found(status: u16) -> AegisError {
+        AegisError::Provider {
+            provider: "mock".into(),
+            status,
+            message: "The model `mock-premium` does not exist or you do not have access to it."
+                .into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn one_pooled_keys_404_does_not_take_a_model_away_while_another_pooled_key_serves_it() {
+        // Track Q review round 3: pooled keys are handed out round-robin and may come from
+        // projects with different model access. A model is unavailable on the pool once
+        // every pooled key for its provider has said it does not exist — each to the
+        // gateway's own probe.
+        let mock = Arc::new(MockProvider::failing(
+            404,
+            "The model `mock-premium` does not exist or you do not have access to it.",
+        ));
+        let state = two_pooled_mock_keys(Arc::clone(&mock));
+        let org = Uuid::new_v4();
+        let unavailable = || async { load_org_reach(&state, org, "free").await };
+        let reach = unavailable().await;
+        assert!(reach.is_pool_scope() && reach.on_pooled_keys());
+
+        let key_one = Credential::new("sk-pool-one");
+        let key_two = Credential::new("sk-pool-two");
+        let not_found = mock_not_found(404);
+        learn_availability(
+            &state,
+            &reach,
+            "mock/mock-premium",
+            "mock",
+            &key_one,
+            Err(&not_found),
+        )
+        .await;
+        // The request's 404 was only a reason to ask: the mark comes from the probe.
+        assert_eq!(mock.call_count(), 1, "one confirmation probe");
+        assert_eq!(mock.calls()[0].sent_text, "ping");
+        let reach = unavailable().await;
+        assert_eq!(reach.marks.len(), 1, "{:?}", reach.marks);
+        assert!(
+            !reach.evidence.unavailable.contains("mock/mock-premium"),
+            "the second pooled key may serve it"
+        );
+        assert!(reach.marks.iter().all(|mark| !mark.contains("sk-pool")));
+
+        learn_availability(
+            &state,
+            &reach,
+            "mock/mock-premium",
+            "mock",
+            &key_two,
+            Err(&not_found),
+        )
+        .await;
+        let reach = unavailable().await;
+        assert!(reach.evidence.unavailable.contains("mock/mock-premium"));
+
+        // Access granted to the first key's project: its success clears its own mark.
+        learn_availability(
+            &state,
+            &reach,
+            "mock/mock-premium",
+            "mock",
+            &key_one,
+            Ok(()),
+        )
+        .await;
+        let reach = unavailable().await;
+        assert!(!reach.evidence.unavailable.contains("mock/mock-premium"));
+        assert_eq!(
+            reach.marks.len(),
+            1,
+            "key two's mark stands: {:?}",
+            reach.marks
+        );
+    }
+
+    #[tokio::test]
+    async fn on_the_pool_a_not_found_answer_the_pooled_key_does_not_confirm_marks_nothing() {
+        // Track Q review round 3: an answer to a tenant's request is shaped by what that
+        // tenant sent, and under `pool` a mark takes the model away from every pooled
+        // organisation. The pooled key still serves the model, so the probe succeeds and
+        // nothing is marked; a repeat inside the probe interval does not probe again.
+        let mock = Arc::new(MockProvider::returning("pong"));
+        let state = two_pooled_mock_keys(Arc::clone(&mock));
+        let org = Uuid::new_v4();
+        let reach = load_org_reach(&state, org, "free").await;
+        let key_one = Credential::new("sk-pool-one");
+        for _ in 0..3 {
+            learn_availability(
+                &state,
+                &reach,
+                "mock/mock-premium",
+                "mock",
+                &key_one,
+                Err(&mock_not_found(404)),
+            )
+            .await;
+        }
+        assert_eq!(
+            mock.call_count(),
+            1,
+            "one probe per model and key per interval"
+        );
+        let reach = load_org_reach(&state, org, "free").await;
+        assert!(reach.marks.is_empty(), "{:?}", reach.marks);
+
+        // A 400 that merely contains a not-found sentence is not even a reason to ask.
+        learn_availability(
+            &state,
+            &reach,
+            "mock/mock-cheap",
+            "mock",
+            &key_one,
+            Err(&AegisError::Provider {
+                provider: "mock".into(),
+                status: 400,
+                message: "Unrecognized request argument supplied: model_not_found_mock-cheap"
+                    .into(),
+            }),
+        )
+        .await;
+        assert_eq!(mock.call_count(), 1);
+        assert!(load_org_reach(&state, org, "free").await.marks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn on_an_organisations_own_keys_the_providers_not_found_answer_marks_at_once() {
+        // Only the organisation's own routing hears what its requests made the provider
+        // say, so no probe is spent confirming it.
+        let mock = Arc::new(MockProvider::returning("pong"));
+        let state = two_pooled_mock_keys(Arc::clone(&mock));
+        let org = Uuid::new_v4();
+        let reach = OrgReach {
+            scope: crate::engine::reachability::credential_scope(org, true),
+            ..OrgReach::default()
+        };
+        learn_availability(
+            &state,
+            &reach,
+            "mock/mock-premium",
+            "mock",
+            &Credential::new("sk-own"),
+            Err(&mock_not_found(404)),
+        )
+        .await;
+        assert_eq!(mock.call_count(), 0);
+        let marks =
+            crate::engine::reachability::load_unavailable(state.store.as_ref(), &reach.scope).await;
+        assert_eq!(
+            marks,
+            ["mock/mock-premium".to_string()].into_iter().collect()
+        );
+        assert!(
+            crate::engine::reachability::load_unavailable(state.store.as_ref(), "pool")
+                .await
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_forced_substitution_claims_no_savings_and_charges_no_fee() {
+        // Integration review (release 2): a credential gap or an outage served by a
+        // cheaper like-for-like model was attributed savings against the named model, and
+        // the savings share charged on them.
+        let baseline = MicroCents(10_000);
+        let actual = MicroCents(1_000);
+        let forced = savings_for(true, baseline, actual, 2_000);
+        assert_eq!(forced, SavingsBreakdown::passthrough(actual));
+        assert_eq!(forced.aegis_fee, MicroCents::ZERO);
+        assert_eq!(forced.gross_savings, MicroCents::ZERO);
+        // Every other decision keeps the usual attribution.
+        let chosen = savings_for(false, baseline, actual, 2_000);
+        assert_eq!(chosen, SavingsBreakdown::compute(baseline, actual, 2_000));
+        assert!(chosen.aegis_fee > MicroCents::ZERO);
+        let decision = |forced_substitution| crate::engine::router::RoutingDecision {
+            exact: false,
+            forced_substitution,
+            served_model: "openai/gpt-5.1".into(),
+            provider: "openai".into(),
+            reason: RoutingReason::Policy,
+            complexity_score: None,
+            candidates_considered: 1,
+            explanation: Vec::new(),
+        };
+        assert_eq!(
+            savings_for_decision(&decision(true), baseline, actual, 2_000),
+            forced
+        );
+        assert_eq!(
+            savings_for_decision(&decision(false), baseline, actual, 2_000),
+            chosen
+        );
+    }
+
+    #[test]
+    fn the_fallback_chain_never_ends_on_a_named_model_the_credentials_cannot_serve() {
+        // Track Q review round 3: a named model substituted because the org's credentials
+        // cannot serve it was appended as the chain's last attempt anyway, so an outage of
+        // the substitute ended on a guaranteed 404 that refreshed the mark and replaced
+        // the real error.
+        let state = AppState::for_tests();
+        let decision = crate::engine::router::RoutingDecision {
+            exact: false,
+            forced_substitution: false,
+            served_model: "openai/gpt-5.1".into(),
+            provider: "openai".into(),
+            reason: RoutingReason::Policy,
+            complexity_score: None,
+            candidates_considered: 1,
+            explanation: Vec::new(),
+        };
+        let openai_byok = || OrgReach {
+            configured_providers: Some(["openai".to_string()].into_iter().collect()),
+            scope: crate::engine::reachability::credential_scope(Uuid::new_v4(), true),
+            ..OrgReach::default()
+        };
+        let tail = |reach: &OrgReach| chain_tail(&state, &decision, "openai/gpt-4.1", reach);
+
+        // Reachable: a total failure still ends on what the caller asked for.
+        assert_eq!(tail(&openai_byok()), "openai/gpt-4.1");
+        // A listing that lacks it is not enough to drop it (CLAUDE.md rule 4).
+        let mut listed = openai_byok();
+        listed
+            .evidence
+            .add_listing("openai", ["gpt-5.1".to_string()]);
+        assert_eq!(tail(&listed), "openai/gpt-4.1");
+
+        // OpenAI said it has no such model for this key, or there is no OpenAI key.
+        let mut marked = openai_byok();
+        marked
+            .evidence
+            .unavailable
+            .insert("openai/gpt-4.1".to_string());
+        let no_key = OrgReach {
+            configured_providers: Some(["google".to_string()].into_iter().collect()),
+            ..openai_byok()
+        };
+        for reach in [marked, no_key] {
+            assert_eq!(tail(&reach), "openai/gpt-5.1");
+            let chain = FallbackChain::build_scoped(
+                &decision.served_model,
+                &decision.provider,
+                &tail(&reach),
+                "openai",
+                &[],
+                None,
+            );
+            assert!(chain
+                .attempts
+                .iter()
+                .all(|attempt| attempt.model_id != "openai/gpt-4.1"));
+        }
+    }
+
     #[test]
     fn lq002_a_passthrough_request_gets_no_cross_provider_alternates() {
         // A table where another provider offers a same-tier substitute, so the only thing
@@ -3709,6 +4902,7 @@ mod tests {
         let request = NormalizedRequest::simple("mock/mock-premium", "What is 2+2?");
         let decision = |reason, exact| crate::engine::router::RoutingDecision {
             exact,
+            forced_substitution: false,
             served_model: "mock/mock-premium".into(),
             provider: "mock".into(),
             reason,
@@ -3723,6 +4917,7 @@ mod tests {
             &decision(RoutingReason::Passthrough, false),
             None,
             None,
+            None,
         );
         assert_eq!(
             kept,
@@ -3734,7 +4929,8 @@ mod tests {
             (RoutingReason::UserOverride, "an explicit passthrough"),
             (RoutingReason::Policy, "a policy pin or policy passthrough"),
         ] {
-            let forced = alternates_for(&state, &request, &decision(reason, true), None, None);
+            let forced =
+                alternates_for(&state, &request, &decision(reason, true), None, None, None);
             assert!(
                 forced.is_empty(),
                 "{what} must never be answered by a different model"
@@ -4547,22 +5743,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unpriced_model_passes_through_without_inventing_a_cost() {
-        let mock = Arc::new(MockProvider::returning("answer"));
-        let state = test_state(Arc::clone(&mock));
-        let auth = auth_context("pro");
-
-        let request = NormalizedRequest::simple("mock-model", "hello");
-        let outcome = execute(&state, &auth, request, RoutingHint::Auto)
-            .await
-            .unwrap();
-
-        assert_eq!(outcome.served_model, "mock-model");
-        assert_eq!(outcome.routing_reason, RoutingReason::Passthrough);
-        assert_eq!(outcome.savings.gross_savings, MicroCents::ZERO);
-    }
-
-    #[tokio::test]
     async fn compression_is_recorded_and_disabled_for_zero_retention() {
         let mock = Arc::new(MockProvider::returning("answer"));
         let state = test_state(Arc::clone(&mock));
@@ -4969,6 +6149,27 @@ mod tests {
             response.is_ok(),
             "a matching region must be served: {response:?}"
         );
+    }
+
+    // ---- Model name length -----------------------------------------------------------
+
+    #[test]
+    fn a_model_name_longer_than_the_cap_is_refused_before_it_reaches_shared_state() {
+        // Integration review (release 2): a tenant-chosen 1 MB model name per request grew
+        // the process-wide unpriced-model report set and the routing metrics label.
+        assert!(check_model_name("openai/gpt-4o").is_ok());
+        assert!(check_model_name(
+            "bedrock/arn:aws:bedrock:us-east-1:123456789012:inference-profile/\
+             us.anthropic.claude-sonnet-4-6-20260101-v1:0"
+        )
+        .is_ok());
+        assert!(check_model_name(&"m".repeat(MAX_MODEL_NAME_BYTES)).is_ok());
+        match check_model_name(&"m".repeat(MAX_MODEL_NAME_BYTES + 1)) {
+            Err(AegisError::BadRequest(message)) => {
+                assert!(message.contains("at most 256 bytes"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     // ---- Token circuit breaker -----------------------------------------------------
@@ -5400,7 +6601,13 @@ mod tests {
 
         let opened = tokio::time::timeout(
             RUNAWAY_GUARD,
-            open_stream_with_fallback(&state, &auth_context("pro"), &streaming_request(), &chain),
+            open_stream_with_fallback(
+                &state,
+                &auth_context("pro"),
+                &streaming_request(),
+                &chain,
+                &OrgReach::default(),
+            ),
         )
         .await
         .unwrap_or_else(|_| {
@@ -5432,6 +6639,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refused_candidate_the_gate_abandons_is_billed_with_the_one_that_serves() {
+        // Integration review (release 2): the provider billed each refused attempt — its
+        // prompt and its first chunk — but only the attempt that served was metered.
+        let mock = Arc::new(MockProvider::new());
+        mock.set_behavior(refusal());
+        let state = test_state(Arc::clone(&mock));
+        let chain = mock_chain(&["mock/mock-cheap", "mock/mock-model", "mock/mock-premium"]);
+        let request = streaming_request();
+
+        let opened = open_stream_with_fallback(
+            &state,
+            &auth_context("pro"),
+            &request,
+            &chain,
+            &OrgReach::default(),
+        )
+        .await
+        .expect("the last candidate answers");
+        assert_eq!(opened.model_id, "mock/mock-premium");
+        let abandoned = opened.abandoned;
+        assert_eq!(abandoned.models, ["mock/mock-cheap", "mock/mock-model"]);
+
+        // Each priced at its own model, on the prompt and the refusal it sent.
+        let pricing = state.pricing();
+        let refusal_chars = "I cannot help with that request.".chars().count() as u64;
+        let expected: i64 = ["mock/mock-cheap", "mock/mock-model"]
+            .iter()
+            .map(|model| {
+                let usage = usage::stream_usage_or_estimate(
+                    &TokenUsage::default(),
+                    request.estimated_input_tokens(),
+                    refusal_chars,
+                );
+                pricing.metered_cost(model, &usage).as_i64()
+            })
+            .sum();
+        assert!(expected > 0);
+        assert_eq!(abandoned.cost().as_i64(), expected);
+
+        // Folded into the served request's event: cost, its split, and an estimate flag.
+        let mut event = UsageEvent::new(
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            None,
+            None,
+            "mock/mock-premium".to_string(),
+            "mock/mock-premium".to_string(),
+            "mock".to_string(),
+            TokenUsage::default(),
+            SavingsBreakdown::compute(MicroCents::ZERO, MicroCents::ZERO, 0),
+            0,
+            0.0,
+            CacheOutcome::Miss,
+            RoutingReason::Fallback,
+            None,
+            200,
+        );
+        let before = event.actual_cost_mc;
+        abandoned.add_to(&mut event);
+        assert_eq!(event.actual_cost_mc - before, expected);
+        assert_eq!(event.input_cost_mc + event.output_cost_mc, expected);
+        assert!(event.tokens_estimated);
+        assert!(event
+            .explanation
+            .iter()
+            .any(|line| line.contains("mock/mock-cheap, mock/mock-model declined")));
+    }
+
+    #[tokio::test]
     async fn a015_a_provider_that_always_refuses_costs_one_open_per_candidate_then_a_clean_error() {
         let mock = Arc::new(MockProvider::new());
         mock.set_behavior(refusal());
@@ -5446,7 +6722,13 @@ mod tests {
 
         let result = tokio::time::timeout(
             RUNAWAY_GUARD,
-            open_stream_with_fallback(&state, &auth_context("pro"), &streaming_request(), &chain),
+            open_stream_with_fallback(
+                &state,
+                &auth_context("pro"),
+                &streaming_request(),
+                &chain,
+                &OrgReach::default(),
+            ),
         )
         .await
         .unwrap_or_else(|_| {
@@ -5484,7 +6766,13 @@ mod tests {
 
         let result = tokio::time::timeout(
             RUNAWAY_GUARD,
-            open_stream_with_fallback(&state, &auth_context("pro"), &streaming_request(), &chain),
+            open_stream_with_fallback(
+                &state,
+                &auth_context("pro"),
+                &streaming_request(),
+                &chain,
+                &OrgReach::default(),
+            ),
         )
         .await
         .unwrap_or_else(|_| {
@@ -5533,7 +6821,13 @@ mod tests {
 
         let opened = tokio::time::timeout(
             RUNAWAY_GUARD,
-            open_stream_with_fallback(&state, &auth_context("pro"), &streaming_request(), &chain),
+            open_stream_with_fallback(
+                &state,
+                &auth_context("pro"),
+                &streaming_request(),
+                &chain,
+                &OrgReach::default(),
+            ),
         )
         .await
         .expect("bounded")
@@ -5552,9 +6846,14 @@ mod tests {
         let state = test_state(Arc::clone(&mock));
         let chain = mock_chain(&["mock/mock-cheap", "mock/mock-model", "mock/mock-premium"]);
 
-        let Err(error) =
-            open_stream_with_fallback(&state, &auth_context("pro"), &streaming_request(), &chain)
-                .await
+        let Err(error) = open_stream_with_fallback(
+            &state,
+            &auth_context("pro"),
+            &streaming_request(),
+            &chain,
+            &OrgReach::default(),
+        )
+        .await
         else {
             panic!("every candidate fails");
         };
@@ -5576,6 +6875,7 @@ mod tests {
             &auth_context("pro"),
             &NormalizedRequest::simple("mock/mock-premium", "hi"),
             &chain,
+            &OrgReach::default(),
         )
         .await
         .unwrap_err();
@@ -5899,10 +7199,15 @@ mod tests {
         let chain = mock_chain(&["mock/mock-cheap", "mock/mock-premium"]);
 
         let started = tokio::time::Instant::now();
-        let opened =
-            open_stream_with_fallback(&state, &auth_context("pro"), &streaming_request(), &chain)
-                .await
-                .expect("the second candidate answers");
+        let opened = open_stream_with_fallback(
+            &state,
+            &auth_context("pro"),
+            &streaming_request(),
+            &chain,
+            &OrgReach::default(),
+        )
+        .await
+        .expect("the second candidate answers");
 
         assert_eq!(started.elapsed(), state.config.provider_timeout);
         assert_eq!(opened.model_id, "mock/mock-premium");
@@ -5910,5 +7215,132 @@ mod tests {
             opened_models(&mock),
             ["mock/mock-cheap", "mock/mock-premium"]
         );
+    }
+
+    // ---------------------------------------------------------------------------------
+    // The model catalogue (pricing audit, 2026-10-25, review findings).
+    // ---------------------------------------------------------------------------------
+
+    fn runtime_pricing() -> crate::metering::pricing::PricingTable {
+        crate::metering::pricing::PricingTable::from_models(
+            crate::metering::pricing::merge_with_seed(Vec::new()),
+        )
+    }
+
+    fn catalogue_ids(
+        pricing: &crate::metering::pricing::PricingTable,
+        allowlist: Option<Vec<String>>,
+    ) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        catalogue_models(
+            pricing,
+            None,
+            allowlist,
+            crate::engine::reachability::Surface::Chat,
+            0,
+            &mut seen,
+        )
+        .into_iter()
+        .map(|m| m["id"].as_str().unwrap().to_string())
+        .collect()
+    }
+
+    #[test]
+    fn pq002_an_aggregator_row_never_relists_a_model_its_provider_retired() {
+        // Model discovery writes `openrouter/openai/gpt-4-turbo` for every id OpenRouter
+        // lists. Its part after the first `/` is OpenAI's own canonical id, and with the
+        // direct row retired it used to take that id over: the retired model was listed
+        // again and an explicit request for it went through OpenRouter at a placeholder.
+        let seed = runtime_pricing();
+        let direct = seed.get_exact("openai/gpt-4-turbo").unwrap().clone();
+        assert!(!direct.is_active, "retired by the pricing audit");
+        let aggregator = crate::metering::pricing::ModelPricing {
+            model_id: "openrouter/openai/gpt-4-turbo".into(),
+            provider: "openrouter".into(),
+            display_name: "OPENROUTER (openai/gpt-4-turbo)".into(),
+            input_per_mtok: MicroCents(2_500_000),
+            output_per_mtok: MicroCents(10_000_000),
+            is_active: true,
+            ..direct.clone()
+        };
+        for rows in [
+            vec![direct.clone(), aggregator.clone()],
+            vec![aggregator.clone(), direct.clone()],
+        ] {
+            let table = crate::metering::pricing::PricingTable::from_models(rows);
+            assert_eq!(
+                table.resolve("openai/gpt-4-turbo"),
+                Some("openai/gpt-4-turbo"),
+                "a canonical id always resolves to its own row"
+            );
+            assert_eq!(
+                table.cost("openai/gpt-4-turbo", 1_000, 1_000),
+                Some(MicroCents(40_000)),
+                "and bills its own price: $10/$30, not the aggregator's placeholder"
+            );
+            let ids = catalogue_ids(&table, None);
+            assert!(!ids.contains(&"openai/gpt-4-turbo".to_string()), "{ids:?}");
+            assert!(!ids.contains(&"gpt-4-turbo".to_string()), "{ids:?}");
+            assert!(ids.contains(&"openrouter/openai/gpt-4-turbo".to_string()));
+        }
+    }
+
+    #[test]
+    fn pq004_a_key_allowed_a_price_alias_is_shown_that_name_at_the_price_it_bills() {
+        // The live QA key allows `gemini-flash-latest` and `gemini-pro-latest`. Both are
+        // inactive price aliases now; the catalogue matched only active rows, so the key
+        // was shown neither while its requests for them still routed.
+        let pricing = runtime_pricing();
+        let mut seen = std::collections::HashSet::new();
+        let entries = catalogue_models(
+            &pricing,
+            None,
+            Some(vec![
+                "gemini-flash-latest".into(),
+                "google/gemini-pro-latest".into(),
+                "gpt-4-turbo".into(),
+                "claude-haiku-5-5".into(),
+            ]),
+            crate::engine::reachability::Surface::Chat,
+            0,
+            &mut seen,
+        );
+        let ids: Vec<&str> = entries.iter().map(|m| m["id"].as_str().unwrap()).collect();
+        for listed in [
+            "google/gemini-flash-latest",
+            "gemini-flash-latest",
+            "google/gemini-pro-latest",
+            "gemini-pro-latest",
+            "anthropic/claude-haiku-5-5",
+            "claude-haiku-5-5",
+        ] {
+            assert!(ids.contains(&listed), "{listed} missing: {ids:?}");
+        }
+        // Shown with the price that name bills: Gemini 3.6 Flash's.
+        let flash = entries
+            .iter()
+            .find(|m| m["id"] == "gemini-flash-latest")
+            .unwrap();
+        assert_eq!(flash["aegis"]["input_cost_per_mtok_micro_cents"], 750_000);
+        assert_eq!(
+            flash["aegis"]["output_cost_per_mtok_micro_cents"],
+            3_750_000
+        );
+        // Retired, or a model the key was not allowed (3.6 Flash is what the name is priced
+        // as, not what it is dispatched as).
+        for unlisted in [
+            "openai/gpt-4-turbo",
+            "gpt-4-turbo",
+            "google/gemini-3.6-flash",
+            "gemini-3.6-flash",
+            "vertex/gemini-3.6-flash",
+        ] {
+            assert!(!ids.contains(&unlisted), "{unlisted} listed: {ids:?}");
+        }
+        assert_eq!(ids.len(), 6, "nothing outside the allowlist: {ids:?}");
+
+        // A key without an allowlist is offered no price alias: they are never offered.
+        let ids = catalogue_ids(&pricing, None);
+        assert!(!ids.iter().any(|id| id.contains("-latest")), "{ids:?}");
     }
 }
