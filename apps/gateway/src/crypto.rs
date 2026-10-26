@@ -751,4 +751,123 @@ mod tests {
              never hand-write one."
         );
     }
+
+    /// D-022 / FA-021: `scripts/seed.sql` creates a platform admin whose password, and an API
+    /// key whose plaintext, are printed in the file and readable on every remote. The deploy
+    /// runbooks had operators run it after the gateway's startup migrations, so migration 0030
+    /// (which revokes the key and disables the account) had already run and the published
+    /// admin came back, for good, on every fresh server. Everything that creates an account,
+    /// an organisation, a membership or a key must
+    /// therefore sit inside the `\if :{?i_am_local_dev}` guard, behind the explicit `= 'yes'`
+    /// confirmation (and the database-name check), so that a run on a server writes none of
+    /// it: without the flag the script refuses to run.
+    #[test]
+    fn seed_sql_creates_credentials_only_behind_the_local_dev_guard() {
+        let seed_sql_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/seed.sql");
+        let seed_sql = std::fs::read_to_string(&seed_sql_path)
+            .unwrap_or_else(|e| panic!("could not read {}: {e}", seed_sql_path.display()));
+
+        // Comments are prose and may name the account; only statements and psql
+        // meta-commands decide what a run creates.
+        let code: Vec<&str> = seed_sql
+            .lines()
+            .map(|line| line.split("--").next().unwrap_or("").trim())
+            .collect();
+        let opens: Vec<usize> = (0..code.len())
+            .filter(|&i| code[i].starts_with("\\if"))
+            .collect();
+        assert_eq!(
+            opens.len(),
+            1,
+            "seed.sql must have exactly one \\if block, the local-dev guard"
+        );
+        let open = opens[0];
+        assert_eq!(
+            code[open], "\\if :{?i_am_local_dev}",
+            "the guard tests the local-dev flag"
+        );
+        let close = (open + 1..code.len())
+            .find(|&i| code[i] == "\\else" || code[i] == "\\endif")
+            .expect("the local-dev guard is never closed");
+        assert!(
+            code[close..].contains(&"\\endif"),
+            "the local-dev guard has no \\endif"
+        );
+
+        let normalise = |lines: &[&str]| {
+            lines
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        };
+        let guarded = normalise(&code[open + 1..close]);
+        let outside = normalise(&[&code[..open], &code[close..]].concat());
+
+        assert!(
+            guarded.contains(":'i_am_local_dev' = 'yes'"),
+            "the guard must require -v i_am_local_dev=yes, not merely a defined variable"
+        );
+        assert!(
+            guarded.contains("insert into users"),
+            "the development account is created inside the guard"
+        );
+        for created_only_locally in [
+            "insert into users",
+            "insert into organizations",
+            "insert into org_memberships",
+            "insert into api_keys",
+            "is_admin",
+            "password_hash",
+            "$argon2id$",
+            "aegis_sk_",
+            "dev@aegis.local",
+        ] {
+            assert!(
+                !outside.contains(created_only_locally),
+                "scripts/seed.sql has `{created_only_locally}` outside the local-dev guard: \
+                 a server run would create a credential published in this repository"
+            );
+        }
+    }
+
+    /// D-022 / FA-021: the office-server runbook printed the seed admin's password and a seed
+    /// key and told operators to log in with them, which is how a published platform-admin
+    /// login reached a real server. Runbooks are what operators copy from, so none may carry
+    /// the development password or anything shaped like a full key (a short `aegis_sk_...`
+    /// prefix illustration is fine).
+    #[test]
+    fn no_runbook_prints_a_published_seed_credential() {
+        let runbooks = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks");
+        let entries = std::fs::read_dir(&runbooks)
+            .unwrap_or_else(|e| panic!("could not read {}: {e}", runbooks.display()));
+        let mut checked = 0;
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            checked += 1;
+            assert!(
+                !text.contains("aegis-development-password"),
+                "{} prints the seed admin's published password",
+                path.display()
+            );
+            for (at, _) in text.match_indices(API_KEY_PREFIX) {
+                let body: String = text[at + API_KEY_PREFIX.len()..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                assert!(
+                    body.len() < 16,
+                    "{} contains a full-length `{API_KEY_PREFIX}` key; use a placeholder",
+                    path.display()
+                );
+            }
+        }
+        assert!(checked > 0, "no runbooks found in {}", runbooks.display());
+    }
 }

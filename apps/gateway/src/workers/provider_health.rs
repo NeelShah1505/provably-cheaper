@@ -97,8 +97,13 @@ pub async fn sweep_once(state: &AppState) -> crate::error::Result<SweepReport> {
     let credentials = repo::list_credentials_for_health_sweep(pool).await?;
 
     let mut report = SweepReport::default();
+    // The first credential per (organisation, provider) in the query's order is the one
+    // dispatch spends (`openai_compat::dispatch_credential`).
+    let mut dispatch_keys: std::collections::HashSet<(uuid::Uuid, String)> = Default::default();
     for credential in credentials {
-        match probe_reachable(state, &credential).await {
+        let is_dispatch_key =
+            dispatch_keys.insert((credential.org_id, credential.provider.clone()));
+        match sweep_credential(state, &credential, is_dispatch_key).await {
             Some(ok) => {
                 report.checked += 1;
                 if ok {
@@ -123,6 +128,66 @@ pub async fn sweep_once(state: &AppState) -> crate::error::Result<SweepReport> {
     Ok(report)
 }
 
+/// Probe one credential and, when it is the key requests for its provider go out on,
+/// refresh the listing a credential test recorded for that provider with what its
+/// `/models` lists now (`provider_model_discovery`, read by `engine::reachability`).
+///
+/// The sweep already fetched every credential's listing and threw the body away, so a
+/// listing was recorded only by a manual credential test and never refreshed: a model
+/// priced, or granted to the key, after the org's last test stayed hidden from its
+/// catalogues and its routing until somebody pressed Test again (track Q review round 3).
+/// Only a complete listing counts, for the dispatch key only, exactly as the credential
+/// test records it (`management::test_provider`); anything else leaves the recorded
+/// listing alone, and [`crate::engine::reachability::LISTING_MAX_AGE_DAYS`] retires a
+/// listing nobody refreshes.
+///
+/// It refreshes, never creates: an organisation that never ran a credential test keeps no
+/// listing, and so no restriction, as before. Creating one for every key on the first
+/// sweep after a deploy would narrow every BYOK organisation's routing at once, on
+/// listings no one has looked at, for every provider whose listing ids the catalogue has
+/// never been checked against.
+///
+/// The listing body is asked for only when there is a listing to refresh: the dispatch key
+/// of an organisation and provider that has one. The sweep downloaded and parsed every
+/// dispatch key's whole `/models` body on every replica, for organisations with nothing to
+/// refresh, from base URLs a tenant may control (track Q review round 3); the body is read
+/// up to [`crate::engine::reachability::MAX_LISTING_BYTES`] even then.
+pub async fn sweep_credential(
+    state: &AppState,
+    credential: &repo::ProviderCredential,
+    is_dispatch_key: bool,
+) -> Option<bool> {
+    let want_listing = is_dispatch_key
+        && match state.db() {
+            Ok(pool) => {
+                repo::has_provider_model_discovery(pool, credential.org_id, &credential.provider)
+                    .await
+                    .unwrap_or(false)
+            }
+            Err(_) => false,
+        };
+    let probe = probe(state, credential, want_listing).await;
+    if let (Some(listed), Ok(pool)) = (probe.listing, state.db()) {
+        if let Err(e) = repo::refresh_dispatch_key_listing(
+            pool,
+            credential.org_id,
+            credential.id,
+            &credential.provider,
+            &listed,
+        )
+        .await
+        {
+            tracing::warn!(
+                org_id = %credential.org_id,
+                provider = %credential.provider,
+                error = %e,
+                "the provider's model listing could not be refreshed"
+            );
+        }
+    }
+    probe.reachable
+}
+
 /// Probe one credential's reachability with a zero-cost request.
 ///
 /// `Some(true)`/`Some(false)` is a real answer; `None` means *we could not check*, which
@@ -134,9 +199,43 @@ pub async fn probe_reachable(
     state: &AppState,
     credential: &repo::ProviderCredential,
 ) -> Option<bool> {
-    let provider = state.providers.get(&credential.provider)?;
+    probe(state, credential, false).await.reachable
+}
 
-    let plaintext = state
+/// What one probe found.
+struct Probe {
+    /// [`probe_reachable`]'s answer.
+    reachable: Option<bool>,
+    /// The ids the provider listed, when the listing was asked for, answered and complete.
+    listing: Option<Vec<String>>,
+}
+
+impl Probe {
+    fn unchecked() -> Probe {
+        Probe {
+            reachable: None,
+            listing: None,
+        }
+    }
+
+    fn answered(reachable: bool) -> Probe {
+        Probe {
+            reachable: Some(reachable),
+            listing: None,
+        }
+    }
+}
+
+async fn probe(
+    state: &AppState,
+    credential: &repo::ProviderCredential,
+    want_listing: bool,
+) -> Probe {
+    let Some(provider) = state.providers.get(&credential.provider) else {
+        return Probe::unchecked();
+    };
+
+    let Ok(plaintext) = state
         .config
         .master_keys()
         .decrypt(crate::crypto::KeyScope::Global, &credential.encrypted_key)
@@ -150,8 +249,12 @@ pub async fn probe_reachable(
                 "credential could not be decrypted for its health probe"
             );
         })
-        .ok()?;
-    let key = String::from_utf8(plaintext).ok()?;
+    else {
+        return Probe::unchecked();
+    };
+    let Ok(key) = String::from_utf8(plaintext) else {
+        return Probe::unchecked();
+    };
     let live = match &credential.base_url {
         Some(base_url) => crate::providers::Credential::with_base_url(key, base_url.clone()),
         None => crate::providers::Credential::new(key),
@@ -164,13 +267,16 @@ pub async fn probe_reachable(
     // chain the adapter serves traffic through so a working key cannot be reported
     // unreachable — the chain and the adapter must never drift apart (see
     // `zai::FALLBACK_BASE_URLS`).
+    //
+    // Its listing is not recorded from here: which base answers decides which models the
+    // key reaches, and the credential test persists that base for the key.
     if credential.provider == "zai" && credential.base_url.is_none() {
         let mut saw_listing_absent = true;
         for base in crate::providers::zai::FALLBACK_BASE_URLS {
             let url = format!("{}/models", base.trim_end_matches('/'));
-            match fetch_models_status(&state.http, &url, &auth).await {
-                Some(status) if status.is_success() => return Some(true),
-                Some(status) => {
+            match fetch_models(&state.http, &url, &auth, false).await {
+                Some((status, _)) if status.is_success() => return Probe::answered(true),
+                Some((status, _)) => {
                     if status != reqwest::StatusCode::NOT_FOUND
                         && status != reqwest::StatusCode::METHOD_NOT_ALLOWED
                     {
@@ -189,51 +295,74 @@ pub async fn probe_reachable(
         // Every base either lacks a listing endpoint or refused the key. Only the
         // former is "we could not check" — refused everywhere is unreachable.
         if saw_listing_absent {
-            None
+            Probe::unchecked()
         } else {
-            Some(false)
+            Probe::answered(false)
         }
     } else {
         let base_url = credential
             .base_url
             .as_deref()
             .unwrap_or_else(|| provider.default_base_url());
-        let models_url = format!("{}/models", base_url.trim_end_matches('/'));
+        // The page size that makes one page the whole list, as the credential test asks.
+        let models_url = format!(
+            "{}/models{}",
+            base_url.trim_end_matches('/'),
+            crate::engine::reachability::listing_page_query(&credential.provider)
+        );
 
-        match fetch_models_status(&state.http, &models_url, &auth).await {
-            Some(status) if status.is_success() => Some(true),
+        match fetch_models(&state.http, &models_url, &auth, want_listing).await {
+            Some((status, body)) if status.is_success() => Probe {
+                reachable: Some(true),
+                listing: body.and_then(|json| {
+                    let listed = crate::engine::reachability::listed_model_ids(&json);
+                    (crate::engine::reachability::listing_is_recordable(&listed)
+                        && crate::engine::reachability::listing_is_complete(&json))
+                    .then_some(listed)
+                }),
+            },
             // This provider has no listing endpoint. That is a fact about the provider,
             // not about the credential — unknown, not broken.
-            Some(status)
+            Some((status, _))
                 if status == reqwest::StatusCode::NOT_FOUND
                     || status == reqwest::StatusCode::METHOD_NOT_ALLOWED =>
             {
-                None
+                Probe::unchecked()
             }
             // 401/403 is the case this whole worker exists to catch: the key is wrong,
             // revoked, or out of quota. 5xx is the provider being down, which is also
             // genuinely "not reachable right now".
-            Some(_) => Some(false),
+            Some(_) => Probe::answered(false),
             // A transport error is a real unreachability, from this gateway's vantage point.
-            None => Some(false),
+            None => Probe::answered(false),
         }
     }
 }
 
-/// GET one `/models` URL with the given auth headers, returning the response status.
+/// GET one `/models` URL with the given auth headers, returning the response status and,
+/// when `want_body` and the status is a success, the body as JSON (`None` if it is not, or
+/// if it is longer than [`crate::engine::reachability::MAX_LISTING_BYTES`]).
 ///
 /// `None` means the request never got an HTTP answer (timeout, DNS, connection refused)
 /// — distinct from any status the provider itself returned.
-async fn fetch_models_status(
+async fn fetch_models(
     http: &reqwest::Client,
     url: &str,
     auth: &[(String, String)],
-) -> Option<reqwest::StatusCode> {
+    want_body: bool,
+) -> Option<(reqwest::StatusCode, Option<serde_json::Value>)> {
     let mut request = http.get(url).timeout(PROBE_TIMEOUT);
     for (header, value) in auth {
         request = request.header(header, value);
     }
-    request.send().await.ok().map(|r| r.status())
+    let response = request.send().await.ok()?;
+    let status = response.status();
+    let body = if want_body && status.is_success() {
+        crate::engine::reachability::read_listing(response).await
+    } else {
+        None
+    };
+    Some((status, body))
 }
 
 #[cfg(test)]

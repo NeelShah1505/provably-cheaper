@@ -5,6 +5,11 @@ exactly what to do and what it unblocks. Ordered by urgency.
 
 | ID | Urgency | Action | Unblocks |
 |----|---------|--------|----------|
+| FA-021 | **URGENT** | Check usage on the Aegis API keys that were published in git history (revoked automatically by the next release's migration) and issue new keys for anything that used them; confirm `dev@aegis.local` is not an account you rely on | Leaked keys stop working; no unknown traffic on your providers |
+| FA-022 | **URGENT** | Revoke the GitHub access token and the GitLab password/token embedded in this machine's git remote URLs (they were printed into a session transcript); switch to a credential helper | Repository write access cannot be reused |
+| FA-017 | **URGENT, before the demo** | Purge and turn off the nginx proxy cache for aegis.aitglobalindia.com (still serving the old build's `/`, `/keys`, `/providers` at 14:10 IST on 2026-10-25) | Home, Keys and Providers load in every browser |
+| FA-019 | High, before the demo | Remove provider-retired models from the QA member key's allowed list (gemini-2.5-pro, gemini-2.5-flash, gemini-2.5-flash-lite, gpt-4-turbo); after the pricing release, consider adding the current ones (claude-sonnet-5-5, claude-opus-5-5, gpt-6-luna, gpt-6.1-sol) | No 404/410 errors on the demo key |
+| FA-020 | High, after testing | Change the member and owner dashboard passwords and revoke the QA API key that were shared for live testing | Credentials shared in chat stop working |
 | FA-002 | **URGENT, today** | Disable the 10 demo accounts on every deployed instance (see below) | Closes a live account-takeover hole |
 | FA-005 | **URGENT, today** | Rotate every production secret printed into GitLab CI job logs; erase those logs | Closes a credential leak |
 | FA-006 | High | Run the new CI checks once on the office runner before merging this branch | A deploy gate you can trust |
@@ -197,6 +202,12 @@ that no longer exist, so the pages render blank (Keys, Providers) or stale (home
 affects requests whose `Accept-Encoding` is exactly what Chrome sends
 (`gzip, deflate, br, zstd`), which is why a quick `curl` looks fine.
 
+**Re-checked 2026-10-25 14:10 IST:** still broken. With `Accept-Encoding: gzip, deflate, br, zstd`,
+`/`, `/keys` and `/providers` return HTML whose chunk files 404 (2–3 of the first six); with
+`Accept-Encoding: identity` the same URLs return the current build with
+`cache-control: private, no-cache, no-store, max-age=0, must-revalidate`. Nothing in the code can
+evict entries the proxy already holds; only the purge can.
+
 Fix (on the office host, a few minutes):
 
 1. aaPanel → Websites → `aegis.aitglobalindia.com` → Reverse proxy → open the proxy entry →
@@ -283,3 +294,56 @@ explicitly in its env file. **Confirm this matches how the office server should 
 
 Commit `0909d6f` gitignored them; this branch tracks them again (decision D-002). If the
 company GitLab must not receive docs, re-add the ignore rule on the branch you push.
+
+## FA-019 — Clean up the QA member key's model list
+
+The member key used for live QA allows four models their providers no longer serve:
+`google/gemini-2.5-pro`, `google/gemini-2.5-flash`, `google/gemini-2.5-flash-lite` (404 "no
+longer available") and `openai/gpt-4-turbo` (404 "has been deprecated", shut down 2026-10-23).
+Requests naming them fail (live QA LQ-036; after the next release they fail fast with 410
+`model_retired` and no upstream call). In the dashboard: Keys → the member's key → Allowed
+models → remove those four. After the pricing release (track Q) the catalogue also offers the
+current models; for the demo, Claude Sonnet 5.5 / Opus 5.5, GPT-6 Luna / 6.1 Sol and Gemini 4
+Argon are good additions (prices in `docs/pricing/official-prices-2026-10-25.md`).
+
+## FA-020 — Rotate the credentials shared for live testing
+
+For the live QA you shared the member login, the owner (manager) login and a member API key.
+They were kept only in 0600 files in the session's scratch directory and never written to the
+repository, logs or the request log, but they did pass through the chat. When testing is over:
+change both passwords, revoke the QA key (Keys → revoke) and issue a new one if the member still
+needs it. Every change the QA made as the owner is listed in
+`docs/qa/2026-10-25-live/04-owner-changes.jsonl`, all of them temporary and already removed.
+
+## FA-021 — Published Aegis API keys and the seed.sql platform admin
+
+A review of the legacy scripts (release-2 track G) found real Aegis API keys committed to
+`scripts/test_live_pii.py` (commits 09217dd and 5c18463 — the second "rotated in" a new key and
+sent it over plain HTTP to the office server) and `scripts/generate_rich_traffic.py` (5730adf),
+plus the development key and the platform admin `dev@aegis.local` (is_admin, password written in
+the file) that `scripts/seed.sql` creates — and the office-server runbook told operators to run
+seed.sql (applied 2026-10-12). Deleting files does not remove them from git history on
+`origin` and `github`.
+
+The next release ships migration `0030_revoke_published_credentials.sql` (decision D-022): it
+revokes every key whose stored hash matches one of the nine `aegis_sk_` tokens found anywhere in
+history (computed locally; no key value is in the repository) and disables `dev@aegis.local`
+only while its password is still the published one. What you still need to do:
+
+1. After the deploy, in the dashboard's request log / analytics, look for traffic on keys named
+   `development` or created by the legacy scripts that you did not send (or ask me to query it).
+2. Anything that used those keys (a cron job, a test script on the office server) needs a new
+   key from the dashboard.
+3. If you rely on `dev@aegis.local` on any deployment, give it a real password first (the
+   migration leaves an account with a changed password alone).
+
+## FA-022 — Rotate the git credentials embedded in remote URLs
+
+This machine's `.git/config` stores the GitHub remote with an embedded access token and the
+GitLab remote with an embedded password/token, in plain text. A command in the 2026-10-25 QA
+session printed the remote list, so both values are in that session's transcript. Revoke both
+(GitHub → Settings → Developer settings → tokens; GitLab → Preferences → Access tokens / change
+the password), then set the remotes back to plain URLs (`git remote set-url origin
+https://git.aitglobalindia.com/neel.shah/Aegis.git`, the same for `github`) and use a credential
+helper (`git config --global credential.helper osxkeychain`) so tokens are never stored in the
+URL again.

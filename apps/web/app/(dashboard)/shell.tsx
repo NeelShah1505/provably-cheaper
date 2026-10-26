@@ -12,6 +12,7 @@ import {
 } from "@/lib/api";
 import { AegisLogo } from "@/components/ui";
 import { AuthProvider, canManageKeysForRole, canWriteForRole } from "@/lib/auth-context";
+import { describeLoadFailure } from "@/lib/load-failure";
 import { OnboardingTour } from "@/components/onboarding-tour";
 
 interface NavItem {
@@ -89,6 +90,8 @@ export default function DashboardShell({
   const [state, setState] = useState<"loading" | "ready" | "error">("loading");
   const [message, setMessage] = useState<string | null>(null);
   const [showTour, setShowTour] = useState(false);
+  // Bumped by "Try again" on the error card: re-asks for the session without a reload.
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -121,18 +124,14 @@ export default function DashboardShell({
           router.replace("/login");
           return;
         }
-        setMessage(
-          caught instanceof ApiError
-            ? caught.message
-            : "Could not reach the Aegis API. Is the gateway running on port 8080?",
-        );
+        setMessage(describeLoadFailure(caught, "Your session could not be checked.").message);
         setState("error");
       });
 
     return () => {
       cancelled = true;
     };
-  }, [router]);
+  }, [router, attempt]);
 
   const isOrgAdmin = role === "owner" || role === "admin";
   const visibleNav = NAV.map((group) => ({
@@ -168,42 +167,65 @@ export default function DashboardShell({
   if (state === "loading") {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[var(--color-bg)]">
-        <div className="flex items-center gap-2 text-xs font-bold text-[var(--color-paper-on-desk)]">
-          <span className="flex h-2 w-2 rounded-full bg-[var(--color-accent)] animate-pulse" />
-          Loading dashboard session…
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center gap-2 text-xs font-bold text-[var(--color-paper-on-desk)]"
+        >
+          <span
+            aria-hidden="true"
+            className="flex h-2 w-2 rounded-full bg-[var(--color-accent)] motion-safe:animate-pulse"
+          />
+          Loading your dashboard…
         </div>
       </div>
     );
   }
 
+  // Nothing below can render without the session, so this is the whole page. It used to
+  // print "API Connection Notice" and a `cargo run` command to every customer whenever the
+  // gateway was down - a developer hint on the production dashboard. The command is now a
+  // development-only aside; everyone gets a plain sentence and a retry that re-asks
+  // without reloading the page.
   if (state === "error") {
     return (
-      <div className="flex min-h-screen items-center justify-center px-6 bg-[var(--color-bg)]">
-        <div className="rounded-2xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] max-w-md p-6 shadow-[4px_4px_0_var(--shadow-color)]">
-          <div className="flex items-center gap-2 text-[var(--color-amber)] mb-2">
-            <svg className="w-5 h-5" viewBox="0 0 20 20" fill="currentColor">
-              <path fillRule="evenodd" d="M8.257 3.099c.765-1.36 2.722-1.36 3.486 0l5.58 9.92c.75 1.334-.213 2.98-1.742 2.98H4.42c-1.53 0-2.493-1.646-1.743-2.98l5.58-9.92zM11 13a1 1 0 11-2 0 1 1 0 012 0zm-1-8a1 1 0 00-1 1v3a1 1 0 002 0V6a1 1 0 00-1-1z" clipRule="evenodd" />
-            </svg>
+      <main className="flex min-h-screen items-center justify-center bg-[var(--color-bg)] px-4">
+        <div
+          role="alert"
+          className="w-full max-w-md rounded-2xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] p-6 shadow-[4px_4px_0_var(--shadow-color)]"
+        >
+          <div className="mb-2 flex items-center gap-2">
+            <AegisLogo className="h-5 w-5 shrink-0 text-[var(--color-accent)]" />
             <h1 className="font-serif text-base font-semibold text-[var(--color-ink)]">
-              API Connection Notice
+              Your dashboard didn&rsquo;t load
             </h1>
           </div>
-          <p className="text-xs text-[var(--color-muted)] leading-relaxed font-medium">{message}</p>
-          <div className="mt-4 rounded-xl bg-[var(--color-surface2)] p-3 border border-[var(--color-ink)]">
-            <p className="text-[11px] text-[var(--color-ink)] font-mono font-bold">
-              cd apps/gateway &amp;&amp; cargo run --bin aegis-gateway
+          <p className="text-xs font-medium leading-relaxed text-[var(--color-muted)]">{message}</p>
+          {process.env.NODE_ENV === "development" && (
+            <p className="mt-3 rounded-xl border border-[var(--color-line)] bg-[var(--color-surface2)] p-3 font-mono text-[11px] text-[var(--color-ink)]">
+              Local development: start the gateway with cd apps/gateway &amp;&amp; cargo run
             </p>
-          </div>
-          <div className="mt-4 flex justify-end">
-            <button
-              onClick={() => window.location.reload()}
-              className="rounded-xl bg-[var(--color-accent)] px-4 py-2 text-xs font-bold text-[var(--color-surface)] shadow-[2px_2px_0_var(--shadow-color)] hover:bg-[var(--color-accent-dark)]"
+          )}
+          <div className="mt-4 flex flex-wrap justify-end gap-2">
+            <Link
+              href="/login"
+              className="inline-flex items-center justify-center rounded-xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] px-4 py-2 text-xs font-bold text-[var(--color-ink)] hover:bg-[var(--color-surface2)]"
             >
-              Retry Connection
+              Sign in again
+            </Link>
+            <button
+              type="button"
+              onClick={() => {
+                setState("loading");
+                setAttempt((n) => n + 1);
+              }}
+              className="inline-flex items-center justify-center rounded-xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-ink)] px-4 py-2 text-xs font-bold text-[var(--color-surface)] shadow-[2px_2px_0_var(--shadow-color)]"
+            >
+              Try again
             </button>
           </div>
         </div>
-      </div>
+      </main>
     );
   }
 
@@ -274,7 +296,7 @@ export default function DashboardShell({
                   <span
                     className={`shrink-0 font-mono text-[9px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full border ${
                       org.plan === "enterprise"
-                        ? "bg-[var(--color-accent)] text-white border-[var(--color-accent-dark)]"
+                        ? "bg-[var(--color-accent)] text-[var(--color-surface)] border-[var(--color-accent-dark)]"
                         : org.plan === "team"
                           ? "bg-[var(--color-amber-bg)] text-[var(--color-amber)] border-[var(--color-amber)]"
                           : org.plan === "pro"

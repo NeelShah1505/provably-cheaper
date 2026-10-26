@@ -18,8 +18,10 @@
 //! repository without first standing up PostgreSQL. Column mapping is covered by the
 //! integration tests instead.
 
+use crate::crypto::{KeyScope, MasterKeys};
 use crate::error::{AegisError, Result};
 use crate::money::MicroCents;
+use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
@@ -836,58 +838,373 @@ pub async fn find_org(pool: &PgPool, org_id: Uuid) -> Result<Option<Organization
     .map_err(AegisError::Database)
 }
 
-/// Organisation-specific email settings stored in `organizations.settings -> 'email'`.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+// ---------------------------------------------------------------------------
+// Organisation email settings (audit A-056)
+//
+// An organisation can send its invitations and alerts through its own SMTP server or
+// Resend account. The credentials live inside the `organizations.settings` JSON document,
+// not in a column of their own, and until A-056 they sat there in plaintext: outside the
+// master key, outside the rotation tool, readable from any database dump. They are now
+// sealed under the organisation's HKDF tenant key.
+//
+// Unlike every other encrypted value in this file, these two are sealed and opened here
+// rather than by the caller. They are fields of a JSON document, so the place that
+// document is (de)serialized is the one place a secret could slip back out in plaintext,
+// and the lazy upgrade of a legacy plaintext value has to compare-and-swap against the
+// exact document the read found.
+// ---------------------------------------------------------------------------
+
+/// The one sealing scheme so far: see [`StoredEmailSecret`].
+pub const EMAIL_SECRET_SCHEME: u8 = 1;
+
+/// One SMTP password or Resend API key, as `organizations.settings -> 'email'` stores it.
+///
+/// The JSON type tells the forms apart, so a value is only ever one of them:
+///
+/// * `{"v": 1, "ciphertext": "<base64>"}`: sealed. AES-256-GCM under the organisation's
+///   HKDF tenant key ([`KeyScope::Tenant`]), `base64(nonce || ciphertext || tag)`.
+/// * `"…"`: the secret itself, as every gateway before A-056 wrote it. Read so it keeps
+///   working and gets sealed, and never written: serializing one is an error, so no code
+///   path can put plaintext back.
+/// * anything else: a value this build cannot interpret. Never decrypted, never rewritten
+///   unless an admin replaces it; the rotation tool lists it as unreadable.
+#[derive(Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum StoredEmailSecret {
+    Sealed { v: u8, ciphertext: String },
+    Plaintext(String),
+    Unrecognised(serde_json::Value),
+}
+
+impl StoredEmailSecret {
+    /// Seal `secret` for organisation `org_id` (its UUID string) under the current
+    /// master key.
+    pub fn seal(keys: MasterKeys<'_>, org_id: &str, secret: &[u8]) -> Result<StoredEmailSecret> {
+        let blob = keys.encrypt(KeyScope::Tenant(org_id), secret)?;
+        Ok(StoredEmailSecret::Sealed {
+            v: EMAIL_SECRET_SCHEME,
+            ciphertext: base64::engine::general_purpose::STANDARD.encode(blob),
+        })
+    }
+
+    /// The `nonce || ciphertext || tag` of a value sealed in a scheme this build knows.
+    /// `None` for plaintext, an unknown scheme or malformed base64.
+    pub fn sealed_blob(&self) -> Option<Vec<u8>> {
+        match self {
+            StoredEmailSecret::Sealed {
+                v: EMAIL_SECRET_SCHEME,
+                ciphertext,
+            } => base64::engine::general_purpose::STANDARD
+                .decode(ciphertext)
+                .ok(),
+            _ => None,
+        }
+    }
+
+    /// The secret of a value a pre-A-056 gateway stored in plaintext.
+    pub fn plaintext(&self) -> Option<&str> {
+        match self {
+            StoredEmailSecret::Plaintext(secret) => Some(secret),
+            _ => None,
+        }
+    }
+
+    /// The secret, when it can be read: a plaintext value as it is, a sealed one
+    /// decrypted with any configured master key. `None` for anything else, including a
+    /// value that is not UTF-8 (no writer produces one).
+    pub fn open(&self, keys: MasterKeys<'_>, org_id: &str) -> Option<String> {
+        if let Some(secret) = self.plaintext() {
+            return Some(secret.to_string());
+        }
+        let opened = keys
+            .decrypt(KeyScope::Tenant(org_id), &self.sealed_blob()?)
+            .ok()?;
+        String::from_utf8(opened).ok()
+    }
+
+    /// Parse one value from the JSON text of `settings -> 'email' -> <field>`, which is
+    /// what the rotation walk reads ([`encrypted_values_after`]).
+    pub fn from_json(bytes: &[u8]) -> Option<StoredEmailSecret> {
+        serde_json::from_slice(bytes).ok()
+    }
+
+    /// The JSON text to store, the inverse of [`StoredEmailSecret::from_json`]. Fails for
+    /// a plaintext value.
+    pub fn to_json(&self) -> Result<Vec<u8>> {
+        serde_json::to_vec(self)
+            .map_err(|e| AegisError::Internal(format!("email secret encode: {e}")))
+    }
+}
+
+impl Serialize for StoredEmailSecret {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::{Error as _, SerializeStruct as _};
+        match self {
+            StoredEmailSecret::Sealed { v, ciphertext } => {
+                let mut sealed = serializer.serialize_struct("StoredEmailSecret", 2)?;
+                sealed.serialize_field("v", v)?;
+                sealed.serialize_field("ciphertext", ciphertext)?;
+                sealed.end()
+            }
+            StoredEmailSecret::Unrecognised(value) => value.serialize(serializer),
+            // Fail safe (A-056): a write that would put a secret back in plaintext fails
+            // loudly instead. Every writer seals plaintext before it gets here.
+            StoredEmailSecret::Plaintext(_) => Err(S::Error::custom(
+                "an email secret must be sealed before it is stored (audit A-056)",
+            )),
+        }
+    }
+}
+
+impl std::fmt::Debug for StoredEmailSecret {
+    /// No secret and no ciphertext ever reaches a log line through a stray `{:?}`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoredEmailSecret::Sealed { v, .. } => f
+                .debug_struct("Sealed")
+                .field("v", v)
+                .finish_non_exhaustive(),
+            StoredEmailSecret::Plaintext(_) => f.write_str("Plaintext(<redacted>)"),
+            StoredEmailSecret::Unrecognised(_) => f.write_str("Unrecognised(..)"),
+        }
+    }
+}
+
+/// `organizations.settings -> 'email'`, exactly as stored.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct StoredEmailSettings {
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    smtp_host: Option<String>,
+    #[serde(default)]
+    smtp_port: Option<u16>,
+    #[serde(default)]
+    smtp_username: Option<String>,
+    #[serde(default)]
+    smtp_password: Option<StoredEmailSecret>,
+    #[serde(default)]
+    smtp_secure: Option<String>,
+    #[serde(default)]
+    from_email: Option<String>,
+    #[serde(default)]
+    resend_api_key: Option<StoredEmailSecret>,
+}
+
+impl StoredEmailSettings {
+    fn holds_plaintext(&self) -> bool {
+        [&self.smtp_password, &self.resend_api_key]
+            .into_iter()
+            .any(|secret| matches!(secret, Some(StoredEmailSecret::Plaintext(_))))
+    }
+
+    /// The same document with every plaintext secret sealed.
+    fn sealed(mut self, keys: MasterKeys<'_>, org_id: &str) -> Result<StoredEmailSettings> {
+        for secret in [&mut self.smtp_password, &mut self.resend_api_key] {
+            if let Some(StoredEmailSecret::Plaintext(plaintext)) = secret {
+                let sealed = StoredEmailSecret::seal(keys, org_id, plaintext.as_bytes())?;
+                *secret = Some(sealed);
+            }
+        }
+        Ok(self)
+    }
+
+    /// The settings with every secret opened. One that cannot be opened reads as not
+    /// configured, with a warning naming the organisation and the field, never the value:
+    /// mail then falls back to the deployment's own provider instead of failing, the
+    /// dashboard asks for the secret again, and the rotation tool lists the row.
+    fn opened(&self, keys: MasterKeys<'_>, org_id: Uuid) -> OrgEmailSettings {
+        let org = org_id.to_string();
+        let open = |field: &'static str, secret: &Option<StoredEmailSecret>| {
+            let opened = secret.as_ref()?.open(keys, &org);
+            if opened.is_none() {
+                tracing::warn!(
+                    %org_id,
+                    field,
+                    "organisation email secret could not be decrypted; treating it as not configured"
+                );
+            }
+            opened
+        };
+        OrgEmailSettings {
+            provider: self.provider.clone(),
+            smtp_host: self.smtp_host.clone(),
+            smtp_port: self.smtp_port,
+            smtp_username: self.smtp_username.clone(),
+            smtp_password: open("smtp_password", &self.smtp_password),
+            smtp_secure: self.smtp_secure.clone(),
+            from_email: self.from_email.clone(),
+            resend_api_key: open("resend_api_key", &self.resend_api_key),
+        }
+    }
+}
+
+/// An organisation's email-delivery settings with the secrets opened: what sending mail
+/// needs, and nothing a client may ever see.
+///
+/// Neither `Serialize` nor `Deserialize`, on purpose (A-056): a decrypted SMTP password or
+/// Resend key cannot be written into an API response or back into the database by
+/// accident. The dashboard is told only whether each secret is configured.
+#[derive(Clone, Default)]
 pub struct OrgEmailSettings {
-    #[serde(default)]
     pub provider: Option<String>,
-    #[serde(default)]
     pub smtp_host: Option<String>,
-    #[serde(default)]
     pub smtp_port: Option<u16>,
-    #[serde(default)]
     pub smtp_username: Option<String>,
-    #[serde(default)]
     pub smtp_password: Option<String>,
-    #[serde(default)]
     pub smtp_secure: Option<String>,
-    #[serde(default)]
     pub from_email: Option<String>,
-    #[serde(default)]
     pub resend_api_key: Option<String>,
 }
 
-/// Retrieve the organisation's email settings if configured in database.
+impl std::fmt::Debug for OrgEmailSettings {
+    /// The secrets are reported as present or absent, never printed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OrgEmailSettings")
+            .field("provider", &self.provider)
+            .field("smtp_host", &self.smtp_host)
+            .field("smtp_port", &self.smtp_port)
+            .field("smtp_username", &self.smtp_username)
+            .field("smtp_password_set", &self.smtp_password.is_some())
+            .field("smtp_secure", &self.smtp_secure)
+            .field("from_email", &self.from_email)
+            .field("resend_api_key_set", &self.resend_api_key.is_some())
+            .finish()
+    }
+}
+
+/// An organisation's email settings, secrets decrypted, or `None` when it has saved none.
+///
+/// A secret still in plaintext (stored before A-056) is used as it is and sealed in place
+/// on the way through: a compare-and-swap against the exact document read, so a save that
+/// lands in between is never overwritten. That write is best effort. If it fails the
+/// settings are still returned and the next read tries again, and
+/// `aegis-gateway rotate-master-key --apply` seals any that remain.
 pub async fn get_org_email_settings(
     pool: &PgPool,
+    keys: MasterKeys<'_>,
     org_id: Uuid,
 ) -> Result<Option<OrgEmailSettings>> {
     // `Option` inside the tuple: an organisation that never saved email settings has no
-    // `email` key, which is SQL NULL here. Decoding that into a bare JSON value failed, so
-    // the owner's Settings and Team pages got a 500 on the live deployment (LQ-017).
+    // `email` key at all, which is SQL NULL here. Decoding that into a bare JSON value
+    // failed, so the owner's Settings and Team pages got a 500 on the live deployment
+    // (LQ-017), and with it the dashboard's first save.
     let row: Option<(Option<serde_json::Value>,)> =
         sqlx::query_as("SELECT settings->'email' FROM organizations WHERE id = $1")
             .bind(org_id)
             .fetch_optional(pool)
             .await
             .map_err(AegisError::Database)?;
+    let Some(document) = row
+        .and_then(|(document,)| document)
+        .filter(|d| !d.is_null())
+    else {
+        return Ok(None);
+    };
 
-    match row.and_then(|(v,)| v).filter(|v| !v.is_null()) {
-        Some(val) => serde_json::from_value(val)
-            .map(Some)
-            .map_err(|e| AegisError::Internal(format!("failed to parse email settings: {e}"))),
-        None => Ok(None),
+    let stored: StoredEmailSettings = serde_json::from_value(document.clone())
+        .map_err(|e| AegisError::Internal(format!("failed to parse email settings: {e}")))?;
+    let settings = stored.opened(keys, org_id);
+
+    if stored.holds_plaintext() {
+        if let Err(error) =
+            seal_plaintext_email_settings(pool, keys, org_id, &document, stored).await
+        {
+            tracing::warn!(
+                %org_id,
+                error = %error,
+                "could not seal a plaintext organisation email secret; the next read retries"
+            );
+        }
     }
+    Ok(Some(settings))
 }
 
-/// Save the organisation's email settings into `organizations.settings -> 'email'`.
+/// Re-store `stored` (as read in `document`) with its plaintext secrets sealed, only while
+/// the organisation still holds exactly `document`.
+async fn seal_plaintext_email_settings(
+    pool: &PgPool,
+    keys: MasterKeys<'_>,
+    org_id: Uuid,
+    document: &serde_json::Value,
+    stored: StoredEmailSettings,
+) -> Result<()> {
+    let sealed = stored.sealed(keys, &org_id.to_string())?;
+    let sealed = serde_json::to_value(&sealed)
+        .map_err(|e| AegisError::Internal(format!("email settings encode: {e}")))?;
+    sqlx::query(
+        "UPDATE organizations
+         SET settings = jsonb_set(settings, '{email}', $3::jsonb, true), updated_at = NOW()
+         WHERE id = $1 AND settings->'email' = $2::jsonb",
+    )
+    .bind(org_id)
+    .bind(document)
+    .bind(sealed)
+    .execute(pool)
+    .await
+    .map(|_| ())
+    .map_err(AegisError::Database)
+}
+
+/// Save an organisation's email settings, every secret sealed under its HKDF tenant key.
+///
+/// `smtp_password` and `resend_api_key` replace the stored secret when `Some`. When `None`
+/// they keep whatever is stored exactly as it is, because the dashboard is never sent a
+/// secret and so has none to send back. The one exception is a plaintext value left by a
+/// pre-A-056 gateway, which is sealed on the way through. Nothing in this function can
+/// store a secret in plaintext ([`StoredEmailSecret`]'s `Serialize` refuses).
+///
+/// The read and the write share one transaction with the row locked, so two saves cannot
+/// interleave and drop a secret the other has just set.
 pub async fn save_org_email_settings(
     pool: &PgPool,
+    keys: MasterKeys<'_>,
     org_id: Uuid,
     settings: &OrgEmailSettings,
 ) -> Result<()> {
-    let json_val = serde_json::to_value(settings)
-        .map_err(|e| AegisError::BadRequest(format!("invalid email settings json: {e}")))?;
+    let org = org_id.to_string();
+    let mut tx = pool.begin().await.map_err(AegisError::Database)?;
+
+    let row: Option<(Option<serde_json::Value>,)> =
+        sqlx::query_as("SELECT settings->'email' FROM organizations WHERE id = $1 FOR UPDATE")
+            .bind(org_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(AegisError::Database)?;
+    let Some((existing,)) = row else {
+        return Err(AegisError::NotFound("organisation not found".into()));
+    };
+    // A document this build cannot parse is replaced rather than blocking every save: the
+    // admin is setting the values explicitly.
+    let existing: StoredEmailSettings = match existing.filter(|d| !d.is_null()) {
+        Some(document) => serde_json::from_value(document).unwrap_or_else(|error| {
+            tracing::warn!(%org_id, error = %error, "replacing unparseable email settings");
+            StoredEmailSettings::default()
+        }),
+        None => StoredEmailSettings::default(),
+    };
+
+    let merge = |replacement: &Option<String>, current: Option<StoredEmailSecret>| match replacement
+    {
+        Some(secret) => StoredEmailSecret::seal(keys, &org, secret.as_bytes()).map(Some),
+        None => Ok(current),
+    };
+    let stored = StoredEmailSettings {
+        provider: settings.provider.clone(),
+        smtp_host: settings.smtp_host.clone(),
+        smtp_port: settings.smtp_port,
+        smtp_username: settings.smtp_username.clone(),
+        smtp_password: merge(&settings.smtp_password, existing.smtp_password)?,
+        smtp_secure: settings.smtp_secure.clone(),
+        from_email: settings.from_email.clone(),
+        resend_api_key: merge(&settings.resend_api_key, existing.resend_api_key)?,
+    }
+    .sealed(keys, &org)?;
+    let document = serde_json::to_value(&stored)
+        .map_err(|e| AegisError::Internal(format!("email settings encode: {e}")))?;
 
     sqlx::query(
         "UPDATE organizations
@@ -895,12 +1212,13 @@ pub async fn save_org_email_settings(
              updated_at = NOW()
          WHERE id = $2",
     )
-    .bind(json_val)
+    .bind(document)
     .bind(org_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
-    .map(|_| ())
-    .map_err(AegisError::Database)
+    .map_err(AegisError::Database)?;
+
+    tx.commit().await.map_err(AegisError::Database)
 }
 
 /// Every organisation id, nothing else.
@@ -1178,10 +1496,14 @@ pub async fn remove_member(pool: &PgPool, org_id: Uuid, user_id: Uuid) -> Result
 /// the purge and survive — "off" would no longer mean nothing recoverable is kept. Reading
 /// the setting here `FOR SHARE` queues the insert behind [`set_allow_key_reveal`]'s
 /// row lock: it either commits before the purge (which then removes it) or re-reads the
-/// committed `false` and stores no copy.
+/// committed `false` and stores no copy. A caller that reports whether a copy was kept
+/// (the warning, the audit line) therefore reads it from the returned row, never from what
+/// it passed in.
+///
+/// Takes any executor, so the insert can also run inside a caller's transaction.
 #[allow(clippy::too_many_arguments)]
-pub async fn create_api_key(
-    pool: &PgPool,
+pub async fn create_api_key<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
     org_id: Uuid,
     created_by: Option<Uuid>,
     name: &str,
@@ -1226,7 +1548,7 @@ pub async fn create_api_key(
     // Bound explicitly, NULL without a copy: the column's default (1, legacy) exists only
     // for gateways still running pre-0025 code during a rolling deploy.
     .bind(encrypted_key.map(|_| KeyCopyScheme::Tenant.as_i16()))
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await
     .map_err(AegisError::Database)
 }
@@ -1327,7 +1649,17 @@ pub async fn count_api_key_copies(pool: &PgPool, org_id: Uuid) -> Result<i64> {
 /// The organisation row is updated *before* the purge on purpose: its row lock, held to
 /// commit, is what [`create_api_key`] queues behind, so no key minted concurrently can slip
 /// a copy in after the purge has run.
-pub async fn set_allow_key_reveal(pool: &PgPool, org_id: Uuid, allow: bool) -> Result<u64> {
+///
+/// The change is audited in the same transaction (`org.key_reveal_enabled` /
+/// `org.key_reveal_disabled`, by `actor`), not afterwards on a best-effort basis: if the
+/// audit row cannot be written, the setting does not change. Turning reveal on decides
+/// whether any key in the organisation can be read back, so it must never go unrecorded.
+pub async fn set_allow_key_reveal(
+    pool: &PgPool,
+    org_id: Uuid,
+    allow: bool,
+    actor: Option<Uuid>,
+) -> Result<u64> {
     let mut tx = pool.begin().await.map_err(AegisError::Database)?;
 
     sqlx::query("UPDATE organizations SET allow_key_reveal = $2, updated_at = NOW() WHERE id = $1")
@@ -1350,6 +1682,24 @@ pub async fn set_allow_key_reveal(pool: &PgPool, org_id: Uuid, allow: bool) -> R
         .map_err(AegisError::Database)?
         .rows_affected()
     };
+
+    write_audit_log(
+        &mut *tx,
+        org_id,
+        actor,
+        if allow {
+            "org.key_reveal_enabled"
+        } else {
+            "org.key_reveal_disabled"
+        },
+        "organization",
+        Some(org_id),
+        Some(serde_json::json!({
+            "allow_key_reveal": allow,
+            "purged_key_copies": purged,
+        })),
+    )
+    .await?;
 
     tx.commit().await.map_err(AegisError::Database)?;
     Ok(purged)
@@ -1715,16 +2065,29 @@ pub async fn create_credential(
     .await
     .map_err(AegisError::Database)?;
 
+    // A provider listing speaks for the key it came from; a new key may reach other models
+    // (engine::reachability). The next credential test records the new key's listing.
+    sqlx::query("DELETE FROM provider_model_discovery WHERE org_id = $1 AND provider = $2")
+        .bind(org_id)
+        .bind(provider)
+        .execute(&mut *tx)
+        .await
+        .map_err(AegisError::Database)?;
+
     tx.commit().await.map_err(AegisError::Database)?;
     Ok(credential)
 }
 
 /// List an organisation's credentials. Ciphertext is present but never serialized.
+///
+/// Oldest first within a provider, `id` breaking a tie: dispatch spends the first
+/// (`openai_compat::dispatch_credential`), and the provider-health sweep and
+/// [`refresh_dispatch_key_listing`] must agree with it on which key that is.
 pub async fn list_credentials(pool: &PgPool, org_id: Uuid) -> Result<Vec<ProviderCredential>> {
     sqlx::query_as::<_, ProviderCredential>(
         "SELECT id, org_id, provider, encrypted_key, key_hint, base_url, label,
                 is_default, last_tested_at, last_test_ok, created_at
-         FROM provider_credentials WHERE org_id = $1 ORDER BY provider, created_at",
+         FROM provider_credentials WHERE org_id = $1 ORDER BY provider, created_at, id",
     )
     .bind(org_id)
     .fetch_all(pool)
@@ -1777,15 +2140,28 @@ pub async fn find_credential(
     .map_err(AegisError::Database)
 }
 
-/// Delete a credential.
+/// Delete a credential, and the provider listing recorded for its provider: the listing
+/// spoke for a key that is gone (engine::reachability).
 pub async fn delete_credential(pool: &PgPool, org_id: Uuid, credential_id: Uuid) -> Result<bool> {
-    let result = sqlx::query("DELETE FROM provider_credentials WHERE id = $1 AND org_id = $2")
-        .bind(credential_id)
-        .bind(org_id)
-        .execute(pool)
-        .await
-        .map_err(AegisError::Database)?;
-    Ok(result.rows_affected() > 0)
+    let mut tx = pool.begin().await.map_err(AegisError::Database)?;
+    let provider: Option<String> = sqlx::query_scalar(
+        "DELETE FROM provider_credentials WHERE id = $1 AND org_id = $2 RETURNING provider",
+    )
+    .bind(credential_id)
+    .bind(org_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(AegisError::Database)?;
+    if let Some(provider) = &provider {
+        sqlx::query("DELETE FROM provider_model_discovery WHERE org_id = $1 AND provider = $2")
+            .bind(org_id)
+            .bind(provider)
+            .execute(&mut *tx)
+            .await
+            .map_err(AegisError::Database)?;
+    }
+    tx.commit().await.map_err(AegisError::Database)?;
+    Ok(provider.is_some())
 }
 
 /// Every provider credential in the system, for the periodic health sweep.
@@ -1797,12 +2173,15 @@ pub async fn delete_credential(pool: &PgPool, org_id: Uuid, credential_id: Uuid)
 /// derived from this ever reaches a customer response — the sweep writes each result back
 /// against that credential's own row, and the read path
 /// ([`provider_health_summary`]) *is* org-scoped.
+///
+/// In [`list_credentials`]'s order within each organisation, so the first row for an
+/// (organisation, provider) is the key dispatch spends, whose listing the sweep refreshes.
 pub async fn list_credentials_for_health_sweep(pool: &PgPool) -> Result<Vec<ProviderCredential>> {
     sqlx::query_as::<_, ProviderCredential>(
         "SELECT id, org_id, provider, encrypted_key, key_hint, base_url, label,
                 is_default, last_tested_at, last_test_ok, created_at
          FROM provider_credentials
-         ORDER BY org_id, provider",
+         ORDER BY org_id, provider, created_at, id",
     )
     .fetch_all(pool)
     .await
@@ -2974,8 +3353,11 @@ pub async fn upsert_daily_aggregate(
 /// Failures are returned but callers generally log and continue: an audit write must not
 /// undo the action it describes, and a gap is recoverable while a rolled-back key
 /// rotation is not.
-pub async fn write_audit_log(
-    pool: &PgPool,
+///
+/// Takes any executor, so a change that must never go unrecorded can write its audit row
+/// inside its own transaction (`set_allow_key_reveal`): both commit, or neither does.
+pub async fn write_audit_log<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
     org_id: Uuid,
     user_id: Option<Uuid>,
     action: &str,
@@ -2994,7 +3376,7 @@ pub async fn write_audit_log(
     .bind(resource_type)
     .bind(resource_id)
     .bind(metadata)
-    .execute(pool)
+    .execute(executor)
     .await
     .map(|_| ())
     .map_err(AegisError::Database)
@@ -3123,13 +3505,21 @@ impl Default for PricingRow {
     }
 }
 
-/// Load every current pricing row, active or not.
+/// Load the current pricing table: every model's current row, **inactive ones included**.
 ///
-/// An inactive model must stay *priced*: a historical usage record, or an explicit
-/// request for a model some accounts can still reach, is billed at its real price, while
-/// the router never selects it ([`crate::metering::pricing::PricingTable::all`] skips
-/// inactive rows). Filtering inactive rows out here made a deactivated model unknown — an
-/// unpriced passthrough metered at $0 — and let the seed union revive it (audit A-029).
+/// An inactive model must stay *priced*. Inactive rows used to be filtered out here; a
+/// deactivated model then had no price at all, the router passes an unpriced model
+/// straight through, and an explicit request for one the provider still answers was
+/// served and metered at $0 (pricing audit PQ-003, audit A-029), while the seed union
+/// revived it. The in-memory table keeps inactive models out of every routing candidate
+/// set and out of the catalogue ([`crate::metering::pricing::PricingTable::all`] skips
+/// them); it only needs them to price.
+///
+/// A "discovered, unpriced" row is not a price at all
+/// ([`crate::engine::reachability::DISCOVERED_UNPRICED`]): it records that a provider
+/// listed an id nobody has priced, for the admin console. Loading it would make that id
+/// billable at $0 and look known to the router, so it is skipped here and the id behaves
+/// like any other unknown model until a verified price supersedes the row.
 pub async fn load_pricing(pool: &PgPool) -> Result<Vec<PricingRow>> {
     sqlx::query_as::<_, PricingRow>(concat!(
         "SELECT model_id, provider, display_name, tier, input_cost_per_mtok_mc, ",
@@ -3138,8 +3528,12 @@ pub async fn load_pricing(pool: &PgPool) -> Result<Vec<PricingRow>> {
         "       long_context_threshold_tokens, long_context_input_per_mtok_mc, ",
         "       long_context_output_per_mtok_mc ",
         "FROM model_pricing ",
-        "WHERE effective_to IS NULL ",
+        "WHERE effective_to IS NULL AND source NOT LIKE $1 ",
         "ORDER BY model_id",
+    ))
+    .bind(format!(
+        "{}%",
+        crate::engine::reachability::DISCOVERED_UNPRICED
     ))
     .fetch_all(pool)
     .await
@@ -3188,26 +3582,37 @@ pub async fn upsert_pricing(pool: &PgPool, row: &PricingRow) -> Result<()> {
     tx.commit().await.map_err(AegisError::Database)
 }
 
-/// Batch upsert discovered models into model_pricing, ensuring new models are persisted and active.
+/// Insert the models a credential test discovered; returns how many rows were new.
+///
+/// A model that already has a current row is left exactly as it is. On conflict this used
+/// to set `is_active = true` and overwrite the capability flags with
+/// `management::infer_model_pricing_row`'s guesses from the model's name, so every
+/// credential test re-activated rows a migration had retired (0026's Gemini 2.5, 0028's
+/// shut-down OpenAI models) and undid verified flags — vision off on GPT-4.1, Claude Haiku
+/// 5.5 and Fable 5.1, tools off on GPT-5 nano — after which vision and tool requests could
+/// no longer route to those models (pricing audit PQ-015). An existing row records a
+/// decision a migration, an operator or a price sheet made; a model's name is not better
+/// information.
+///
+/// Every pricing column is written, cache rates and the long-context band included: a new
+/// row for a dated snapshot carries its model's verified rates
+/// (`management::discovered_model_row`), and an `INSERT` naming fewer columns would reset
+/// them to "no discount, no band".
 pub async fn batch_upsert_discovered_models(pool: &PgPool, models: &[PricingRow]) -> Result<usize> {
     if models.is_empty() {
         return Ok(0);
     }
-    let mut count = 0;
+    let mut inserted = 0;
     for row in models {
         let res = sqlx::query(
             "INSERT INTO model_pricing
                 (model_id, provider, display_name, tier, input_cost_per_mtok_mc,
                  output_cost_per_mtok_mc, context_window, supports_tools, supports_vision,
-                 supports_chat, is_active, source)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-             ON CONFLICT (model_id) WHERE effective_to IS NULL DO UPDATE SET
-                 -- is_active is deliberately left alone: discovery finding a model in a
-                 -- provider's list must not undo an operator's or a migration's decision to
-                 -- stop routing to it (A-029; migration 0026 was undone this way).
-                 supports_chat = EXCLUDED.supports_chat,
-                 supports_tools = EXCLUDED.supports_tools,
-                 supports_vision = EXCLUDED.supports_vision",
+                 supports_chat, is_active, source, cache_read_bp, cache_write_bp,
+                 long_context_threshold_tokens, long_context_input_per_mtok_mc,
+                 long_context_output_per_mtok_mc)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+             ON CONFLICT (model_id) WHERE effective_to IS NULL DO NOTHING",
         )
         .bind(&row.model_id)
         .bind(&row.provider)
@@ -3221,14 +3626,180 @@ pub async fn batch_upsert_discovered_models(pool: &PgPool, models: &[PricingRow]
         .bind(row.supports_chat)
         .bind(row.is_active)
         .bind(&row.source)
+        .bind(row.cache_read_bp)
+        .bind(row.cache_write_bp)
+        .bind(row.long_context_threshold_tokens)
+        .bind(row.long_context_input_per_mtok_mc)
+        .bind(row.long_context_output_per_mtok_mc)
         .execute(pool)
         .await;
 
-        if res.is_ok() {
-            count += 1;
+        match res {
+            Ok(done) => inserted += done.rows_affected() as usize,
+            // One bad row (a CHECK constraint, an over-long id) must not stop the others.
+            Err(e) => tracing::warn!(
+                model = %row.model_id,
+                error = %e,
+                "a discovered model could not be recorded in model_pricing"
+            ),
         }
     }
-    Ok(count)
+    Ok(inserted)
+}
+
+/// A model a provider listed that has no price, as `GET /api/admin/pricing` shows it.
+#[derive(Debug, Clone, sqlx::FromRow, Serialize)]
+pub struct DiscoveredUnpricedModel {
+    pub model_id: String,
+    pub provider: String,
+    pub display_name: String,
+    pub supports_chat: bool,
+    pub discovered_at: DateTime<Utc>,
+}
+
+/// Current "discovered, unpriced" rows: ids a provider listed that the catalogue has no
+/// official price for, for an operator to price (`docs/runbooks/pricing-update.md`). At
+/// most `limit` rows from `offset`, by provider and id; [`count_discovered_unpriced_models`]
+/// gives the total. The listing used to return every row in one response, and a tenant's
+/// listings can add them (integration review, release 2).
+///
+/// Not tenant-scoped: `model_pricing` is the platform's price list, holding no
+/// organisation data, and these rows name only a provider's model ids.
+pub async fn list_discovered_unpriced_models(
+    pool: &PgPool,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<DiscoveredUnpricedModel>> {
+    sqlx::query_as::<_, DiscoveredUnpricedModel>(
+        "SELECT model_id, provider, display_name, supports_chat,
+                effective_from AS discovered_at
+         FROM model_pricing
+         WHERE effective_to IS NULL AND source LIKE $1
+         ORDER BY provider, model_id
+         LIMIT $2 OFFSET $3",
+    )
+    .bind(format!(
+        "{}%",
+        crate::engine::reachability::DISCOVERED_UNPRICED
+    ))
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await
+    .map_err(AegisError::Database)
+}
+
+/// How many current "discovered, unpriced" rows there are — for one provider, or all of
+/// them with `None`.
+pub async fn count_discovered_unpriced_models(
+    pool: &PgPool,
+    provider: Option<&str>,
+) -> Result<i64> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM model_pricing
+         WHERE effective_to IS NULL AND source LIKE $1
+           AND ($2::TEXT IS NULL OR provider = $2)",
+    )
+    .bind(format!(
+        "{}%",
+        crate::engine::reachability::DISCOVERED_UNPRICED
+    ))
+    .bind(provider)
+    .fetch_one(pool)
+    .await
+    .map_err(AegisError::Database)
+}
+
+/// Record what `provider`'s `/models` listed for this organisation's key, replacing the
+/// previous listing (`provider_model_discovery`, migration 0029).
+pub async fn record_provider_model_discovery(
+    pool: &PgPool,
+    org_id: Uuid,
+    provider: &str,
+    model_ids: &[String],
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO provider_model_discovery (org_id, provider, model_ids, discovered_at)
+         VALUES ($1, $2, $3, NOW())
+         ON CONFLICT (org_id, provider) DO UPDATE
+             SET model_ids = EXCLUDED.model_ids, discovered_at = EXCLUDED.discovered_at",
+    )
+    .bind(org_id)
+    .bind(provider)
+    .bind(model_ids)
+    .execute(pool)
+    .await
+    .map_err(AegisError::Database)?;
+    Ok(())
+}
+
+/// Refresh the listing a credential test recorded for `provider` with what its `/models`
+/// lists now for the key `credential_id`, but only while that key is still the one
+/// requests for the provider go out on (the oldest, [`list_credentials`]' order). For the
+/// provider-health sweep, which reads every credential first and lists them over minutes:
+/// a key deleted or superseded meanwhile must not leave its listing speaking for another
+/// key. It never creates a listing: an organisation that never ran a credential test is
+/// not narrowed by one, as before the sweep refreshed them. Returns whether it refreshed.
+pub async fn refresh_dispatch_key_listing(
+    pool: &PgPool,
+    org_id: Uuid,
+    credential_id: Uuid,
+    provider: &str,
+    model_ids: &[String],
+) -> Result<bool> {
+    let refreshed = sqlx::query(
+        "UPDATE provider_model_discovery SET model_ids = $3, discovered_at = NOW()
+         WHERE org_id = $1 AND provider = $2
+           AND $4 = (SELECT id FROM provider_credentials
+                     WHERE org_id = $1 AND provider = $2
+                     ORDER BY created_at, id LIMIT 1)",
+    )
+    .bind(org_id)
+    .bind(provider)
+    .bind(model_ids)
+    .bind(credential_id)
+    .execute(pool)
+    .await
+    .map_err(AegisError::Database)?
+    .rows_affected();
+    Ok(refreshed > 0)
+}
+
+/// Whether this organisation has a listing recorded for `provider`, of any age: exactly
+/// the rows [`refresh_dispatch_key_listing`] can refresh. The provider-health sweep asks
+/// for a key's `/models` body only when there is one.
+pub async fn has_provider_model_discovery(
+    pool: &PgPool,
+    org_id: Uuid,
+    provider: &str,
+) -> Result<bool> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM provider_model_discovery
+                        WHERE org_id = $1 AND provider = $2)",
+    )
+    .bind(org_id)
+    .bind(provider)
+    .fetch_one(pool)
+    .await
+    .map_err(AegisError::Database)
+}
+
+/// Every provider listing recorded for this organisation in the last
+/// [`crate::engine::reachability::LISTING_MAX_AGE_DAYS`]: (provider, native ids). An older
+/// one is no evidence of what the key can call now, so it restricts nothing.
+pub async fn list_provider_model_discovery(
+    pool: &PgPool,
+    org_id: Uuid,
+) -> Result<Vec<(String, Vec<String>)>> {
+    sqlx::query_as::<_, (String, Vec<String>)>(
+        "SELECT provider, model_ids FROM provider_model_discovery
+         WHERE org_id = $1 AND discovered_at > NOW() - make_interval(days => $2)",
+    )
+    .bind(org_id)
+    .bind(crate::engine::reachability::LISTING_MAX_AGE_DAYS)
+    .fetch_all(pool)
+    .await
+    .map_err(AegisError::Database)
 }
 
 /// Replace the entire `openrouter_pricing_reference` snapshot with `rows`.
@@ -3815,11 +4386,16 @@ pub enum EncryptedColumn {
     CapturedPrompt,
     /// `captured_content.response_encrypted` — per-tenant HKDF key (schema comment, 0001).
     CapturedResponse,
+    /// `organizations.settings -> 'email' -> 'smtp_password'` — per-tenant HKDF key, or
+    /// plaintext from before audit A-056. A JSON value; see [`StoredEmailSecret`].
+    OrgSmtpPassword,
+    /// `organizations.settings -> 'email' -> 'resend_api_key'` — likewise.
+    OrgResendApiKey,
 }
 
 impl EncryptedColumn {
     /// Every encrypted column, in the order a rotation walks them.
-    pub const ALL: [EncryptedColumn; 7] = [
+    pub const ALL: [EncryptedColumn; 9] = [
         EncryptedColumn::ProviderCredentialKey,
         EncryptedColumn::ApiKeyCopy,
         EncryptedColumn::SsoClientSecret,
@@ -3827,6 +4403,8 @@ impl EncryptedColumn {
         EncryptedColumn::DurableCacheResponse,
         EncryptedColumn::CapturedPrompt,
         EncryptedColumn::CapturedResponse,
+        EncryptedColumn::OrgSmtpPassword,
+        EncryptedColumn::OrgResendApiKey,
     ];
 
     /// `table.column`, for reports.
@@ -3839,20 +4417,48 @@ impl EncryptedColumn {
             EncryptedColumn::DurableCacheResponse => "cache_entries.encrypted_response",
             EncryptedColumn::CapturedPrompt => "captured_content.prompt_encrypted",
             EncryptedColumn::CapturedResponse => "captured_content.response_encrypted",
+            EncryptedColumn::OrgSmtpPassword => "organizations.settings.email.smtp_password",
+            EncryptedColumn::OrgResendApiKey => "organizations.settings.email.resend_api_key",
         }
+    }
+
+    /// True for a secret stored as a JSON value inside `organizations.settings` rather than
+    /// as `bytea`: [`EncryptedValue::ciphertext`] is then that value's JSON text, a
+    /// [`StoredEmailSecret`], not raw ciphertext.
+    pub fn holds_email_secret(self) -> bool {
+        matches!(
+            self,
+            EncryptedColumn::OrgSmtpPassword | EncryptedColumn::OrgResendApiKey
+        )
     }
 }
 
 /// One stored ciphertext, as the rotation walk sees it.
-#[derive(Debug, Clone, FromRow)]
+#[derive(Clone, FromRow)]
 pub struct EncryptedValue {
     pub id: Uuid,
     /// What the column's derived key is derived from: the row's org_id, or the user's own
     /// id for a TOTP secret. Unused for the global-key columns.
     pub owner_id: Uuid,
+    /// The stored bytes. For an organisation email secret
+    /// ([`EncryptedColumn::holds_email_secret`]) the JSON text of the stored value, which
+    /// can still be a plaintext secret from before audit A-056.
     pub ciphertext: Vec<u8>,
     /// `api_keys.encrypted_key_version`; NULL for every other column.
     pub scheme: Option<i16>,
+}
+
+impl std::fmt::Debug for EncryptedValue {
+    /// Ids and a length only: `ciphertext` can hold a legacy plaintext email secret, and
+    /// the rotation tool never prints a ciphertext either.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncryptedValue")
+            .field("id", &self.id)
+            .field("owner_id", &self.owner_id)
+            .field("ciphertext_len", &self.ciphertext.len())
+            .field("scheme", &self.scheme)
+            .finish()
+    }
 }
 
 /// The next batch of non-NULL ciphertexts in `column`, in primary-key order after `after`
@@ -3913,6 +4519,28 @@ pub async fn encrypted_values_after(
              WHERE response_encrypted IS NOT NULL AND ($1::uuid IS NULL OR id > $1)
              ORDER BY id LIMIT $2"
         }
+        // The JSON text of the value, whatever its form: sealed, plaintext (A-056), or
+        // something unrecognised that the walk must report rather than skip.
+        EncryptedColumn::OrgSmtpPassword => {
+            "SELECT id, id AS owner_id,
+                    convert_to((settings->'email'->'smtp_password')::text, 'UTF8') AS ciphertext,
+                    NULL::smallint AS scheme
+             FROM organizations
+             WHERE settings->'email'->'smtp_password' IS NOT NULL
+               AND settings->'email'->'smtp_password' <> 'null'::jsonb
+               AND ($1::uuid IS NULL OR id > $1)
+             ORDER BY id LIMIT $2"
+        }
+        EncryptedColumn::OrgResendApiKey => {
+            "SELECT id, id AS owner_id,
+                    convert_to((settings->'email'->'resend_api_key')::text, 'UTF8') AS ciphertext,
+                    NULL::smallint AS scheme
+             FROM organizations
+             WHERE settings->'email'->'resend_api_key' IS NOT NULL
+               AND settings->'email'->'resend_api_key' <> 'null'::jsonb
+               AND ($1::uuid IS NULL OR id > $1)
+             ORDER BY id LIMIT $2"
+        }
     };
     sqlx::query_as::<_, EncryptedValue>(sql)
         .bind(after)
@@ -3925,6 +4553,10 @@ pub async fn encrypted_values_after(
 /// Replace one stored ciphertext — compare-and-swap: only while the row still holds the
 /// exact ciphertext that was read, so a value the live gateway rewrote mid-rotation is
 /// never clobbered. `false` means it changed underneath (or is gone); a re-run sees it.
+///
+/// For an organisation email secret both `value.ciphertext` and `ciphertext` are JSON
+/// text ([`StoredEmailSecret`]), compared as `jsonb` so the swap matches exactly the value
+/// the walk read, plaintext or sealed.
 pub async fn replace_encrypted_value(
     conn: &mut sqlx::PgConnection,
     column: EncryptedColumn,
@@ -3960,6 +4592,21 @@ pub async fn replace_encrypted_value(
         EncryptedColumn::CapturedResponse => {
             "UPDATE captured_content SET response_encrypted = $4
              WHERE id = $1 AND org_id = $2 AND response_encrypted = $3"
+        }
+        // `owner_id` is the organisation's own id for these two.
+        EncryptedColumn::OrgSmtpPassword => {
+            "UPDATE organizations
+             SET settings = jsonb_set(settings, '{email,smtp_password}',
+                                      convert_from($4, 'UTF8')::jsonb)
+             WHERE id = $1 AND id = $2
+               AND settings->'email'->'smtp_password' = convert_from($3, 'UTF8')::jsonb"
+        }
+        EncryptedColumn::OrgResendApiKey => {
+            "UPDATE organizations
+             SET settings = jsonb_set(settings, '{email,resend_api_key}',
+                                      convert_from($4, 'UTF8')::jsonb)
+             WHERE id = $1 AND id = $2
+               AND settings->'email'->'resend_api_key' = convert_from($3, 'UTF8')::jsonb"
         }
     };
     let result = sqlx::query(sql)
@@ -4255,7 +4902,8 @@ mod tests {
         let names: std::collections::HashSet<&str> =
             EncryptedColumn::ALL.iter().map(|c| c.name()).collect();
         assert_eq!(names.len(), EncryptedColumn::ALL.len());
-        // The columns the schema declares encrypted (migrations 0001, 0004, 0018).
+        // The columns the schema declares encrypted (migrations 0001, 0004, 0018), and the
+        // two organisation email secrets inside `organizations.settings` (audit A-056).
         for expected in [
             "provider_credentials.encrypted_key",
             "api_keys.encrypted_key",
@@ -4264,9 +4912,165 @@ mod tests {
             "cache_entries.encrypted_response",
             "captured_content.prompt_encrypted",
             "captured_content.response_encrypted",
+            "organizations.settings.email.smtp_password",
+            "organizations.settings.email.resend_api_key",
         ] {
             assert!(names.contains(expected), "{expected} is not rotated");
         }
+        // Only the two JSON-embedded secrets are walked as JSON text.
+        let json: Vec<_> = EncryptedColumn::ALL
+            .iter()
+            .filter(|c| c.holds_email_secret())
+            .collect();
+        assert_eq!(
+            json,
+            [
+                &EncryptedColumn::OrgSmtpPassword,
+                &EncryptedColumn::OrgResendApiKey
+            ]
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // A-056: organisation email secrets are sealed under the tenant key
+    // -----------------------------------------------------------------------
+
+    const ORG: &str = "11111111-1111-1111-1111-111111111111";
+
+    #[test]
+    fn a056_a_sealed_email_secret_opens_only_under_its_tenant_key_and_never_shows_the_secret() {
+        let master = [7u8; 32];
+        let keys = MasterKeys::single(&master);
+        let secret = "smtp-app-password-a056";
+        let sealed = StoredEmailSecret::seal(keys, ORG, secret.as_bytes()).unwrap();
+
+        let stored = String::from_utf8(sealed.to_json().unwrap()).unwrap();
+        assert!(!stored.contains(secret), "{stored}");
+        assert!(stored.contains("\"v\":1"), "{stored}");
+
+        // Round trip through the stored text, the way the database hands it back.
+        let parsed = StoredEmailSecret::from_json(stored.as_bytes()).unwrap();
+        assert_eq!(parsed.open(keys, ORG).as_deref(), Some(secret));
+        assert_eq!(parsed.plaintext(), None);
+
+        // Under the tenant key: not the raw master key, not another organisation's key.
+        let blob = parsed.sealed_blob().unwrap();
+        assert_eq!(
+            crate::crypto::decrypt(&crate::crypto::derive_tenant_key(&master, ORG), &blob).unwrap(),
+            secret.as_bytes()
+        );
+        assert!(crate::crypto::decrypt(&master, &blob).is_err());
+        assert_eq!(
+            parsed.open(keys, "22222222-2222-2222-2222-222222222222"),
+            None
+        );
+        assert_eq!(parsed.open(MasterKeys::single(&[8u8; 32]), ORG), None);
+    }
+
+    #[test]
+    fn a056_a_legacy_plaintext_email_secret_is_read_but_can_never_be_written_back() {
+        let keys_master = [7u8; 32];
+        let keys = MasterKeys::single(&keys_master);
+        // Exactly what a pre-A-056 gateway stored: the secret as a JSON string.
+        let legacy = StoredEmailSecret::from_json(b"\"re_legacy_plaintext_key\"").unwrap();
+        assert_eq!(legacy.plaintext(), Some("re_legacy_plaintext_key"));
+        assert_eq!(
+            legacy.open(keys, ORG).as_deref(),
+            Some("re_legacy_plaintext_key")
+        );
+        assert!(legacy.sealed_blob().is_none());
+        assert!(
+            legacy.to_json().is_err(),
+            "serializing a plaintext secret must fail, so no path can store one"
+        );
+    }
+
+    #[test]
+    fn a056_an_unknown_email_secret_form_is_unreadable_and_kept_as_it_is() {
+        let keys_master = [7u8; 32];
+        let keys = MasterKeys::single(&keys_master);
+        for stored in [
+            &br#"{"v": 2, "ciphertext": "AAAA"}"#[..],
+            br#"{"v": 1, "ciphertext": "not base64!"}"#,
+            br#"{"something": "else"}"#,
+            b"42",
+        ] {
+            let secret = StoredEmailSecret::from_json(stored).unwrap();
+            assert_eq!(
+                secret.open(keys, ORG),
+                None,
+                "{}",
+                String::from_utf8_lossy(stored)
+            );
+            assert_eq!(secret.plaintext(), None);
+        }
+        // Kept byte for byte (as JSON) when a save leaves it alone.
+        let unknown = StoredEmailSecret::from_json(br#"{"v": 2, "ciphertext": "AAAA"}"#).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&unknown.to_json().unwrap()).unwrap(),
+            serde_json::json!({"v": 2, "ciphertext": "AAAA"})
+        );
+    }
+
+    #[test]
+    fn a056_stored_email_settings_parse_every_legacy_shape_and_seal_their_plaintext() {
+        let keys_master = [7u8; 32];
+        let keys = MasterKeys::single(&keys_master);
+        // A pre-A-056 document, `null` for the unused secret exactly as that code wrote it.
+        let legacy: StoredEmailSettings = serde_json::from_value(serde_json::json!({
+            "provider": "smtp",
+            "smtp_host": "smtp.example.test",
+            "smtp_port": 587,
+            "smtp_username": "mailer",
+            "smtp_password": "legacy-smtp-password",
+            "smtp_secure": "starttls",
+            "from_email": "Aegis <noreply@example.test>",
+            "resend_api_key": null,
+        }))
+        .unwrap();
+        assert!(legacy.holds_plaintext());
+        assert!(legacy.resend_api_key.is_none());
+
+        let sealed = legacy.clone().sealed(keys, ORG).unwrap();
+        assert!(!sealed.holds_plaintext());
+        let document = serde_json::to_string(&sealed).unwrap();
+        assert!(!document.contains("legacy-smtp-password"), "{document}");
+
+        let org: Uuid = ORG.parse().unwrap();
+        let opened = sealed.opened(keys, org);
+        assert_eq!(
+            opened.smtp_password.as_deref(),
+            Some("legacy-smtp-password")
+        );
+        assert_eq!(opened.smtp_host.as_deref(), Some("smtp.example.test"));
+        assert_eq!(opened.resend_api_key, None);
+
+        // A document still holding plaintext refuses to serialize at all.
+        assert!(serde_json::to_value(&legacy).is_err());
+    }
+
+    #[test]
+    fn a056_decrypted_email_settings_never_print_their_secrets() {
+        let settings = OrgEmailSettings {
+            provider: Some("resend".into()),
+            smtp_password: Some("smtp-secret-a056".into()),
+            resend_api_key: Some("re_secret_a056".into()),
+            ..OrgEmailSettings::default()
+        };
+        let printed = format!("{settings:?}");
+        assert!(!printed.contains("smtp-secret-a056"), "{printed}");
+        assert!(!printed.contains("re_secret_a056"), "{printed}");
+        assert!(printed.contains("resend_api_key_set: true"), "{printed}");
+
+        let legacy = StoredEmailSecret::Plaintext("plain-a056".into());
+        assert!(!format!("{legacy:?}").contains("plain-a056"));
+        let value = EncryptedValue {
+            id: Uuid::nil(),
+            owner_id: Uuid::nil(),
+            ciphertext: b"\"plain-a056\"".to_vec(),
+            scheme: None,
+        };
+        assert!(!format!("{value:?}").contains("plain-a056"));
     }
 
     #[test]

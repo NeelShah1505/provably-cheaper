@@ -13,7 +13,6 @@ import {
 } from "recharts";
 import {
   api,
-  ApiError,
   type MemberUsageRow,
   type RequestLogRow,
   type UsageSummaryResponse,
@@ -21,7 +20,8 @@ import {
 import {
   Card,
   EmptyState,
-  ErrorState,
+  LoadFailureState,
+  LoadingState,
   SavingsBreakdownBar,
   SectionHeader,
   Stat,
@@ -30,6 +30,8 @@ import {
   Th,
   UpgradeRequired,
 } from "@/components/ui";
+import { FirstKeyAction } from "@/components/first-key-action";
+import { describeLoadFailure, type LoadFailure } from "@/lib/load-failure";
 import {
   bareModelName,
   formatPercent,
@@ -38,17 +40,10 @@ import {
   formatUsdCompact,
 } from "@/lib/format";
 import { useAuth } from "@/lib/auth-context";
+import { formatUsdTooltip, usdTickFormatter } from "@/lib/chart-format";
 
-/**
- * Tooltip value formatter.
- *
- * Recharts types a tooltip value as `ValueType | undefined`, which covers strings, arrays,
- * and missing data. Narrowing here rather than asserting a number keeps the chart from
- * rendering "NaN" when a series has a gap.
- */
-function formatChartUsd(value: unknown): string {
-  return typeof value === "number" ? `$${value.toFixed(4)}` : "-";
-}
+/** How many recent requests the per-model chart is computed from. */
+const REQUEST_SAMPLE = 500;
 
 /**
  * The savings report.
@@ -57,9 +52,9 @@ function formatChartUsd(value: unknown): string {
  * recompute every figure, and arrive at exactly our numbers - the arithmetic is integer
  * micro-cents specifically so that reconciliation is possible rather than approximate.
  *
- * The per-model breakdown is derived client-side from the request log rather than from a
- * separate aggregate endpoint, so what is charted is provably the same data the table
- * shows.
+ * The per-model breakdown is derived client-side from the most recent `REQUEST_SAMPLE`
+ * request-log rows rather than from a separate aggregate endpoint; its caption says so
+ * when the sample is smaller than the period.
  */
 export default function SavingsPage() {
   const { canWrite, planFeatures } = useAuth();
@@ -71,7 +66,9 @@ export default function SavingsPage() {
   // rather than showing an error for a permission they were never offered.
   const [members, setMembers] = useState<MemberUsageRow[] | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [failure, setFailure] = useState<LoadFailure | null>(null);
+  // Bumped by "Try again": re-runs the load without a full page reload.
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     if (!hasSavings) {
@@ -79,8 +76,10 @@ export default function SavingsPage() {
       return;
     }
     let cancelled = false;
+    setLoading(true);
+    setFailure(null);
 
-    Promise.all([api.usageSummary(), api.requests(500)])
+    Promise.all([api.usageSummary(), api.requests(REQUEST_SAMPLE)])
       .then(([usageResponse, requestsResponse]) => {
         if (cancelled) return;
         setUsage(usageResponse);
@@ -89,9 +88,7 @@ export default function SavingsPage() {
       })
       .catch((caught: unknown) => {
         if (cancelled) return;
-        setError(
-          caught instanceof ApiError ? caught.message : "Could not load savings data.",
-        );
+        setFailure(describeLoadFailure(caught, "Could not load savings data."));
         setLoading(false);
       });
 
@@ -111,7 +108,7 @@ export default function SavingsPage() {
     return () => {
       cancelled = true;
     };
-  }, [hasSavings, canWrite]);
+  }, [hasSavings, canWrite, attempt]);
 
   /** Savings grouped by the model that actually served each request. */
   const byModel = useMemo(() => {
@@ -145,12 +142,6 @@ export default function SavingsPage() {
       }));
   }, [rows]);
 
-  if (loading) {
-    return <p className="text-sm text-[var(--color-muted-on-desk)]">Loading…</p>;
-  }
-  if (error) {
-    return <ErrorState message={error} />;
-  }
   if (!hasSavings) {
     return (
       <>
@@ -162,10 +153,32 @@ export default function SavingsPage() {
       </>
     );
   }
+  if (loading) {
+    return (
+      <>
+        <SectionHeader title="Savings" />
+        <LoadingState label="Loading savings…" rows={4} />
+      </>
+    );
+  }
+  if (failure) {
+    return (
+      <>
+        <SectionHeader title="Savings" />
+        <LoadFailureState
+          failure={failure}
+          onRetry={() => setAttempt((n) => n + 1)}
+          feature="Savings & ROI"
+          requiredPlan="Pro"
+        />
+      </>
+    );
+  }
 
   const summary = usage?.summary;
   const derived = usage?.derived;
   const hasData = (summary?.requests ?? 0) > 0;
+  const chartMaxUsd = Math.max(0, ...byModel.map((group) => Math.max(group.spentUsd, group.savedUsd)));
 
   return (
     <>
@@ -183,12 +196,11 @@ export default function SavingsPage() {
       />
 
       {!hasData ? (
-        <Card>
-          <EmptyState
-            title="Nothing to report yet"
-            description="Once requests flow through the gateway, this page itemises exactly what each one saved and what we charged for it."
-          />
-        </Card>
+        <EmptyState
+          title="Nothing to report yet"
+          description="Once requests flow through the gateway, this page itemises what each one saved and what the Aegis fee on it was."
+          action={<FirstKeyAction />}
+        />
       ) : (
         <>
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -200,27 +212,31 @@ export default function SavingsPage() {
             <Stat
               label="Actually cost"
               value={formatUsdCompact(summary?.actual_cost_mc ?? 0)}
-              sublabel="paid to providers"
+              sublabel="on the models that served them"
             />
             <Stat
               label="Gross savings"
               value={formatUsdCompact(summary?.gross_savings_mc ?? 0)}
-              sublabel={formatPercent(derived?.savings_percent ?? 0)}
+              sublabel={`${formatPercent(derived?.savings_percent ?? 0)} of what it would have cost`}
               accent
             />
             <Stat
               label="Your net saving"
               value={formatUsdCompact(derived?.customer_net_mc ?? 0)}
-              sublabel={`after ${formatUsd(summary?.aegis_fee_mc ?? 0)} fee`}
+              sublabel={
+                (summary?.aegis_fee_mc ?? 0) === 0
+                  ? "no Aegis fee in this period"
+                  : `after ${formatUsd(summary?.aegis_fee_mc ?? 0)} Aegis fee`
+              }
               accent
             />
           </div>
 
           {derived && summary && summary.gross_savings_mc > 0 && (
             <Card className="mt-6 p-6">
-              <h3 className="text-sm font-medium text-[var(--color-ink)]">
+              <h2 className="text-sm font-medium text-[var(--color-ink)]">
                 Where the savings came from
-              </h3>
+              </h2>
               <p className="mt-1 text-xs text-[var(--color-muted-light)]">
                 Gross savings split by lever. Compression and caching are each priced
                 directly; routing absorbs whatever of the total those two don&rsquo;t
@@ -256,9 +272,9 @@ export default function SavingsPage() {
 
           {members && members.length > 0 && (
             <Card className="mt-6 p-6">
-              <h3 className="text-sm font-medium text-[var(--color-ink)]">
+              <h2 className="text-sm font-medium text-[var(--color-ink)]">
                 By member
-              </h3>
+              </h2>
               <p className="mt-1 text-xs text-[var(--color-muted-light)]">
                 What each person sent and what it cost, across every project. Rows sum to
                 the organisation totals above - including traffic from shared keys with
@@ -327,11 +343,15 @@ export default function SavingsPage() {
 
           {byModel.length > 0 && (
             <Card className="mt-6 p-6">
-              <h3 className="text-sm font-medium text-[var(--color-ink)]">
+              <h2 className="text-sm font-medium text-[var(--color-ink)]">
                 Savings by served model
-              </h3>
+              </h2>
               <p className="mt-1 text-xs text-[var(--color-muted-light)]">
-                What each model cost, against what it saved versus the model requested.
+                What each serving model cost, against what it saved versus the model
+                requested
+                {rows.length >= REQUEST_SAMPLE
+                  ? `, over the most recent ${REQUEST_SAMPLE.toLocaleString("en-US")} requests - the totals above cover the whole period.`
+                  : "."}
               </p>
 
               <div className="mt-6 h-72">
@@ -357,7 +377,8 @@ export default function SavingsPage() {
                       fontSize={11}
                       tickLine={false}
                       axisLine={false}
-                      tickFormatter={(value: number) => `$${Number(value).toFixed(2)}`}
+                      tickFormatter={usdTickFormatter(chartMaxUsd)}
+                      width={72}
                     />
                     <Tooltip
                       cursor={{ fill: "var(--color-surface)" }}
@@ -368,7 +389,7 @@ export default function SavingsPage() {
                         fontSize: "12px",
                       }}
                       labelStyle={{ color: "var(--color-ink)" }}
-                      formatter={(value, name) => [formatChartUsd(value), name]}
+                      formatter={(value, name) => [formatUsdTooltip(value), name]}
                     />
                     <Legend
                       wrapperStyle={{ fontSize: "12px" }}
@@ -381,10 +402,13 @@ export default function SavingsPage() {
                       fill="var(--color-muted-light)"
                       radius={[2, 2, 0, 0]}
                     />
+                    {/* Positive, not accent: a realised saving is a settled good outcome
+                        (docs/design.md), and the By member table beside it already marks
+                        savings that way. */}
                     <Bar
                       dataKey="savedUsd"
                       name="Saved"
-                      fill="var(--color-accent)"
+                      fill="var(--color-positive)"
                       radius={[2, 2, 0, 0]}
                     />
                   </BarChart>
@@ -394,16 +418,21 @@ export default function SavingsPage() {
           )}
 
           <Card className="mt-6 p-6">
-            <h3 className="text-sm font-medium text-[var(--color-ink)]">
+            <h2 className="text-sm font-medium text-[var(--color-ink)]">
               How the fee is calculated
-            </h3>
+            </h2>
+            {/* The old copy ended "that overspend is ours to absorb", which reads as Aegis
+                paying it. It does not: the serving model's cost is billed as usual. What
+                the code does (metering/savings.rs) is floor each request's saving at zero,
+                so a request that cost more carries no fee and is not netted against
+                others. */}
             <p className="mt-2 text-sm leading-relaxed text-[var(--color-muted)]">
-              We charge a share of savings we actually delivered, and only when the figure
-              is positive. If a routing decision costs more than the model you asked for
-              would have, the saving floors at zero and no fee applies - that overspend is
-              ours to absorb.
+              Each request&rsquo;s saving is what the model you requested would have cost
+              minus what the serving model cost, never below zero. The Aegis fee is a share
+              of that saving, so a request that cost more than the model you asked for
+              carries no fee.
             </p>
-            <pre className="tabular mt-4 overflow-x-auto rounded-[var(--radius)] border border-[#3C3324] bg-[#201B14] p-4 text-xs text-[#B8AC8E]">
+            <pre className="tabular mt-4 overflow-x-auto rounded-[var(--radius)] border border-[var(--color-terminal-line)] bg-[var(--color-terminal)] p-4 text-xs text-[var(--color-muted-on-terminal)]">
               <code>{`baseline_cost  = ${formatUsd(summary?.baseline_cost_mc ?? 0)}
 actual_cost    = ${formatUsd(summary?.actual_cost_mc ?? 0)}
 gross_savings  = ${formatUsd(summary?.gross_savings_mc ?? 0)}

@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [main, master]
 
+# Read-only token for every job. Nothing here pushes, comments or publishes, and `npm ci`
+# and the builds run third-party install scripts, which should never hold a token that
+# can write to the repository (the default can be write-all).
+permissions:
+  contents: read
+
 # A new push to the same branch makes the previous run irrelevant.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -141,22 +147,46 @@ jobs:
         run: npm run build
 
       # Boots the build and checks the CSP nonce and HSTS on real responses (audit A-035).
+      # This build sets no NEXT_PUBLIC_* values: plain http, and the same-host gateway
+      # fallback with its X-Forwarded-Host handling. `web-https` checks the other case.
       - name: Security headers
         run: npm run check:headers
 
       - name: Audit dependencies
         run: npm audit --audit-level=critical
 
-  memory:
-    name: Handoff state is current
+  # The same header check on the configuration production runs (ST11 review): an https
+  # site, so HSTS and upgrade-insecure-requests must be on, and a gateway on an origin of
+  # its own, which connect-src must name exactly. NEXT_PUBLIC_* values are inlined at build
+  # time, so a second configuration needs a second build. A job of its own runs it in
+  # parallel with `web` instead of adding a build to that job's critical path.
+  web-https:
+    name: Dashboard security headers (https build)
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/web
+    env:
+      NEXT_PUBLIC_SITE_URL: https://aegis.example.com
+      NEXT_PUBLIC_AEGIS_API_URL: https://api.aegis.example.com
     steps:
       - uses: actions/checkout@v4
-        with:
-          # The staleness check compares MEMORY.md against recent commits.
-          fetch-depth: 50
 
-      # CLAUDE.md says an out-of-date MEMORY.md is a build failure. This enforces it:
-      # a project whose handoff document has silently rotted is one nobody can pick up.
-      - name: Check MEMORY.md freshness
-        run: bash scripts/check-memory-freshness.sh
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      # Reads the same NEXT_PUBLIC_* values as the build, from the job's env.
+      - name: Security headers
+        run: npm run check:headers
+
+  # The `memory` job (MEMORY.md freshness) is retired: MEMORY.md is frozen on this branch
+  # and docs/progress.md is the handoff (decision D-005, audit A-048).

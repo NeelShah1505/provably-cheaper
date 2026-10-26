@@ -5,24 +5,35 @@ Resume protocol: read `CLAUDE.md`, this file, and `docs/roadmap.md`, then contin
 
 ## Current state
 
-- **Branch:** `claude-overhaul` (local only, never pushed)
-- **Deployed:** 2026-10-25 02:09 IST `da4176b` (Release A). **Hotfix release `cc6ac39`
-  pushed to `origin/main` at ~13:15 IST** (pipeline running): provider-native model ids
-  (LQ-001), circuit/probe/passthrough/pin fixes (LQ-002/003, A-024), Gemini thinking billed
-  and given room (LQ-005, LQ-026), Gemini prices corrected (LQ-031, migration 0027), Gemini 2.5
-  priced-but-not-routed (0026), PII redaction before the cache and only for matching rules
-  (LQ-023/024), owner Settings/Team 500 (LQ-017), request id = stored id (LQ-018), plan/billing
-  track B (A-050, A-057). Four review rounds; whole suite green.
-- **Live QA so far** (`docs/qa/2026-10-25-live/`): 84 requests, < $0.01. Auth/validation,
-  cost-header = stored cost, budgets before the provider, deny/pin policies and structured PII
-  redaction pass; LQ-001..LQ-031 recorded in `03-defect-register.md`.
-- **Next:** (1) when the deploy is live, run `tools/batch_02_post_hotfix.py all` and re-run the
-  phase-5 PII/budget checks; (2) follow-up deploy: final-review fixes, `dc9ea42` (Claude 4.7+
-  sampling params PQ-017, OpenAI cache writes PQ-011), the pricing audit (track Q, OpenAI and
-  Anthropic prices, its migration renumbered 0028) once approved; (3) founder purges the nginx
-  proxy cache (FA-017); (4) wave-3a C/D/G/P and ST9 reviews and merges; (5) wave 3b (pillars in
-  the request path), wave 4, final QA report.
-- **Blockers:** none for code work. Live-provider evals need keys (FA-001); offline evals don't.
+- **Branch:** `claude-overhaul`. **Live in production:** `46acb7f` (deployed 2026-10-25 13:52 IST):
+  the LQ hotfixes plus Claude 4.7+ sampling fix, OpenAI cache writes, privacy fixes.
+- **Live QA** (`docs/qa/2026-10-25-live/`, 276 logged requests, $0.19 spent): verified fixed live —
+  LQ-001/002/003/005/017/018/023/024/026 and the Gemini half of LQ-031; privacy re-check passes on
+  every path (LQ-041). Open: billing of Anthropic/OpenAI and many discovered rows (LQ-037, 31 of 55
+  official rows wrong on `/v1/models`), cross-provider tools (P0 for agents), legacy compression
+  fact loss (LQ-033), time-sensitive cache (LQ-032), Claude thinking truncation (LQ-035), retired
+  models (LQ-036), streamed usage (LQ-034), stale nginx cache (FA-017, founder).
+- **Release 2a in flight (2026-10-26 03:30 IST).** Integration worktree `.claude/worktrees/integration-r2`
+  (branch `integration-r2`) holds merged and checked tracks **C** (org secrets sealed), **D** (CSP
+  follow-ups), **G** (legacy scripts), **P** (dashboard); web lint/typecheck/72 unit/build/98 smoke pass.
+  Approved, waiting to merge after Q: **S** (`track-s`: migration 0030 revokes keys published in git
+  history, disables the seed admin; D-022, FA-021). Approved: **Q** (pricing at official prices +
+  model reachability, migrations 0028/0029; final isolation fix in workflow run `wf_3f76232d-197`,
+  script `scratchpad/wave7q.js`) and **H** (PII hardening; final fix run `wf_ccac255d-ec0`, script `scratchpad/wave7h.js`; earlier run `wf_13f729af-7d6`, script
+  `scratchpad/wave7.js`). Release 2b: **X** (tools, worktree `wf_ec75c059-18b-1`) and **R** (pillars v2,
+  worktree `wf_5f297119-5b2-1`) are paused at WIP commits until 2a ships.
+- Integration of Q and S, then evals, E2E and a three-lens review of the merged branch: workflow run
+  `wf_eb2e3c49-4ab`, script `scratchpad/wave6_integrate.js`.
+- A recurring watchdog (every 30 min) resumes workflows the session limit stops; `caffeinate` keeps
+  the Mac awake while plugged in.
+- **Next:** merge Q → C → X → R → P → D → G in an integration worktree with the full real-DB
+  suite after each, evals, E2E; deploy (push `origin/main`); run `tools/batch_03_release2.py`
+  (catalogue, cost vs the official record, Claude, retired, stream, validation, tools,
+  anthropic_tools, cache2, strategy, feedback) plus batch-2 routing/named/compression/multiturn;
+  then E (embeddings, self-hosted env) and ST9 (budget reservations) on the merged head; final QA
+  report `docs/qa/2026-10-25-live/10-final-report.md`.
+- **Founder actions before the demo:** FA-017 (purge nginx cache), FA-019 (key model list),
+  FA-020 (rotate QA credentials after testing).
 
 ## How to run things (verified 2026-10-24)
 
@@ -37,6 +48,20 @@ cd apps/web && npm run typecheck && npm run lint && npm run build
 ```
 
 ## Log
+
+### 2026-10-25 — session 2 (cont., afternoon)
+
+- Follow-up deploy 1 (`46acb7f`) live 13:52 IST. Re-checks: smoke 13/17 (Claude Haiku 5.5 and Fable
+  5.1 now answer; the four failures are provider-retired models), privacy re-check 12/12 PASS,
+  Gemini thinking billed and given room (requests 273–274), request ids and stored costs reconcile.
+- New live defects LQ-032..LQ-045 recorded; Anthropic's pricing page read directly to confirm track
+  Q's Anthropic prices (incl. Sonnet 5.5 cache reads at 0.05x).
+- Root cause of the stale pages (LQ-013) confirmed: the previous build sent `s-maxage=31536000`;
+  the current build is dynamic with `no-store`, so only the founder's proxy purge remains.
+- Every workflow (Q fix, X, R, P resume, C review) died at the 14:20 session limit; Q's partial fix
+  saved as a WIP commit (`e13a454`); relaunched as two workflows with fixed worktrees and WIP
+  discipline (see Current state).
+
 
 ### 2026-10-25 — session 2 (cont.)
 

@@ -6,6 +6,7 @@ import { useEffect, useState } from "react";
 import {
   api,
   ApiError,
+  UNREACHABLE_LABELS,
   type ModelPrice,
   type ProviderCredential,
   type ProviderHealthResponse,
@@ -21,12 +22,16 @@ import {
   EmptyState,
   ErrorState,
   Field,
+  LoadFailureState,
+  LoadingState,
   SectionHeader,
   UpgradeRequired,
+  focusField,
 } from "@/components/ui";
 import { formatRelative } from "@/lib/format";
 import { copyToClipboard as universalCopy } from "@/lib/clipboard";
 import { useAuth } from "@/lib/auth-context";
+import { describeLoadFailure, type LoadFailure } from "@/lib/load-failure";
 import { SmartRoutingGuideModal } from "@/components/smart-routing-guide";
 import { ModelModalityBadge } from "@/components/model-modality-badge";
 
@@ -106,6 +111,8 @@ export default function ProvidersPage() {
   const [credentials, setCredentials] = useState<ProviderCredential[]>([]);
   const [models, setModels] = useState<ModelPrice[]>([]);
   const [loading, setLoading] = useState(true);
+  // A failed *load* replaces the page (`failure`); a failed *action* is a banner (`error`).
+  const [failure, setFailure] = useState<LoadFailure | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [testing, setTesting] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<Record<string, string>>({});
@@ -134,6 +141,7 @@ export default function ProvidersPage() {
   }
 
   async function load() {
+    setFailure(null);
     try {
       const [response, modelsRes] = await Promise.all([
         api.listProviders(),
@@ -146,11 +154,8 @@ export default function ProvidersPage() {
       // Best-effort: the health sweep is a nicety on top of the list, so a failure here
       // must not take the page down with it.
       api.providerHealth().then(setHealth).catch(() => setHealth(null));
-      setError(null);
     } catch (caught) {
-      setError(
-        caught instanceof ApiError ? caught.message : "Could not load provider keys.",
-      );
+      setFailure(describeLoadFailure(caught, "Could not load provider keys."));
     } finally {
       setLoading(false);
     }
@@ -198,7 +203,7 @@ export default function ProvidersPage() {
       setTestResult((previous) => ({
         ...previous,
         [credential.id]: result.ok
-          ? `Verified — ${result.model_count ?? 0} models ready`
+          ? `Verified — the provider lists ${result.model_count ?? 0} models for this key`
           : (result.error ?? "Failed"),
       }));
       await load();
@@ -239,6 +244,26 @@ export default function ProvidersPage() {
     );
   }
 
+  if (failure) {
+    return (
+      <>
+        <SectionHeader
+          title="Provider keys"
+          description="Bring your own keys and settle directly with each provider - we never mark up their pricing."
+        />
+        <LoadFailureState
+          failure={failure}
+          onRetry={() => {
+            setLoading(true);
+            void load();
+          }}
+          feature="Provider keys (BYOK)"
+          requiredPlan="Pro"
+        />
+      </>
+    );
+  }
+
   return (
     <>
       <SectionHeader
@@ -254,7 +279,7 @@ export default function ProvidersPage() {
               <circle cx="12" cy="12" r="10" />
               <path d="M12 16v-4M12 8h.01" />
             </svg>
-            How Smart Routing Works
+            How routing works
           </button>
         }
       />
@@ -305,6 +330,9 @@ export default function ProvidersPage() {
           {(() => {
             const selectedProviderModels = getCatalogModelsForProvider(provider, models);
             const isProviderConfigured = credentials.some((c) => c.provider === provider);
+            // The gateway's verdict, not "a key exists": a key reaches only what its
+            // provider lists for it and still answers (reachability review, round 2).
+            const reachableCount = selectedProviderModels.filter((m) => m.is_reachable).length;
             if (selectedProviderModels.length === 0) return null;
             return (
               <div className="rounded-xl border border-[var(--color-line)] bg-[var(--color-surface2)] p-4 shadow-[1px_1px_0_var(--shadow-color)]">
@@ -327,7 +355,7 @@ export default function ProvidersPage() {
                             <svg className="w-3 h-3 text-[var(--color-positive)]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2.5">
                               <polyline points="20 6 9 17 4 12" />
                             </svg>
-                            Key active - all {selectedProviderModels.length} models are currently reachable
+                            Key active - {reachableCount} of {selectedProviderModels.length} models reachable for your key
                           </span>
                         ) : (
                           <span>
@@ -565,7 +593,7 @@ export default function ProvidersPage() {
       <Card className="mb-8">
         <div className="border-b border-[var(--color-line)] px-5 py-4 flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h3 className="text-sm font-bold text-[var(--color-ink)]">Active Provider Keys</h3>
+            <h2 className="text-sm font-bold text-[var(--color-ink)]">Active Provider Keys</h2>
             <p className="text-xs text-[var(--color-muted-light)]">
               Keys stored in your organisation. Click &ldquo;Reachable Models&rdquo; on any key to inspect all models it unlocks.
             </p>
@@ -576,28 +604,43 @@ export default function ProvidersPage() {
         </div>
 
         {loading ? (
-          <p className="px-6 py-10 text-center text-sm text-[var(--color-muted-light)]">
-            Loading…
-          </p>
+          <LoadingState bare label="Loading provider keys…" />
         ) : credentials.length === 0 ? (
           <EmptyState
             title="No provider keys"
-            description="Without your own keys, free-tier requests run on our shared models. Add a key to use the full model range and settle directly with the provider."
+            description={
+              canWrite
+                ? "Without your own keys, free-tier requests run on our shared models. Add a key to use the full model range and settle directly with the provider."
+                : "Without your own keys, free-tier requests run on our shared models. An owner or admin can add a key to use the full model range and settle directly with the provider."
+            }
+            action={
+              canWrite ? (
+                <Button onClick={() => focusField("api-key")}>Add a provider key</Button>
+              ) : undefined
+            }
           />
         ) : (
           <ul className="divide-y divide-[var(--color-line)]">
             {credentials.map((credential) => {
               const credentialModels = getCatalogModelsForProvider(credential.provider, models);
               const isExpanded = expandedProvider === credential.provider;
-              const t1 = credentialModels.filter((m) => m.tier === "cheap").length;
-              const t2 = credentialModels.filter((m) => m.tier === "mid").length;
-              const t3 = credentialModels.filter((m) => m.tier === "frontier" || m.tier === "premium").length;
+              // Counted from the gateway's `is_reachable`: every catalogue model of a
+              // configured provider used to count as reachable, Gemini 2.5 for a Google
+              // project that gets 404 for it included (reachability review, round 2).
+              const reachableModels = credentialModels.filter((m) => m.is_reachable);
+              const inTier = (list: typeof credentialModels, tier: "cheap" | "mid" | "frontier") =>
+                list.filter((m) =>
+                  tier === "frontier" ? m.tier === "frontier" || m.tier === "premium" : m.tier === tier,
+                ).length;
+              const t1 = inTier(reachableModels, "cheap");
+              const t2 = inTier(reachableModels, "mid");
+              const t3 = inTier(reachableModels, "frontier");
 
               return (
                 <li key={credential.id} className="p-5">
                   <div className="flex flex-wrap items-center justify-between gap-4">
                     <div className="min-w-0">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="text-sm font-bold text-[var(--color-ink)]">
                           {PROVIDER_LABELS[credential.provider] || credential.provider}
                         </span>
@@ -623,16 +666,20 @@ export default function ProvidersPage() {
                       )}
                     </div>
 
-                    <div className="flex shrink-0 items-center gap-2">
+                    {/* flex-wrap, not shrink-0: the models toggle plus Test and Remove are
+                        about 450px wide, and at phone width they pushed the page 101px
+                        sideways (caught by the 390px smoke check). */}
+                    <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
+                        aria-expanded={isExpanded}
                         onClick={() =>
                           setExpandedProvider(isExpanded ? null : credential.provider)
                         }
                         className="inline-flex items-center gap-2 rounded-lg border border-[var(--color-line-dark)] bg-[var(--color-surface2)] px-3 py-1.5 text-xs font-mono font-medium text-[var(--color-ink)] hover:border-[var(--color-ink)] hover:bg-[var(--color-surface)] shadow-[1px_1px_0_var(--shadow-color)] transition-all cursor-pointer"
                       >
                         <span className="flex h-2 w-2 rounded-full bg-[var(--color-positive)]" />
-                        <span>Reachable ({credentialModels.length})</span>
+                        <span>Reachable ({reachableModels.length})</span>
                         <span className="text-[10px] text-[var(--color-muted)] border-l border-[var(--color-line-dark)] pl-1.5">
                           T1:{t1} · T2:{t2} · T3:{t3}
                         </span>
@@ -671,25 +718,25 @@ export default function ProvidersPage() {
                     <div className="mt-4 rounded-xl border border-[var(--color-line)] bg-[var(--color-surface2)] p-4 shadow-[1px_1px_0_var(--shadow-color)]">
                       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--color-line)] pb-3 mb-3">
                         <div>
-                          <h4 className="text-xs font-bold text-[var(--color-ink)]">
-                            Reachable models via {PROVIDER_LABELS[credential.provider] || credential.provider}
-                          </h4>
+                          <h3 className="text-xs font-bold text-[var(--color-ink)]">
+                            Models via {PROVIDER_LABELS[credential.provider] || credential.provider}
+                          </h3>
                           <p className="text-[11px] text-[var(--color-muted-light)]">
-                            Dynamically segregated into the 3 capability tiers for real-time smart routing.
+                            Grouped by the three price tiers routing chooses between. Each badge is the gateway&rsquo;s answer for this key: reachable, or why not; tier counts are reachable models.
                           </p>
                         </div>
                         <div className="flex items-center gap-1.5">
-                          <span className="rounded bg-[#DCE6CC] text-[#3F6B34] border border-[#3F6B34]/30 px-2 py-0.5 font-mono text-[10px] font-bold">
+                          <span className="rounded bg-[var(--color-positive-bg)] text-[var(--color-positive)] border border-[var(--color-positive)]/30 px-2 py-0.5 font-mono text-[10px] font-bold">
                             Tier 1: {t1}
                           </span>
-                          <span className="rounded bg-[#F1E0B4] text-[#93630F] border border-[#93630F]/30 px-2 py-0.5 font-mono text-[10px] font-bold">
+                          <span className="rounded bg-[var(--color-amber-bg)] text-[var(--color-amber)] border border-[var(--color-amber)]/30 px-2 py-0.5 font-mono text-[10px] font-bold">
                             Tier 2: {t2}
                           </span>
-                          <span className="rounded bg-[#FBD5D5] text-[#A8341E] border border-[#A8341E]/30 px-2 py-0.5 font-mono text-[10px] font-bold">
+                          <span className="rounded bg-[var(--color-accent-bg)] text-[var(--color-accent)] border border-[var(--color-accent)]/30 px-2 py-0.5 font-mono text-[10px] font-bold">
                             Tier 3: {t3}
                           </span>
-                          <Badge tone="success">
-                            {credentialModels.length} {credentialModels.length === 1 ? "model ready" : "models ready"}
+                          <Badge tone={reachableModels.length > 0 ? "success" : "neutral"}>
+                            {reachableModels.length} {reachableModels.length === 1 ? "model ready" : "models ready"}
                           </Badge>
                         </div>
                       </div>
@@ -713,40 +760,40 @@ export default function ProvidersPage() {
                             onClick={() => setDrawerTier("cheap")}
                             className={`rounded-md px-2 py-1 font-mono text-[10px] font-bold transition-colors cursor-pointer ${
                               drawerTier === "cheap"
-                                ? "bg-[#3F6B34] text-white"
-                                : "text-[#3F6B34] hover:bg-[#DCE6CC]/50"
+                                ? "bg-[var(--color-positive)] text-[var(--color-surface)]"
+                                : "text-[var(--color-positive)] hover:bg-[var(--color-positive-bg)]/50"
                             }`}
                           >
-                            Tier 1 · Economy ({t1})
+                            Tier 1 · Economy ({inTier(credentialModels, "cheap")})
                           </button>
                           <button
                             type="button"
                             onClick={() => setDrawerTier("mid")}
                             className={`rounded-md px-2 py-1 font-mono text-[10px] font-bold transition-colors cursor-pointer ${
                               drawerTier === "mid"
-                                ? "bg-[#93630F] text-white"
-                                : "text-[#93630F] hover:bg-[#F1E0B4]/50"
+                                ? "bg-[var(--color-amber)] text-[var(--color-surface)]"
+                                : "text-[var(--color-amber)] hover:bg-[var(--color-amber-bg)]/50"
                             }`}
                           >
-                            Tier 2 · Balanced ({t2})
+                            Tier 2 · Balanced ({inTier(credentialModels, "mid")})
                           </button>
                           <button
                             type="button"
                             onClick={() => setDrawerTier("frontier")}
                             className={`rounded-md px-2 py-1 font-mono text-[10px] font-bold transition-colors cursor-pointer ${
                               drawerTier === "frontier"
-                                ? "bg-[#A8341E] text-white"
-                                : "text-[#A8341E] hover:bg-[#FBD5D5]/50"
+                                ? "bg-[var(--color-accent)] text-[var(--color-surface)]"
+                                : "text-[var(--color-accent)] hover:bg-[var(--color-accent-bg)]/50"
                             }`}
                           >
-                            Tier 3 · Frontier ({t3})
+                            Tier 3 · Frontier ({inTier(credentialModels, "frontier")})
                           </button>
                         </div>
 
                         <div className="relative min-w-[160px] flex-1 max-w-xs">
                           <input
                             type="text"
-                            placeholder="Filter reachable models..."
+                            placeholder="Filter models..."
                             value={drawerSearch}
                             onChange={(e) => setDrawerSearch(e.target.value)}
                             className="w-full rounded-md border border-[var(--color-line)] bg-[var(--color-surface2)] px-2 py-1 text-xs text-[var(--color-ink)] placeholder:text-[var(--color-muted-light)]"
@@ -822,10 +869,19 @@ export default function ProvidersPage() {
                                 </div>
 
                               <div className="mt-3 pt-2 border-t border-[var(--color-line)] flex items-center justify-between">
-                                <span className="text-[10px] font-mono text-[var(--color-positive)] flex items-center gap-1">
-                                  <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-positive)]" />
-                                  Reachable
-                                </span>
+                                {m.is_reachable ? (
+                                  <span className="text-[10px] font-mono text-[var(--color-positive)] flex items-center gap-1">
+                                    <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-positive)]" />
+                                    Reachable
+                                  </span>
+                                ) : (
+                                  <span className="text-[10px] font-mono text-[var(--color-muted)] flex items-center gap-1">
+                                    <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-muted-light)]" />
+                                    {m.unreachable_reason
+                                      ? UNREACHABLE_LABELS[m.unreachable_reason]
+                                      : "Not reachable"}
+                                  </span>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => copyToClipboard(m.model_id)}
@@ -862,7 +918,7 @@ export default function ProvidersPage() {
       <Card className="mb-6 p-5">
         <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-[var(--color-line)] pb-4">
           <div>
-            <h3 className="text-sm font-bold text-[var(--color-ink)]">Provider Reachability & Model Catalogue</h3>
+            <h2 className="text-sm font-bold text-[var(--color-ink)]">Provider Reachability & Model Catalogue</h2>
             <p className="text-xs text-[var(--color-muted-light)]">
               Browse models across all supported providers. Green badges indicate models ready to route with your BYOK keys.
             </p>
@@ -1012,8 +1068,14 @@ export default function ProvidersPage() {
                           </div>
                         </td>
                         <td className="px-2.5 sm:px-3.5 py-2 sm:py-2.5">
-                          {isConfigured ? (
-                            <Badge tone="success" size="sm">Configured</Badge>
+                          {m.is_reachable ? (
+                            <Badge tone="success" size="sm">Reachable</Badge>
+                          ) : m.unreachable_reason ? (
+                            <Badge tone="neutral" size="sm">
+                              {UNREACHABLE_LABELS[m.unreachable_reason]}
+                            </Badge>
+                          ) : isConfigured ? (
+                            <Badge tone="neutral" size="sm">Configured</Badge>
                           ) : (
                             <Badge tone="neutral" size="sm">Needs Key</Badge>
                           )}
@@ -1087,7 +1149,7 @@ function ProviderHealthPanel({ health }: { health: ProviderHealthResponse | null
   return (
     <Card className="mb-6 p-5">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <h3 className="text-sm font-bold text-[var(--color-ink)]">System check</h3>
+        <h2 className="text-sm font-bold text-[var(--color-ink)]">System check</h2>
         <p className="font-mono text-[11px] text-[var(--color-muted-light)]">
           {checked_at
             ? `last checked ${formatRelative(checked_at)}`
@@ -1131,8 +1193,8 @@ function ProviderHealthPanel({ health }: { health: ProviderHealthResponse | null
       {totals.unreachable > 0 && (
         <p className="mt-3 text-xs font-medium leading-relaxed text-[var(--color-muted)]">
           An unreachable key is usually a typo, a rotated secret, or an account out of
-          quota. Routing skips it and falls back to another provider - which still works,
-          but costs more than the key you configured. Use Test below for the exact error.
+          quota. Routing skips it and uses another provider where one can serve the
+          request, which may cost more. Use Test below for the exact error.
         </p>
       )}
     </Card>

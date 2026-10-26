@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { AttributionChip, Stamp, type StampTone } from "@/components/ui";
+import { AttributionChip, Stamp, TerminalDots, type StampTone } from "@/components/ui";
 
 interface Scenario {
   id: string;
@@ -246,59 +246,55 @@ export function RoutingSimulator() {
         </div>
 
         {/* Right column: Auditable Live Receipt */}
-        <div className="lg:col-span-5 flex flex-col justify-between rounded-2xl border-[1.5px] border-[#3C3324] bg-[#201B14] text-[#F7F1E4] p-6 shadow-[4px_4px_0_var(--shadow-color)]">
+        <div className="lg:col-span-5 flex flex-col justify-between rounded-2xl border-[1.5px] border-[var(--color-terminal-line)] bg-[var(--color-terminal)] text-[var(--color-ink-on-terminal)] p-6 shadow-[4px_4px_0_var(--shadow-color)]">
           <div>
             {/* Window control header */}
-            <div className="flex items-center justify-between border-b border-[#3C3324] pb-3 mb-4">
+            <div className="flex items-center justify-between border-b border-[var(--color-terminal-line)] pb-3 mb-4">
               <div className="flex items-center gap-2">
-                <div className="flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded-full bg-[#A8341E] border border-[#822712]" />
-                  <span className="w-2.5 h-2.5 rounded-full bg-[#B8912E] border border-[#93630F]" />
-                  <span className="w-2.5 h-2.5 rounded-full bg-[#5B8A4E] border border-[#3F6B34]" />
-                </div>
-                <span className="ml-1 text-[11px] font-mono uppercase tracking-wider text-[#F7F1E4] font-bold">
+                <TerminalDots />
+                <span className="ml-1 text-[11px] font-mono uppercase tracking-wider text-[var(--color-ink-on-terminal)] font-bold">
                   Audit Header Receipt
                 </span>
               </div>
-              <span className="text-[10px] font-mono bg-[#3C3324] text-[#D9855E] px-2 py-0.5 rounded border border-[#4A3F2C] font-bold">
+              <span className="text-[10px] font-mono bg-[var(--color-terminal-raised)] text-[var(--color-accent-on-terminal)] px-2 py-0.5 rounded border border-[var(--color-terminal-line-strong)] font-bold">
                 RFC-9110
               </span>
             </div>
 
             <div className="space-y-2 text-xs font-mono">
               <div className="flex justify-between">
-                <span className="text-[#B8AC8E]">X-Aegis-Requested:</span>
-                <span className="text-[#F7F1E4] font-bold">{current.requestedModel}</span>
+                <span className="text-[var(--color-muted-on-terminal)]">X-Aegis-Requested:</span>
+                <span className="text-[var(--color-ink-on-terminal)] font-bold">{current.requestedModel}</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-[#B8AC8E]">X-Aegis-Served-By:</span>
-                <span className="text-[#D9855E] font-bold">{current.routedModel}</span>
+                <span className="text-[var(--color-muted-on-terminal)]">X-Aegis-Served-By:</span>
+                <span className="text-[var(--color-accent-on-terminal)] font-bold">{current.routedModel}</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-[#B8AC8E]">X-Aegis-Baseline-Cost:</span>
-                <span className="text-[#F7F1E4]">{current.baselineCost}</span>
+                <span className="text-[var(--color-muted-on-terminal)]">X-Aegis-Baseline-Cost:</span>
+                <span className="text-[var(--color-ink-on-terminal)]">{current.baselineCost}</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-[#B8AC8E]">X-Aegis-Actual-Cost:</span>
-                <span className="text-[#D9855E] font-bold">{current.actualCost}</span>
+                <span className="text-[var(--color-muted-on-terminal)]">X-Aegis-Actual-Cost:</span>
+                <span className="text-[var(--color-accent-on-terminal)] font-bold">{current.actualCost}</span>
               </div>
-              <div className="flex justify-between border-t border-[#3C3324] pt-2 mt-2">
-                <span className="text-[#B8AC8E]">X-Aegis-Savings:</span>
-                <span className="text-[#D9855E] font-bold text-sm">{current.savings} ({current.savingsPercent})</span>
+              <div className="flex justify-between border-t border-[var(--color-terminal-line)] pt-2 mt-2">
+                <span className="text-[var(--color-muted-on-terminal)]">X-Aegis-Savings:</span>
+                <span className="text-[var(--color-accent-on-terminal)] font-bold text-sm">{current.savings} ({current.savingsPercent})</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-[#B8AC8E]">X-Aegis-Overhead:</span>
-                <span className="text-[#F7F1E4]">{current.overhead}</span>
+                <span className="text-[var(--color-muted-on-terminal)]">X-Aegis-Overhead:</span>
+                <span className="text-[var(--color-ink-on-terminal)]">{current.overhead}</span>
               </div>
             </div>
           </div>
 
-          <div className="mt-6 pt-4 border-t border-[#3C3324] flex items-center justify-between">
-            <span className="text-[11px] text-[#B8AC8E]">
-              Total Latency: <strong className="text-[#F7F1E4]">{current.latency}</strong>
+          <div className="mt-6 pt-4 border-t border-[var(--color-terminal-line)] flex items-center justify-between">
+            <span className="text-[11px] text-[var(--color-muted-on-terminal)]">
+              Total Latency: <strong className="text-[var(--color-ink-on-terminal)]">{current.latency}</strong>
             </span>
-            <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-[#F7F1E4] bg-[#A8341E] px-2.5 py-1 rounded-full">
-              <svg className="w-2.5 h-2.5 text-[#F7F1E4]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="3">
+            <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-[var(--color-ink-on-terminal)] bg-[var(--color-accent)] px-2.5 py-1 rounded-full">
+              <svg className="w-2.5 h-2.5 text-[var(--color-ink-on-terminal)]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="3">
                 <polyline points="20 6 9 17 4 12" />
               </svg>
               Audited Micro-Cents

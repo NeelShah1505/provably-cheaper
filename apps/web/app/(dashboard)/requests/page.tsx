@@ -3,7 +3,6 @@
 import { Fragment, useEffect, useState } from "react";
 import {
   api,
-  ApiError,
   type MemberUsageRow,
   type ModelPrice,
   type ProjectUsageResponse,
@@ -14,9 +13,11 @@ import {
 import {
   AttributionChip,
   Badge,
+  Button,
   Card,
   EmptyState,
-  ErrorState,
+  LoadFailureState,
+  LoadingState,
   ProjectTabs,
   SectionHeader,
   Stamp,
@@ -25,8 +26,11 @@ import {
   Th,
   type StampTone,
 } from "@/components/ui";
+import { FirstKeyAction } from "@/components/first-key-action";
+import { describeLoadFailure, type LoadFailure } from "@/lib/load-failure";
 import {
   bareModelName,
+  complexityBand,
   formatLatency,
   formatTokens,
   formatUsd,
@@ -36,11 +40,19 @@ import { UsageMatrix } from "@/components/usage-matrix";
 import { SmartRoutingGuideModal } from "@/components/smart-routing-guide";
 
 /**
- * The request log.
- *
- * There is no content column and there never will be. Principle 4: we store operational
- * metadata only, so there is nothing to show even if someone asked. Saying that on the
- * page is better than leaving people to wonder whether we simply have not built it yet.
+ * What the page says about content. The request log has no content column (Principle 4:
+ * the log keeps operational metadata only), so there is nothing to show. It must not say
+ * content is never stored anywhere: the cache tiers hold responses until they expire
+ * (cache/exact.rs `CachedResponse`, cache/semantic.rs, cache/durable.rs encrypted), and
+ * only zero-retention organisations are never cached (PP1 review). The smoke suite bans
+ * the old claim.
+ */
+const REQUEST_LOG_CONTENT_NOTE =
+  "Request logs keep metadata only, so prompt and response text is not shown here. Cached answers are held for the cache's lifetime, and zero-retention organisations are never cached.";
+
+/**
+ * The request log. Saying on the page that there is no content column is better than
+ * leaving people to wonder whether we simply have not built it yet.
  */
 export default function RequestsPage() {
   const [rows, setRows] = useState<RequestLogRow[]>([]);
@@ -59,7 +71,9 @@ export default function RequestsPage() {
   // so "pick a project" answers "what has it actually been doing" without a page switch.
   const [projectUsage, setProjectUsage] = useState<ProjectUsageResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [failure, setFailure] = useState<LoadFailure | null>(null);
+  // Bumped by "Try again": re-runs the load without a full page reload.
+  const [attempt, setAttempt] = useState(0);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [showScoreModal, setShowScoreModal] = useState(false);
   const [models, setModels] = useState<ModelPrice[]>([]);
@@ -122,6 +136,7 @@ export default function RequestsPage() {
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
+    setFailure(null);
 
     api
       .requests(200, teamId || undefined, userId || undefined)
@@ -132,16 +147,14 @@ export default function RequestsPage() {
       })
       .catch((caught: unknown) => {
         if (cancelled) return;
-        setError(
-          caught instanceof ApiError ? caught.message : "Could not load the request log.",
-        );
+        setFailure(describeLoadFailure(caught, "Could not load the request log."));
         setLoading(false);
       });
 
     return () => {
       cancelled = true;
     };
-  }, [teamId, userId]);
+  }, [teamId, userId, attempt]);
 
   const projectName = (id?: string | null) =>
     id ? (teams.find((t) => t.id === id)?.name ?? "-") : "-";
@@ -154,8 +167,8 @@ export default function RequestsPage() {
         title="Requests"
         description={
           selectedProjectName
-            ? `Metadata for every request ${selectedProjectName} sent. Prompt and response content is never stored, so it is not shown here - that is by design, not an omission.`
-            : "Metadata for every request, organised by project. Prompt and response content is never stored, so it is not shown here - that is by design, not an omission."
+            ? `Metadata for every request ${selectedProjectName} sent. ${REQUEST_LOG_CONTENT_NOTE}`
+            : `Metadata for every request, organised by project. ${REQUEST_LOG_CONTENT_NOTE}`
         }
         action={
           <div className="flex items-center gap-3">
@@ -168,7 +181,7 @@ export default function RequestsPage() {
                 <circle cx="12" cy="12" r="10" />
                 <path d="M12 16v-4M12 8h.01" />
               </svg>
-              How Smart Routing Works
+              How routing works
             </button>
             {teamId && roster && roster.length > 0 && (
               <div>
@@ -179,7 +192,7 @@ export default function RequestsPage() {
                   id="requests-member"
                   value={userId}
                   onChange={(event) => setUserId(event.target.value)}
-                  className="rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-1.5 text-xs font-bold text-[var(--color-ink)]"
+                  className="rounded-[12px] border border-[var(--color-ink)] bg-[var(--color-surface2)] px-3 py-1.5 text-xs font-bold text-[var(--color-ink)] focus:border-[var(--color-accent)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
                 >
                   <option value="">All members</option>
                   {roster.map((member) => (
@@ -211,8 +224,8 @@ export default function RequestsPage() {
         <div className="mb-6">
           <UsageMatrix
             data={{
-              title: `${selectedProjectName} — Execution & Allocation Matrix`,
-              subtitle: `Last 30 days routing distribution, token volume, and budget for ${selectedProjectName}.`,
+              title: `${selectedProjectName}: usage and budget`,
+              subtitle: `How ${selectedProjectName}'s requests were served over the last 30 days, the tokens they used, and spend against its budget.`,
               totalRequests: projectUsage.summary.requests,
               cacheHits: projectUsage.summary.cache_hits,
               passthroughRequests: projectUsage.summary.passthrough_requests ?? 0,
@@ -232,9 +245,9 @@ export default function RequestsPage() {
 
       {memberTotals && memberTotals.length > 0 && (
         <Card className="mb-4 p-5">
-          <h3 className="text-sm font-bold text-[var(--color-ink)]">
+          <h2 className="text-sm font-bold text-[var(--color-ink)]">
             Who sent what in this project
-          </h3>
+          </h2>
           <p className="mt-1 text-xs font-medium text-[var(--color-muted-light)]">
             Totals for the period, per person. Click a name to filter the log below to
             just their requests.
@@ -273,9 +286,24 @@ export default function RequestsPage() {
                       }
                     >
                       <Td muted={!member.user_id}>
-                        {member.user_id
-                          ? (member.user_name ?? member.user_email ?? "Removed user")
-                          : "Shared keys - no person assigned"}
+                        {member.user_id ? (
+                          // A real button for keyboard users; the row's own click handler
+                          // keeps the whole row a mouse target. stopPropagation so one
+                          // click does not toggle twice.
+                          <button
+                            type="button"
+                            aria-pressed={selected}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              setUserId(selected ? "" : (member.user_id ?? ""));
+                            }}
+                            className="text-left font-semibold text-[var(--color-ink)] hover:underline"
+                          >
+                            {member.user_name ?? member.user_email ?? "Removed user"}
+                          </button>
+                        ) : (
+                          "Shared keys - no person assigned"
+                        )}
                       </Td>
                       <Td align="right" mono>{member.requests.toLocaleString()}</Td>
                       <Td align="right" mono>
@@ -314,194 +342,218 @@ export default function RequestsPage() {
         </Card>
       )}
 
-      {error ? (
-        <ErrorState message={error} />
+      {/* No Card around these: the loading, empty and table states each draw their own
+          frame, and the wrapper doubled every border. */}
+      {failure ? (
+        <LoadFailureState failure={failure} onRetry={() => setAttempt((n) => n + 1)} />
+      ) : loading ? (
+        <LoadingState label="Loading requests…" rows={5} />
+      ) : rows.length === 0 ? (
+        <EmptyState
+          title="No requests in this period"
+          description={
+            userId
+              ? "No requests attributed to this member in this project. Try “All members,” or switch projects above."
+              : teamId
+                ? "No requests attributed to this project yet. Try “All projects,” or check back once traffic flows through it."
+                : "Once traffic flows through the gateway, every request appears here with its routing decision and cost."
+          }
+          action={
+            userId ? (
+              <Button variant="secondary" onClick={() => setUserId("")}>
+                Show all members
+              </Button>
+            ) : teamId ? (
+              <Button variant="secondary" onClick={() => setTeamId("")}>
+                Show all projects
+              </Button>
+            ) : (
+              <FirstKeyAction />
+            )
+          }
+        />
       ) : (
-        <Card>
-          {loading ? (
-            <p className="px-6 py-10 text-center text-sm text-[var(--color-muted-light)]">
-              Loading…
-            </p>
-          ) : rows.length === 0 ? (
-            <EmptyState
-              title="No requests in this period"
-              description={
-                userId
-                  ? "No requests attributed to this member in this project. Try “All members,” or switch projects above."
-                  : teamId
-                    ? "No requests attributed to this project yet. Try “All projects,” or check back once traffic flows through it."
-                    : "Once traffic flows through the gateway, every request appears here with its routing decision and cost."
-              }
-            />
-          ) : (
-            <TableShell tableClassName="w-full">
-              <thead>
-                <tr>
-                  <Th compact className="w-[72px]">Time</Th>
-                  {teams.length > 0 && <Th compact className="w-[60px]">Project</Th>}
-                  <Th compact className="w-[75px]">Member</Th>
-                  <Th compact className="w-[85px]">Requested</Th>
-                  <Th compact className="w-[85px]">Served</Th>
-                  <Th compact className="w-[75px]">Routing</Th>
-                  <Th compact align="right" className="w-[75px]">Tokens</Th>
-                  <Th compact align="right" className="w-[68px]">Cost</Th>
-                  <Th compact align="right" className="w-[60px]">Saved</Th>
-                  <Th compact align="right" className="w-[50px]"><span title="Time to first token (TTFT) for streaming; total latency for non-streaming">Latency</span></Th>
-                  <Th compact align="right" className="w-[45px]">Status</Th>
-                </tr>
-              </thead>
-              <tbody>
-                {rows.map((row) => (
-                  <Fragment key={row.request_id}>
-                  <tr
-                    onClick={() =>
-                      setExpandedId((current) =>
-                        current === row.request_id ? null : row.request_id,
-                      )
-                    }
-                    className="cursor-pointer hover:bg-[var(--color-surface2)]"
-                    title="Click to see this request's decision trace"
-                  >
-                    <Td compact muted mono className="whitespace-nowrap">
-                      <div className="flex flex-col leading-none">
-                        <span className="font-mono text-[10px] sm:text-[11px] font-bold text-[var(--color-ink)]">
-                          {new Date(row.created_at).toLocaleTimeString("en-US", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" })}
-                        </span>
-                        <span className="text-[9px] text-[var(--color-muted-light)] mt-0.5">
-                          {new Date(row.created_at).toLocaleDateString("en-US", { month: "short", day: "numeric" })}
-                        </span>
-                      </div>
-                    </Td>
-                    {teams.length > 0 && (
-                      <Td compact muted={!row.team_id}>
-                        <div className="max-w-[60px] truncate text-[11px]" title={projectName(row.team_id)}>
-                          {projectName(row.team_id)}
-                        </div>
-                      </Td>
-                    )}
-                    <Td compact muted={!row.user_name}>
-                      <div className="max-w-[75px] truncate text-[11px] font-semibold text-[var(--color-ink)]" title={row.user_name ?? "-"}>
-                        {row.user_name ?? "-"}
-                      </div>
-                    </Td>
-                    <Td compact>
-                      <AttributionChip actor="you" label={bareModelName(row.requested_model)} className="max-w-[85px] text-[9px] px-1.5 py-0.5" />
-                    </Td>
-                    <Td compact>
-                      <AttributionChip
-                        actor="agent"
-                        label={bareModelName(row.served_model)}
-                        className="max-w-[85px] text-[9px] px-1.5 py-0.5"
-                      />
-                    </Td>
-                    <Td compact>
-                      <div className="flex flex-wrap items-center gap-0.5">
-                        <RoutingBadge row={row} />
-                        {row.tokens_saved_by_compression && row.tokens_saved_by_compression > 0 ? (
-                          <Stamp tone="agent" className="text-[9px] px-1 py-0">
-                            compressed
-                          </Stamp>
-                        ) : null}
-                      </div>
-                    </Td>
-                    <Td compact align="right" mono>
-                      <div className="flex flex-col items-end leading-none">
-                        <span className="whitespace-nowrap text-[11px]">
-                          {row.input_tokens.toLocaleString()} / {row.output_tokens.toLocaleString()}
-                        </span>
-                        {row.cached_input_tokens && row.cached_input_tokens > 0 ? (
-                          <span className="text-[9px] text-[var(--color-positive)] font-sans whitespace-nowrap mt-0.5">
-                            {formatTokens(row.cached_input_tokens)} cached
-                          </span>
-                        ) : null}
-                        {row.tokens_saved_by_compression && row.tokens_saved_by_compression > 0 ? (
-                          <span className="text-[9px] text-amber-600 dark:text-amber-400 font-sans font-medium whitespace-nowrap mt-0.5" title={`Compressed from ${(row.input_tokens + row.tokens_saved_by_compression).toLocaleString()} tok`}>
-                            -{formatTokens(row.tokens_saved_by_compression)} saved
-                          </span>
-                        ) : null}
-                      </div>
-                    </Td>
-                    <Td compact align="right" mono>
-                      <div className="flex flex-col items-end leading-none">
-                        <span className="font-semibold text-[11px] whitespace-nowrap">{formatUsd(row.actual_cost_mc)}</span>
-                        {(row.input_cost_mc !== undefined || row.output_cost_mc !== undefined) && row.actual_cost_mc > 0 ? (
-                          <span className="text-[9px] text-[var(--color-muted-light)] font-sans whitespace-nowrap mt-0.5">
-                            in: {formatUsd(row.input_cost_mc ?? 0)}
-                          </span>
-                        ) : null}
-                      </div>
-                    </Td>
-                    <Td compact align="right" mono>
-                      {row.gross_savings_mc > 0 ? (
-                        <span className="text-[var(--color-positive)] font-bold text-[11px] whitespace-nowrap">
-                          {formatUsd(row.gross_savings_mc)}
-                        </span>
-                      ) : (
-                        <span className="text-[var(--color-muted-light)] text-[11px]">-</span>
-                      )}
-                    </Td>
-                    <Td compact align="right" mono muted className="whitespace-nowrap text-[10px]">
-                      {formatLatency(row.latency_ms)}
-                    </Td>
-                    <Td compact align="right" mono>
-                      <StatusBadge status={row.status_code} />
-                    </Td>
-                  </tr>
-                  {expandedId === row.request_id && (
-                    <tr>
-                      {/* Time + optional Project + Member + Requested + Served + Routing +
-                          Tokens + Cost + Saved + Latency + Status. Counted from the header
-                          above so a column added there can't silently desync this row. */}
-                      <td
-                        colSpan={teams.length > 0 ? 11 : 10}
-                        className="border-b border-[var(--color-line)] bg-[var(--color-surface2)] px-4 py-4"
-                      >
-                        <DecisionTrace
-                          steps={row.explanation ?? []}
-                          score={row.complexity_score_milli}
-                          routingReason={row.routing_reason}
-                          servedModel={row.served_model}
-                          requestedModel={row.requested_model}
-                        />
-                      </td>
-                    </tr>
+        <TableShell tableClassName="w-full">
+          <thead>
+            <tr>
+              <Th compact className="w-[72px]">Time</Th>
+              {teams.length > 0 && <Th compact className="w-[60px]">Project</Th>}
+              <Th compact className="w-[75px]">Member</Th>
+              <Th compact className="w-[85px]">Requested</Th>
+              <Th compact className="w-[85px]">Served</Th>
+              <Th compact className="w-[75px]">Routing</Th>
+              <Th compact align="right" className="w-[75px]">Tokens</Th>
+              <Th compact align="right" className="w-[68px]">Cost</Th>
+              <Th compact align="right" className="w-[60px]">Saved</Th>
+              <Th compact align="right" className="w-[50px]"><span title="Time to first token (TTFT) for streaming; total latency for non-streaming">Latency</span></Th>
+              <Th compact align="right" className="w-[45px]">Status</Th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row) => (
+              <Fragment key={row.request_id}>
+              {/* The row opens the request's decision trace. Focusable, with Enter and
+                  Space, and announced as expanded or not: a click-only row hid the
+                  detail view from anyone not using a mouse. */}
+              <tr
+                onClick={() =>
+                  setExpandedId((current) =>
+                    current === row.request_id ? null : row.request_id,
+                  )
+                }
+                onKeyDown={(event) => {
+                  if (event.key !== "Enter" && event.key !== " ") return;
+                  event.preventDefault();
+                  setExpandedId((current) =>
+                    current === row.request_id ? null : row.request_id,
+                  );
+                }}
+                tabIndex={0}
+                aria-expanded={expandedId === row.request_id}
+                className="cursor-pointer hover:bg-[var(--color-surface2)] focus-visible:bg-[var(--color-surface2)] focus-visible:outline-2 focus-visible:outline-[var(--color-accent)]"
+                title="Show this request's decision trace"
+              >
+                <Td compact muted mono className="whitespace-nowrap">
+                  <div className="flex flex-col leading-none">
+                    <span className="font-mono text-[10px] sm:text-[11px] font-bold text-[var(--color-ink)]">
+                      {new Date(row.created_at).toLocaleTimeString("en-US", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" })}
+                    </span>
+                    <span className="text-[9px] text-[var(--color-muted-light)] mt-0.5">
+                      {new Date(row.created_at).toLocaleDateString("en-US", { month: "short", day: "numeric" })}
+                    </span>
+                  </div>
+                </Td>
+                {teams.length > 0 && (
+                  <Td compact muted={!row.team_id}>
+                    <div className="max-w-[60px] truncate text-[11px]" title={projectName(row.team_id)}>
+                      {projectName(row.team_id)}
+                    </div>
+                  </Td>
+                )}
+                <Td compact muted={!row.user_name}>
+                  <div className="max-w-[75px] truncate text-[11px] font-semibold text-[var(--color-ink)]" title={row.user_name ?? "-"}>
+                    {row.user_name ?? "-"}
+                  </div>
+                </Td>
+                <Td compact>
+                  <AttributionChip actor="you" label={bareModelName(row.requested_model)} className="max-w-[85px] text-[9px] px-1.5 py-0.5" />
+                </Td>
+                <Td compact>
+                  <AttributionChip
+                    actor="agent"
+                    label={bareModelName(row.served_model)}
+                    className="max-w-[85px] text-[9px] px-1.5 py-0.5"
+                  />
+                </Td>
+                <Td compact>
+                  <div className="flex flex-wrap items-center gap-0.5">
+                    <RoutingBadge row={row} />
+                    {row.tokens_saved_by_compression && row.tokens_saved_by_compression > 0 ? (
+                      <Stamp tone="agent" className="text-[9px] px-1 py-0">
+                        compressed
+                      </Stamp>
+                    ) : null}
+                  </div>
+                </Td>
+                <Td compact align="right" mono>
+                  <div className="flex flex-col items-end leading-none">
+                    <span className="whitespace-nowrap text-[11px]">
+                      {row.input_tokens.toLocaleString()} / {row.output_tokens.toLocaleString()}
+                    </span>
+                    {row.cached_input_tokens && row.cached_input_tokens > 0 ? (
+                      <span className="text-[9px] text-[var(--color-positive)] font-sans whitespace-nowrap mt-0.5">
+                        {formatTokens(row.cached_input_tokens)} cached
+                      </span>
+                    ) : null}
+                    {row.tokens_saved_by_compression && row.tokens_saved_by_compression > 0 ? (
+                      <span className="text-[9px] text-[var(--color-amber)] font-sans font-medium whitespace-nowrap mt-0.5" title={`Compressed from ${(row.input_tokens + row.tokens_saved_by_compression).toLocaleString()} tok`}>
+                        -{formatTokens(row.tokens_saved_by_compression)} saved
+                      </span>
+                    ) : null}
+                  </div>
+                </Td>
+                <Td compact align="right" mono>
+                  <div className="flex flex-col items-end leading-none">
+                    <span className="font-semibold text-[11px] whitespace-nowrap">{formatUsd(row.actual_cost_mc)}</span>
+                    {(row.input_cost_mc !== undefined || row.output_cost_mc !== undefined) && row.actual_cost_mc > 0 ? (
+                      <span className="text-[9px] text-[var(--color-muted-light)] font-sans whitespace-nowrap mt-0.5">
+                        in: {formatUsd(row.input_cost_mc ?? 0)}
+                      </span>
+                    ) : null}
+                  </div>
+                </Td>
+                <Td compact align="right" mono>
+                  {row.gross_savings_mc > 0 ? (
+                    <span className="text-[var(--color-positive)] font-bold text-[11px] whitespace-nowrap">
+                      {formatUsd(row.gross_savings_mc)}
+                    </span>
+                  ) : (
+                    <span className="text-[var(--color-muted-light)] text-[11px]">-</span>
                   )}
-                  </Fragment>
-                ))}
-              </tbody>
-            </TableShell>
-          )}
-        </Card>
+                </Td>
+                <Td compact align="right" mono muted className="whitespace-nowrap text-[10px]">
+                  {formatLatency(row.latency_ms)}
+                </Td>
+                <Td compact align="right" mono>
+                  <StatusBadge status={row.status_code} />
+                </Td>
+              </tr>
+              {expandedId === row.request_id && (
+                <tr>
+                  {/* Time + optional Project + Member + Requested + Served + Routing +
+                      Tokens + Cost + Saved + Latency + Status. Counted from the header
+                      above so a column added there can't silently desync this row. */}
+                  <td
+                    colSpan={teams.length > 0 ? 11 : 10}
+                    className="border-b border-[var(--color-line)] bg-[var(--color-surface2)] px-4 py-4"
+                  >
+                    <DecisionTrace
+                      steps={row.explanation ?? []}
+                      score={row.complexity_score_milli}
+                      routingReason={row.routing_reason}
+                      servedModel={row.served_model}
+                      requestedModel={row.requested_model}
+                    />
+                  </td>
+                </tr>
+              )}
+              </Fragment>
+            ))}
+          </tbody>
+        </TableShell>
       )}
     </>
   );
 }
 
 function getRoutingTooltip(row: RequestLogRow): string {
+  // Plain statements of what happened, nothing the log cannot show: the old copy promised
+  // "instant zero-cost" cache hits, routing "without quality loss" and a requested model
+  // "already optimal for this tier" - none of which a request record can verify.
   if (row.cache_hit) {
-    return `Cached (${row.cache_type ?? "exact"} match): Instant zero-cost response returned directly from Aegis KV-Cache.`;
+    return `Served from the Aegis cache (${row.cache_type ?? "exact"} match) without calling a provider.`;
   }
-  const score = row.complexity_score_milli != null ? (row.complexity_score_milli / 1000).toFixed(2) : null;
+  const score = row.complexity_score_milli != null ? row.complexity_score_milli / 1000 : null;
   if (row.routing_reason === "fallback" || row.routing_reason === "provider_unavailable") {
-    return `Fallback executed: Primary requested model failed or was unavailable; automatically failover-served by ${row.provider} (${row.served_model}) to prevent downtime.`;
+    return `Fallback: the requested model failed or was unavailable, so ${row.served_model} on ${row.provider} answered instead.`;
   }
   if (row.routing_reason === "complexity") {
-    const tier = score && Number(score) < 0.35 ? "Simple" : score && Number(score) < 0.7 ? "Moderate" : "Complex";
-    return `Smart-Routed: Classified as ${tier} (Complexity Score: ${score ?? "n/a"}). Rerouted from ${row.requested_model} to ${row.served_model} on ${row.provider} to minimize cost without quality loss.`;
+    const scored = score != null ? `Scored ${complexityBand(score)} (${score.toFixed(2)}), so it` : "It";
+    return `Routed: ${scored} was served by ${row.served_model} on ${row.provider} instead of ${row.requested_model}.`;
   }
   if (row.routing_reason === "policy") {
-    return `Policy-Enforced: Org or team policy pinned or constrained routing to ${row.served_model}.`;
+    return `Policy: an organisation or project policy chose ${row.served_model}.`;
   }
   if (row.routing_reason === "user_override") {
-    return `User Override: X-Aegis-Routing-Hint passed through directly by caller request header.`;
+    return `Override: the caller's X-Aegis-Routing-Hint header set the routing.`;
   }
-  return `Passthrough: Requested model (${row.requested_model}) is already optimal for this tier. Served directly via ${row.provider}.`;
+  return `Passthrough: served by the requested model, ${row.requested_model}, on ${row.provider}.`;
 }
 
 function RoutingBadge({ row }: { row: RequestLogRow }) {
   const tooltip = getRoutingTooltip(row);
   const score = row.complexity_score_milli != null ? (row.complexity_score_milli / 1000).toFixed(2) : null;
-  const tier = score ? (Number(score) < 0.3 ? "Simple" : Number(score) < 0.7 ? "Moderate" : "Complex") : null;
+  const tier = score ? complexityBand(Number(score)) : null;
 
   if (row.cache_hit) {
     return (
@@ -537,7 +589,7 @@ function RoutingBadge({ row }: { row: RequestLogRow }) {
       {score && (
         <span
           className="text-[10px] font-mono text-[var(--color-muted-light)] pl-0.5 cursor-help"
-          title={`Complexity score: ${score} (${tier} tier)`}
+          title={`Complexity score: ${score} (${tier})`}
         >
           {score} · <span className="font-semibold text-[var(--color-ink)]">{tier}</span>
         </span>

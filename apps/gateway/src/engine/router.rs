@@ -66,6 +66,21 @@ pub struct RoutingDecision {
     /// the fallback chain (LQ-002). Set for the passthrough hint, policy passthrough and a
     /// policy pin; never for a model the router chose itself.
     pub exact: bool,
+    /// True when the router moved the request off the model it names only because that
+    /// model cannot be served as asked — its provider's circuit is open, or the
+    /// organisation's credentials cannot reach it — while the plan and the key's
+    /// allow-list both permit it (`passthrough_capped`'s like-for-like rule).
+    ///
+    /// Such a substitution is not a cost optimisation the caller chose, so it is billed
+    /// with no savings claimed and no savings fee
+    /// (`routes::openai_compat::savings_for_decision`). Since a credential gap or an open
+    /// circuit is served by the cheapest reachable model at the requested tier or above,
+    /// the substitute usually costs less than the model named, and the difference was
+    /// booked as savings with the savings share charged on it — a fee for a swap forced by
+    /// a missing key or an outage (integration review, release 2). ASSUMPTION, for the
+    /// founder: no fee on these. A plan-ceiling or allow-list substitution is the
+    /// organisation's own configuration and keeps the usual attribution.
+    pub forced_substitution: bool,
     /// A human-readable account of *why*, in the customer's terms.
     ///
     /// Returned on `X-Aegis-Routing-Explanation` and stored on the usage record. A
@@ -119,6 +134,16 @@ pub struct RoutingInputs<'a> {
     /// Providers for which credentials exist for this organisation.
     /// When Some, candidate models will be restricted to these providers.
     pub configured_providers: Option<std::collections::HashSet<String>>,
+    /// What providers are known to serve this organisation's credentials: their own model
+    /// listings and the models they recently answered "no such model" for
+    /// ([`crate::engine::reachability`]). `None` restricts nothing.
+    pub evidence: Option<&'a crate::engine::reachability::Evidence>,
+    /// True when this request will be dispatched on the platform's pooled keys: the
+    /// organisation has no provider key of its own and the deployment pools some
+    /// (`openai_compat::OrgReach::on_pooled_keys`). A model the table cannot price is then
+    /// refused instead of passed through, because the platform pays the provider for it
+    /// and it would be metered at $0 (track Q review round 3).
+    pub pooled_keys: bool,
 }
 
 /// The routing engine.
@@ -140,6 +165,19 @@ impl Router {
 
     /// Decide which model serves this request.
     pub fn route(
+        &self,
+        request: &NormalizedRequest,
+        pricing: &PricingTable,
+        health: &ProviderHealth,
+        inputs: &RoutingInputs<'_>,
+    ) -> Result<RoutingDecision> {
+        let decision = self.decide(request, pricing, health, inputs)?;
+        refuse_unpriced_on_the_pool(&decision, pricing, inputs)?;
+        Ok(decision)
+    }
+
+    /// [`Router::route`] before the pooled-key price check.
+    fn decide(
         &self,
         request: &NormalizedRequest,
         pricing: &PricingTable,
@@ -193,7 +231,7 @@ impl Router {
                         .filter(|m| m.supports_chat)
                         .filter(|m| inputs.plan_tier_ceiling.is_none_or(|c| m.tier <= c))
                         .filter(|m| is_allowed_model(&m.model_id, inputs, Some(pricing)))
-                        .filter(|m| is_provider_configured(&m.provider, &m.model_id, inputs))
+                        .filter(|m| is_reachable(m, pricing, inputs))
                         .filter(|m| health.is_available(&m.provider))
                         .filter(|m| PricingTable::satisfies(m, requirements))
                         .max_by(|a, b| {
@@ -228,8 +266,34 @@ impl Router {
                             request.model
                         )));
                     }
+                    // A dated snapshot with no row of its own is billed as its model
+                    // (`billing_row`), so the plan's tier ceiling applies to it as it does
+                    // to that model: above the ceiling, it is served as its model would be
+                    // — by the best model the plan allows. Passed through as unknown, a
+                    // free-plan org on the pooled keys reached a frontier snapshot
+                    // (`anthropic/claude-fable-5-1-<date>`) and was billed at Fable's price
+                    // (integration review, release 2).
+                    if let Some(base) = pricing.billing_row(&request.model) {
+                        if inputs
+                            .plan_tier_ceiling
+                            .is_some_and(|ceiling| base.tier > ceiling)
+                        {
+                            return self.passthrough_capped(
+                                base,
+                                pricing,
+                                health,
+                                requirements,
+                                inputs,
+                                None,
+                                false,
+                            );
+                        }
+                    }
+                    // On the platform's pooled keys a model nobody priced is refused
+                    // (`refuse_unpriced_on_the_pool`, applied to every decision).
                     return Ok(RoutingDecision {
                         exact: false,
+                        forced_substitution: false,
                         served_model: request.model.clone(),
                         provider: infer_provider(&request.model),
                         reason: RoutingReason::Passthrough,
@@ -295,9 +359,17 @@ impl Router {
                     return Ok(self.passthrough(requested, RoutingReason::Policy, true));
                 }
                 if let Some(pinned) = &action.pin_model {
-                    if let Some(model) = pricing.get(pinned) {
+                    // An inactive pin target (retired at its provider, or deactivated)
+                    // counts as unknown, exactly as it did before inactive rows were kept
+                    // in the table to stay priced: pinning to a model Google answers with a
+                    // 404 would dispatch every matching request there first. A price alias
+                    // (`gemini-flash-latest`) is inactive only so that Aegis never chooses
+                    // it on its own; Google serves it, so a pin to it is enforced
+                    // (`PricingTable::get_pinnable`, track Q review round 3).
+                    if let Some(model) = pricing.get_pinnable(pinned) {
                         return Ok(RoutingDecision {
                             exact: true,
+                            forced_substitution: false,
                             served_model: model.model_id.clone(),
                             provider: model.provider.clone(),
                             reason: RoutingReason::Policy,
@@ -309,10 +381,13 @@ impl Router {
                             )],
                         });
                     }
-                    // A policy pinning a model we cannot price is a configuration error.
-                    // Passing through is the safe reading: the operator wanted control,
-                    // not a downgrade.
-                    tracing::warn!(model = %pinned, "policy pins an unknown model; passing through");
+                    // A policy pinning a model we cannot price, or one that is no longer
+                    // served, is a configuration error. Passing through is the safe
+                    // reading: the operator wanted control, not a downgrade.
+                    tracing::warn!(
+                        model = %pinned,
+                        "policy pins an unknown or retired model; passing through"
+                    );
                     return Ok(self.passthrough(requested, RoutingReason::Policy, true));
                 }
 
@@ -361,14 +436,15 @@ impl Router {
         // dashboard rows this product exists to prevent. The plan ceiling guard keeps
         // affinity from being the one routing path that bypasses tier gating.
         if let Some(pinned_id) = &inputs.affinity_model {
-            if let Some(pinned) = pricing.get(pinned_id) {
+            // A model retired since the conversation began is no longer a pin: its prompt
+            // cache is gone with it. A price alias the conversation was served on is still
+            // one: the provider serves it, and dropping the pin costs the upstream prompt
+            // cache (track Q review round 3).
+            if let Some(pinned) = pricing.get_pinnable(pinned_id) {
                 if classification.complexity != Complexity::Complex
-                    // `get` also returns inactive (retired) models so they stay priced;
-                    // a conversation pinned before a retirement must not keep using one.
-                    && pinned.is_active
                     && health.is_available(&pinned.provider)
                     && is_allowed(&pinned.model_id, inputs)
-                    && is_provider_configured(&pinned.provider, &pinned.model_id, inputs)
+                    && is_reachable_when_named(pinned, pricing, inputs)
                     && (!requirements.tools || (pinned.supports_tools && pinned.tier >= ModelTier::Mid))
                     && (!requirements.vision || pinned.supports_vision)
                     && pinned.context_window >= requirements.min_context
@@ -383,6 +459,7 @@ impl Router {
                 {
                     return Ok(RoutingDecision {
                         exact: false,
+                        forced_substitution: false,
                         served_model: pinned.model_id.clone(),
                         provider: pinned.provider.clone(),
                         reason: RoutingReason::Complexity,
@@ -419,6 +496,7 @@ impl Router {
                 ));
                 return Ok(RoutingDecision {
                     exact: false,
+                    forced_substitution: false,
                     served_model: requested.model_id.clone(),
                     provider: requested.provider.clone(),
                     reason: RoutingReason::Complexity,
@@ -500,6 +578,7 @@ impl Router {
     ) -> RoutingDecision {
         RoutingDecision {
             exact,
+            forced_substitution: false,
             served_model: requested.model_id.clone(),
             provider: requested.provider.clone(),
             reason,
@@ -523,8 +602,11 @@ impl Router {
         }
     }
 
-    /// Passthrough, unless the org's plan forbids the requested model outright — in which
-    /// case fall to the best model the plan does allow rather than returning an error.
+    /// Passthrough, unless the requested model cannot be served as asked. When only the
+    /// organisation's credentials cannot reach it (`credential_gap`) or its provider's
+    /// circuit is open, the cheapest reachable model at its tier or above serves it; when
+    /// the plan forbids it outright or the key's allow-list excludes it, the best model
+    /// that is allowed — rather than returning an error.
     #[allow(clippy::too_many_arguments)]
     fn passthrough_capped(
         &self,
@@ -541,8 +623,15 @@ impl Router {
             .is_none_or(|ceiling| requested.tier <= ceiling);
         let allowed_by_list = is_allowed_model(&requested.model_id, inputs, Some(pricing));
         let provider_up = health.is_available(&requested.provider);
-        let provider_configured =
-            is_provider_configured(&requested.provider, &requested.model_id, inputs);
+        // Only what the credentials can reach counts here. The caller named this model, so
+        // it is served even if it is retired or unpriced (it stays priced, A-029); what
+        // substitutes it is a provider that cannot serve it to this organisation at all.
+        // A provider listing that lacks it is not enough: a listing can be hours old, and
+        // the caller named the model, so it is tried (CLAUDE.md rule 4) — a 404 then marks
+        // it unavailable, and the fallback chain's alternates serve this request (track Q
+        // review round 3).
+        let credential_gap = credential_gap(requested, pricing, inputs);
+        let provider_configured = credential_gap.is_none();
 
         if allowed_by_plan && allowed_by_list && provider_up && provider_configured {
             let reason = if is_virtual {
@@ -564,6 +653,7 @@ impl Router {
             };
             return Ok(RoutingDecision {
                 exact: false,
+                forced_substitution: false,
                 served_model: requested.model_id.clone(),
                 provider: requested.provider.clone(),
                 reason,
@@ -574,25 +664,63 @@ impl Router {
         }
 
         let ceiling = inputs.plan_tier_ceiling.unwrap_or(ModelTier::Frontier);
-        let fallback = pricing
-            .all()
-            .filter(|m| m.tier <= ceiling)
-            .filter(|m| PricingTable::satisfies(m, requirements))
-            .filter(|m| is_allowed_model(&m.model_id, inputs, Some(pricing)))
-            .filter(|m| is_provider_configured(&m.provider, &m.model_id, inputs))
-            .filter(|m| health.is_available(&m.provider))
-            // Best available, not cheapest: the caller asked for something they cannot
-            // have, so give them the closest thing rather than the weakest.
-            .max_by(|a, b| {
+        let permitted = || {
+            pricing
+                .all()
+                .filter(move |m| m.tier <= ceiling)
+                .filter(move |m| PricingTable::satisfies(m, requirements))
+                .filter(move |m| is_allowed_model(&m.model_id, inputs, Some(pricing)))
+                .filter(move |m| is_reachable(m, pricing, inputs))
+                .filter(move |m| health.is_available(&m.provider))
+        };
+        // The plan and the key's allow-list both permit the model; only something the
+        // caller did not choose stops it being served — the organisation's credentials
+        // cannot reach it (no key for its provider, or the provider answered "no such
+        // model" for it), or its provider's circuit is open. Serve the cheapest reachable
+        // model at its tier or above — the rule the fallback chain's alternates follow
+        // (`openai_compat::alternates_for`): never weaker than what was asked for, and
+        // never dearer than it needs to be. The "best available" rule below served such a
+        // request on the most expensive model the org could reach — a $0.30 / $2.50 Flash
+        // request billed at $10 / $50 for a day after one 404, for every pooled org at once
+        // under the `pool` scope, past a budget reservation projected on the requested
+        // model (fix round 2 review; "never route up", above). An open circuit is the same
+        // hazard and wider: the circuit is global, so every organisation's complex request
+        // for the downed provider's models was served on GPT-6 Astra or Fable at $10 / $50
+        // — a Haiku 5.5 request at 100x its price (integration review, release 2).
+        let like_for_like = if allowed_by_plan && allowed_by_list {
+            permitted()
+                .filter(|m| m.tier >= requested.tier)
+                .min_by(|a, b| {
+                    a.blended_per_mtok()
+                        .cmp(&b.blended_per_mtok())
+                        .then_with(|| a.model_id.cmp(&b.model_id))
+                })
+        } else {
+            None
+        };
+        // Otherwise — above the plan's tier, outside the allow-list, or nothing reachable
+        // at the requested tier — the best available model, not the cheapest: the caller
+        // asked for something they cannot have, so give them the closest thing rather than
+        // the weakest. With nothing reachable at the requested tier or above, the best
+        // available is below the requested tier, so it never costs more per token than a
+        // like-for-like substitute would have.
+        let fallback = like_for_like.or_else(|| {
+            permitted().max_by(|a, b| {
                 a.tier
                     .cmp(&b.tier)
                     .then_with(|| a.blended_per_mtok().cmp(&b.blended_per_mtok()))
                     .then_with(|| b.model_id.cmp(&a.model_id))
-            });
+            })
+        });
 
         match fallback {
             Some(model) => Ok(RoutingDecision {
                 exact: false,
+                // Within the plan and the allow-list, only an outage or a credential gap
+                // reaches here: a substitution nobody chose, billed without a savings fee.
+                forced_substitution: allowed_by_plan
+                    && allowed_by_list
+                    && (!provider_up || !provider_configured),
                 served_model: model.model_id.clone(),
                 provider: model.provider.clone(),
                 // Substitution, not policy. Recording an outage-driven substitution as
@@ -608,7 +736,8 @@ impl Router {
                     provider_up,
                     allowed_by_plan,
                     allowed_by_list,
-                    provider_configured,
+                    credential_gap,
+                    inputs.pooled_keys,
                 )],
             }),
             // Nothing at all is available. If the model was disallowed by the key's allowed scope,
@@ -622,6 +751,7 @@ impl Router {
                 }
                 Ok(RoutingDecision {
                     exact: false,
+                    forced_substitution: false,
                     served_model: requested.model_id.clone(),
                     provider: requested.provider.clone(),
                     reason: RoutingReason::Passthrough,
@@ -675,7 +805,7 @@ impl Router {
                 .filter(|m| m.tier <= tier)
                 .filter(|m| !requirements.tools || m.tier >= ModelTier::Mid)
                 .filter(|m| is_allowed_model(&m.model_id, inputs, Some(pricing)))
-                .filter(|m| is_provider_configured(&m.provider, &m.model_id, inputs))
+                .filter(|m| is_reachable(m, pricing, inputs))
                 .filter(|m| health.is_available(&m.provider))
                 .map(|model| {
                     let health_score = health.score(&model.provider);
@@ -689,7 +819,7 @@ impl Router {
                 .filter(|m| m.tier <= tier)
                 .filter(|m| !requirements.tools || m.tier >= ModelTier::Mid)
                 .filter(|m| is_allowed_model(&m.model_id, inputs, Some(pricing)))
-                .filter(|m| is_provider_configured(&m.provider, &m.model_id, inputs))
+                .filter(|m| is_reachable(m, pricing, inputs))
                 .filter(|m| health.is_available(&m.provider))
                 .map(|model| {
                     let health_score = health.score(&model.provider);
@@ -707,7 +837,7 @@ impl Router {
                 .filter(|m| PricingTable::satisfies(m, requirements))
                 .filter(|m| !requirements.tools || m.tier >= ModelTier::Mid)
                 .filter(|m| is_allowed_model(&m.model_id, inputs, Some(pricing)))
-                .filter(|m| is_provider_configured(&m.provider, &m.model_id, inputs))
+                .filter(|m| is_reachable(m, pricing, inputs))
                 .filter(|m| health.is_available(&m.provider))
                 .map(|model| {
                     let health_score = health.score(&model.provider);
@@ -821,6 +951,7 @@ impl Router {
 
         Some(RoutingDecision {
             exact: false,
+            forced_substitution: false,
             served_model: model.model_id.clone(),
             provider: model.provider.clone(),
             reason,
@@ -895,6 +1026,11 @@ fn substitution_reason(provider_up: bool) -> RoutingReason {
     }
 }
 
+/// How a substitution nobody chose is billed, in the customer's terms
+/// (`RoutingDecision::forced_substitution`).
+const FORCED_SUBSTITUTION_BILLING: &str = "It is billed at the served model's own price, \
+     with no savings claimed and no savings fee.";
+
 /// The customer-facing sentence explaining a substitution.
 fn substitution_explanation(
     requested: &crate::metering::pricing::ModelPricing,
@@ -902,23 +1038,85 @@ fn substitution_explanation(
     provider_up: bool,
     allowed_by_plan: bool,
     allowed_by_list: bool,
-    provider_configured: bool,
+    credential_gap: Option<crate::engine::reachability::Unreachable>,
+    pooled_keys: bool,
 ) -> String {
+    use crate::engine::reachability::Unreachable;
+    // Within the plan and the allow-list, a credential gap or an open circuit is served by
+    // the cheapest reachable model at the requested tier or above (`passthrough_capped`);
+    // the wording says which rule chose it.
+    let like_for_like = allowed_by_plan && allowed_by_list && served.tier >= requested.tier;
     if !provider_up {
+        let chosen = if like_for_like {
+            format!(
+                "the cheapest available model at its tier or above, {}",
+                served.model_id
+            )
+        } else if !allowed_by_plan || !allowed_by_list {
+            format!(
+                "the best available model your plan and allowed-model list permit, {}",
+                served.model_id
+            )
+        } else {
+            format!(
+                "the best available model, {} (nothing at {}'s tier was available)",
+                served.model_id, requested.model_id
+            )
+        };
+        // Within the plan and the allow-list nobody chose this substitution, so it is
+        // billed at the served model's price with no savings and no fee
+        // (`RoutingDecision::forced_substitution`); outside them the plan or the list
+        // chose it, and the usual attribution against the requested model applies.
+        let billing = if allowed_by_plan && allowed_by_list {
+            FORCED_SUBSTITUTION_BILLING
+        } else {
+            "Its price can differ from the model you asked for — compare x-aegis-cost \
+             against x-aegis-baseline-cost."
+        };
         return format!(
-            "{} was unavailable ({} circuit is open), so this request was served by the \
-             closest available model, {}. This substitution was not a cost optimisation \
-             and may cost more than the model you asked for — compare x-aegis-cost against \
-             x-aegis-baseline-cost.",
-            requested.model_id, requested.provider, served.model_id
+            "{} was unavailable ({} circuit is open), so this request was served by \
+             {chosen}. This substitution was not a cost optimisation. {billing}",
+            requested.model_id, requested.provider
         );
     }
-    if !provider_configured {
-        return format!(
-            "{} provider ({}) has no credentials configured for your organisation, so this \
-             request was served by the best configured model, {}.",
-            requested.model_id, requested.provider, served.model_id
-        );
+    let billing = if allowed_by_plan && allowed_by_list {
+        format!(" {FORCED_SUBSTITUTION_BILLING}")
+    } else {
+        String::new()
+    };
+    let chosen = if like_for_like {
+        format!(
+            "the cheapest model your keys can reach at its tier or above, {}",
+            served.model_id
+        )
+    } else {
+        format!("the best model your keys can reach, {}", served.model_id)
+    };
+    match credential_gap {
+        Some(Unreachable::Unavailable) => {
+            // Whose key it was: on the pooled keys the provider told the platform's shared
+            // key (confirmed by the gateway's own probe), not a key of this organisation's,
+            // which has none (track Q review round 3).
+            let whose = if pooled_keys {
+                "the platform's shared key"
+            } else {
+                "your organisation's key"
+            };
+            return format!(
+                "{} answered in the last 24 hours that {} does not exist for {whose}, so \
+                 this request was served by {chosen}. Send X-Aegis-Routing-Hint: \
+                 passthrough to ask {} anyway.{billing}",
+                requested.provider, requested.model_id, requested.provider
+            );
+        }
+        Some(_) => {
+            return format!(
+                "{} provider ({}) has no credentials configured for your organisation, so \
+                 this request was served by {chosen}.{billing}",
+                requested.model_id, requested.provider
+            );
+        }
+        None => {}
     }
     if !allowed_by_plan {
         return format!(
@@ -938,6 +1136,61 @@ fn substitution_explanation(
         "served by {} instead of {}",
         served.model_id, requested.model_id
     )
+}
+
+/// On the platform's pooled keys, a decision that would serve a model without a verified
+/// price is refused.
+///
+/// Passed through, such a model is dispatched on a key Aegis pays for and metered at $0
+/// (`PricingTable::metered_cost`) or at a guess, past the plan ceiling and the budget
+/// projection, which both read the price. Model discovery used to give every id a
+/// provider listed a placeholder price; since it records such ids as "discovered,
+/// unpriced" (track Q), every newly listed id would be free on the pool (review round 3).
+/// Rows the first discovery priced by guess (`reachability::LEGACY_DISCOVERED`) or marked
+/// `UNVERIFIED` still load, and a caller naming one — by the passthrough hint, a policy,
+/// or a request the router keeps on its model — was served on the pool and billed at the
+/// guess: `openai/gpt-5.5-pro` at a discovered $2.50 / $10 (integration review, release
+/// 2). The router never chooses such a model itself (`is_reachable`); this covers every
+/// path that serves the named one. A dated snapshot billed as its model (`billing_row`)
+/// is priced as that model is.
+///
+/// ASSUMPTION, for the founder: an organisation on its own keys keeps the passthrough — it
+/// pays its provider — as does a self-hosted model behind a custom endpoint, which is
+/// always the organisation's own credential.
+fn refuse_unpriced_on_the_pool(
+    decision: &RoutingDecision,
+    pricing: &PricingTable,
+    inputs: &RoutingInputs<'_>,
+) -> Result<()> {
+    refuse_unpriced_model_on_the_pool(&decision.served_model, pricing, inputs.pooled_keys)
+}
+
+/// [`refuse_unpriced_on_the_pool`] for one model id: routing v2 serves an exact decision
+/// (a passthrough, a pin, an unpriced name) through the same rule (track R).
+pub(crate) fn refuse_unpriced_model_on_the_pool(
+    served_model: &str,
+    pricing: &PricingTable,
+    pooled_keys: bool,
+) -> Result<()> {
+    if !pooled_keys {
+        return Ok(());
+    }
+    match pricing.billing_row(served_model) {
+        None => Err(AegisError::ModelNotAllowed(format!(
+            "model {} has no price on this platform yet, so it cannot be served on Aegis's \
+             shared provider keys; add your own key for its provider under Providers to use it",
+            served_model
+        ))),
+        Some(row) if crate::engine::reachability::is_unpriced(row) => {
+            Err(AegisError::ModelNotAllowed(format!(
+                "model {} has no verified price on this platform yet, so it cannot be served \
+                 on Aegis's shared provider keys; add your own key for its provider under \
+                 Providers to use it",
+                served_model
+            )))
+        }
+        Some(_) => Ok(()),
+    }
 }
 
 /// Median smoothed latency across candidates, used as the yardstick for "slow".
@@ -986,12 +1239,69 @@ fn combine_ceilings(a: Option<ModelTier>, b: Option<ModelTier>) -> Option<ModelT
     }
 }
 
-/// Whether a model's provider is configured for the org.
-fn is_provider_configured(provider: &str, _model_id: &str, inputs: &RoutingInputs<'_>) -> bool {
-    match &inputs.configured_providers {
-        None => true,
-        Some(configured) => configured.contains(provider) || configured.contains("openrouter"),
-    }
+/// Whether this organisation's requests can be served by `model`: the one decision the
+/// catalogues make too ([`crate::engine::reachability::reasons`]). It used to ask only
+/// whether the model's provider had a credential, so the router chose models the org's
+/// key cannot call — a provider listing without them, or a 404 a minute ago. The plan
+/// ceiling is left to the callers, which each apply it with their own explanation.
+fn is_reachable(
+    model: &crate::metering::pricing::ModelPricing,
+    pricing: &PricingTable,
+    inputs: &RoutingInputs<'_>,
+) -> bool {
+    crate::engine::reachability::reasons(
+        model,
+        pricing,
+        inputs.configured_providers.as_ref(),
+        inputs.evidence,
+        None,
+        crate::engine::reachability::Surface::Chat,
+    )
+    .is_empty()
+}
+
+/// [`is_reachable`] for the model a conversation's affinity names rather than one the
+/// router would choose by itself: a price alias is inactive only so that Aegis never
+/// offers or picks it on its own (`PricingTable::get_pinnable`), so its inactivity is not
+/// a reason here. Everything else — credentials, listings, learned unavailability — is.
+fn is_reachable_when_named(
+    model: &crate::metering::pricing::ModelPricing,
+    pricing: &PricingTable,
+    inputs: &RoutingInputs<'_>,
+) -> bool {
+    use crate::engine::reachability::Unreachable;
+    let reasons = crate::engine::reachability::reasons(
+        model,
+        pricing,
+        inputs.configured_providers.as_ref(),
+        inputs.evidence,
+        None,
+        crate::engine::reachability::Surface::Chat,
+    );
+    let reasons = if crate::metering::pricing::is_price_alias(&model.model_id) {
+        reasons.without(Unreachable::Retired)
+    } else {
+        reasons
+    };
+    reasons.is_empty()
+}
+
+/// Why this organisation's credentials cannot serve a model it named, if they cannot
+/// ([`crate::engine::reachability::credential_gap`]): no credential for its provider, or
+/// the provider answered "no such model" for it recently. `None` when they can.
+fn credential_gap(
+    model: &crate::metering::pricing::ModelPricing,
+    pricing: &PricingTable,
+    inputs: &RoutingInputs<'_>,
+) -> Option<crate::engine::reachability::Unreachable> {
+    crate::engine::reachability::credential_gap(crate::engine::reachability::reasons(
+        model,
+        pricing,
+        inputs.configured_providers.as_ref(),
+        inputs.evidence,
+        None,
+        crate::engine::reachability::Surface::Chat,
+    ))
 }
 
 /// Whether a model is on the key / org's allowlist, optionally checking pricing table aliases.
@@ -1376,10 +1686,11 @@ mod tests {
             "the explanation must say the provider was down: {joined}"
         );
         assert!(
-            joined.contains("may cost more"),
-            "an outage substitution picks the best available model, which can cost more \
-             than the one requested — the customer must be told: {joined}"
+            joined.contains("not a cost optimisation") && joined.contains("no savings fee"),
+            "an outage substitution nobody chose must say it is billed without a savings \
+             fee: {joined}"
         );
+        assert!(decision.forced_substitution);
     }
 
     #[test]
@@ -1751,6 +2062,293 @@ mod tests {
             .route(&simple_request(), &pricing(), &healthy(), &inputs_other)
             .unwrap();
         assert_ne!(decision_other.reason, RoutingReason::Policy);
+    }
+
+    /// The table a deployment serves from: the seed with every provider retirement
+    /// applied (`with_seed_data` keeps the Gemini 2.5 models active for the replayed
+    /// routing baselines).
+    fn runtime_pricing() -> PricingTable {
+        PricingTable::from_models(crate::metering::pricing::merge_with_seed(Vec::new()))
+    }
+
+    #[test]
+    fn pq003_a_policy_pinning_a_retired_model_passes_through_instead_of_dispatching_it() {
+        // Retired models now stay in the table so that they stay priced. A pin used to
+        // find one with `get` and dispatch every matching request to a model Google answers
+        // with a 404, to be served by a third model through fallback. Before inactive rows
+        // were kept, the pin target was unknown and the request passed through.
+        let pricing = runtime_pricing();
+        assert!(!pricing.get("google/gemini-2.5-flash").unwrap().is_active);
+        let policy = RoutingPolicy::from_json(
+            r#"[{"when": {}, "then": {"pin_model": "google/gemini-2.5-flash"}}]"#,
+        );
+        let inputs = RoutingInputs {
+            policy: Some(&policy),
+            ..Default::default()
+        };
+        let decision = Router::new()
+            .route(&simple_request(), &pricing, &healthy(), &inputs)
+            .unwrap();
+        assert_eq!(decision.served_model, "openai/gpt-4o");
+        assert_eq!(decision.reason, RoutingReason::Policy);
+    }
+
+    #[test]
+    fn a_policy_pinning_a_price_alias_serves_that_alias_exactly() {
+        // Track Q review round 3: price aliases are inactive so that Aegis never offers or
+        // chooses them by itself, and a pin looked its target up with `get_active`, so a
+        // pin to `gemini-flash-latest` read as an unknown pin and the request passed
+        // through on the model the caller named — Fable 5.1 at $10 / $50 instead of Google
+        // at $0.75 / $3.75 — under an explanation saying the policy required that.
+        let pricing = runtime_pricing();
+        for (alias, _, _) in crate::metering::pricing::PRICE_ALIASES {
+            assert!(
+                !pricing.get(alias).unwrap().is_active,
+                "{alias} is inactive"
+            );
+            let policy = RoutingPolicy::from_json(&format!(
+                r#"[{{"when": {{}}, "then": {{"pin_model": "{alias}"}}}}]"#
+            ));
+            let inputs = RoutingInputs {
+                policy: Some(&policy),
+                ..Default::default()
+            };
+            let decision = Router::new()
+                .route(
+                    &NormalizedRequest::simple("anthropic/claude-fable-5-1", "hi"),
+                    &pricing,
+                    &healthy(),
+                    &inputs,
+                )
+                .unwrap();
+            assert_eq!(decision.served_model, *alias);
+            assert_eq!(decision.provider, "google");
+            assert!(decision.exact, "a pin is served by its model only (LQ-002)");
+            assert_eq!(decision.reason, RoutingReason::Policy);
+            assert!(
+                decision.explanation[0].contains("pins this request to"),
+                "{:?}",
+                decision.explanation
+            );
+        }
+    }
+
+    #[test]
+    fn conversation_affinity_to_a_price_alias_holds() {
+        // A conversation served on `gemini-flash-latest` (named by the caller) keeps its
+        // upstream prompt cache: the alias is inactive only so that Aegis never picks it
+        // by itself (track Q review round 3).
+        let pricing = runtime_pricing();
+        let inputs = RoutingInputs {
+            affinity_model: Some("google/gemini-flash-latest".to_string()),
+            ..RoutingInputs::default()
+        };
+        let decision = Router::new()
+            .route(&simple_request(), &pricing, &healthy(), &inputs)
+            .unwrap();
+        assert_eq!(decision.served_model, "google/gemini-flash-latest");
+        assert!(!decision.exact);
+        assert!(decision.explanation[0].contains("conversation affinity"));
+
+        // The rest of reachability still applies: Google said it has no such model.
+        let alias = pricing.get("google/gemini-flash-latest").unwrap();
+        let mut evidence = crate::engine::reachability::Evidence::default();
+        evidence
+            .unavailable
+            .insert(crate::engine::reachability::availability_id(
+                alias, &pricing,
+            ));
+        let inputs = RoutingInputs {
+            evidence: Some(&evidence),
+            ..inputs
+        };
+        let decision = Router::new()
+            .route(&simple_request(), &pricing, &healthy(), &inputs)
+            .unwrap();
+        assert_ne!(decision.served_model, "google/gemini-flash-latest");
+    }
+
+    #[test]
+    fn on_pooled_keys_a_model_the_table_cannot_price_is_refused() {
+        // Track Q review round 3: discovery records a newly listed id as "discovered,
+        // unpriced", so the table cannot price it; passed through on the platform's
+        // pooled keys it was dispatched on a key Aegis pays for and metered at $0.
+        let pricing = runtime_pricing();
+        let request = NormalizedRequest::simple("openai/gpt-7-preview", "hi");
+        assert!(pricing.billing_row(&request.model).is_none());
+        for hint in [RoutingHint::Auto, RoutingHint::Passthrough] {
+            let pooled = RoutingInputs {
+                hint,
+                pooled_keys: true,
+                ..RoutingInputs::default()
+            };
+            match Router::new().route(&request, &pricing, &healthy(), &pooled) {
+                Err(AegisError::ModelNotAllowed(message)) => {
+                    assert!(message.contains("no price on this platform"), "{message}")
+                }
+                other => panic!("{hint:?}: {other:?}"),
+            }
+        }
+
+        // On the organisation's own keys it passes through as before: it pays its provider.
+        let decision = Router::new()
+            .route(&request, &pricing, &healthy(), &RoutingInputs::default())
+            .unwrap();
+        assert_eq!(decision.served_model, "openai/gpt-7-preview");
+
+        // A dated snapshot with no row of its own is billed as its model, so it is priced.
+        let snapshot = NormalizedRequest::simple("anthropic/claude-haiku-4-5-20251001", "hi");
+        assert!(pricing.billing_row(&snapshot.model).is_some());
+        let pooled = RoutingInputs {
+            hint: RoutingHint::Passthrough,
+            pooled_keys: true,
+            ..RoutingInputs::default()
+        };
+        assert!(Router::new()
+            .route(&snapshot, &pricing, &healthy(), &pooled)
+            .is_ok());
+    }
+
+    #[test]
+    fn on_pooled_keys_a_model_priced_only_by_a_discovery_guess_is_refused() {
+        // Integration review (release 2): a row the first model discovery priced by guess
+        // still loads and still bills. Named by a caller — the passthrough hint, or a
+        // complex request the router keeps on its model — it was served on a pooled key
+        // and billed at the guess, not the provider's price.
+        let mut models = crate::metering::pricing::merge_with_seed(Vec::new());
+        let mut guessed = models
+            .iter()
+            .find(|m| m.model_id == "openai/gpt-5.4")
+            .unwrap()
+            .clone();
+        guessed.model_id = "openai/gpt-5.5-pro-guess".to_string();
+        guessed.display_name = "GPT-5.5 Pro (discovered)".to_string();
+        guessed.source = format!(
+            "{} live /models endpoint",
+            crate::engine::reachability::LEGACY_DISCOVERED
+        );
+        guessed.is_active = false;
+        models.push(guessed.clone());
+        let pricing = PricingTable::from_models(models);
+        assert!(crate::engine::reachability::is_unpriced(
+            pricing.get(&guessed.model_id).unwrap()
+        ));
+
+        for hint in [
+            RoutingHint::Passthrough,
+            RoutingHint::Auto,
+            RoutingHint::Quality,
+        ] {
+            let pooled = RoutingInputs {
+                hint,
+                pooled_keys: true,
+                ..RoutingInputs::default()
+            };
+            match Router::new().route(
+                &complex_naming(&guessed.model_id),
+                &pricing,
+                &healthy(),
+                &pooled,
+            ) {
+                Err(AegisError::ModelNotAllowed(message)) => {
+                    assert!(message.contains("no verified price"), "{message}")
+                }
+                other => panic!("{hint:?}: {other:?}"),
+            }
+            // On the organisation's own keys it is served: the organisation pays its
+            // provider, and the request is billed at the row it named.
+            let own = RoutingInputs {
+                hint,
+                ..RoutingInputs::default()
+            };
+            let decision = Router::new()
+                .route(
+                    &complex_naming(&guessed.model_id),
+                    &pricing,
+                    &healthy(),
+                    &own,
+                )
+                .unwrap();
+            assert_eq!(decision.served_model, guessed.model_id, "{hint:?}");
+        }
+
+        // A verified model is still served on the pool by name.
+        let pooled = RoutingInputs {
+            hint: RoutingHint::Passthrough,
+            pooled_keys: true,
+            ..RoutingInputs::default()
+        };
+        let decision = Router::new()
+            .route(
+                &complex_naming("openai/gpt-5.4"),
+                &pricing,
+                &healthy(),
+                &pooled,
+            )
+            .unwrap();
+        assert_eq!(decision.served_model, "openai/gpt-5.4");
+    }
+
+    #[test]
+    fn a_dated_snapshot_is_held_to_its_models_plan_ceiling() {
+        // Integration review (release 2): a snapshot billed as its model (`billing_row`)
+        // took the unknown-model passthrough, which applies no plan ceiling, so a free plan
+        // (ceiling Cheap) on the pooled keys was served a frontier snapshot at Fable's price.
+        let table = runtime_pricing();
+        let snapshot = "anthropic/claude-fable-5-1-20261001";
+        assert!(table.get(snapshot).is_none());
+        assert_eq!(
+            table.billing_row(snapshot).unwrap().model_id,
+            "anthropic/claude-fable-5-1"
+        );
+        for hint in [RoutingHint::Auto, RoutingHint::Passthrough] {
+            let free = RoutingInputs {
+                hint,
+                plan_tier_ceiling: Some(ModelTier::Cheap),
+                pooled_keys: true,
+                ..RoutingInputs::default()
+            };
+            let decision = Router::new()
+                .route(&complex_naming(snapshot), &table, &healthy(), &free)
+                .unwrap();
+            let served = table.get(&decision.served_model).unwrap();
+            assert!(served.tier <= ModelTier::Cheap, "{hint:?}: {served:?}");
+            assert!(
+                decision.explanation.join(" ").contains("above your plan"),
+                "{:?}",
+                decision.explanation
+            );
+        }
+        // Within the plan it is still sent exactly as requested.
+        let decision = Router::new()
+            .route(
+                &complex_naming(snapshot),
+                &table,
+                &healthy(),
+                &RoutingInputs::default(),
+            )
+            .unwrap();
+        assert_eq!(decision.served_model, snapshot);
+    }
+
+    #[test]
+    fn pq003_conversation_affinity_to_a_retired_model_is_dropped() {
+        // GPT-4.1 nano is cheaper than the requested GPT-4o, so before it was retired the
+        // affinity pin would have held; a shut-down model's prompt cache is gone with it.
+        let pricing = runtime_pricing();
+        assert!(!pricing.get("openai/gpt-4.1-nano").unwrap().is_active);
+        let inputs = RoutingInputs {
+            affinity_model: Some("openai/gpt-4.1-nano".to_string()),
+            ..RoutingInputs::default()
+        };
+        let decision = Router::new()
+            .route(&simple_request(), &pricing, &healthy(), &inputs)
+            .unwrap();
+        assert_ne!(decision.served_model, "openai/gpt-4.1-nano");
+        assert!(decision
+            .explanation
+            .iter()
+            .all(|line| !line.contains("conversation affinity")));
     }
 
     #[test]
@@ -2431,5 +3029,561 @@ mod tests {
             .unwrap();
         assert_eq!(decision_complex.served_model, "anthropic/claude-sonnet-4-5");
         assert_eq!(decision_complex.reason, RoutingReason::Complexity);
+    }
+
+    // ---- Reachability (engine::reachability): candidates the org's keys can call ------
+
+    fn openai_only() -> RoutingInputs<'static> {
+        RoutingInputs {
+            hint: RoutingHint::Economy,
+            configured_providers: Some(["openai".to_string()].into()),
+            ..RoutingInputs::default()
+        }
+    }
+
+    #[test]
+    fn a_model_learned_unavailable_is_never_a_candidate() {
+        let request = NormalizedRequest::simple("openai/gpt-4o", "What is 2+2?");
+        let first = Router::new()
+            .route(&request, &pricing(), &healthy(), &openai_only())
+            .unwrap()
+            .served_model;
+        assert_ne!(first, "openai/gpt-4o", "a cheaper candidate exists");
+
+        let mut evidence = crate::engine::reachability::Evidence::default();
+        evidence.unavailable.insert(first.clone());
+        let inputs = RoutingInputs {
+            evidence: Some(&evidence),
+            ..openai_only()
+        };
+        let next = Router::new()
+            .route(&request, &pricing(), &healthy(), &inputs)
+            .unwrap()
+            .served_model;
+        assert_ne!(
+            next, first,
+            "{first} answered 'no such model'; it is not chosen again"
+        );
+    }
+
+    #[test]
+    fn a_model_the_providers_listing_lacks_is_never_a_candidate() {
+        let table = pricing();
+        let request = NormalizedRequest::simple("openai/gpt-4o", "What is 2+2?");
+        let first = Router::new()
+            .route(&request, &table, &healthy(), &openai_only())
+            .unwrap()
+            .served_model;
+
+        // The key's listing has every OpenAI model but that one.
+        let mut evidence = crate::engine::reachability::Evidence::default();
+        evidence.add_listing(
+            "openai",
+            table
+                .all()
+                .filter(|m| m.provider == "openai" && m.model_id != first)
+                .map(|m| crate::engine::reachability::native_id(m, &table).to_string()),
+        );
+        let inputs = RoutingInputs {
+            evidence: Some(&evidence),
+            ..openai_only()
+        };
+        let next = Router::new()
+            .route(&request, &table, &healthy(), &inputs)
+            .unwrap()
+            .served_model;
+        assert_ne!(next, first);
+    }
+
+    #[test]
+    fn a_passthrough_still_reaches_a_model_learned_unavailable_and_nothing_else() {
+        // The caller named it: the provider's own answer (or its 404) is what they get,
+        // never another model's (LQ-002).
+        let mut evidence = crate::engine::reachability::Evidence::default();
+        evidence.unavailable.insert("openai/gpt-4o".to_string());
+        let inputs = RoutingInputs {
+            hint: RoutingHint::Passthrough,
+            evidence: Some(&evidence),
+            ..openai_only()
+        };
+        let decision = Router::new()
+            .route(
+                &NormalizedRequest::simple("openai/gpt-4o", "hi"),
+                &pricing(),
+                &healthy(),
+                &inputs,
+            )
+            .unwrap();
+        assert_eq!(decision.served_model, "openai/gpt-4o");
+        assert!(decision.exact);
+    }
+
+    // ---- A named model the org's keys cannot reach: like for like, never routed up ----
+
+    fn three_providers() -> std::collections::HashSet<String> {
+        ["openai", "anthropic", "google"]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    }
+
+    /// A request naming `model` that the router will not downgrade (complex), so only the
+    /// substitution rule can move it.
+    fn complex_naming(model: &str) -> NormalizedRequest {
+        NormalizedRequest {
+            model: model.to_string(),
+            ..complex_request()
+        }
+    }
+
+    /// The model `passthrough_capped` must choose for a credential gap: the cheapest
+    /// model these inputs can reach at `requested`'s tier or above (`alternates_for`'s rule).
+    fn cheapest_reachable_at_or_above(
+        table: &PricingTable,
+        requested: &str,
+        inputs: &RoutingInputs<'_>,
+    ) -> String {
+        let requested = table.get(requested).unwrap();
+        table
+            .all()
+            .filter(|m| m.tier >= requested.tier)
+            .filter(|m| m.supports_chat)
+            .filter(|m| is_reachable(m, table, inputs))
+            .min_by(|a, b| {
+                a.blended_per_mtok()
+                    .cmp(&b.blended_per_mtok())
+                    .then_with(|| a.model_id.cmp(&b.model_id))
+            })
+            .unwrap()
+            .model_id
+            .clone()
+    }
+
+    #[test]
+    fn a_named_model_learned_unavailable_is_served_like_for_like_never_by_a_frontier_model() {
+        // Fix round 2 review: one 404 sent every non-exact request naming a Mid model to
+        // the most expensive model the org could reach — Fable 5.1 or GPT-6 Astra at
+        // $10 / $50 — for 24 h. It is served by the cheapest reachable model at its tier.
+        let table = pricing();
+        let requested = table.get("google/gemini-3.6-flash").unwrap().clone();
+        let mut evidence = crate::engine::reachability::Evidence::default();
+        evidence.unavailable.insert(requested.model_id.clone());
+        let inputs = RoutingInputs {
+            configured_providers: Some(three_providers()),
+            evidence: Some(&evidence),
+            ..RoutingInputs::default()
+        };
+        // The frontier models are reachable: the old rule would have chosen one.
+        for frontier in ["anthropic/claude-fable-5-1", "openai/gpt-6-astra"] {
+            assert!(is_reachable(table.get(frontier).unwrap(), &table, &inputs));
+        }
+
+        let decision = Router::new()
+            .route(
+                &complex_naming(&requested.model_id),
+                &table,
+                &healthy(),
+                &inputs,
+            )
+            .unwrap();
+        let served = table.get(&decision.served_model).unwrap();
+        assert_ne!(served.model_id, requested.model_id);
+        assert!(!decision.exact);
+        assert!(served.tier >= requested.tier, "never weaker: {served:?}");
+        assert!(served.tier < ModelTier::Frontier, "{}", served.model_id);
+        assert_eq!(
+            served.model_id,
+            cheapest_reachable_at_or_above(&table, &requested.model_id, &inputs)
+        );
+        let explanation = decision.explanation.join(" ");
+        assert!(
+            explanation.contains("does not exist for your organisation's key")
+                && explanation.contains("cheapest model your keys can reach at its tier"),
+            "{explanation}"
+        );
+    }
+
+    #[test]
+    fn on_the_pooled_keys_the_explanation_names_the_platforms_shared_key_not_the_orgs() {
+        // Track Q review round 3: under the `pool` scope the provider told the platform's
+        // pooled key (confirmed by the gateway's own probe); a pooled organisation has no
+        // key of its own, so "your organisation's key" was false.
+        let table = pricing();
+        let requested = table.get("google/gemini-3.6-flash").unwrap().clone();
+        let mut evidence = crate::engine::reachability::Evidence::default();
+        evidence.unavailable.insert(requested.model_id.clone());
+        let explanation = |pooled_keys: bool| {
+            let inputs = RoutingInputs {
+                configured_providers: Some(three_providers()),
+                evidence: Some(&evidence),
+                pooled_keys,
+                ..RoutingInputs::default()
+            };
+            Router::new()
+                .route(
+                    &complex_naming(&requested.model_id),
+                    &table,
+                    &healthy(),
+                    &inputs,
+                )
+                .unwrap()
+                .explanation
+                .join(" ")
+        };
+        let pooled = explanation(true);
+        assert!(
+            pooled.contains("does not exist for the platform's shared key"),
+            "{pooled}"
+        );
+        assert!(!pooled.contains("your organisation's key"), "{pooled}");
+        let own = explanation(false);
+        assert!(
+            own.contains("does not exist for your organisation's key"),
+            "{own}"
+        );
+    }
+
+    #[test]
+    fn a_named_model_the_keys_listing_lacks_is_tried_rather_than_substituted() {
+        // Track Q review round 3: a listing can be hours old (a model priced or granted
+        // since), so it keeps a model out of the router's own choices and the catalogues,
+        // but a request naming the model is sent to it (CLAUDE.md rule 4). A 404 then marks
+        // it unavailable, and the next request naming it is substituted like for like.
+        let table = pricing();
+        let requested = table.get("google/gemini-3.6-flash").unwrap().clone();
+        let mut evidence = crate::engine::reachability::Evidence::default();
+        evidence.add_listing(
+            "google",
+            [
+                "gemini-3.8-flash".to_string(),
+                "gemini-3.1-pro-preview".to_string(),
+            ],
+        );
+        let inputs = RoutingInputs {
+            configured_providers: Some(three_providers()),
+            evidence: Some(&evidence),
+            ..RoutingInputs::default()
+        };
+        assert!(!is_reachable(&requested, &table, &inputs));
+        let decision = Router::new()
+            .route(
+                &complex_naming(&requested.model_id),
+                &table,
+                &healthy(),
+                &inputs,
+            )
+            .unwrap();
+        assert_eq!(decision.served_model, requested.model_id);
+        assert!(!decision.exact, "a 404 still fails over to alternates");
+        assert!(!decision
+            .explanation
+            .join(" ")
+            .contains("not in the model list"));
+
+        evidence
+            .unavailable
+            .insert(crate::engine::reachability::availability_id(
+                &requested, &table,
+            ));
+        let inputs = RoutingInputs {
+            configured_providers: Some(three_providers()),
+            evidence: Some(&evidence),
+            ..RoutingInputs::default()
+        };
+        let decision = Router::new()
+            .route(
+                &complex_naming(&requested.model_id),
+                &table,
+                &healthy(),
+                &inputs,
+            )
+            .unwrap();
+        assert_eq!(
+            decision.served_model,
+            cheapest_reachable_at_or_above(&table, &requested.model_id, &inputs)
+        );
+    }
+
+    #[test]
+    fn a_named_model_above_the_plan_still_gets_the_best_the_plan_allows() {
+        // The plan-ceiling case keeps the "best available" rule: the caller asked for more
+        // than the plan routes to, so they get the closest thing, not the weakest.
+        let table = pricing();
+        let inputs = RoutingInputs {
+            plan_tier_ceiling: Some(ModelTier::Mid),
+            ..RoutingInputs::default()
+        };
+        let decision = Router::new()
+            .route(
+                &complex_naming("anthropic/claude-fable-5-1"),
+                &table,
+                &healthy(),
+                &inputs,
+            )
+            .unwrap();
+        let served = table.get(&decision.served_model).unwrap();
+        assert_eq!(served.tier, ModelTier::Mid);
+        let best_mid = table
+            .all()
+            .filter(|m| m.tier == ModelTier::Mid && m.supports_chat)
+            .map(|m| m.blended_per_mtok())
+            .max()
+            .unwrap();
+        assert_eq!(served.blended_per_mtok(), best_mid);
+    }
+
+    // ---- A named model whose provider's circuit is open: like for like, never routed up ----
+
+    fn circuit_open(provider: &str) -> ProviderHealth {
+        let health = ProviderHealth::new();
+        for _ in 0..crate::engine::fallback::FAILURE_THRESHOLD {
+            health.record_failure(provider);
+        }
+        assert!(!health.is_available(provider));
+        health
+    }
+
+    /// The model `passthrough_capped` must choose when the requested model's provider is
+    /// down: the cheapest model these inputs can reach, on a provider that is up, at
+    /// `requested`'s tier or above.
+    fn cheapest_available_at_or_above(
+        table: &PricingTable,
+        requested: &str,
+        inputs: &RoutingInputs<'_>,
+        health: &ProviderHealth,
+    ) -> String {
+        let requested = table.get(requested).unwrap();
+        table
+            .all()
+            .filter(|m| m.tier >= requested.tier)
+            .filter(|m| m.supports_chat)
+            .filter(|m| is_reachable(m, table, inputs))
+            .filter(|m| health.is_available(&m.provider))
+            .min_by(|a, b| {
+                a.blended_per_mtok()
+                    .cmp(&b.blended_per_mtok())
+                    .then_with(|| a.model_id.cmp(&b.model_id))
+            })
+            .unwrap()
+            .model_id
+            .clone()
+    }
+
+    #[test]
+    fn an_open_circuit_is_served_like_for_like_never_by_the_dearest_model() {
+        // Integration review (release 2): an open circuit fell through to "best available"
+        // — the highest tier, then the highest price — so with the corrected catalogue
+        // every complex request for the downed provider's models was served on GPT-6 Astra
+        // or Fable at $10 / $50: Sonnet 4.6 at 3.3x its price, Haiku 4.5 at 10x, Haiku 5.5
+        // at 100x, for every organisation at once (the circuit is global), past a budget
+        // reservation projected on the requested model.
+        let table = runtime_pricing();
+        let frontier_hazards = |id: &str| id.contains("gpt-6-astra") || id.contains("fable");
+        let cases = [
+            ("anthropic", "anthropic/claude-sonnet-4-6"),
+            ("anthropic", "anthropic/claude-haiku-4-5"),
+            ("anthropic", "anthropic/claude-haiku-5-5"),
+            ("google", "google/gemini-3.5-flash-lite"),
+            ("google", "google/gemini-3.8-flash"),
+            ("google", "google/gemini-3.6-flash"),
+            ("openai", "openai/gpt-5.4-mini"),
+        ];
+        for (down, model) in cases {
+            let health = circuit_open(down);
+            let requested = table.get(model).unwrap();
+            for hint in [
+                RoutingHint::Auto,
+                RoutingHint::Balanced,
+                RoutingHint::Quality,
+            ] {
+                let inputs = RoutingInputs {
+                    hint,
+                    ..RoutingInputs::default()
+                };
+                let decision = Router::new()
+                    .route(&complex_naming(model), &table, &health, &inputs)
+                    .unwrap();
+                let served = table.get(&decision.served_model).unwrap();
+                assert_eq!(
+                    decision.reason,
+                    RoutingReason::ProviderUnavailable,
+                    "{model}"
+                );
+                assert_ne!(
+                    served.provider, down,
+                    "{model} served on the downed provider"
+                );
+                assert!(
+                    served.tier >= requested.tier,
+                    "{model}: never weaker: {served:?}"
+                );
+                assert!(
+                    !frontier_hazards(&served.model_id),
+                    "{model} ({hint:?}) routed up to {}",
+                    served.model_id
+                );
+                let expected = cheapest_available_at_or_above(&table, model, &inputs, &health);
+                assert_eq!(
+                    served.model_id, expected,
+                    "{model} ({hint:?}) must get the cheapest available model at its tier"
+                );
+                let explanation = decision.explanation.join(" ");
+                assert!(
+                    explanation.contains("circuit is open")
+                        && explanation.contains("cheapest available model at its tier"),
+                    "{explanation}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_open_circuit_serves_a_quality_mode_medium_request_like_for_like() {
+        // Quality mode keeps a medium request on the requested model, so it reaches the
+        // same substitution as a complex one when that model's provider is down.
+        let table = runtime_pricing();
+        let health = circuit_open("anthropic");
+        let inputs = RoutingInputs {
+            hint: RoutingHint::Quality,
+            ..RoutingInputs::default()
+        };
+        for model in ["anthropic/claude-sonnet-4-6", "anthropic/claude-haiku-5-5"] {
+            let request = NormalizedRequest {
+                model: model.to_string(),
+                ..medium_request()
+            };
+            let decision = Router::new()
+                .route(&request, &table, &health, &inputs)
+                .unwrap();
+            let served = table.get(&decision.served_model).unwrap();
+            assert_ne!(served.provider, "anthropic");
+            assert!(
+                !served.model_id.contains("gpt-6-astra") && !served.model_id.contains("fable"),
+                "{model} routed up to {}",
+                served.model_id
+            );
+            let cheapest = table
+                .get(&cheapest_available_at_or_above(
+                    &table, model, &inputs, &health,
+                ))
+                .unwrap();
+            assert!(
+                served.blended_per_mtok() <= cheapest.blended_per_mtok(),
+                "{model} served on {} above the cheapest same-tier model {}",
+                served.model_id,
+                cheapest.model_id
+            );
+        }
+    }
+
+    #[test]
+    fn an_open_circuit_above_the_plan_still_gets_the_best_the_plan_allows() {
+        // The plan-ceiling exclusion keeps "best available", whether or not the provider
+        // is up: the caller asked for more than the plan routes to.
+        let table = runtime_pricing();
+        let health = circuit_open("anthropic");
+        let inputs = RoutingInputs {
+            plan_tier_ceiling: Some(ModelTier::Mid),
+            ..RoutingInputs::default()
+        };
+        let decision = Router::new()
+            .route(
+                &complex_naming("anthropic/claude-sonnet-4-6"),
+                &table,
+                &health,
+                &inputs,
+            )
+            .unwrap();
+        let served = table.get(&decision.served_model).unwrap();
+        assert_eq!(served.tier, ModelTier::Mid);
+        assert_ne!(served.provider, "anthropic");
+        let best_mid = table
+            .all()
+            .filter(|m| m.tier == ModelTier::Mid && m.supports_chat)
+            .filter(|m| health.is_available(&m.provider))
+            .filter(|m| is_reachable(m, &table, &inputs))
+            .map(|m| m.blended_per_mtok())
+            .max()
+            .unwrap();
+        assert_eq!(served.blended_per_mtok(), best_mid);
+    }
+
+    // ---- A substitution nobody chose is marked, so it is billed without a savings fee ----
+
+    #[test]
+    fn only_a_credential_gap_or_an_outage_marks_a_forced_substitution() {
+        // Integration review (release 2): the like-for-like substitute is usually cheaper
+        // than the named model, so the difference was booked as savings and the savings
+        // share charged on a swap the caller never chose. The flag is what the metering
+        // reads (`routes::openai_compat::savings_for_decision`).
+        let table = runtime_pricing();
+        let model = "anthropic/claude-sonnet-4-6";
+
+        // A credential gap: the org has no Anthropic key.
+        let openai_only = RoutingInputs {
+            configured_providers: Some(["openai".to_string()].into()),
+            ..RoutingInputs::default()
+        };
+        let gap = Router::new()
+            .route(&complex_naming(model), &table, &healthy(), &openai_only)
+            .unwrap();
+        assert_ne!(gap.served_model, model);
+        assert!(gap.forced_substitution, "{gap:?}");
+        assert!(
+            gap.explanation.join(" ").contains("no savings fee"),
+            "{:?}",
+            gap.explanation
+        );
+
+        // An open circuit.
+        let outage = Router::new()
+            .route(
+                &complex_naming(model),
+                &table,
+                &circuit_open("anthropic"),
+                &RoutingInputs::default(),
+            )
+            .unwrap();
+        assert_eq!(outage.reason, RoutingReason::ProviderUnavailable);
+        assert!(outage.forced_substitution, "{outage:?}");
+
+        // A plan-ceiling substitution is the organisation's own configuration: not forced,
+        // even when the provider is also down.
+        for health in [healthy(), circuit_open("anthropic")] {
+            let capped = Router::new()
+                .route(
+                    &complex_naming(model),
+                    &table,
+                    &health,
+                    &RoutingInputs {
+                        plan_tier_ceiling: Some(ModelTier::Cheap),
+                        ..RoutingInputs::default()
+                    },
+                )
+                .unwrap();
+            assert_ne!(capped.served_model, model);
+            assert!(!capped.forced_substitution, "{capped:?}");
+        }
+
+        // Served as asked, or downgraded by the router to save money: not forced.
+        let served = Router::new()
+            .route(
+                &complex_naming(model),
+                &table,
+                &healthy(),
+                &RoutingInputs::default(),
+            )
+            .unwrap();
+        assert_eq!(served.served_model, model);
+        assert!(!served.forced_substitution);
+        let downgraded = Router::new()
+            .route(
+                &simple_request(),
+                &table,
+                &healthy(),
+                &RoutingInputs::default(),
+            )
+            .unwrap();
+        assert!(!downgraded.forced_substitution, "{downgraded:?}");
     }
 }

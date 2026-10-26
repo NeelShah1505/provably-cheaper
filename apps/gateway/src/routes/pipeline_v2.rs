@@ -33,7 +33,9 @@ use crate::engine::compression::{self, Report as CompressionReport};
 use crate::engine::fallback;
 use crate::engine::policy::{PolicyContext, RoutingPolicy};
 use crate::engine::regret::{RegretSubject, RegretV2};
-use crate::engine::router::{infer_provider, is_allowed_model, RoutingInputs};
+use crate::engine::router::{
+    infer_provider, is_allowed_model, refuse_unpriced_model_on_the_pool, RoutingInputs,
+};
 use crate::engine::routing::{
     self, checks, health::retry_delay, Admission, Affinity, CallOutcome, CheckFailure, Mode,
     Objective, PlanError, PlanInput, PlannedModel, ProfileHints, ResponseView, RoutePlan,
@@ -45,10 +47,12 @@ use crate::middleware::auth::AuthContext;
 use crate::middleware::budget;
 use crate::money::MicroCents;
 use crate::providers::{Credential, Provider};
+use crate::engine::reachability;
 use crate::routes::openai_compat::{
     apply_pii_policy, cache_lookup, cache_store, clamp_max_tokens, conversation_affinity_key,
-    is_reasoning_model, plan_tier_ceiling, resolve_credential, resolve_usage, CacheLookup,
-    OverheadClock, PipelineOutcome, RoutingAnnotations,
+    is_reasoning_model, learn_availability, load_org_reach, resolve_credential, resolve_usage,
+    AbandonedAttempts, CacheLookup, OrgReach, OverheadClock, PipelineOutcome,
+    RoutingAnnotations,
 };
 use crate::types::{
     CacheOutcome, Complexity, ModelTier, NormalizedRequest, NormalizedResponse, RoutingHint,
@@ -57,7 +61,7 @@ use crate::types::{
 use crate::AppState;
 use serde::Serialize;
 use serde_json::json;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -146,76 +150,53 @@ pub fn ab_bucket(org_id: Uuid, request: &NormalizedRequest) -> u8 {
 /// Everything about the caller that constrains which models may serve it.
 pub struct RouteContext {
     pub policy: Option<RoutingPolicy>,
-    /// Providers this organisation can reach: its own BYOK providers when it has any,
-    /// otherwise the deployment's pooled ones (`get_configured_providers`). `None` when
-    /// neither exists.
-    pub configured_providers: Option<HashSet<String>>,
-    /// Providers the organisation holds its own credential for. A call on one of these uses
-    /// that credential (`resolve_credential`), so its health is scoped to the organisation.
-    pub byok_providers: HashSet<String>,
+    /// What the organisation's credentials can reach (`engine::reachability`): the
+    /// providers it may use (its own keys when it has any, otherwise the deployment's
+    /// pooled ones), the plan ceiling with the BYOK lift, provider listings and models
+    /// learned unavailable. One load, shared with the legacy router, so `/v1/models`,
+    /// `/api/models`, legacy routing and v2 planning agree on what is reachable.
+    pub(crate) reach: OrgReach,
     /// The effective plan's model-tier ceiling; lifted when the org brings its own keys.
     pub plan_ceiling: Option<ModelTier>,
 }
 
 impl RouteContext {
-    /// One credential query for both the provider set and the BYOK lift (the legacy path
-    /// makes two).
     pub async fn load(
         state: &AppState,
         auth: &AuthContext,
         policy: Option<RoutingPolicy>,
     ) -> RouteContext {
-        let byok_providers: HashSet<String> = match state.db.as_ref() {
-            Some(pool) => crate::db::repo::list_credentials(pool, auth.org_id)
-                .await
-                .map(|creds| creds.into_iter().map(|c| c.provider).collect())
-                .unwrap_or_default(),
-            None => HashSet::new(),
-        };
-        let configured_providers = if byok_providers.is_empty() {
-            let shared: HashSet<String> = state
-                .config
-                .shared_provider_keys
-                .iter()
-                .filter(|(_, keys)| !keys.is_empty())
-                .map(|(provider, _)| provider.clone())
-                .collect();
-            (!shared.is_empty()).then_some(shared)
-        } else {
-            Some(byok_providers.clone())
-        };
-        // A free organisation that brings its own keys pays for those calls itself, so the
-        // platform's tier ceiling no longer applies; pooled keys keep it (as legacy).
-        let plan_ceiling = if byok_providers.is_empty() {
-            plan_tier_ceiling(state.config.effective_plan(&auth.plan))
-        } else {
-            None
-        };
+        let reach = load_org_reach(state, auth.org_id, &auth.plan).await;
+        let plan_ceiling = reach.plan_ceiling;
         RouteContext {
             policy,
-            configured_providers,
-            byok_providers,
+            reach,
             plan_ceiling,
         }
     }
 
-    /// The health scope of a call to `provider` for this organisation: `byok:<org_id>` on
-    /// the organisation's own credential, `pool` on the deployment's. One tenant's revoked
-    /// key or exhausted quota never opens a breaker another tenant routes through (A-018).
-    pub fn health_scope(&self, org_id: Uuid, provider: &str) -> String {
-        if self.byok_providers.contains(provider) {
-            format!("byok:{org_id}")
-        } else {
-            "pool".to_string()
-        }
+    /// The health scope of a call for this organisation: `byok:<org_id>` on the
+    /// organisation's own credentials (dispatch uses only those once it has any,
+    /// `resolve_credential`), `pool` on the deployment's. One tenant's revoked key or
+    /// exhausted quota never opens a breaker another tenant routes through (A-018). The
+    /// same scope learned unavailability is kept under (`reachability::credential_scope`).
+    pub fn health_scope(&self) -> &str {
+        &self.reach.scope
     }
 
-    fn provider_configured(&self, provider: &str) -> bool {
-        match &self.configured_providers {
-            None => true,
-            // Any model is reachable through OpenRouter when the org has it (as legacy).
-            Some(configured) => configured.contains(provider) || configured.contains("openrouter"),
-        }
+    /// Whether `model` is reachable for this organisation on the chat surface
+    /// (`reachability::reasons`, the one decision every surface uses). The plan ceiling is
+    /// applied by the planner itself, with the policy's own ceiling folded in.
+    fn reachable(&self, model: &ModelPricing, pricing: &PricingTable) -> bool {
+        reachability::reasons(
+            model,
+            pricing,
+            self.reach.configured_providers.as_ref(),
+            Some(&self.reach.evidence),
+            None,
+            reachability::Surface::Chat,
+        )
+        .is_empty()
     }
 }
 
@@ -383,7 +364,11 @@ fn directive(
                 )));
             }
             if let Some(pinned) = &action.pin_model {
-                if let Some(model) = pricing.get(pinned) {
+                // An inactive pin target counts as unknown, except a price alias, which is
+                // inactive only so that Aegis never picks it on its own: its provider
+                // serves it, so the pin is enforced (`PricingTable::get_pinnable`, as the
+                // legacy router does).
+                if let Some(model) = pricing.get_pinnable(pinned) {
                     return Ok(Directive::Exact {
                         model: model.model_id.clone(),
                         provider: model.provider.clone(),
@@ -464,9 +449,10 @@ pub struct Planner<'a> {
 }
 
 impl Planner<'_> {
-    /// Whether `model` may be planned for this caller: active and not retired (A-029,
-    /// LQ-004 — the planner skips inactive rows too), served by an adapter, on a configured
-    /// provider, on the key's allow-list, within the tier ceiling, and on a credential whose
+    /// Whether `model` may be planned for this caller: reachable (`engine::reachability`:
+    /// active and not retired — A-029, LQ-004 —, verifiably priced, on a configured
+    /// provider, listed by the org's own key, not learned unavailable), served by an
+    /// adapter, on the key's allow-list, within the tier ceiling, and on a credential whose
     /// circuit is not open.
     fn eligible(
         &self,
@@ -475,15 +461,14 @@ impl Planner<'_> {
         inputs: &RoutingInputs<'_>,
         now: Instant,
     ) -> bool {
-        model.is_active
-            && !RETIRED_MODEL_IDS.contains(&model.model_id.as_str())
+        !RETIRED_MODEL_IDS.contains(&model.model_id.as_str())
+            && self.ctx.reachable(model, self.pricing)
             && self.state.providers.for_model(&model.model_id).is_some()
-            && self.ctx.provider_configured(&model.provider)
             && is_allowed_model(&model.model_id, inputs, Some(self.pricing))
             && tier_ceiling.is_none_or(|ceiling| model.tier <= ceiling)
             && self.state.routing_v2.health.is_available(
                 &model.provider,
-                &self.ctx.health_scope(self.auth.org_id, &model.provider),
+                self.ctx.health_scope(),
                 now,
             )
     }
@@ -649,6 +634,14 @@ pub fn route_request(
             reason,
             why,
         } => {
+            // On the platform's pooled keys a model without a verified price is refused,
+            // not passed through: the platform would pay for it and meter it at $0
+            // (release 2a, `router::refuse_unpriced_on_the_pool`).
+            refuse_unpriced_model_on_the_pool(
+                &model,
+                planner.pricing,
+                planner.ctx.reach.on_pooled_keys(),
+            )?;
             let mode = mode_for(&request.model, hint);
             let (plan, scored) = planner.exact_plan(request, &model, &provider, mode);
             Ok(Route {
@@ -1074,7 +1067,7 @@ impl Executor<'_> {
             }
         };
         let engine = &self.state.routing_v2;
-        let scope = self.ctx.health_scope(self.auth.org_id, provider.id());
+        let scope = self.ctx.health_scope().to_string();
         if engine.health.admit(provider.id(), &scope, Instant::now()) == Admission::Rejected {
             self.attempts
                 .push(AttemptRecord::skipped(planned, provider.id(), role, "circuit_open"));
@@ -1117,14 +1110,28 @@ impl Executor<'_> {
                     engine
                         .health
                         .record(provider.id(), &scope, CallOutcome::Success, Instant::now());
+                    // A success clears an earlier "no such model" mark (release 2a,
+                    // `engine::reachability`), as on the legacy path.
+                    learn_availability(
+                        self.state,
+                        &self.ctx.reach,
+                        &planned.model_id,
+                        provider.id(),
+                        &credential,
+                        Ok(()),
+                    )
+                    .await;
                     self.state.metrics.record_provider_latency_ms(
                         provider.id(),
                         &planned.model_id,
                         elapsed_ms,
                     );
                     let tokens = resolve_usage(&response, self.request);
-                    let model = self.pricing.get(&planned.model_id);
-                    let cost = model.map(|m| m.cost_of(&tokens)).unwrap_or(MicroCents::ZERO);
+                    // The row the bill uses (`billing_row`: a dated snapshot is billed as
+                    // its model), and zero logged rather than silent for an unpriced model
+                    // (PQ-006), as on the legacy path.
+                    let model = self.pricing.billing_row(&planned.model_id);
+                    let cost = self.pricing.metered_cost(&planned.model_id, &tokens);
                     let input_cost = model.map(|m| m.input_cost_of(&tokens)).unwrap_or(MicroCents::ZERO);
                     let output_cost = model.map(|m| m.output_cost_of(&tokens)).unwrap_or(MicroCents::ZERO);
                     self.attempts.push(AttemptRecord {
@@ -1173,6 +1180,17 @@ impl Executor<'_> {
                             continue;
                         }
                     }
+                    // The provider's own "no such model" answer keeps the model out of
+                    // routing under this credential scope (`learn_availability`).
+                    learn_availability(
+                        self.state,
+                        &self.ctx.reach,
+                        &planned.model_id,
+                        provider.id(),
+                        &credential,
+                        Err(&error),
+                    )
+                    .await;
                     let status = match &error {
                         AegisError::Provider { status, .. } => Some(*status),
                         _ => None,
@@ -2165,6 +2183,10 @@ impl OpenedStream {
             finish: StreamFinish::V2(observation),
             annotations,
             regret_v2,
+            // v2 never substitutes a model nobody chose: an exact decision is served only
+            // by its model, and a planned one is a routing decision, billed as one.
+            forced_substitution: false,
+            abandoned: attempt.abandoned,
             request,
         };
         (setup, attempt.upstream)
@@ -2339,6 +2361,10 @@ async fn open_stream(
     let detectable =
         engine.registry.task_prior(task).detectable_failure_share * STREAMING_DETECTABLE_SCALE;
     let org_scope = auth.org_id.to_string();
+    // A candidate that opened and declined was billed by its provider; it is priced and
+    // folded into the served request's usage event (release 2a, `AbandonedAttempts`).
+    let mut abandoned = AbandonedAttempts::default();
+    let estimated_input = request.estimated_input_tokens();
 
     while let Some((planned, role)) = queue.pop_front() {
         let (provider, credential) = match credential_for(state, auth, &planned.model_id).await {
@@ -2349,7 +2375,7 @@ async fn open_stream(
                 continue;
             }
         };
-        let scope = ctx.health_scope(auth.org_id, provider.id());
+        let scope = ctx.health_scope().to_string();
         if engine.health.admit(provider.id(), &scope, Instant::now()) == Admission::Rejected {
             attempts.push(AttemptRecord::skipped(&planned, provider.id(), role, "circuit_open"));
             continue;
@@ -2434,6 +2460,12 @@ async fn open_stream(
                                             true,
                                         ) == Some(CheckFailure::Refusal));
                                 if refused {
+                                    abandoned.record(
+                                        &state.pricing(),
+                                        &planned.model_id,
+                                        estimated_input,
+                                        &chunk,
+                                    );
                                     // The provider answered; the answer was not wanted.
                                     engine.health.record(
                                         provider.id(),
@@ -2516,6 +2548,15 @@ async fn open_stream(
                         upstream
                     };
                     attempts.push(record("ok", None));
+                    learn_availability(
+                        state,
+                        &ctx.reach,
+                        &planned.model_id,
+                        provider.id(),
+                        &credential,
+                        Ok(()),
+                    )
+                    .await;
                     let first_failure = attempts
                         .iter()
                         .find(|a| a.result != "ok")
@@ -2528,6 +2569,7 @@ async fn open_stream(
                             used_fallback: role == "fallback",
                             ttft_ms,
                             first_failure,
+                            abandoned,
                         },
                         served: planned.clone(),
                         role,
@@ -2555,6 +2597,15 @@ async fn open_stream(
                             continue;
                         }
                     }
+                    learn_availability(
+                        state,
+                        &ctx.reach,
+                        &planned.model_id,
+                        provider.id(),
+                        &credential,
+                        Err(&error),
+                    )
+                    .await;
                     let status = match &error {
                         AegisError::Provider { status, .. } => Some(*status),
                         _ => None,
@@ -2579,6 +2630,16 @@ async fn open_stream(
                 }
             }
         }
+    }
+    if !abandoned.is_empty() {
+        // Nothing served, so there is no usage event to fold these into; said, not lost
+        // silently (as on the legacy path). The caller gives the reservation back.
+        tracing::warn!(
+            models = %abandoned.models.join(","),
+            estimated_cost_mc = abandoned.cost().as_i64(),
+            "a stream's every candidate failed after one declined; the declined attempts \
+             were billed by their providers and are not metered"
+        );
     }
     Err(last_error.unwrap_or_else(|| {
         AegisError::AllProvidersFailed("no configured provider could serve this request".to_string())

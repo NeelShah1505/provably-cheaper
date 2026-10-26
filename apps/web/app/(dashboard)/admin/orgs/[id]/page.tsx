@@ -177,7 +177,7 @@ export default function AdminOrgDetailPage() {
             {formatRelative(organization.created_at)}
           </span>
         </div>
-        <h3 className="mb-4 text-sm font-bold text-[var(--color-ink)]">Plan &amp; routing</h3>
+        <h2 className="mb-4 text-sm font-bold text-[var(--color-ink)]">Plan &amp; routing</h2>
         <form
           onSubmit={handleSave}
           className="grid gap-4 sm:grid-cols-[1fr_1fr_auto] sm:items-end"
@@ -193,7 +193,7 @@ export default function AdminOrgDetailPage() {
               id="detail-plan"
               value={plan}
               onChange={(event) => setPlan(event.target.value)}
-              className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm capitalize text-[var(--color-ink)]"
+              className="mt-1.5 w-full rounded-[12px] border border-[var(--color-ink)] bg-[var(--color-surface2)] px-3 py-2 text-sm capitalize text-[var(--color-ink)] focus:border-[var(--color-accent)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
             >
               {PLANS.map((p) => (
                 <option key={p} value={p} className="capitalize">
@@ -215,7 +215,7 @@ export default function AdminOrgDetailPage() {
               onChange={(event) =>
                 setDefaultRoutingMode(event.target.value as RoutingMode | "")
               }
-              className="mt-1.5 w-full rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-2 text-sm capitalize text-[var(--color-ink)]"
+              className="mt-1.5 w-full rounded-[12px] border border-[var(--color-ink)] bg-[var(--color-surface2)] px-3 py-2 text-sm capitalize text-[var(--color-ink)] focus:border-[var(--color-accent)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
             >
               <option value="">Unset</option>
               {ROUTING_MODES.map((mode) => (
@@ -246,7 +246,7 @@ export default function AdminOrgDetailPage() {
       <div className="mb-6">
         <div className="mb-3 flex items-center gap-2">
           <SectionIcon path={ICON.members} />
-          <h3 className="text-sm font-bold text-[var(--color-ink)]">Members</h3>
+          <h2 className="text-sm font-bold text-[var(--color-ink)]">Members</h2>
         </div>
         {members.length === 0 ? (
           <p className="text-xs font-medium text-[var(--color-muted-light)]">No members.</p>
@@ -288,9 +288,9 @@ export default function AdminOrgDetailPage() {
       <div className="mb-6">
         <div className="mb-1 flex items-center gap-2">
           <SectionIcon path={ICON.projects} />
-          <h3 className="text-sm font-bold text-[var(--color-ink)]">
+          <h2 className="text-sm font-bold text-[var(--color-ink)]">
             Projects &amp; their keys
-          </h3>
+          </h2>
         </div>
         <p className="mb-3 text-xs font-medium text-[var(--color-muted-light)]">
           Every project&rsquo;s budget and routing default, and every key scoped to it - its own
@@ -373,9 +373,9 @@ export default function AdminOrgDetailPage() {
         <div className="mb-6">
           <div className="mb-1 flex items-center gap-2">
             <SectionIcon path={ICON.keys} />
-            <h3 className="text-sm font-bold text-[var(--color-ink)]">
+            <h2 className="text-sm font-bold text-[var(--color-ink)]">
               Shared / org-wide keys
-            </h3>
+            </h2>
           </div>
           <p className="mb-3 text-xs font-medium text-[var(--color-muted-light)]">
             Keys with no project - a real, supported state, not every key&rsquo;s default.
@@ -421,9 +421,9 @@ export default function AdminOrgDetailPage() {
       <div>
         <div className="mb-3 flex items-center gap-2">
           <SectionIcon path={ICON.budgets} />
-          <h3 className="text-sm font-bold text-[var(--color-ink)]">
+          <h2 className="text-sm font-bold text-[var(--color-ink)]">
             Budgets &amp; policies
-          </h3>
+          </h2>
         </div>
         {budgets.length === 0 && policies.length === 0 ? (
           <p className="text-xs font-medium text-[var(--color-muted-light)]">

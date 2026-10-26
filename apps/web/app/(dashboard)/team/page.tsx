@@ -21,15 +21,19 @@ import {
   EmptyState,
   ErrorState,
   Field,
+  LoadFailureState,
+  LoadingState,
   SectionHeader,
   TableShell,
   Td,
   Th,
   UpgradeRequired,
+  focusField,
 } from "@/components/ui";
 import { formatRelative, formatUsd } from "@/lib/format";
 import { useAuth } from "@/lib/auth-context";
 import { copyToClipboard } from "@/lib/clipboard";
+import { describeLoadFailure, type LoadFailure } from "@/lib/load-failure";
 
 const ROUTING_MODE_LABEL: Record<RoutingMode, string> = {
   auto: "Auto",
@@ -72,6 +76,8 @@ export default function TeamPage() {
   const [teams, setTeams] = useState<Team[]>([]);
   const [teamRosters, setTeamRosters] = useState<Record<string, TeamMember[]>>({});
   const [loading, setLoading] = useState(true);
+  // A failed *load* replaces the page (`failure`); a failed *action* is a banner (`error`).
+  const [failure, setFailure] = useState<LoadFailure | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -111,11 +117,15 @@ export default function TeamPage() {
   const [creatingTeam, setCreatingTeam] = useState(false);
 
   async function load() {
+    setFailure(null);
     try {
       const [memberResponse, teamResponse, emailResponse] = await Promise.all([
         api.listMembers(),
         api.listTeams(),
-        api.getEmailSettings().catch(() => null),
+        // Email settings are owner/admin only (`require_writer`); they only decide
+        // whether an invite can be emailed, and only a writer can invite. A member was
+        // asked anyway and every visit logged a 403 (live QA 2026-10-25).
+        canWrite ? api.getEmailSettings().catch(() => null) : Promise.resolve(null),
       ]);
       setMembers(memberResponse.members);
       setTeams(teamResponse.teams);
@@ -134,9 +144,8 @@ export default function TeamPage() {
         }),
       );
       setTeamRosters(rosters);
-      setError(null);
     } catch (caught) {
-      setError(getErrorMessage(caught, "Could not load teams."));
+      setFailure(describeLoadFailure(caught, "Could not load people and projects."));
     } finally {
       setLoading(false);
     }
@@ -148,7 +157,9 @@ export default function TeamPage() {
       return;
     }
     void load();
-  }, [hasTeamManagement]);
+    // canWrite is read inside load() to decide whether email settings are worth asking for.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasTeamManagement, canWrite]);
 
   // Helper: Get all projects a person belongs to
   function getMemberProjects(userId: string) {
@@ -463,12 +474,33 @@ export default function TeamPage() {
     );
   }
 
+  if (failure) {
+    return (
+      <>
+        <SectionHeader
+          eyebrow="Organisation"
+          title="Projects & People"
+          description="Invite colleagues, set each person's organisation role, and group people into projects so spend is attributed to the project that made it."
+        />
+        <LoadFailureState
+          failure={failure}
+          onRetry={() => {
+            setLoading(true);
+            void load();
+          }}
+          feature="Projects & People"
+          requiredPlan="Team"
+        />
+      </>
+    );
+  }
+
   return (
     <>
       <SectionHeader
         eyebrow="Organisation"
         title="Projects & People"
-        description="Full access control and cost attribution. Add colleagues, manage organisation roles, and assign team members to specific projects."
+        description="Invite colleagues, set each person's organisation role, and group people into projects so spend is attributed to the project that made it."
       />
 
       {error && (
@@ -501,7 +533,7 @@ export default function TeamPage() {
               <div className="flex items-center gap-2 mb-1.5">
                 <span className="flex h-2.5 w-2.5 rounded-full bg-[var(--color-positive)] animate-pulse" />
                 <span className="text-xs font-bold uppercase tracking-wider text-[var(--color-accent)]">
-                  Direct Activation Link Ready
+                  Invite link ready
                 </span>
                 {copiedLink && (
                   <span className="rounded bg-[var(--color-positive)]/20 px-2 py-0.5 text-[10px] font-bold text-[var(--color-positive)]">
@@ -523,7 +555,7 @@ export default function TeamPage() {
                 {lastInviteUrl}
               </div>
               <p className="mt-1.5 text-[11px] text-[var(--color-muted-light)]">
-                Send this link directly to your colleague. It allows them to set their password and sign in immediately. Click the box or button to copy.
+                Send this link to your colleague. It lets them set a password and sign in.
               </p>
             </div>
             <button
@@ -548,29 +580,29 @@ export default function TeamPage() {
         <Card className="mb-8 p-6 shadow-[2px_2px_0_var(--shadow-color)]">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--color-line)] pb-4 mb-5">
             <div>
-              <h3 className="text-sm font-bold text-[var(--color-ink)]">Add a team member</h3>
+              <h2 className="text-sm font-bold text-[var(--color-ink)]">Add a team member</h2>
               <p className="text-xs text-[var(--color-muted-light)]">
-                Invite a colleague or collaborator. They can sign in, generate scoped keys, or manage resources.
+                Invite a colleague. What they can do depends on the role you give them.
               </p>
             </div>
+            {/* No chip while the email status is unknown (the settings call failed): "Email
+                not configured" would be a guess. The "CRUD: Add Member" badge that sat here
+                was developer shorthand on a customer page. */}
             <div className="flex items-center gap-2">
               {emailConfig?.configured ? (
                 <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--color-positive-bg)] border border-[var(--color-positive)] px-2.5 py-0.5 text-[11px] font-bold text-[var(--color-positive)]">
-                  <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-positive)]" />
-                  Auto-Email: {emailConfig.provider.toUpperCase()}
+                  <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[var(--color-positive)]" />
+                  Invites sent by email ({emailConfig.provider.toUpperCase()})
                 </span>
-              ) : (
+              ) : emailConfig ? (
                 <Link
                   href="/settings#email"
                   className="inline-flex items-center gap-1 rounded-full border border-[var(--color-line)] bg-[var(--color-surface2)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--color-muted)] hover:border-[var(--color-accent)] hover:text-[var(--color-accent)] transition-colors"
                 >
                   <span>Email not configured</span>
-                  <span className="font-bold">&rarr; Setup</span>
+                  <span className="font-bold">&rarr; Set up</span>
                 </Link>
-              )}
-              <Badge tone="accent" size="sm">
-                CRUD: Add Member
-              </Badge>
+              ) : null}
             </div>
           </div>
 
@@ -593,7 +625,7 @@ export default function TeamPage() {
             <div className="grid gap-4 sm:grid-cols-2 md:grid-cols-4">
               {/* Full Name */}
               <Field
-                label="Full Name (optional)"
+                label="Full name (optional)"
                 id="invite-name"
                 value={inviteName}
                 onChange={setInviteName}
@@ -602,7 +634,7 @@ export default function TeamPage() {
 
               {/* Email */}
               <Field
-                label="Work Email"
+                label="Work email"
                 id="invite-email"
                 type="email"
                 value={inviteEmail}
@@ -613,17 +645,19 @@ export default function TeamPage() {
 
               {/* Org Role */}
               <div>
+                {/* Same label and control size as the Field inputs beside it - the live
+                    form mixed two label styles and two control heights in one row. */}
                 <label
                   htmlFor="invite-role"
-                  className="block text-sm font-medium text-[var(--color-muted)]"
+                  className="block text-xs font-bold text-[var(--color-ink)]"
                 >
-                  Organisation Role
+                  Organisation role
                 </label>
                 <select
                   id="invite-role"
                   value={inviteRole}
                   onChange={(event) => setInviteRole(event.target.value)}
-                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-line-dark)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)] focus:outline-none focus:border-[var(--color-accent)] cursor-pointer"
+                  className="mt-1.5 w-full cursor-pointer rounded-lg border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] px-3 py-2.5 text-xs text-[var(--color-ink)] focus:border-[var(--color-accent)] focus:outline-none"
                 >
                   {ROLES.map((role) => (
                     <option key={role.id} value={role.id}>
@@ -637,17 +671,17 @@ export default function TeamPage() {
               <div>
                 <label
                   htmlFor="invite-project"
-                  className="block text-sm font-medium text-[var(--color-muted)]"
+                  className="block text-xs font-bold text-[var(--color-ink)]"
                 >
-                  Assign to Project
+                  Project (optional)
                 </label>
                 <select
                   id="invite-project"
                   value={inviteProjectId}
                   onChange={(e) => setInviteProjectId(e.target.value)}
-                  className="mt-1.5 w-full rounded-[12px] border border-[var(--color-line-dark)] bg-[var(--color-surface2)] px-3 py-2 text-sm text-[var(--color-ink)] focus:outline-none focus:border-[var(--color-accent)] cursor-pointer"
+                  className="mt-1.5 w-full cursor-pointer rounded-lg border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] px-3 py-2.5 text-xs text-[var(--color-ink)] focus:border-[var(--color-accent)] focus:outline-none"
                 >
-                  <option value="">None (Org-wide access only)</option>
+                  <option value="">No project</option>
                   {teams.map((t) => (
                     <option key={t.id} value={t.id}>
                       {t.name}
@@ -699,9 +733,9 @@ export default function TeamPage() {
           <p className="text-xs font-medium text-[var(--color-muted-light)]">
             Only an owner or admin can invite members, create projects, or change anyone
             else&rsquo;s access. See your own usage on the{" "}
-            <a href="/usage" className="font-bold text-[var(--color-accent)]">
+            <Link href="/usage" className="font-bold text-[var(--color-accent)]">
               Usage
-            </a>{" "}
+            </Link>{" "}
             page.
           </p>
         </Card>
@@ -711,11 +745,13 @@ export default function TeamPage() {
       <div className="mb-12">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-4">
           <div>
-            <h3 className="text-sm font-bold text-[var(--color-ink)]">
+            <h2 className="text-sm font-bold text-[var(--color-ink)]">
               Organisation People ({members.length})
-            </h3>
+            </h2>
             <p className="text-xs text-[var(--color-muted-light)]">
-              Manage member profiles, change roles, assign projects, or revoke access.
+              {canWrite
+                ? "Change roles, assign projects, or remove access."
+                : "Everyone in this organisation and their role."}
             </p>
           </div>
 
@@ -753,16 +789,31 @@ export default function TeamPage() {
         </div>
 
         {loading ? (
-          <Card className="p-10 text-center text-xs font-bold text-[var(--color-muted-light)]">
-            Loading organisation members…
-          </Card>
+          <LoadingState label="Loading organisation members…" rows={4} />
         ) : filteredMembers.length === 0 ? (
           <EmptyState
-            title={memberSearch ? "No matching members" : "No members found"}
+            title={memberSearch || roleFilter !== "all" ? "No matching members" : "No members found"}
             description={
-              memberSearch
-                ? "No people matched your search criteria. Try a different query or clear filters."
-                : "Invite a colleague above to collaborate on this organisation."
+              memberSearch || roleFilter !== "all"
+                ? "No people matched your search or role filter. Try a different query, or clear the filters."
+                : canWrite
+                  ? "Invite a colleague above to collaborate on this organisation."
+                  : "An owner or admin can invite colleagues to this organisation."
+            }
+            action={
+              memberSearch || roleFilter !== "all" ? (
+                <Button
+                  variant="secondary"
+                  onClick={() => {
+                    setMemberSearch("");
+                    setRoleFilter("all");
+                  }}
+                >
+                  Clear filters
+                </Button>
+              ) : canWrite ? (
+                <Button onClick={() => focusField("invite-email")}>Invite a colleague</Button>
+              ) : undefined
             }
           />
         ) : (
@@ -896,13 +947,13 @@ export default function TeamPage() {
 
       {/* UPDATE MODAL: Edit Person & Manage Projects */}
       {editingMember && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--color-ink)]/50 p-4 backdrop-blur-xs">
           <div className="w-full max-w-xl rounded-2xl border-2 border-[var(--color-line-dark)] bg-[var(--color-surface)] p-6 shadow-[6px_6px_0_var(--shadow-color)] animate-in fade-in zoom-in-95 duration-150">
             <div className="flex items-center justify-between border-b border-[var(--color-line)] pb-4 mb-5">
               <div>
-                <h3 className="text-base font-bold text-[var(--color-ink)]">
+                <h2 className="text-base font-bold text-[var(--color-ink)]">
                   Edit Person: {editingMember.name || editingMember.email}
-                </h3>
+                </h2>
                 <p className="text-xs text-[var(--color-muted-light)]">
                   Update profile name, organisation role, and project memberships.
                 </p>
@@ -1056,11 +1107,11 @@ export default function TeamPage() {
 
       {/* DELETE CONFIRMATION MODAL */}
       {removingMember && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-md rounded-2xl border-2 border-[var(--color-danger,red)] bg-[var(--color-surface)] p-6 shadow-[6px_6px_0_var(--shadow-color)] animate-in fade-in zoom-in-95 duration-150">
-            <h3 className="text-base font-bold text-[var(--color-ink)] mb-2">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--color-ink)]/50 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-md rounded-2xl border-2 border-[var(--color-accent)] bg-[var(--color-surface)] p-6 shadow-[6px_6px_0_var(--shadow-color)] animate-in fade-in zoom-in-95 duration-150">
+            <h2 className="text-base font-bold text-[var(--color-ink)] mb-2">
               Remove {removingMember.name || removingMember.email}?
-            </h3>
+            </h2>
             <p className="text-xs text-[var(--color-muted)] leading-relaxed mb-4">
               This action will permanently revoke this user&rsquo;s dashboard access, remove them from all projects, and revoke every API key they created.
             </p>
@@ -1103,9 +1154,9 @@ export default function TeamPage() {
                 </svg>
               </div>
               <div>
-                <h3 className="font-serif text-base font-bold text-[var(--color-ink)]">Create a project</h3>
+                <h2 className="font-serif text-base font-bold text-[var(--color-ink)]">Create a project</h2>
                 <p className="text-xs text-[var(--color-muted)]">
-                  Isolate budgets, routing policies, and API keys per service or AI coding tool.
+                  Give a service or tool its own budget, routing mode and API keys, and see its spend separately.
                 </p>
               </div>
             </div>
@@ -1155,7 +1206,7 @@ export default function TeamPage() {
                   className="w-full rounded-[var(--radius)] border border-[var(--color-line-dark)] bg-[var(--color-surface)] px-3 py-2 text-sm text-[var(--color-ink)] shadow-[1px_1px_0px_var(--color-line-dark)] placeholder:text-[var(--color-muted-light)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
                 />
                 <p className="mt-1.5 text-xs text-[var(--color-muted-light)]">
-                  Cost center identifier on chargeback & telemetry reports.
+                  The cost centre name on chargeback reports.
                 </p>
               </div>
 
@@ -1235,7 +1286,7 @@ export default function TeamPage() {
                   ))}
                 </select>
                 <p className="mt-1.5 text-xs text-[var(--color-muted-light)]">
-                  Fallback policy when keys omit an explicit routing hint.
+                  Used when a request does not set a routing mode itself.
                 </p>
               </div>
             </div>
@@ -1249,11 +1300,13 @@ export default function TeamPage() {
                   </svg>
                 </div>
                 <p className="leading-relaxed">
-                  Budgets are enforced atomically from request #1 under the organisation ceiling.
-                  Callers can dynamically override mode via{" "}
+                  The project budget is checked before every request, inside the
+                  organisation&rsquo;s own ceiling. A caller can still choose a mode per
+                  request with the{" "}
                   <code className="rounded border border-[var(--color-line)] bg-[var(--color-surface2)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--color-ink)]">
                     X-Aegis-Routing-Hint
-                  </code>.
+                  </code>{" "}
+                  header.
                 </p>
               </div>
 
@@ -1274,7 +1327,16 @@ export default function TeamPage() {
         (teams.length === 0 ? (
           <EmptyState
             title="No projects yet"
-            description="Without projects, all spend lands in a single unattributed bucket. Create one per cost center to get a chargeback report finance can use directly."
+            description={
+              canWrite
+                ? "Without projects, all spend lands in a single unattributed bucket. Create one per cost center to get a chargeback report finance can use directly."
+                : "Without projects, all spend lands in a single unattributed bucket. An owner or admin can create one per cost center to get a chargeback report finance can use directly."
+            }
+            action={
+              canWrite ? (
+                <Button onClick={() => focusField("team-name")}>Create a project</Button>
+              ) : undefined
+            }
           />
         ) : (
           <TableShell>
@@ -1308,7 +1370,7 @@ export default function TeamPage() {
                     <div className="flex justify-end gap-2">
                       <Link
                         href={`/team/${team.id}`}
-                        className="inline-flex items-center rounded-[12px] border border-[var(--color-accent)] bg-[var(--color-surface2)] px-3 py-1.5 text-xs font-bold text-[var(--color-ink)] transition-colors hover:bg-[var(--color-accent-bg)]"
+                        className="inline-flex items-center rounded-[12px] border border-[var(--color-ink)] bg-[var(--color-surface2)] px-3 py-1.5 text-xs font-bold text-[var(--color-ink)] transition-colors hover:bg-[var(--color-accent-bg)]"
                       >
                         Open
                       </Link>

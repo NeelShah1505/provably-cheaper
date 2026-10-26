@@ -1,5 +1,10 @@
 # Build Phases — Tasks and Acceptance Criteria
 
+> **Historical record — not maintained.** These are the pre-handoff build phases, kept for
+> context only; the ticks and evidence below are not kept current. The current state is
+> `docs/progress.md` (tasks in `docs/roadmap.md`); the decisions are `docs/decisions.md`.
+> `scripts/verify-phase.sh`, named below, has been removed (audit A-042, A-048).
+
 Derived from `MASTER_BUILD.md` Part 11. Day estimates from the original blueprint were
 dropped by founder instruction — **phases are gated by acceptance criteria, not calendar
 time.**

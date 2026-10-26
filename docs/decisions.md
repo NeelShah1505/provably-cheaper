@@ -183,3 +183,51 @@ Next 15 pins `postcss` 8.4.31, whose remaining advisories are build-time only; a
 `overrides` entry moves Next's copy to 8.5.26 (no major Next upgrade). Lint, typecheck, unit
 tests, build, header check and the Playwright smoke suite pass; `npm audit`: 0
 vulnerabilities. Recorded as audit A-059.
+
+## D-020 · 2026-10-25 · ASSUMPTION — A named model is a quality anchor, not a contract; passthrough is the contract
+
+Live QA (LQ-038) showed that a request naming a model without a routing hint can be served by a
+cheaper model (e.g. `claude-haiku-5-5` on `/v1/messages` served by gpt-4o-mini, named gpt-5 served
+by gpt-4o-mini for a simple prompt). This is the product's documented behaviour and the source of
+its savings, so it stays the default: the named model is the quality bar and the savings
+baseline; the router may serve a cheaper model only when it judges the task safely within that
+model's reach, never below it for a complex or critical task without `x-aegis-degraded`
+(routing v2, track R). `x-aegis-routing-hint: passthrough` (or a policy pin) gives exactly the
+named model, never another one (LQ-002). Every response says what happened
+(`x-aegis-requested-model`, `x-aegis-model`, `x-aegis-routing`, `x-aegis-routing-explanation`).
+**Founder to confirm**, or to choose the alternative: named models exact by default, smart
+routing only for `auto`/virtual names or orgs that opt in. The demo script shows both.
+
+## D-021 · 2026-10-25 · decided — Routing v2 ships behind a strategy switch with legacy as the kill switch
+
+Routing v2, compression v2 and cache v2 go into the request path (track R) behind
+`AEGIS_ROUTING_STRATEGY` = `v2` (default) | `legacy` | `shadow` | `ab:<0-100>`. They beat legacy
+on every offline eval (docs/evals/HISTORY.md) and live QA found the legacy failures they fix
+(LQ-032, LQ-033, LQ-039, LQ-043, complex prompts downgraded). If anything misbehaves in
+production, setting `AEGIS_ROUTING_STRATEGY=legacy` and restarting the gateway restores today's
+behaviour without a deploy.
+
+## D-022 · 2026-10-25 · decided — Any API key whose plaintext was ever committed is revoked by migration
+
+A key is compromised the moment its plaintext is readable by anyone who can read the
+repository, whatever it was used for. Migration 0030 revokes, by stored SHA-256 hash, every
+`aegis_sk_` token found in the full git history (nine; computed locally, never committed), and
+disables the seed.sql platform admin while its password is still the published one — the same
+non-destructive pattern as 0024 (no deletes; `revoked_at` can be cleared by an operator). The
+alternative, asking the founder to find and revoke them by hand, leaves them live until someone
+remembers. FA-021 covers the follow-up (new keys for anything that used them, usage check).
+
+## D-023 · 2026-10-26 · ASSUMPTION — A substitution nobody chose carries no savings fee
+
+When a named model cannot be served as asked — its provider's circuit is open, or the
+organisation's keys cannot reach it — and the plan and the key's allow-list both permit it, the
+router serves the cheapest reachable model at the requested tier or above (integration review,
+release 2). That substitute usually costs less than the named model, and the difference used to
+be booked as savings with the plan's savings share (20% on Pro) charged on it: a fee for a swap
+forced by a missing key or an outage. Such a request (`RoutingDecision::forced_substitution`) is
+now billed at the served model's own price with no savings claimed and no fee
+(`SavingsBreakdown::passthrough`, the rule `/v1/embeddings` already follows), and the routing
+explanation says so. Plan-ceiling and allow-list substitutions are the organisation's own
+configuration and keep the usual attribution, as do runtime fallbacks after a provider error.
+**Founder to confirm**, or to choose the alternative: keep the requested model's baseline and
+charge the share as before.

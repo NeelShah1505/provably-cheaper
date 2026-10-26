@@ -289,7 +289,16 @@ pub fn diff_pricing(table: &PricingTable, stored: &[crate::db::repo::PricingRow]
     let mut lines = Vec::new();
 
     for row in stored {
-        match table.get(&row.model_id) {
+        // A price alias (`google/gemini-flash-latest`) bills its target's price by design,
+        // whatever its stored row says (`metering::pricing::PRICE_ALIASES`): the stored
+        // row is never billed, so a difference is not drift. Comparing such a row with
+        // its target's price used to report drift every night where there was none.
+        if crate::metering::pricing::is_price_alias(&row.model_id) {
+            continue;
+        }
+        // The row stored under exactly this id, not what the id resolves to: an alias
+        // (`claude-3-5-sonnet`) resolves to another model, whose price is not this row's.
+        match table.get_exact(&row.model_id) {
             Some(model) => {
                 if model.input_per_mtok.as_i64() != row.input_cost_per_mtok_mc
                     || model.output_per_mtok.as_i64() != row.output_cost_per_mtok_mc
@@ -516,5 +525,36 @@ mod tests {
         assert!(drift.iter().any(|line| line.contains(
             "model-that-does-not-exist: present in the database but missing from the pricing table"
         )));
+    }
+
+    #[test]
+    fn pq004_a_stored_row_of_a_price_alias_is_not_drift() {
+        // The live database holds `google/gemini-flash-latest` at $0.10/$0.40, and the
+        // table bills that name at Gemini 3.6 Flash's $0.75/$3.75 (a price alias). The
+        // stored row is never billed; reporting it as drift every night buried real drift.
+        let table = PricingTable::from_models(PricingTable::seed_models());
+        assert_eq!(
+            table.resolve("google/gemini-flash-latest"),
+            Some("google/gemini-flash-latest"),
+            "precondition: dispatched as requested"
+        );
+        let drift = diff_pricing(
+            &table,
+            &[
+                row("google/gemini-flash-latest", 100_000, 400_000),
+                row("gemini-flash-latest", 100_000, 400_000),
+            ],
+        );
+        assert!(
+            !drift
+                .iter()
+                .any(|line| line.contains("gemini-flash-latest:")),
+            "{drift:?}"
+        );
+        // An ordinary stored row is still compared under its own id.
+        let drift = diff_pricing(&table, &[row("google/gemini-3.6-flash", 100_000, 400_000)]);
+        assert!(drift
+            .iter()
+            .any(|line| line.starts_with("google/gemini-3.6-flash: stored")));
     }
 }

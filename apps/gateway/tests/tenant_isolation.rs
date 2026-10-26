@@ -1025,3 +1025,199 @@ async fn an_organisation_cannot_claim_another_organisations_sso_email_domain() {
     cleanup(&pool, &first).await;
     cleanup(&pool, &second).await;
 }
+
+/// `GET /v1/models` (key auth) through the full router; the listed ids.
+async fn listed_for_key(state: &aegis_gateway::AppState, key: &str) -> Vec<String> {
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .method("GET")
+        .uri("/v1/models")
+        .header("authorization", format!("Bearer {key}"))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = aegis_gateway::build_router(state.clone())
+        .oneshot(request)
+        .await
+        .expect("the router always answers");
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 22)
+        .await
+        .unwrap();
+    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn one_organisations_provider_listing_never_narrows_another_organisations_reach() {
+    // `provider_model_discovery` is org-scoped (migration 0029, CLAUDE.md rule 2): one
+    // organisation's Google listing must never hide a model from another organisation
+    // with its own Google key — not in the dashboard catalogue, not in `/v1/models`, not
+    // in routing (fix round 2 review: nothing tested it).
+    use tower::ServiceExt;
+    let Some((_, pool)) = setup().await else {
+        return skip(
+            "one_organisations_provider_listing_never_narrows_another_organisations_reach",
+        );
+    };
+    // A loopback Google that answers every generateContent and records the path.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = paths.clone();
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        let seen = seen.clone();
+        async move {
+            seen.lock().unwrap().push(uri.path().to_string());
+            axum::Json(serde_json::json!({
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]},
+                                "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5,
+                                  "totalTokenCount": 15}
+            }))
+        }
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base_url = format!("http://{address}/v1beta");
+
+    let mut config = aegis_gateway::config::Config::for_tests();
+    // The fixture organisations live in the schema's default region.
+    config.region = "eu-central".to_string();
+    let state = aegis_gateway::AppState {
+        http: aegis_gateway::providers::build_http_client(&config).unwrap(),
+        config: std::sync::Arc::new(config),
+        db: Some(pool.clone()),
+        ..aegis_gateway::AppState::for_tests()
+    };
+    let narrowed = create_org(&pool, "listing-narrowed").await;
+    let untouched = create_org(&pool, "listing-untouched").await;
+    let mut keys = Vec::new();
+    for fixture in [&narrowed, &untouched] {
+        let encrypted =
+            aegis_gateway::crypto::encrypt(&state.config.master_key, b"sk-listing-test").unwrap();
+        repo::create_credential(
+            &pool,
+            fixture.org_id,
+            "google",
+            &encrypted,
+            Some("...test"),
+            Some(&base_url),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        keys.push(create_key(&pool, fixture, "listing").await.0);
+    }
+    // Org A's key lists no Gemini 3.8 Flash.
+    repo::record_provider_model_discovery(
+        &pool,
+        narrowed.org_id,
+        "google",
+        &["gemini-3.6-flash".to_string()],
+    )
+    .await
+    .unwrap();
+
+    // The repository never returns one organisation's listing for another.
+    assert!(repo::list_provider_model_discovery(&pool, untouched.org_id)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // The dashboard catalogue.
+    let catalogue = |fixture: &common::Fixture| {
+        let (state, pool, user_id) = (state.clone(), pool.clone(), fixture.user_id);
+        async move {
+            let generated = aegis_gateway::crypto::generate_session_token();
+            repo::create_session(
+                &pool,
+                user_id,
+                &generated.hash,
+                chrono::Utc::now() + chrono::Duration::days(1),
+            )
+            .await
+            .unwrap();
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                axum::http::header::COOKIE,
+                format!("aegis_session={}", generated.plaintext)
+                    .parse()
+                    .unwrap(),
+            );
+            let response = aegis_gateway::routes::management::model_catalogue(
+                axum::extract::State(state),
+                headers,
+            )
+            .await;
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 22)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            body["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["model_id"] == "google/gemini-3.8-flash")
+                .cloned()
+                .unwrap()
+        }
+    };
+    assert_eq!(
+        catalogue(&narrowed).await["unreachable_reason"],
+        "not_listed_by_provider"
+    );
+    let other = catalogue(&untouched).await;
+    assert_eq!(other["is_reachable"], true, "CROSS-TENANT: {other}");
+
+    // The client catalogue.
+    assert!(!listed_for_key(&state, &keys[0])
+        .await
+        .contains(&"google/gemini-3.8-flash".to_string()));
+    assert!(
+        listed_for_key(&state, &keys[1])
+            .await
+            .contains(&"google/gemini-3.8-flash".to_string()),
+        "CROSS-TENANT: another organisation's listing hid a model from /v1/models"
+    );
+
+    // Routing: org B's request for 3.8 Flash is sent to Google as 3.8 Flash.
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("authorization", format!("Bearer {}", keys[1]))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::json!({
+                "model": "google/gemini-3.8-flash",
+                "messages": [{"role": "user", "content":
+                    "Analyze this stack trace, diagnose the root cause, and architect a fix \
+                     that prevents the same class of bug across the codebase."}]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = aegis_gateway::build_router(state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    assert_eq!(
+        response.headers()["x-aegis-model"].to_str().unwrap(),
+        "google/gemini-3.8-flash",
+        "CROSS-TENANT: another organisation's listing re-routed this request"
+    );
+    assert!(paths
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|path| path.contains("gemini-3.8-flash")));
+
+    cleanup(&pool, &narrowed).await;
+    cleanup(&pool, &untouched).await;
+}

@@ -1,5 +1,13 @@
 # HANDOFF.md — Picking this project up cold
 
+> **Historical record — not maintained.** This is the pre-handoff onboarding guide, kept
+> for context only. The current state is `docs/progress.md`; the decisions are
+> `docs/decisions.md`; the working commands are in `CLAUDE.md`. Its `MEMORY.md` /
+> `.aegis/state.json` ritual is retired (decision D-005): `MEMORY.md` is frozen, CI no longer
+> checks its freshness, and `scripts/check-memory-freshness.sh`, `scripts/update-memory.sh`,
+> `scripts/status.sh` and `scripts/verify-phase.sh`, named below, have been removed
+> (audit A-042, A-048).
+
 You have just been handed the Aegis repository. This document gets you from nothing to
 productively contributing. It assumes no prior context and no conversation with whoever
 worked on it last.
@@ -25,7 +33,7 @@ Then read, in this order:
 | `MASTER_BUILD.md` | What we are building and why. The product blueprint | Yes — it is the contract |
 | `docs/PHASES.md` | Task list and acceptance criteria per phase | Yes |
 | `docs/adr/README.md` | Why things are the way they are, including deviations | Yes |
-| `.aegis/state.json` | Machine-readable phase status | Yes — CI validates it |
+| `.aegis/state.json` | Machine-readable phase status | No — frozen with `MEMORY.md` (D-005) |
 
 **When `MEMORY.md` and `scripts/status.sh` disagree, the script is right.** Fix the memory
 file as your first contribution.
@@ -146,15 +154,13 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 
 # 4. Update the handoff state — this is not optional
-#    Edit MEMORY.md (Current Focus, What Works, Next Steps) and .aegis/state.json
-bash scripts/check-memory-freshness.sh
+#    docs/progress.md (state and a log entry) and the task's row in docs/roadmap.md
 
 # 5. Commit with a conventional message referencing the phase task
 git commit -m "feat(engine): add semantic cache warmup [P3.5]"
 ```
 
-CI fails if formatting drifts, clippy complains, tests fail, a GPL dependency appears, or
-`MEMORY.md` falls more than ten code commits behind.
+CI fails if formatting drifts, clippy complains, tests fail, or a GPL dependency appears.
 
 ---
 
@@ -195,9 +201,9 @@ sheets.** Every savings figure and every invoice line depends on those numbers. 
 - Phases are strictly ordered. Do not start Phase N+1 with Phase N unmet — record the
   blocker instead.
 - Any deviation from `MASTER_BUILD.md` needs an ADR. Never deviate silently.
-- **End every session by updating `MEMORY.md` and `.aegis/state.json`.** If you write code
-  and do not update the memory, the next agent starts blind and your work is effectively
-  lost.
+- **End every task by updating `docs/progress.md` and `docs/roadmap.md`** (`MEMORY.md` and
+  `.aegis/state.json` are frozen, D-005). If you write code and do not update the progress
+  log, the next agent starts blind and your work is effectively lost.
 - Report honestly. A test you did not run is not a test that passed, and an unverified
   number is not a verified one. `MEMORY.md` has a "Known Limitations" section precisely so
   there is somewhere to put uncomfortable truths rather than omitting them.

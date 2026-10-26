@@ -181,7 +181,7 @@ pub fn redact_request_pii(request: &mut crate::types::NormalizedRequest) -> usiz
 /// Redact one string in place; true when anything changed. Detection runs on a copy with
 /// terminal escape codes removed and whitespace runs collapsed, so a secret printed in
 /// colour by a tool, or a card number with doubled spaces, is still found.
-fn redact_in_place(text: &mut String) -> bool {
+pub(crate) fn redact_in_place(text: &mut String) -> bool {
     if contains_pii(text) {
         *text = redact_pii(text);
         return true;

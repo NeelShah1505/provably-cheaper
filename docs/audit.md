@@ -89,14 +89,14 @@ correctness/hardening gap with limited blast radius · **Low** = hygiene.
 | A-021 | High | Testing | 11 DB-backed integration tests fail against a real database | fixed (ST5, `f916268`) |
 | A-022 | High | CI/CD | Production deploy runs with no lint/test/build gate | fixed (ST3; runner validation is FA-006) |
 | A-023 | High | Performance | Synchronous Postgres read/write on the hot path (durable cache) | open |
-| A-024 | High | Reliability | Half-open probe slot leaks when a call fails over to the OpenRouter credential | open |
+| A-024 | High | Reliability | Half-open probe slot leaks when a call fails over to the OpenRouter credential | fixed (`ed4a28d`, `4c26b0a`: drop-safe `ProbeClaim`; live LQ-003) |
 | A-025 | High | Routing | No routing quality measurement anywhere; the product's core claim is unproven | open |
 | A-026 | Medium | Routing | Plan-tier ceiling bypassable via passthrough, policy pin, and fallback alternates | open |
 | A-027 | Medium | Routing | Bandit is global across tenants, per-replica, volatile, and trained on biased signals | open |
 | A-028 | Medium | Routing | Classifier is substring keyword matching on the last message; accuracy self-graded | open |
-| A-029 | Medium | Registry | Deactivated seed models re-activated; migrations 0022/0023 rewrite prices by `ILIKE` | open |
+| A-029 | Medium | Registry | Deactivated seed models re-activated; migrations 0022/0023 rewrite prices by `ILIKE` | fixed (`3d24923`, `ed4a28d`, `4c26b0a`: retired rows priced but never routed, discovery no longer re-activates, migrations 0026/0027); remaining catalogue rows: track Q (0028) |
 | A-030 | Medium | Compression | "Lossless" JSON minification reorders keys and changes numbers | open |
-| A-031 | Medium | Privacy | PII redaction runs after cache lookup/embedding, ignores rule conditions, skips multipart | open |
+| A-031 | Medium | Privacy | PII redaction runs after cache lookup/embedding, ignores rule conditions, skips multipart | fixed (`dee154d`, `46acb7f`: redaction before every cache tier, matching rules only, multi-part content, second pass after compression; verified live LQ-041) |
 | A-032 | Medium | Caching | Fingerprint separators are forgeable from user content | open |
 | A-033 | Medium | Privacy | Enabling zero-retention purges Redis only; L1, Qdrant, Postgres entries survive | open |
 | A-034 | Medium | Billing | Budget reservation leaks and no usage event when the outer timeout fires | open |
@@ -114,14 +114,14 @@ correctness/hardening gap with limited blast radius · **Low** = hygiene.
 | A-046 | Low | Infra | Qdrant runs without an API key (internal network only) | open |
 | A-047 | Low | Code quality | Virtual model names duplicated in 5 places; `model_aliases` table unused | open |
 | A-048 | Low | Docs | `MEMORY.md` is 300 KB; several ADRs contradict the code | open |
-| A-050 | High | Billing | SCIM token endpoints are not plan-gated (SCIM is Enterprise) | open |
+| A-050 | High | Billing | SCIM token endpoints are not plan-gated (SCIM is Enterprise) | fixed (`72259be`, merged `ea232d7`) |
 | A-051 | High | Billing | Free-tier monthly allowance is checked on non-streaming chat only; streaming and `/v1/messages` bypass it | open |
 | A-052 | Medium | Caching | `/v1/embeddings` ignores the requested model and takes the cheapest non-chat model from a HashMap (can pick a moderation model) | open |
 | A-053 | Medium | Privacy | `AEGIS_SEMANTIC_CACHE_ALLOW_REMOTE_EMBEDDING` defaults to true in code but false in every doc | open |
 | A-054 | Medium | Infra | Self-hosted compose does not forward several documented settings (semantic threshold, gRPC URL, durable TTL, max tokens) | open |
 | A-055 | Medium | Privacy | The Qdrant gRPC store never purges expired entries | open |
 | A-056 | High | Security | Org email settings store `smtp_password` and `resend_api_key` in plaintext JSONB | open |
-| A-057 | Medium | Billing | `AEGIS_DEFAULT_PLAN` above `free` is accepted in staging/prod (every signup would get a paid plan) | open |
+| A-057 | Medium | Billing | `AEGIS_DEFAULT_PLAN` above `free` is accepted in staging/prod (every signup would get a paid plan) | fixed (`00bcd53`, merged `ea232d7`) |
 | A-058 | Low | Frontend | `/compress` demo calls `http://localhost:8080` in production (now also refused by CSP) | open |
 | A-059 | Critical | Frontend | Dashboard on Next 15.5.23: unauthenticated RCE in image optimisation (AVIF/SVG), cache poisoning, DoS advisories | fixed (Next 15.5.28, D-019) |
 | A-049 | High | Metering/Routing | Token estimator counts Anthropic `tool_use`/`tool_result` blocks and images as zero | open |

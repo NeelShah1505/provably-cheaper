@@ -251,6 +251,7 @@ async fn handle_messages(
     }
 
     let mut request = inbound.normalize();
+    crate::routes::openai_compat::check_model_name(&request.model)?;
 
     // [4b] Token circuit breaker. Same reasoning and ordering as the OpenAI-compatible
     // endpoint (before the budget reservation, so the projection reflects the bound that
@@ -845,23 +846,20 @@ async fn legacy_stream_messages(
         None
     };
 
-    let configured_providers =
-        crate::routes::openai_compat::get_configured_providers(state, auth_context.org_id).await;
+    let reach = crate::routes::openai_compat::load_org_reach(
+        state,
+        auth_context.org_id,
+        &auth_context.plan,
+    )
+    .await;
+    let configured_providers = reach.configured_providers.clone();
     // Was hardcoded `policy: None` — every organisation policy (deny/pin/tier/routing_mode
     // rules) was silently unenforceable for any caller using Anthropic's native wire
     // format, with no error or warning anywhere: `/v1/messages` traffic simply never
     // consulted it, while the identical policy fully applied to the same org's traffic on
     // `/v1/chat/completions`. Found wiring `team`/`user` conditions into this same call.
 
-    let byok_configured =
-        crate::routes::openai_compat::has_byok_credentials(state, auth_context.org_id).await;
-    let plan_ceiling = if byok_configured {
-        None
-    } else {
-        crate::routes::openai_compat::plan_tier_ceiling(
-            state.config.effective_plan(&auth_context.plan),
-        )
-    };
+    let plan_ceiling = reach.plan_ceiling;
     let inputs = RoutingInputs {
         hint,
         policy: policy.as_ref(),
@@ -873,6 +871,8 @@ async fn legacy_stream_messages(
         bandit: Some(state.bandit.as_ref()),
         affinity_model,
         configured_providers,
+        evidence: Some(&reach.evidence),
+        pooled_keys: reach.on_pooled_keys(),
     };
     let router = Router::with_classifier(Classifier::new());
     let decision = match router.route(&request, &state.pricing(), &state.health, &inputs) {
@@ -909,6 +909,7 @@ async fn legacy_stream_messages(
         &request,
         &decision,
         &requested_model,
+        &reach,
     )
     .await
     {
@@ -978,6 +979,8 @@ async fn legacy_stream_messages(
         finish: StreamFinish::Legacy,
         annotations,
         regret_v2: None,
+        forced_substitution: decision.forced_substitution,
+        abandoned: opened.abandoned,
         request,
     };
     Ok(serve_anthropic_stream(state, auth_context, setup, opened.upstream))
@@ -991,9 +994,7 @@ fn serve_anthropic_stream(
     setup: crate::routes::openai_compat::StreamSetup,
     upstream: crate::providers::ChunkStream,
 ) -> Response {
-    use crate::metering::savings::SavingsBreakdown;
     use crate::metering::usage::UsageEvent;
-    use crate::money::MicroCents;
     use crate::routes::openai_compat::{StreamFinish, StreamSetup};
     use crate::types::{CacheOutcome, TokenUsage};
     use futures::StreamExt;
@@ -1021,6 +1022,8 @@ fn serve_anthropic_stream(
         finish,
         annotations,
         regret_v2,
+        forced_substitution,
+        abandoned,
     } = setup;
 
     let state_for_stream = state.clone();
@@ -1040,147 +1043,42 @@ fn serve_anthropic_stream(
     let escalated = annotations.escalated;
     let decision_record = annotations.decision;
 
-    let mut input_tokens: u64 = 0;
-    let mut output_tokens: u64 = 0;
-    let mut output_chars: u64 = 0;
     let mut stop_reason = "end_turn".to_string();
-    // Set the moment the upstream stream reports a failure. Without it a provider that
-    // dies mid-stream is metered as a clean 200 and the circuit breaker never hears about
-    // it -- on the endpoint built specifically for streaming-heavy clients.
-    let mut stream_error: Option<String> = None;
     let requested_model_header = requested_model.clone();
 
-    let sse = async_stream::stream! {
-        // message_start. The input token count is reported here and nowhere else, so a
-        // client that misses this event can never learn it.
-        yield Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(sse_event(
-            "message_start",
-            &serde_json::json!({
-                "type": "message_start",
-                "message": {
-                    "id": message_id,
-                    "type": "message",
-                    "role": "assistant",
-                    "model": served_model,
-                    "content": [],
-                    "stop_reason": serde_json::Value::Null,
-                    "stop_sequence": serde_json::Value::Null,
-                    "usage": {"input_tokens": estimated_input, "output_tokens": 0},
-                }
-            }),
-        )));
+    // Routing v2's health and feedback observation needs the assembled answer, so it runs
+    // in the body once the upstream stream ends; the legacy breaker is fed by the meter.
+    // A client that disconnects runs neither: a client leaving says nothing about the
+    // provider (release 2a).
+    let (legacy_health, v2_observation) = match finish {
+        StreamFinish::Legacy => (true, None),
+        StreamFinish::V2(observation) => (false, Some(observation)),
+    };
 
-        let mut tracker = BlockTracker::default();
-        let mut accumulator = crate::cache::streaming::StreamAccumulator::new();
-
-        let mut upstream = upstream;
-        while let Some(chunk) = upstream.next().await {
-            match chunk {
-                Ok(chunk) => {
-                    output_chars += chunk.delta.chars().count() as u64;
-                    accumulator.push_chunk(&chunk);
-                    for (event, data) in tracker.events_for(&chunk, &request_id) {
-                        yield Ok(axum::body::Bytes::from(sse_event(event, &data)));
-                    }
-                    if let Some(usage) = chunk.usage {
-                        if usage.input_tokens > 0 {
-                            input_tokens = usage.input_tokens;
-                        }
-                        if usage.output_tokens > 0 {
-                            output_tokens = usage.output_tokens;
-                        }
-                    }
-                    if let Some(reason) = chunk.finish_reason {
-                        stop_reason = normalize_stop_reason(Some(&reason)).to_string();
-                    }
-                }
-                Err(e) => {
-                    stream_error = Some(e.error_type().to_string());
-                    // Anthropic signals a mid-stream failure with a named error event.
-                    // Dropping the connection instead would leave the SDK hanging.
-                    yield Ok(axum::body::Bytes::from(sse_event(
-                        "error",
-                        &serde_json::json!({
-                            "type": "error",
-                            "error": {"type": e.error_type(), "message": e.to_string()}
-                        }),
-                    )));
-                    break;
-                }
-            }
-        }
-
-        let final_output = if output_tokens > 0 {
-            output_tokens
-        } else {
-            (output_chars / 4).max(1)
-        };
-
-        // A stream that failed partway ends on its `error` event, as Anthropic's own API
-        // ends one. It gets no closing `message_delta`, whose `end_turn` would claim the
-        // answer finished, and no `message_stop`. That covers an upstream error and a
-        // stream cut off by the idle or maximum-duration limit (A-016); either must reach
-        // the client as a failure, not a clean end.
-        if stream_error.is_none() {
-            // Close whatever block was still open when the stream ended — there may be
-            // none at all (an empty response), exactly one (the common case), or several.
-            if let Some((event, data)) = tracker.close() {
-                yield Ok(axum::body::Bytes::from(sse_event(event, &data)));
-            }
-
-            yield Ok(axum::body::Bytes::from(sse_event(
-                "message_delta",
-                &serde_json::json!({
-                    "type": "message_delta",
-                    "delta": {"stop_reason": stop_reason, "stop_sequence": serde_json::Value::Null},
-                    "usage": {"output_tokens": final_output}
-                }),
-            )));
-
-            yield Ok(axum::body::Bytes::from(sse_event(
-                "message_stop",
-                &serde_json::json!({"type": "message_stop"}),
-            )));
-        }
-
-        // Meter after the stream closes. This runs even if the client disconnected: the
-        // provider produced those tokens and they are billable.
-        let tokens = TokenUsage {
-            input_tokens: if input_tokens > 0 { input_tokens } else { estimated_input },
-            output_tokens: final_output,
-            estimated: input_tokens == 0 || output_tokens == 0,
-            ..Default::default()
-        };
-
-        // Cache the assembled streaming response if the stream completed cleanly
-        let assembled = accumulator.finish(
-            message_id.clone(),
-            served_model.clone(),
+    // Metered however the body ends (`routes::stream_meter`): when the stream finishes, or
+    // when the client disconnects and hyper drops the body mid-stream — which used to skip
+    // the metering below entirely (integration review, release 2). `stream_error` is set
+    // the moment the upstream stream reports a failure; without it a provider that dies
+    // mid-stream is metered as a clean 200 and the circuit breaker never hears about it.
+    let state_for_cache = state_for_stream.clone();
+    let auth_for_cache = auth_for_stream.clone();
+    let served_model_for_meter = served_model.clone();
+    let last_user_message = request_for_stream.last_user_message();
+    let meter = crate::routes::stream_meter::StreamMeter::new(move |progress| async move {
+        let served_model = served_model_for_meter;
+        let disconnected = progress.disconnected();
+        let cache_outcome = progress.cache_outcome.unwrap_or(CacheOutcome::Skipped);
+        // Whatever the provider did not report is estimated and flagged (pricing audit
+        // PQ-006); a stream the client left partway usually has no usage yet, and is billed
+        // for its prompt and for what was delivered.
+        let tokens = usage::stream_usage_or_estimate(
+            &progress.usage.unwrap_or_default(),
             estimated_input,
+            progress.output_chars,
         );
-        let cache_outcome = if stream_error.is_none() {
-            if crate::cache::fingerprint::cacheability(&request_for_stream, auth_for_stream.zero_retention)
-                .is_cacheable()
-            {
-                crate::routes::openai_compat::tiered_exact_store(
-                    &state_for_stream,
-                    &auth_for_stream,
-                    &request_for_stream,
-                    &request_fingerprint_for_stream,
-                    &assembled,
-                    &served_model,
-                )
-                .await;
-            }
-            CacheOutcome::Miss
-        } else {
-            CacheOutcome::Skipped
-        };
-
         let actual_cost = state_for_stream
             .pricing()
-            .cost_of(&served_model, &tokens)
-            .unwrap_or(MicroCents::ZERO);
+            .metered_cost(&served_model, &tokens);
         let baseline_cost = state_for_stream
             .pricing()
             .anchor_model_for(&requested_model, baseline_ceiling)
@@ -1191,7 +1089,8 @@ fn serve_anthropic_stream(
                     .cost_of(&requested_model, &tokens)
             })
             .unwrap_or(actual_cost);
-        let savings = SavingsBreakdown::compute(
+        let savings = crate::routes::openai_compat::savings_for(
+            forced_substitution,
             baseline_cost,
             actual_cost,
             auth_for_stream.savings_share_bp,
@@ -1199,7 +1098,7 @@ fn serve_anthropic_stream(
 
         // Record downgrade in regret detector
         if served_model != requested_model {
-            if let Some(user_msg) = request_for_stream.last_user_message() {
+            if let Some(user_msg) = last_user_message {
                 state_for_stream
                     .regret_detector
                     .record_downgrade_distributed_with(
@@ -1244,32 +1143,20 @@ fn serve_anthropic_stream(
         // Feed the outcome back into the circuit breaker. Content has already been sent by
         // this point, so failing over is not possible -- but the *next* request can route
         // around a provider that just died, which it could not before: neither streaming
-        // entry point recorded provider health at all.
-        match &finish {
-            StreamFinish::Legacy => {
-                if let Some(error_type) = stream_error.as_deref() {
-                    let after = state_for_stream.health.record_failure(&provider_id);
-                    state_for_stream.metrics.record_provider_error(&provider_id, error_type);
-                    if after == crate::engine::fallback::CircuitState::Open {
-                        state_for_stream.metrics.record_circuit_change(&provider_id, after.as_str());
-                    }
-                } else {
-                    state_for_stream.health.record_success(&provider_id);
+        // entry point recorded provider health at all. Routing v2 records its own
+        // per-credential outcome from the body (`StreamObservation::finish`).
+        if let Some(error_type) = progress.stream_error.as_deref() {
+            state_for_stream
+                .metrics
+                .record_provider_error(&provider_id, error_type);
+            if legacy_health {
+                let after = state_for_stream.health.record_failure(&provider_id);
+                if after == crate::engine::fallback::CircuitState::Open {
+                    state_for_stream
+                        .metrics
+                        .record_circuit_change(&provider_id, after.as_str());
                 }
             }
-            StreamFinish::V2(observation) => {
-                if let Some(error_type) = stream_error.as_deref() {
-                    state_for_stream.metrics.record_provider_error(&provider_id, error_type);
-                }
-                observation.finish(
-                    &state_for_stream,
-                    &request_for_stream,
-                    &assembled,
-                    stream_error.is_some(),
-                );
-            }
-        }
-        if let Some(error_type) = stream_error.as_deref() {
             tracing::warn!(
                 request_id = %request_id,
                 org_id = %auth_for_stream.org_id,
@@ -1279,17 +1166,28 @@ fn serve_anthropic_stream(
                 "stream failed after content was already sent; cannot fail over, \
                  recorded against the provider's circuit"
             );
+        } else if !disconnected && legacy_health {
+            // A client leaving says nothing about the provider's health.
+            state_for_stream.health.record_success(&provider_id);
         }
 
         event.tokens_saved_by_compression = tokens_saved_by_compression;
         event.techniques_fired = techniques_fired;
-        if let Some(pricing) = state_for_stream.pricing().get(&served_model) {
+        if let Some(pricing) = state_for_stream.pricing().billing_row(&served_model) {
             event.input_cost_mc = pricing.input_cost_of(&tokens).as_i64();
             event.output_cost_mc = pricing.output_cost_of(&tokens).as_i64();
         }
         event.user_id = auth_for_stream.user_id;
 
-        event.error_type = stream_error;
+        if disconnected {
+            event.explanation.push(
+                "the client disconnected before the stream finished; billed for the prompt \
+                 and the output delivered until then"
+                    .to_string(),
+            );
+        }
+        event.error_type = progress.error_type();
+        abandoned.add_to(&mut event);
         event.reserved_tokens = reservation.reserved_tokens();
         event.reserved_mc = reservation.commit();
 
@@ -1307,13 +1205,158 @@ fn serve_anthropic_stream(
                  could not be persisted"
             ),
         }
-        let status = if event.error_type.is_some() { 502 } else { 200 };
-        state_for_stream.metrics.record_request("/v1/messages", status);
-        state_for_stream.metrics.record_savings(savings.gross_savings.as_i64());
-        state_for_stream.metrics.record_latency_ms(
-            started.elapsed().as_millis().min(u32::MAX as u128) as f64,
-        );
+        // 499, nginx's "client closed request", for a client that left mid-stream.
+        let status = if disconnected {
+            499
+        } else if event.error_type.is_some() {
+            502
+        } else {
+            200
+        };
+        state_for_stream
+            .metrics
+            .record_request("/v1/messages", status);
+        state_for_stream
+            .metrics
+            .record_savings(savings.gross_savings.as_i64());
+        state_for_stream
+            .metrics
+            .record_latency_ms(started.elapsed().as_millis().min(u32::MAX as u128) as f64);
         state_for_stream.metrics.record_overhead_ms(overhead_ms);
+    });
+
+    let sse = async_stream::stream! {
+        // message_start. The input token count is reported here and nowhere else, so a
+        // client that misses this event can never learn it.
+        yield Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(sse_event(
+            "message_start",
+            &serde_json::json!({
+                "type": "message_start",
+                "message": {
+                    "id": message_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "model": served_model,
+                    "content": [],
+                    "stop_reason": serde_json::Value::Null,
+                    "stop_sequence": serde_json::Value::Null,
+                    "usage": {"input_tokens": estimated_input, "output_tokens": 0},
+                }
+            }),
+        )));
+
+        let mut tracker = BlockTracker::default();
+        let mut accumulator = crate::cache::streaming::StreamAccumulator::new();
+
+        let mut upstream = upstream;
+        let mut meter = meter;
+        while let Some(chunk) = upstream.next().await {
+            match chunk {
+                Ok(chunk) => {
+                    meter.progress().output_chars += chunk.delta.chars().count() as u64;
+                    accumulator.push_chunk(&chunk);
+                    for (event, data) in tracker.events_for(&chunk, &request_id) {
+                        yield Ok(axum::body::Bytes::from(sse_event(event, &data)));
+                    }
+                    if let Some(usage) = chunk.usage {
+                        usage::merge_stream_usage(
+                            meter.progress().usage.get_or_insert_with(TokenUsage::default),
+                            &usage,
+                        );
+                    }
+                    if let Some(reason) = chunk.finish_reason {
+                        stop_reason = normalize_stop_reason(Some(&reason)).to_string();
+                    }
+                }
+                Err(e) => {
+                    meter.progress().stream_error = Some(e.error_type().to_string());
+                    // Anthropic signals a mid-stream failure with a named error event.
+                    // Dropping the connection instead would leave the SDK hanging.
+                    yield Ok(axum::body::Bytes::from(sse_event(
+                        "error",
+                        &serde_json::json!({
+                            "type": "error",
+                            "error": {"type": e.error_type(), "message": e.to_string()}
+                        }),
+                    )));
+                    break;
+                }
+            }
+        }
+
+        // Everything the provider sent has been forwarded; only the closing events are
+        // left. A client that leaves from here on is not a disconnect mid-answer.
+        meter.progress().finished = true;
+        let stream_failed = meter.progress().stream_error.is_some();
+        let assembled = accumulator.finish(
+            message_id.clone(),
+            served_model.clone(),
+            estimated_input,
+        );
+        if let Some(observation) = &v2_observation {
+            observation.finish(&state_for_cache, &request_for_stream, &assembled, stream_failed);
+        }
+
+        // What this stream is metered at, estimating whatever the provider did not report
+        // (pricing audit PQ-006); the closing `message_delta` reports the same output count
+        // the meter computes from the same progress.
+        let final_output = usage::stream_usage_or_estimate(
+            &meter.progress().usage.unwrap_or_default(),
+            estimated_input,
+            meter.progress().output_chars,
+        )
+        .output_tokens;
+
+        // A stream that failed partway ends on its `error` event, as Anthropic's own API
+        // ends one. It gets no closing `message_delta`, whose `end_turn` would claim the
+        // answer finished, and no `message_stop`. That covers an upstream error and a
+        // stream cut off by the idle or maximum-duration limit (A-016); either must reach
+        // the client as a failure, not a clean end.
+        if !stream_failed {
+            // Close whatever block was still open when the stream ended — there may be
+            // none at all (an empty response), exactly one (the common case), or several.
+            if let Some((event, data)) = tracker.close() {
+                yield Ok(axum::body::Bytes::from(sse_event(event, &data)));
+            }
+
+            yield Ok(axum::body::Bytes::from(sse_event(
+                "message_delta",
+                &serde_json::json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": stop_reason, "stop_sequence": serde_json::Value::Null},
+                    "usage": {"output_tokens": final_output}
+                }),
+            )));
+
+            yield Ok(axum::body::Bytes::from(sse_event(
+                "message_stop",
+                &serde_json::json!({"type": "message_stop"}),
+            )));
+        }
+
+        // Cache the assembled streaming response if the stream completed cleanly
+        let cache_outcome = if !stream_failed {
+            if crate::cache::fingerprint::cacheability(&request_for_stream, auth_for_cache.zero_retention)
+                .is_cacheable()
+            {
+                crate::routes::openai_compat::tiered_exact_store(
+                    &state_for_cache,
+                    &auth_for_cache,
+                    &request_for_stream,
+                    &request_fingerprint_for_stream,
+                    &assembled,
+                    &served_model,
+                )
+                .await;
+            }
+            CacheOutcome::Miss
+        } else {
+            CacheOutcome::Skipped
+        };
+
+        // Metered in a task of its own, which a client leaving now cannot cancel.
+        meter.progress().cache_outcome = Some(cache_outcome);
+        meter.finish().await;
     };
 
     let mut response = Response::new(axum::body::Body::from_stream(sse));
@@ -1385,6 +1428,76 @@ mod tests {
     use crate::money::MicroCents;
     use crate::types::{CacheOutcome, NormalizedResponse, RoutingReason, TokenUsage};
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn a_messages_stream_the_router_refuses_gives_its_budget_reservation_back() {
+        // Track Q review round 3: the `/v1/messages` stream handler returned a routing error
+        // with `?`, keeping the projection reserved until reconciliation. An organisation
+        // with no key of its own naming a model the table cannot price is refused on the
+        // pooled keys before anything is sent.
+        use crate::middleware::budget;
+        use std::sync::Arc;
+        let mock = Arc::new(crate::providers::mock::MockProvider::returning("answer"));
+        let mut registry = crate::providers::ProviderRegistry::with_builtins();
+        registry.register(mock.clone());
+        let mut config = crate::config::Config::for_tests();
+        config
+            .shared_provider_keys
+            .insert("mock".into(), vec!["pooled-test-key".into()]);
+        let state = AppState {
+            config: Arc::new(config),
+            providers: Arc::new(registry),
+            ..AppState::for_tests()
+        };
+        let auth = crate::middleware::auth::AuthContext::from_key(crate::db::repo::KeyContext {
+            api_key_id: Uuid::new_v4(),
+            org_id: Uuid::new_v4(),
+            team_id: None,
+            assigned_to_user_id: None,
+            rate_limit_per_minute: 1_000,
+            monthly_budget_mc: None,
+            allowed_models: None,
+            plan: "free".to_string(),
+            savings_share_bp: 2_000,
+            zero_retention: false,
+            org_region: "test".into(),
+            team_name: None,
+            user_email: None,
+            key_default_routing_mode: None,
+            team_default_routing_mode: None,
+            org_default_routing_mode: None,
+        });
+        let budget::BudgetOutcome::Allowed(reservation) = budget::check_and_reserve(
+            state.store.as_ref(),
+            &auth,
+            &budget::BudgetLimits::default(),
+            None,
+            250_000,
+            0,
+        )
+        .await
+        .unwrap() else {
+            panic!("no limit is configured");
+        };
+        let spend = || async {
+            crate::metering::usage::current_spend(state.store.as_ref(), auth.org_id)
+                .await
+                .as_i64()
+        };
+        assert_eq!(spend().await, 250_000);
+
+        let request = NormalizedRequest {
+            stream: true,
+            ..NormalizedRequest::simple("mock/mock-unpriced", "hello")
+        };
+        match stream_messages(&state, &auth, request, RoutingHint::Auto, reservation).await {
+            Err(crate::error::AegisError::ModelNotAllowed(_)) => {}
+            Err(other) => panic!("refused for the wrong reason: {other:?}"),
+            Ok(_) => panic!("the stream was opened"),
+        }
+        assert_eq!(spend().await, 0, "the projection is given back");
+        assert_eq!(mock.call_count(), 0);
+    }
 
     fn parse(json: serde_json::Value) -> NormalizedRequest {
         serde_json::from_value::<AnthropicRequest>(json)
