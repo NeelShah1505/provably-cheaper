@@ -42,8 +42,8 @@ use crate::engine::routing::{
     Objective, PlanError, PlanInput, PlannedModel, ProfileHints, ResponseView, RoutePlan,
 };
 use crate::error::{AegisError, Result};
-use crate::metering::pricing::{ModelPricing, PricingTable, RETIRED_MODEL_IDS};
-use crate::metering::savings::{SavingsBreakdown, SavingsComponents};
+use crate::metering::pricing::{ModelPricing, PricingTable, Requirements, RETIRED_MODEL_IDS};
+use crate::metering::savings::SavingsComponents;
 use crate::middleware::auth::AuthContext;
 use crate::middleware::budget;
 use crate::money::MicroCents;
@@ -439,6 +439,12 @@ pub struct Route {
     pub tier_ceiling: Option<ModelTier>,
     /// Policy, re-plan and compression notes for the explanation.
     pub notes: Vec<String>,
+    /// A substitution nobody chose: the caller named a model their credentials cannot
+    /// reach, or its provider's circuit is open, so a like-for-like model served it
+    /// instead (LQ-004). Billed at the served model's own price with no savings claimed
+    /// and no savings fee, exactly as the legacy router's
+    /// `RoutingDecision::forced_substitution` is (`openai_compat::savings_for`).
+    pub forced_substitution: bool,
 }
 
 /// Planning for one request: the eligibility rule and the planner's inputs.
@@ -464,16 +470,55 @@ impl Planner<'_> {
         inputs: &RoutingInputs<'_>,
         now: Instant,
     ) -> bool {
+        self.eligible_with(model, tier_ceiling, inputs, now, true)
+    }
+
+    /// [`Planner::eligible`], optionally without the circuit breaker: a request nothing
+    /// else can serve is planned on a provider whose circuit is open rather than refused
+    /// before it is ever tried (CLAUDE.md rule 4; `Planner::plan_or_last_resort`).
+    fn eligible_with(
+        &self,
+        model: &ModelPricing,
+        tier_ceiling: Option<ModelTier>,
+        inputs: &RoutingInputs<'_>,
+        now: Instant,
+        honour_health: bool,
+    ) -> bool {
         !RETIRED_MODEL_IDS.contains(&model.model_id.as_str())
             && self.ctx.reachable(model, self.pricing)
             && self.state.providers.for_model(&model.model_id).is_some()
             && is_allowed_model(&model.model_id, inputs, Some(self.pricing))
             && tier_ceiling.is_none_or(|ceiling| model.tier <= ceiling)
-            && self.state.routing_v2.health.is_available(
-                &model.provider,
-                self.ctx.health_scope(),
-                now,
-            )
+            && (!honour_health
+                || self.state.routing_v2.health.is_available(
+                    &model.provider,
+                    self.ctx.health_scope(),
+                    now,
+                ))
+    }
+
+    /// The objective for `request`, with the mode's preset tightened when the caller named
+    /// a model the deployment can price.
+    ///
+    /// The planner treats a named model as the reference it may undercut by `epsilon`
+    /// (`engine::routing::planner`), which is right for a virtual name — `auto` asks Aegis
+    /// to choose — and wrong for an id the caller typed: live QA found requests naming
+    /// `openai/gpt-5` served by cheap models, and a named model served by something
+    /// measurably worse is the silent downgrade CLAUDE.md rule 4 forbids. With `epsilon`
+    /// and `max_ability_drop` at zero, a substitute must be at least as good on this task
+    /// as the model named — so a cheaper equal still wins a trivial prompt (what the
+    /// routing eval measures), and nothing weaker ever does.
+    fn objective_for(&self, request: &NormalizedRequest, mode: Mode) -> Objective {
+        let mut objective = Objective::preset(mode);
+        if !is_virtual_model(&request.model) && self.pricing.get(&request.model).is_some() {
+            objective.epsilon = 0.0;
+            objective.max_ability_drop = 0.0;
+        }
+        // With a hard budget, prefer acceptable models whose expected cost fits what is
+        // left. The planner ignores the cap when nothing acceptable fits under it, so a
+        // tight budget never buys a worse answer here — the budget check refuses instead.
+        objective.max_cost_mc = self.headroom_mc.map(|headroom| headroom.max(0));
+        objective
     }
 
     /// Plan `request` with `mode`, over every eligible model that also passes `extra`.
@@ -484,20 +529,54 @@ impl Planner<'_> {
         tier_ceiling: Option<ModelTier>,
         extra: &dyn Fn(&ModelPricing) -> bool,
     ) -> std::result::Result<RoutePlan, PlanError> {
+        self.plan_with_health(request, mode, tier_ceiling, extra, true)
+    }
+
+    /// [`Planner::plan`], and when every candidate's circuit is open, once more without
+    /// the breakers.
+    ///
+    /// A breaker exists to stop a dying provider being hammered, and it does that by
+    /// steering traffic to another model. When it has excluded *everything* the caller may
+    /// use, there is nothing to steer to, and refusing before trying turns one provider's
+    /// incident into an outright outage for the customer — and, for a named model whose
+    /// substitutes are all on the same downed provider, into an error the client cannot
+    /// act on (LQ-004, `lq004_the_fallback_chain_never_ends_on_a_named_model_...`). The
+    /// call is then attempted: `HealthBook::admit` still rations it to one half-open probe.
+    fn plan_or_last_resort(
+        &self,
+        request: &NormalizedRequest,
+        mode: Mode,
+        tier_ceiling: Option<ModelTier>,
+        extra: &dyn Fn(&ModelPricing) -> bool,
+    ) -> std::result::Result<(RoutePlan, bool), PlanError> {
+        match self.plan_with_health(request, mode, tier_ceiling, extra, true) {
+            Ok(plan) => Ok((plan, false)),
+            Err(PlanError::NoCapableModel) => self
+                .plan_with_health(request, mode, tier_ceiling, extra, false)
+                .map(|plan| (plan, true)),
+        }
+    }
+
+    fn plan_with_health(
+        &self,
+        request: &NormalizedRequest,
+        mode: Mode,
+        tier_ceiling: Option<ModelTier>,
+        extra: &dyn Fn(&ModelPricing) -> bool,
+        honour_health: bool,
+    ) -> std::result::Result<RoutePlan, PlanError> {
         let engine = &self.state.routing_v2;
         let inputs = RoutingInputs {
             allowed_models: self.auth.allowed_models.clone(),
             ..Default::default()
         };
         let now = Instant::now();
-        let eligible = |m: &ModelPricing| self.eligible(m, tier_ceiling, &inputs, now) && extra(m);
+        let eligible = |m: &ModelPricing| {
+            self.eligible_with(m, tier_ceiling, &inputs, now, honour_health) && extra(m)
+        };
         let scope = self.auth.org_id.to_string();
         let feedback = engine.feedback.for_scope(&scope);
-        let mut objective = Objective::preset(mode);
-        // With a hard budget, prefer acceptable models whose expected cost fits what is
-        // left. The planner ignores the cap when nothing acceptable fits under it, so a
-        // tight budget never buys a worse answer here — the budget check refuses instead.
-        objective.max_cost_mc = self.headroom_mc.map(|headroom| headroom.max(0));
+        let objective = self.objective_for(request, mode);
         routing::plan(&PlanInput {
             request,
             objective,
@@ -606,6 +685,200 @@ impl Planner<'_> {
             }
         }
     }
+
+    /// What a request that names `named` by its own id may be served by (LQ-004).
+    ///
+    /// `None` when the named model can be served and v2 may plan around it. Otherwise the
+    /// legacy router's rule for a named model it cannot serve as asked
+    /// (`router::passthrough_capped`), reproduced so both routers answer the same way:
+    ///
+    /// * Only weaker evidence stands in the way — a provider listing that lacks it (which
+    ///   can be hours old), a retired or unpriced row (still priced, A-029) — so the model
+    ///   is tried, and its provider's own 404 is what substitutes it next time (track Q
+    ///   review round 3).
+    /// * The organisation's credentials cannot reach its provider at all, or the provider
+    ///   answered "no such model" for it under this credential scope, or its circuit is
+    ///   open: the cheapest reachable model at its tier or above serves it — never weaker,
+    ///   and never the dearest model the organisation can reach, which is what a single
+    ///   404 used to cost ($0.30/$2.50 Flash traffic billed at $10/$50).
+    fn named_model_route(
+        &self,
+        request: &NormalizedRequest,
+        named: &ModelPricing,
+        mode: Mode,
+        tier_ceiling: Option<ModelTier>,
+        notes: &[String],
+    ) -> Option<Route> {
+        let inputs = RoutingInputs {
+            allowed_models: self.auth.allowed_models.clone(),
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let reasons = reachability::reasons(
+            named,
+            self.pricing,
+            self.ctx.reach.configured_providers.as_ref(),
+            Some(&self.ctx.reach.evidence),
+            None,
+            reachability::Surface::Chat,
+        );
+        let gap = reachability::credential_gap(reasons);
+        let provider_up = self.state.health.is_available(&named.provider)
+            && self.state.routing_v2.health.is_available(
+                &named.provider,
+                self.ctx.health_scope(),
+                now,
+            );
+        let allowed_by_plan = tier_ceiling.is_none_or(|ceiling| named.tier <= ceiling);
+        let allowed_by_list = is_allowed_model(&named.model_id, &inputs, Some(self.pricing));
+        let servable = allowed_by_plan && allowed_by_list && provider_up && gap.is_none();
+        let has_adapter = self.state.providers.for_model(&named.model_id).is_some();
+
+        if servable {
+            if reasons.is_empty() && has_adapter {
+                // v2 plans, holding the named model as the quality it may not fall below.
+                return None;
+            }
+            if !has_adapter {
+                // No adapter can call it: the planner would have excluded it anyway, and
+                // there is nothing to pass through to.
+                return None;
+            }
+            let (plan, scored) = self.exact_plan(request, &named.model_id, &named.provider, mode);
+            let mut notes = notes.to_vec();
+            notes.push(format!(
+                "{} is the model you named; it is served by it unchanged",
+                named.model_id
+            ));
+            return Some(Route {
+                plan,
+                exact: true,
+                scored,
+                reason: RoutingReason::Passthrough,
+                mode,
+                tier_ceiling,
+                notes,
+                forced_substitution: false,
+            });
+        }
+
+        // Substitution. The permitted set is the legacy router's: what this key and plan
+        // allow, with the capabilities the request needs, reachable and not circuit-broken.
+        let required_context = request
+            .estimated_input_tokens()
+            .saturating_add(request.max_tokens.map(u64::from).unwrap_or(0))
+            .min(u32::MAX as u64) as u32;
+        let requirements = Requirements {
+            tools: request.requires_tools(),
+            vision: request.requires_vision(),
+            min_context: required_context,
+            chat: true,
+        };
+        let permitted = || {
+            self.pricing
+                .all()
+                .filter(|m| m.model_id != named.model_id)
+                .filter(move |m| PricingTable::satisfies(m, requirements))
+                .filter(|m| self.eligible(m, tier_ceiling, &inputs, now))
+                // The process-wide breaker the legacy pipeline, embeddings and the
+                // provider sweeps all feed. A substitute is chosen because something is
+                // already wrong, so an outage either health book has seen takes its
+                // provider out of the substitute set: the open circuit of a whole
+                // provider used to be served by the dearest model the org could reach,
+                // and serving it from the same downed provider is no better.
+                .filter(|m| self.state.health.is_available(&m.provider))
+        };
+        let like_for_like = permitted()
+            .filter(|m| m.tier >= named.tier)
+            .min_by(|a, b| {
+                a.blended_per_mtok()
+                    .cmp(&b.blended_per_mtok())
+                    .then_with(|| a.model_id.cmp(&b.model_id))
+            })
+            .cloned();
+        // Nothing at the named model's tier or above is reachable: v2 plans over what is
+        // left and flags the result degraded, rather than inventing a substitute.
+        let substitute = like_for_like?;
+        let (mut plan, scored) =
+            self.exact_plan(request, &substitute.model_id, &substitute.provider, mode);
+        // The chain may still try other models at or above the named model's tier, in
+        // price order, but never the named model itself: ending the chain on it made one
+        // more call that 404s, refreshed the 24 h mark and hid the real error from the
+        // client (track Q review round 3).
+        let mut alternates: Vec<ModelPricing> = permitted()
+            .filter(|m| m.tier >= named.tier && m.model_id != substitute.model_id)
+            .cloned()
+            .collect();
+        alternates.sort_by(|a, b| {
+            a.blended_per_mtok()
+                .cmp(&b.blended_per_mtok())
+                .then_with(|| a.model_id.cmp(&b.model_id))
+        });
+        plan.fallbacks = alternates
+            .iter()
+            .take(MAX_SUBSTITUTE_ALTERNATES)
+            .map(|m| PlannedModel {
+                model_id: m.model_id.clone(),
+                provider: m.provider.clone(),
+                p_accept: 0.0,
+                expected_cost_mc: 0,
+                expected_latency_ms: 0.0,
+            })
+            .collect();
+        let mut notes = notes.to_vec();
+        notes.push(crate::engine::router::substitution_explanation(
+            named,
+            &substitute,
+            provider_up,
+            allowed_by_plan,
+            allowed_by_list,
+            gap,
+            self.ctx.reach.on_pooled_keys(),
+        ));
+        Some(Route {
+            plan,
+            exact: false,
+            scored,
+            reason: crate::engine::router::substitution_reason(provider_up),
+            mode,
+            tier_ceiling,
+            notes,
+            // Within the plan and the allow-list nobody chose this substitution: an
+            // outage or a credential gap forced it, so it claims no savings and carries
+            // no savings fee (audit A-020 keeps compression out of the fee the same way).
+            forced_substitution: allowed_by_plan
+                && allowed_by_list
+                && (!provider_up || gap.is_some()),
+        })
+    }
+}
+
+/// How many models at or above a named model's tier the chain may try after a forced
+/// substitution. The legacy chain's bound, so an outage cannot turn one request into a
+/// walk of the whole catalogue.
+const MAX_SUBSTITUTE_ALTERNATES: usize = 2;
+
+/// Whether the circuit breakers must be set aside for this request: no candidate in
+/// `plan` is on a provider the health book would admit.
+///
+/// A breaker protects a provider by sending traffic elsewhere. When every model the
+/// caller may use is behind an open circuit there is no elsewhere, and skipping them all
+/// returns an error with nothing attempted — the client cannot tell a dead provider from
+/// a gateway that refused to try, and a named model whose like-for-like substitutes are
+/// all on the same provider gets no answer at all (LQ-004). One attempt is made instead;
+/// `HealthBook::admit`'s probe lease still rations it to one in flight.
+fn breaker_bypassed(state: &AppState, ctx: &RouteContext, plan: &RoutePlan) -> bool {
+    let now = Instant::now();
+    let scope = ctx.health_scope();
+    !std::iter::once(&plan.primary)
+        .chain(plan.fallbacks.iter())
+        .chain(plan.escalation.iter())
+        .any(|planned| {
+            state
+                .routing_v2
+                .health
+                .is_available(&planned.provider, scope, now)
+        })
 }
 
 /// The error for a request no permitted model can serve at all.
@@ -663,6 +936,7 @@ pub fn route_request(
                 mode,
                 tier_ceiling: None,
                 notes: vec![why],
+                forced_substitution: false,
             })
         }
         Directive::Plan {
@@ -671,17 +945,44 @@ pub fn route_request(
             reason,
             why,
         } => {
-            let notes: Vec<String> = why.into_iter().collect();
-            match planner.plan(request, mode, tier_ceiling, &|_| true) {
-                Ok(plan) => Ok(Route {
-                    plan,
-                    exact: false,
-                    scored: true,
-                    reason,
-                    mode,
-                    tier_ceiling,
-                    notes,
-                }),
+            let mut notes: Vec<String> = why.into_iter().collect();
+            // A model the caller named by its own id is not a preference the planner may
+            // trade away: it is served by it, or — when the organisation's credentials
+            // cannot reach it at all, or its provider's circuit is open — substituted like
+            // for like, which is the legacy router's rule and the one the fallback chain
+            // follows (LQ-004, CLAUDE.md rule 4; `router::passthrough_capped`). v2 plans
+            // freely around a named model only when that model could have served the
+            // request, and then never below its own predicted quality
+            // (`Planner::objective_for`).
+            if let Some(named) = planner.pricing.get(&request.model) {
+                if !is_virtual_model(&request.model) {
+                    if let Some(route) =
+                        planner.named_model_route(request, named, mode, tier_ceiling, &notes)
+                    {
+                        return Ok(route);
+                    }
+                }
+            }
+            let mut notes = std::mem::take(&mut notes);
+            match planner.plan_or_last_resort(request, mode, tier_ceiling, &|_| true) {
+                Ok((plan, last_resort)) => {
+                    if last_resort {
+                        notes.push(format!(
+                            "every model this request may use is on a provider whose circuit is                              open; {} was tried rather than refusing the request",
+                            plan.primary.model_id
+                        ));
+                    }
+                    Ok(Route {
+                        plan,
+                        exact: false,
+                        scored: true,
+                        reason,
+                        mode,
+                        tier_ceiling,
+                        notes,
+                        forced_substitution: false,
+                    })
+                }
                 Err(PlanError::NoCapableModel) => {
                     let Some(window) = planner.largest_window(request, tier_ceiling) else {
                         return Err(nothing_available(planner.auth));
@@ -723,6 +1024,7 @@ pub fn route_request(
                         mode,
                         tier_ceiling,
                         notes,
+                        forced_substitution: false,
                     })
                 }
             }
@@ -1070,6 +1372,9 @@ struct Executor<'a> {
     request: &'a NormalizedRequest,
     deadline: Deadline,
     attempts: Vec<AttemptRecord>,
+    /// Nothing this request may use is admitted by the health book
+    /// ([`breaker_bypassed`]), so the breakers do not skip these attempts.
+    bypass_breaker: bool,
 }
 
 impl Executor<'_> {
@@ -1097,7 +1402,9 @@ impl Executor<'_> {
             };
         let engine = &self.state.routing_v2;
         let scope = self.ctx.health_scope().to_string();
-        if engine.health.admit(provider.id(), &scope, Instant::now()) == Admission::Rejected {
+        if !self.bypass_breaker
+            && engine.health.admit(provider.id(), &scope, Instant::now()) == Admission::Rejected
+        {
             self.attempts.push(AttemptRecord::skipped(
                 planned,
                 provider.id(),
@@ -1433,6 +1740,7 @@ pub async fn execute(
         request: &request,
         deadline,
         attempts: Vec::new(),
+        bypass_breaker: breaker_bypassed(state, &ctx, &route.plan),
     };
     let retries = retries_for(&route);
     let candidates: Vec<(PlannedModel, &'static str)> =
@@ -1595,7 +1903,14 @@ pub async fn execute(
         auth,
         &answer.tokens,
     );
-    let savings = SavingsBreakdown::compute(baseline_cost, actual_cost, auth.savings_share_bp);
+    // A substitution nobody chose claims no savings and carries no fee (LQ-004); the
+    // same rule the legacy pipeline applies, through the same helper.
+    let savings = crate::routes::openai_compat::savings_for(
+        route.forced_substitution,
+        baseline_cost,
+        actual_cost,
+        auth.savings_share_bp,
+    );
     state.metrics.record_savings(savings.gross_savings.as_i64());
     if savings.is_overspend() {
         tracing::warn!(
@@ -2305,9 +2620,10 @@ impl OpenedStream {
             finish: StreamFinish::V2(Box::new(observation)),
             annotations,
             regret_v2,
-            // v2 never substitutes a model nobody chose: an exact decision is served only
-            // by its model, and a planned one is a routing decision, billed as one.
-            forced_substitution: false,
+            // An exact decision is served only by its model and a planned one is a
+            // routing decision, billed as one; only a substitution the caller did not
+            // choose (an outage, a credential gap: LQ-004) is billed without a fee.
+            forced_substitution: route.forced_substitution,
             abandoned: attempt.abandoned,
             request,
         };
@@ -2496,6 +2812,7 @@ async fn open_stream(
     let mut opens = 0usize;
     let mut attempts: Vec<AttemptRecord> = Vec::new();
     let mut last_error: Option<AegisError> = None;
+    let bypass_breaker = breaker_bypassed(state, ctx, &route.plan);
     let task = route.plan.profile.task;
     let detectable =
         engine.registry.task_prior(task).detectable_failure_share * STREAMING_DETECTABLE_SCALE;
@@ -2520,7 +2837,9 @@ async fn open_stream(
             }
         };
         let scope = ctx.health_scope().to_string();
-        if engine.health.admit(provider.id(), &scope, Instant::now()) == Admission::Rejected {
+        if !bypass_breaker
+            && engine.health.admit(provider.id(), &scope, Instant::now()) == Admission::Rejected
+        {
             attempts.push(AttemptRecord::skipped(
                 &planned,
                 provider.id(),

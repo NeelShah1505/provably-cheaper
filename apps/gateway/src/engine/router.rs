@@ -1035,7 +1035,7 @@ fn budget_pressure(
 /// engineer investigating "why did this customer get a different model" went looking for a
 /// policy that did not exist, and the actual cause (a provider being down) never reached
 /// the usage record at all.
-fn substitution_reason(provider_up: bool) -> RoutingReason {
+pub(crate) fn substitution_reason(provider_up: bool) -> RoutingReason {
     // Only two causes reach here: the provider being down, or the plan/allowlist
     // forbidding the requested model. Both of the latter are policy-shaped — a
     // configuration decision, not an incident — so only availability gets its own reason.
@@ -1052,7 +1052,7 @@ const FORCED_SUBSTITUTION_BILLING: &str = "It is billed at the served model's ow
      with no savings claimed and no savings fee.";
 
 /// The customer-facing sentence explaining a substitution.
-fn substitution_explanation(
+pub(crate) fn substitution_explanation(
     requested: &crate::metering::pricing::ModelPricing,
     served: &crate::metering::pricing::ModelPricing,
     provider_up: bool,
