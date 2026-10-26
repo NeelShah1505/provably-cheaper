@@ -265,10 +265,15 @@ def _stream(test, body, path="/chat/completions", headers=None):
            "request_id": hdrs.get("x-aegis-request-id"), "served_model": hdrs.get("x-aegis-model"), "headers": hdrs,
            "usage": usage, "chunks": chunks, "ttft_s": round(ttft, 3) if ttft else None, "content_preview": text[:160],
            "tool_deltas": json.dumps(tool_deltas)[:400], "events": sorted(set(events)), "cost": None}
+    # The judge reads the parsed list, never the logged string: a Gemini thought signature
+    # pushes one delta past the log's 400-character cap, and a truncated string parsed as
+    # "no tool calls" (requests 310, 348, 383 were harness failures, not the gateway).
+    rec["_tool_deltas"] = tool_deltas
     return rec
 
 
 def _log(rec, verdict, reason):
+    rec.pop("_tool_deltas", None)
     rec["verdict"], rec["reason"] = verdict, reason
     rec["n"] = aegis_qa._next_n()
     with aegis_qa.LOG.open("a") as f:
@@ -350,7 +355,7 @@ def phase_tools():
         rec = _stream(f"P2-tools-stream-{prov}",
                       {"model": model, "stream": True, "max_tokens": 1024, "tools": WEATHER,
                        "messages": [{"role": "user", "content": f"What's the weather in Paris right now? {ref()}"}]}, headers=PASS)
-        deltas = json.loads(rec["tool_deltas"]) if rec["tool_deltas"].endswith("]") else []
+        deltas = rec.pop("_tool_deltas", [])
         names = [((d.get("function") or {}).get("name")) for d in deltas if isinstance(d, dict)]
         args = "".join(((d.get("function") or {}).get("arguments") or "") for d in deltas if isinstance(d, dict))
         ok = rec["status"] == 200 and "get_weather" in names and "paris" in args.lower()
