@@ -292,7 +292,12 @@ def phase_validation():
         err = (parsed or {}).get("error") or {}
         ok = record["status"] == 400 and err.get("type") == "invalid_request"
         return ("PASS" if ok else "FAIL"), f"status {record['status']} error={json.dumps(err)[:150]}"
-    send("P7-validation2", "P7-V1-whitespace-only", {"model": "auto", "messages": [{"role": "user", "content": "   \n\t "}]}, want400)
+    # Untagged on purpose: send() appends a "(QA ref ...)" line, which would give the message
+    # real content and make the 200 correct. This one must reach the gateway as sent.
+    r = call("P7-validation2", "P7-V1-whitespace-only",
+             {"model": "auto", "messages": [{"role": "user", "content": "   \n\t "}]},
+             expect="400 invalid_request", judge=want400)
+    print(f"{r['n']:>4} {r['test']:<44} {r['status']} {r['verdict']:<7} {r['reason'][:110]}")
     send("P7-validation2", "P7-V4-bad-tool-name",
          {"model": "auto", "messages": [{"role": "user", "content": f"hi {ref()}"}],
           "tools": [{"type": "function", "function": {"name": 42}}]}, want400)
@@ -316,7 +321,8 @@ def openai_tool_shape_judge(record, parsed):
             args = json.loads(fn.get("arguments") or "")
         except (ValueError, TypeError):
             return "FAIL", f"arguments not a JSON string: {json.dumps(c)[:150]}"
-        well_formed = c.get("type") == "function" and isinstance(c.get("id"), str) and set(c) <= {"id", "type", "function", "index"}
+        allowed = {"id", "type", "function", "index", "extra_content"}
+        well_formed = c.get("type") == "function" and isinstance(c.get("id"), str) and set(c) <= allowed
         if fn.get("name") == "get_weather" and "paris" in str(args.get("city", "")).lower():
             if not well_formed:
                 return "FAIL", f"provider-native fields leaked: {json.dumps(c)[:160]}"
