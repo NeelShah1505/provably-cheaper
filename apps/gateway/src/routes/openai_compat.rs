@@ -3114,8 +3114,10 @@ pub(crate) enum StreamLookup {
 }
 
 /// The exact tiers and the semantic tier for an OpenAI-shaped stream, replayed as SSE on a
-/// hit. Shared by the legacy and v2 streaming paths (v2 runs it after planning, where
-/// cache v2 will replace it).
+/// hit. The **legacy** streaming lookup only, reached from `legacy_stream_chat`: since
+/// track R stage 2 the v2 streaming paths call `pipeline_v2::stream_cache_v2` instead,
+/// which runs after planning so admission can compare the stored answer's model with the
+/// planned one.
 ///
 /// Over 80% of agent and IDE traffic is streaming; before this, streaming requests were
 /// structurally excluded from every cache tier. A hit is replayed as a valid SSE stream

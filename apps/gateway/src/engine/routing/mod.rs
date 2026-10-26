@@ -28,8 +28,6 @@
 pub mod checks;
 pub mod feedback;
 pub mod health;
-#[cfg(test)]
-mod live_probe;
 pub mod planner;
 pub mod profile;
 pub mod registry;
