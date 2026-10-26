@@ -6528,7 +6528,7 @@ async fn lq004_a_404_for_an_id_the_catalogue_does_not_know_marks_nothing() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(fake.calls.lock().unwrap().as_slice(), [unknown.clone()]);
+    assert_eq!(fake.calls.lock().unwrap().as_slice(), [unknown.as_str()]);
     assert!(
         state
             .store

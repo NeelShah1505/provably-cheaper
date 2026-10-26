@@ -78,6 +78,7 @@ web_checks:
     - |
       docker run --rm \
         -v "$CI_PROJECT_DIR/apps/web":/src:ro \
+        -v "$CI_PROJECT_DIR/docs":/docs:ro \
         -v aegis-ci-npm-cache:/root/.npm \
         -e NEXT_TELEMETRY_DISABLED=1 \
         node:22-alpine sh -euc '
