@@ -1,0 +1,126 @@
+# Demo script — Aegis on https://aegis.aitglobalindia.com
+
+Written for the founder presenting to the company. Everything below was run against the live
+deployment and the request ids in brackets are in `02-request-log.jsonl`, so each claim can be
+shown twice: once on screen, once in the record.
+
+Build in production: `78539c3` and earlier (releases 2a and 2b). Last verified 2026-10-27 03:00 IST.
+
+---
+
+## Before you start (2 minutes)
+
+1. Sign in at `/login`. Use the nav to move between pages.
+2. Have a terminal ready with the base URL and your key exported:
+   ```bash
+   export AEGIS=https://aegis.aitglobalindia.com/api/v1
+   export KEY=aegis_sk_...        # the member key
+   ```
+3. Keep this page open. The three "do not" items at the bottom matter.
+
+---
+
+## 1. One base URL, any provider (3 minutes)
+
+The claim: a customer changes one URL and keeps their SDK.
+
+```bash
+curl -s $AEGIS/chat/completions -H "authorization: Bearer $KEY" \
+  -H 'content-type: application/json' \
+  -d '{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"Name the capital of Japan in one word."}]}' \
+  | jq -r '.choices[0].message.content'
+```
+
+Swap `openai/gpt-4o-mini` for `anthropic/claude-haiku-5-5` and `google/gemini-3.8-flash`: same
+request shape, same response shape. Then show the headers that make it auditable:
+
+```bash
+curl -s -D - -o /dev/null $AEGIS/chat/completions -H "authorization: Bearer $KEY" \
+  -H 'content-type: application/json' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"Classify this review as positive or negative: the box arrived crushed."}]}' \
+  | grep -i '^x-aegis'
+```
+
+Point at: `x-aegis-model` (what served it), `x-aegis-requested-model`, `x-aegis-cost`,
+`x-aegis-baseline-cost`, `x-aegis-savings`, `x-aegis-routing-explanation` (why, in words).
+
+## 2. The savings are measured, not asserted (4 minutes)
+
+Dashboard → **Savings**. Show cost against baseline and the per-model breakdown.
+
+Then prove the number is real, from the providers' own price lists:
+
+- Every OpenAI, Anthropic and Google row in the catalogue matches the official price sheets —
+  59 of 59 rows checked on the live site [279].
+- The cost charged equals usage × the official price on 18 of 18 live calls across the three
+  providers, including provider-side cache reads [280–301].
+- `docs/pricing/official-prices-2026-10-25.md` is the record, with source URLs and the date read.
+
+If someone asks "how do I know the baseline isn't inflated": the baseline is the model the
+customer asked for, named in `x-aegis-requested-model`, and a substitution forced by an outage
+or a missing key claims no savings at all.
+
+## 3. Governance a finance team can audit (4 minutes)
+
+- **Budgets**: Budgets page. A request whose projected cost would cross the cap is refused with
+  402 **before** any provider is called, so the cap cannot be overshot [LQ-030].
+- **Policies**: Policies page. Show a deny rule (403 `model_not_allowed`, no upstream call) and
+  a pin (served exactly on the pinned model) [LQ-029].
+- **PII redaction**: turn on a redaction policy, then send a prompt with an email or a card
+  number and show the request log: the provider received `[REDACTED:EMAIL]`. Verified on every
+  path: plain, streamed, multi-part, system prompts, tool results, the Anthropic endpoint, and
+  after compression [LQ-041].
+- **Per-request receipts**: Requests page → a row → the explanation and the cost breakdown.
+
+## 4. Agents work, whichever provider serves them (4 minutes)
+
+This is the part that was broken a day ago and is now live.
+
+```bash
+# A tool call comes back in standard OpenAI shape even though Claude served it.
+curl -s $AEGIS/chat/completions -H "authorization: Bearer $KEY" -H 'content-type: application/json' \
+  -H 'x-aegis-routing-hint: passthrough' \
+  -d '{"model":"anthropic/claude-haiku-5-5","max_tokens":256,
+       "tools":[{"type":"function","function":{"name":"get_weather",
+                 "parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],
+       "messages":[{"role":"user","content":"What is the weather in Paris right now?"}]}' \
+  | jq '.choices[0].message.tool_calls, .choices[0].finish_reason'
+```
+
+- Standard shape on OpenAI and Claude, with `finish_reason: tool_calls` [302, 305].
+- The Anthropic-style endpoint returns `tool_use` for all three providers, Gemini included
+  [320, 323, 326] — that path failed completely before this release.
+- A coding-agent loop (read a file, fix the bug, write it back) produces a correct fix [313, 314].
+- Streams carry token usage on all three providers [329–331].
+- A retired model gives a clear `410 model_retired` naming its replacement, with no provider
+  call and no spend [335, 336].
+
+## 5. Reliability, in one line each (2 minutes)
+
+- A provider's failure moves the request to another provider at the same quality bar; only
+  provider-side failures count toward a circuit breaker, so a customer's own bad request cannot
+  take a provider out for everyone [LQ-003].
+- `x-aegis-routing-hint: passthrough` is a contract: that model or an error, never a substitute
+  [LQ-002].
+- Every request produces a usage record and a cost, including abandoned streams.
+
+---
+
+## Do not show these
+
+1. **A long agent conversation (30+ turns, tens of thousands of tokens).** The compressor
+   still truncates and can lose facts planted early in the conversation [LQ-033]. The rebuilt
+   compressor is written and reviewed but not yet live.
+2. **The same question twice expecting a fresh answer.** A repeat can be served from cache,
+   including a time-sensitive question such as "what is today's date" [LQ-032]. Tool
+   conversations are safe (they skip the cache), and a demo of caching as a *feature* is fine —
+   just do not ask for today's date.
+3. **Gemini 2.5 or GPT-4 Turbo.** Their providers retired them. Ask the key's owner to remove
+   them from the key's allowed list (FA-019).
+
+## If something looks wrong on stage
+
+- Re-run the request with `-H 'x-aegis-routing-hint: passthrough'`: that pins the named model
+  and takes routing out of the picture.
+- Every response carries `x-aegis-request-id`; the Requests page finds it, and the stored cost
+  matches the header to the micro-cent [LQ-045].
