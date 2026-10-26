@@ -307,6 +307,42 @@ mod tests {
     }
 
     #[test]
+    fn lq047_every_shape_of_tool_traffic_is_exact_only() {
+        // Track R review round 4: v2's gate was two inline checks (`tools`, and a message
+        // with `tool_calls` or `Role::Tool`) where the released legacy gate
+        // (`semantic::carries_tool_traffic`, LQ-047/A-005) also covers `tool_choice` and a
+        // message's `tool_call_id`. The two shapes below are the ones that used to slip
+        // through on the default strategy: an Anthropic tool result, which normalises onto
+        // a user-role turn carrying `tool_call_id` and no assistant `tool_calls` turn, and
+        // a `tool_choice` request whose history holds no tool block at all. Both can be
+        // answered from a plain question's semantic entry, which is live requests
+        // 303/306/311.
+        let mut anthropic_tool_result =
+            NormalizedRequest::simple("auto", "Which team owns that service?");
+        anthropic_tool_result.messages.push(crate::types::Message {
+            role: crate::types::Role::User,
+            content: Some(crate::types::Content::Text("owner: platform-infra".into())),
+            name: None,
+            tool_calls: None,
+            tool_call_id: Some("toolu_1".into()),
+        });
+
+        let mut tool_choice = NormalizedRequest::simple("auto", "Which team owns that service?");
+        tool_choice.tool_choice = Some(serde_json::json!("required"));
+
+        for request in [anthropic_tool_result, tool_choice] {
+            match decide(&request, TaskType::FactualQa, None, false) {
+                Decision::Cache { semantic, .. } => assert!(
+                    !semantic,
+                    "tool traffic must be exact-only: {:?}",
+                    request.messages
+                ),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn zero_retention_wins() {
         assert_eq!(
             decide(
