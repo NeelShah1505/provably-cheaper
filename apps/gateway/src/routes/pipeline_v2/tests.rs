@@ -89,6 +89,17 @@ impl Live {
         self
     }
 
+    /// The operator's `AEGIS_RETIREMENT_EXEMPT` list (LQ-036, commit 4a8ab66). Once
+    /// `request_checks::check_request` sits in front of routing, a request naming a model
+    /// its provider shut down is answered 410 before the router sees it, so an exemption
+    /// is how such a name reaches `named_model_route`'s passthrough branch at all.
+    fn exempt_retirement(mut self, models: &[&str]) -> Live {
+        let mut config = (*self.state.config).clone();
+        config.retirement_exempt_models = models.iter().map(|m| (*m).to_string()).collect();
+        self.state.config = Arc::new(config);
+        self
+    }
+
     fn mock(&self, provider: &str) -> &MockProvider {
         match provider {
             "openai" => &self.openai,
@@ -1328,16 +1339,24 @@ async fn a_named_model_whose_provider_is_failing_is_failed_over_rather_than_refu
     // provider 5xx ended the request, where legacy served it from one of two same-tier
     // alternates on another provider.
     //
-    // A *client* error is deliberately not failed over: a request naming a model its
-    // provider answers "no such model" for still gets that answer, and the 404 is what
-    // marks the model so the next such request is substituted like for like (A-029, track
-    // Q review round 3, `ends_the_chain`).
-    let live = Live::new(PriceSheet::Production20261025);
+    // A 404 is deliberately not failed over: a request naming a model its provider answers
+    // "no such model" for still gets that answer, and the 404 is what marks the model so
+    // the next such request is substituted like for like (A-029, track Q review round 3,
+    // `ends_the_chain`).
+    //
+    // The fixture names a retired model on the operator's exemption list. Since
+    // `request_checks::check_request` was merged from track X a retired spelling is
+    // answered 410 before routing sees it (LQ-036), so an exempted name is what now
+    // reaches the passthrough branch — which is exactly the situation the branch is for:
+    // the operator has said "dispatch it anyway", and the provider decides.
+    let retired = "google/gemini-2.5-pro";
+    let live = Live::new(PriceSheet::Production20261025).exempt_retirement(&[retired]);
     let (token, _) = live.key("pro");
-    let retired = LIVE_KEY_RETIRED_MODELS
-        .iter()
-        .find(|id| live.state.pricing().get(id).is_some())
-        .expect("a retired row is priced");
+    assert!(
+        crate::metering::pricing::RETIRED_MODEL_IDS.contains(&retired)
+            && live.state.pricing().get(retired).is_some(),
+        "the fixture needs a priced, retired row"
+    );
     let provider = live
         .state
         .pricing()
@@ -1357,7 +1376,7 @@ async fn a_named_model_whose_provider_is_failing_is_failed_over_rather_than_refu
         "an alternate answers instead of the provider's outage"
     );
     let answered_by = served(&response);
-    assert_ne!(answered_by, **retired);
+    assert_ne!(answered_by, retired);
     assert!(
         live.tier(&answered_by) >= live.tier(retired),
         "{answered_by} is weaker than the model named"
@@ -1366,13 +1385,54 @@ async fn a_named_model_whose_provider_is_failing_is_failed_over_rather_than_refu
     // provider, so it is membership that is asserted here).
     let calls = live.calls();
     assert!(
-        calls.iter().any(|(_, call)| call.model == **retired),
+        calls.iter().any(|(_, call)| call.model == retired),
         "the named model was never tried: {calls:?}"
     );
 
+    // Every fallback is on another provider, like the legacy set this mirrors
+    // (`openai_compat::alternates_for`). Redundancy against the named model's own provider
+    // failing is the case this branch carries fallbacks for, and at plan time that
+    // provider has not failed yet, so nothing else filters it out (round 4).
+    let route = plan_for(&live, &token, retired, S2);
+    assert!(!route.plan.fallbacks.is_empty(), "{:?}", route.notes);
+    for fallback in &route.plan.fallbacks {
+        assert_ne!(
+            fallback.provider, provider,
+            "a fallback on the named model's own provider is no redundancy: {:?}",
+            route.plan.fallbacks
+        );
+    }
+
+    // Round 4: the transient statuses. `ends_the_chain` ended the chain on *every* 4xx on
+    // a passthrough primary, and 429 and 408 are 4xx — so the two fallbacks this fix added
+    // were reachable only for a 5xx, and a rate limit on a pooled key (the likeliest
+    // upstream failure of all) was handed back to the caller on the default strategy while
+    // legacy served it from an alternate. 401 is here for the same reason: a credential one
+    // provider rejects says nothing about another provider's credential.
+    for status in [429, 408, 401] {
+        let live = Live::new(PriceSheet::Production20261025).exempt_retirement(&[retired]);
+        let (token, _) = live.key("pro");
+        live.mock(&provider).set_behavior(MockBehavior::Fail {
+            status,
+            message: "transient".into(),
+        });
+        let response = live.chat(&token, retired, S2).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{status} on the named model's provider must reach an alternate"
+        );
+        let answered_by = served(&response);
+        assert_ne!(answered_by, retired, "{status}");
+        assert!(
+            live.tier(&answered_by) >= live.tier(retired),
+            "{status}: {answered_by} is weaker than the model named"
+        );
+    }
+
     // The same fixture with a 404: the caller gets the provider's own answer, and nothing
     // else is called.
-    let live = Live::new(PriceSheet::Production20261025);
+    let live = Live::new(PriceSheet::Production20261025).exempt_retirement(&[retired]);
     let (token, _) = live.key("pro");
     live.mock(&provider).set_behavior(MockBehavior::Fail {
         status: 404,
@@ -1382,7 +1442,7 @@ async fn a_named_model_whose_provider_is_failing_is_failed_over_rather_than_refu
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     let calls = live.calls();
     assert_eq!(calls.len(), 1, "{calls:?}");
-    assert_eq!(calls[0].1.model, **retired);
+    assert_eq!(calls[0].1.model, retired);
 }
 
 #[tokio::test]
@@ -2959,7 +3019,8 @@ async fn a_named_model_that_was_servable_is_a_real_routing_decision_and_carries_
 }
 
 #[tokio::test]
-async fn a_near_cap_organisation_is_steered_the_same_way_on_both_strategies() {
+async fn a_near_cap_organisation_is_steered_on_both_strategies_and_v2_alone_spares_a_high_stakes_one(
+) {
     // Track R review round 3 / brief step 2: `execute` took the budget headroom but built
     // its planner with `headroom_mc: None`, so legacy's budget-pressure steering —
     // "a far better outcome than a wall of 402s at 4pm on the last day of the month"
@@ -3032,5 +3093,62 @@ async fn a_near_cap_organisation_is_steered_the_same_way_on_both_strategies() {
                 critical.served_model
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn a_near_cap_organisation_with_no_cheap_model_is_served_rather_than_refused() {
+    // Track R review round 4, confirmed regression in the round-3 budget-headroom fix:
+    // `budget_tier_ceiling` tightened the ceiling before `plan_or_last_resort`, and when
+    // nothing was eligible *under* the tightened ceiling v2 did not relax it —
+    // `PlanError::NoCapableModel` fell through to `nothing_available` and the request was
+    // REFUSED with "no active models permitted by this API key's allowed scope are
+    // currently available", which was also untrue: they were available, a budget ceiling
+    // had excluded them. Legacy does the opposite (`engine::router`: nothing at the
+    // tightened tier means `passthrough_capped`, and the request is served), so the
+    // mechanism whose whole point is "a far better outcome than a wall of 402s" produced
+    // a hard error on the strategy that is the default.
+    //
+    // The fixture is any organisation whose key, configured providers or plan ceiling
+    // leave no Cheap-tier row: here a key allowed only two Premium/Mid Anthropic models.
+    for strategy in [RoutingStrategy::V2, RoutingStrategy::Legacy] {
+        let live = Live::new(PriceSheet::Production20261025).strategy(strategy);
+        let (token, _) = live.key_with(
+            "pro",
+            Some(&["anthropic/claude-opus-4-5", "anthropic/claude-sonnet-4-6"]),
+            false,
+        );
+        let auth = live.auth(&token);
+        let mut request = NormalizedRequest::simple("auto", &format!("{S2}{QA_TAG} [no-cheap]"));
+        request.max_tokens = Some(1024);
+        let outcome = crate::routes::openai_compat::execute_with_headroom(
+            &live.state,
+            &auth,
+            request,
+            RoutingHint::Auto,
+            // One request's worth of headroom: `Critical` budget pressure.
+            Some(1),
+            crate::cache::v2::CacheControl::default(),
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!("{strategy:?}: budget pressure refused a servable request: {e}")
+        });
+        assert!(
+            ["anthropic/claude-opus-4-5", "anthropic/claude-sonnet-4-6"]
+                .contains(&outcome.served_model.as_str()),
+            "{strategy:?}: served {}",
+            outcome.served_model
+        );
+        // The ceiling was relaxed rather than applied, so the note that explains a
+        // tightened ceiling must not be on a request that was never limited by one.
+        assert!(
+            outcome
+                .explanation
+                .iter()
+                .all(|note| !note.contains("tier models or below")),
+            "{strategy:?}: {:?}",
+            outcome.explanation
+        );
     }
 }
