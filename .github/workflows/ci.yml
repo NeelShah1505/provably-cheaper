@@ -84,11 +84,11 @@ jobs:
       # A service container's command cannot be overridden in workflow syntax, so the
       # ceiling `.gitlab-ci.yml` sets with `-c max_connections=500` is applied here after
       # the container is up. Best effort: the suite also fits inside the default 100 now
-      # that each test pool holds at most four connections and none while idle (four, not
-      # two, because a008_turning_reveal_off_during_an_in_flight_create_leaves_no_copy
-      # holds three at once: an open transaction, a statement queued on its lock, and the
-      # query watching them — track R review rounds 1 and 2), so a failure here must not
-      # fail the job.
+      # that each test pool holds at most five connections and none while idle (five, not
+      # two, because a008_turning_reveal_off_during_an_in_flight_create_leaves_no_copy and
+      # its siblings hold three at once: an open transaction, a statement queued on its
+      # lock, and the query watching them — track R review rounds 1 and 2, track X), so a
+      # failure here must not fail the job.
       - name: Raise the test Postgres connection ceiling
         continue-on-error: true
         run: |
@@ -110,16 +110,30 @@ jobs:
           # connection error that looks like a test failure. Put the ceiling back and
           # restart once more before falling through; the suite fits inside the default
           # 100 (see above), so the default is safe (track R review round 3).
+          # The recovery has to work while the server is DOWN, which is the only state it
+          # runs in, so it edits the file rather than going through SQL: `ALTER SYSTEM
+          # RESET` needs a connection, a server that refused to start with
+          # max_connections=500 accepts none, and `|| true` then swallowed the failure and
+          # the restart brought the setting straight back — the sticky failure this step
+          # exists to undo (track R review round 4).
           if [ "$ready" != yes ]; then
             echo "postgres did not come back with max_connections=500; reverting"
-            docker exec "$pg" psql -U aegis -d aegis_test \
-              -c 'ALTER SYSTEM RESET max_connections;' || true
+            docker start "$pg" || true
+            docker exec "$pg" sh -c \
+              "sed -i '/max_connections/d' /var/lib/postgresql/data/postgresql.auto.conf" \
+              || echo "could not edit postgresql.auto.conf"
             docker restart "$pg"
+            ready=no
             for attempt in $(seq 1 30); do
-              docker exec "$pg" pg_isready -U aegis -d aegis_test >/dev/null 2>&1 && break
+              docker exec "$pg" pg_isready -U aegis -d aegis_test >/dev/null 2>&1 \
+                && { ready=yes; break; }
               sleep 2
             done
-            echo "connection ceiling left at the server default"
+            if [ "$ready" = yes ]; then
+              echo "postgres is back at the server default connection ceiling"
+            else
+              echo "postgres is still down after reverting the ceiling"
+            fi
           fi
           docker exec "$pg" psql -U aegis -d aegis_test -c 'SHOW max_connections;'
 

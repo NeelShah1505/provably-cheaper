@@ -245,9 +245,15 @@ pub fn build_http_client(config: &Config) -> reqwest::Result<reqwest::Client> {
 
 /// Marker appended to a rate-limited provider error's message when the provider sent a
 /// `Retry-After`. `AegisError::Provider` has no field for it (and fifty-odd construction
-/// sites), so the hint travels in the message, where [`retry_after_of`] reads it back and
-/// the client sees it too.
-const RETRY_AFTER_MARKER: &str = " (retry after ";
+/// sites), so the hint travels in the message, where [`retry_after_of`] reads it back.
+///
+/// Round 4 changed it from `" (retry after 60s)"`, which was prose an upstream aggregator
+/// could plausibly put in its own 429 body — and then Aegis read another gateway's text as
+/// its own marker and cooled the credential for up to [`MAX_RETRY_AFTER_SECS`] on a
+/// provider that had asked for nothing. This spelling is a machine token, the parse is
+/// anchored to the end of the string, and [`strip_retry_after_marker`] takes it off before
+/// the message reaches the caller, so no customer reads it either.
+const RETRY_AFTER_MARKER: &str = " [aegis-retry-after=";
 
 /// Longest `Retry-After` honoured, seconds: anything longer is past every request deadline
 /// and is better answered by failing over.
@@ -273,7 +279,7 @@ pub fn with_retry_after(
 ) -> String {
     match retry_after {
         Some(after) if status.as_u16() == 429 => {
-            format!("{message}{RETRY_AFTER_MARKER}{}s)", after.as_secs())
+            format!("{message}{RETRY_AFTER_MARKER}{}s]", after.as_secs())
         }
         _ => message,
     }
@@ -290,9 +296,26 @@ pub fn retry_after_of(error: &AegisError) -> Option<Duration> {
     else {
         return None;
     };
-    let tail = &message[message.rfind(RETRY_AFTER_MARKER)? + RETRY_AFTER_MARKER.len()..];
-    let secs: u64 = tail.strip_suffix("s)")?.parse().ok()?;
+    // Anchored to the end: the marker is the last thing `with_retry_after` writes, so
+    // anything that merely *contains* the token mid-message is a provider's own text and
+    // is not read as Aegis's hint.
+    let body = message.strip_suffix("s]")?;
+    let tail = &body[body.rfind(RETRY_AFTER_MARKER)? + RETRY_AFTER_MARKER.len()..];
+    let secs: u64 = tail.parse().ok()?;
     Some(Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS)))
+}
+
+/// `message` without the [`RETRY_AFTER_MARKER`] the adapters append, for the copy the
+/// caller reads. A provider error's message is shown to the customer verbatim, and Aegis's
+/// own internal retry hint is not part of what their provider said.
+pub fn strip_retry_after_marker(message: &str) -> &str {
+    let Some(body) = message.strip_suffix("s]") else {
+        return message;
+    };
+    match body.rfind(RETRY_AFTER_MARKER) {
+        Some(at) if body[at + RETRY_AFTER_MARKER.len()..].parse::<u64>().is_ok() => &message[..at],
+        _ => message,
+    }
 }
 
 /// Append an `Idempotency-Key` header when the caller supplied one.
@@ -579,6 +602,45 @@ mod tests {
             message: "slow down".into(),
         };
         assert_eq!(retry_after_of(&plain), None);
+    }
+
+    #[test]
+    fn an_upstreams_own_retry_prose_is_not_read_as_aegiss_marker() {
+        // Track R review round 4: the marker used to be the prose " (retry after 60s)", so
+        // an aggregator whose 429 body formats its errors the same way had its text read
+        // as Aegis's own hint and cooled the credential for a minute on a provider that
+        // asked for none. The marker is now a machine token anchored to the end of the
+        // message, and the caller never sees it.
+        for body in [
+            "quota exceeded (retry after 60s)",
+            "quota exceeded [aegis-retry-after=60s] and then some",
+            "quota exceeded [aegis-retry-after=soons]",
+        ] {
+            let error = AegisError::Provider {
+                provider: "openrouter".into(),
+                status: 429,
+                message: body.to_string(),
+            };
+            assert_eq!(retry_after_of(&error), None, "{body}");
+            assert_eq!(strip_retry_after_marker(body), body, "{body}");
+        }
+
+        let ours = with_retry_after(
+            "slow down".into(),
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            Some(Duration::from_secs(30)),
+        );
+        assert_eq!(strip_retry_after_marker(&ours), "slow down");
+        assert!(
+            !AegisError::Provider {
+                provider: "openai".into(),
+                status: 429,
+                message: ours,
+            }
+            .client_message()
+            .contains("aegis-retry-after"),
+            "Aegis's retry bookkeeping is not part of the provider's message to the caller"
+        );
     }
 
     #[tokio::test]
