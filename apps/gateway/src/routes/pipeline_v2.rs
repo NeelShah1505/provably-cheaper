@@ -1847,6 +1847,25 @@ fn fails_everywhere(error: &AegisError) -> bool {
     matches!(error, AegisError::Provider { status: 400, .. })
 }
 
+/// Whether `error` on this candidate ends the chain rather than advancing it.
+///
+/// A 400 fails on every model: it is the caller's own request. A *client* error on the
+/// named model of a passthrough is terminal too, deliberately: a request naming a model
+/// whose provider answers "no such model" gets that answer, and the 404 is recorded as
+/// reachability evidence so the next request naming it is substituted like for like
+/// instead (A-029, track Q review round 3,
+/// `lq004_a_named_model_the_listing_lacks_is_tried_and_its_404_substitutes_it`). Anything
+/// else — a 5xx, a timeout, a rate limit — advances to the fallbacks that branch now
+/// carries, which is what it carries them for (track R review round 3).
+fn ends_the_chain(route: &Route, role: &str, error: &AegisError) -> bool {
+    if fails_everywhere(error) {
+        return true;
+    }
+    role == "primary"
+        && route.reason == RoutingReason::Passthrough
+        && matches!(error, AegisError::Provider { status, .. } if (400..500).contains(status))
+}
+
 fn view(response: &NormalizedResponse) -> ResponseView<'_> {
     ResponseView {
         content: &response.content,
@@ -2070,7 +2089,7 @@ pub async fn execute(
                 break;
             }
             Err(error) => {
-                if fails_everywhere(&error) {
+                if ends_the_chain(&route, role, &error) {
                     return Err(error);
                 }
                 last_error = Some(error);
@@ -3497,7 +3516,7 @@ async fn open_stream(
                         output_tokens: 0,
                         cost_mc: 0,
                     });
-                    if fails_everywhere(&error) {
+                    if ends_the_chain(route, role, &error) {
                         return Err(error);
                     }
                     last_error = Some(error);

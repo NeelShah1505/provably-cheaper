@@ -1321,53 +1321,68 @@ async fn a_named_retired_model_is_served_as_named_and_never_chosen_for_anyone_el
 }
 
 #[tokio::test]
-async fn a_named_model_the_provider_no_longer_serves_is_failed_over_rather_than_404ed() {
+async fn a_named_model_whose_provider_is_failing_is_failed_over_rather_than_refused() {
     // Track R review round 3: the passthrough branch returned `exact: true`, which clears
     // the fallbacks, so a named model whose only problem was a retirement flag, an
-    // unpriced row or a provider listing that can be hours old was planned alone. Its
-    // provider's 404 is a client error and is never retried
-    // (`a_client_error_from_the_provider_is_not_retried`), so the caller got the 404 with
-    // nothing else tried, where legacy served the request from one of two same-tier
+    // unpriced row or a provider listing that can be hours old was planned alone and a
+    // provider 5xx ended the request, where legacy served it from one of two same-tier
     // alternates on another provider.
-    for status in [404u16, 503] {
-        let live = Live::new(PriceSheet::Production20261025);
-        let (token, _) = live.key("pro");
-        let retired = LIVE_KEY_RETIRED_MODELS
-            .iter()
-            .find(|id| live.state.pricing().get(id).is_some())
-            .expect("a retired row is priced");
-        let provider = live
-            .state
-            .pricing()
-            .get(retired)
-            .expect("priced")
-            .provider
-            .clone();
-        live.mock(&provider).set_behavior(MockBehavior::Fail {
-            status,
-            message: format!("model {retired} is not available"),
-        });
+    //
+    // A *client* error is deliberately not failed over: a request naming a model its
+    // provider answers "no such model" for still gets that answer, and the 404 is what
+    // marks the model so the next such request is substituted like for like (A-029, track
+    // Q review round 3, `ends_the_chain`).
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, _) = live.key("pro");
+    let retired = LIVE_KEY_RETIRED_MODELS
+        .iter()
+        .find(|id| live.state.pricing().get(id).is_some())
+        .expect("a retired row is priced");
+    let provider = live
+        .state
+        .pricing()
+        .get(retired)
+        .expect("priced")
+        .provider
+        .clone();
+    live.mock(&provider).set_behavior(MockBehavior::Fail {
+        status: 503,
+        message: "overloaded".into(),
+    });
 
-        let response = live.chat(&token, retired, S2).await;
-        assert_eq!(
-            response.status(),
-            StatusCode::OK,
-            "status={status}: an alternate answers instead of the provider's error"
-        );
-        let answered_by = served(&response);
-        assert_ne!(answered_by, **retired, "status={status}");
-        assert!(
-            live.tier(&answered_by) >= live.tier(retired),
-            "status={status}: {answered_by} is weaker than the model named"
-        );
-        // The model the caller named is still the plan's primary and is really dispatched
-        // (`live.calls()` groups by provider, so it is membership that is asserted here).
-        let calls = live.calls();
-        assert!(
-            calls.iter().any(|(_, call)| call.model == **retired),
-            "status={status}: the named model was never tried: {calls:?}"
-        );
-    }
+    let response = live.chat(&token, retired, S2).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "an alternate answers instead of the provider's outage"
+    );
+    let answered_by = served(&response);
+    assert_ne!(answered_by, **retired);
+    assert!(
+        live.tier(&answered_by) >= live.tier(retired),
+        "{answered_by} is weaker than the model named"
+    );
+    // The model the caller named is still dispatched first (`live.calls()` groups by
+    // provider, so it is membership that is asserted here).
+    let calls = live.calls();
+    assert!(
+        calls.iter().any(|(_, call)| call.model == **retired),
+        "the named model was never tried: {calls:?}"
+    );
+
+    // The same fixture with a 404: the caller gets the provider's own answer, and nothing
+    // else is called.
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, _) = live.key("pro");
+    live.mock(&provider).set_behavior(MockBehavior::Fail {
+        status: 404,
+        message: format!("model {retired} does not exist"),
+    });
+    let response = live.chat(&token, retired, S2).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let calls = live.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].1.model, **retired);
 }
 
 #[tokio::test]
