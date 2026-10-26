@@ -456,8 +456,12 @@ impl NormalizedRequest {
         let mut any_substance = false;
         for message in conversation {
             any_conversation = true;
-            // A tool result may legitimately be empty (a command with no output).
-            any_substance |= message.has_substance() || message.role == Role::Tool;
+            // An empty tool result is fine on its own (a command with no output), but it
+            // is not evidence that the *request* says anything: counting it as substance
+            // let the live-QA symptom through whenever a tool message was present, which
+            // in agentic traffic is nearly always ([tool_call, tool "", user "   "]).
+            // Some message still has to carry text, parts or a call of its own.
+            any_substance |= message.has_substance();
         }
         if any_conversation && !any_substance {
             return Err(
@@ -574,7 +578,8 @@ fn validate_tool(tool: &serde_json::Value) -> std::result::Result<(), String> {
         Some(serde_json::Value::String(name)) if is_valid_tool_name(name) => {}
         Some(serde_json::Value::String(_)) => {
             return Err(
-                "function name must be 1-64 characters of letters, digits, '_' or '-'".to_string(),
+                "function name must be 1-64 characters of letters, digits, '_', '-' or '.'"
+                    .to_string(),
             )
         }
         Some(_) => return Err("function name must be a string".to_string()),
@@ -586,13 +591,18 @@ fn validate_tool(tool: &serde_json::Value) -> std::result::Result<(), String> {
     }
 }
 
-/// `^[a-zA-Z0-9_-]{1,64}$`, the name rule OpenAI and Anthropic both document; Gemini
-/// accepts a superset, so a name that passes here is valid on every provider.
+/// `^[a-zA-Z0-9_.-]{1,64}$`: OpenAI's and Anthropic's rule plus the dot.
+///
+/// The dot is Gemini's own addition (letter or underscore first, then alphanumerics,
+/// underscores, dots and dashes) and MCP bridges emit dotted names routinely
+/// (`github.create_issue`). Those requests reached Google and worked, so the gateway does
+/// not refuse them; the check stays here to catch what no provider accepts — a non-string
+/// name, an empty one, one over 64 bytes, whitespace or punctuation (LQ-040).
 fn is_valid_tool_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
 }
 
 /// Token counts for one request.
@@ -1288,6 +1298,43 @@ mod tests {
         };
         assert!(image_only.validate().is_ok());
         assert!(NormalizedRequest::simple("gpt-4o", "hi").validate().is_ok());
+
+        // An empty tool result does not make a whitespace-only request substantial: this
+        // is the common agentic shape, and it used to short-circuit the whole check.
+        let only_a_tool_result = NormalizedRequest {
+            messages: vec![
+                Message {
+                    role: Role::Assistant,
+                    content: None,
+                    name: None,
+                    tool_calls: Some(serde_json::json!([canonical_tool_call(
+                        "call_1", "Bash", "{}"
+                    )])),
+                    tool_call_id: None,
+                },
+                Message {
+                    role: Role::Tool,
+                    content: Some(Content::Text(String::new())),
+                    name: None,
+                    tool_calls: None,
+                    tool_call_id: Some("call_1".into()),
+                },
+                Message::text(Role::User, "   "),
+            ],
+            ..NormalizedRequest::simple("gpt-4o", "")
+        };
+        assert!(
+            only_a_tool_result.validate().is_ok(),
+            "the assistant turn's call is substance in its own right"
+        );
+        let whitespace_after_a_tool_result = NormalizedRequest {
+            messages: only_a_tool_result.messages[1..].to_vec(),
+            ..NormalizedRequest::simple("gpt-4o", "")
+        };
+        assert!(
+            whitespace_after_a_tool_result.validate().is_err(),
+            "an empty tool result plus a whitespace user turn says nothing"
+        );
     }
 
     #[test]
@@ -1312,6 +1359,9 @@ mod tests {
             serde_json::json!({"type": "function", "function": {"name": "get_weather-v2", "parameters": {"type": "object"}}}),
             serde_json::json!({"type": "function", "function": {"name": "a".repeat(64)}}),
             serde_json::json!({"name": "Read", "input_schema": {"type": "object"}}),
+            // An MCP bridge's dotted name: Gemini accepts it and these requests were
+            // served before the check existed, so the gateway does not refuse them.
+            serde_json::json!({"type": "function", "function": {"name": "github.create_issue"}}),
             // An Anthropic server tool, named by Anthropic.
             serde_json::json!({"type": "web_search_20250305", "name": "web_search"}),
         ] {
