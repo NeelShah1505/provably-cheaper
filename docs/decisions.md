@@ -216,3 +216,18 @@ disables the seed.sql platform admin while its password is still the published o
 non-destructive pattern as 0024 (no deletes; `revoked_at` can be cleared by an operator). The
 alternative, asking the founder to find and revoke them by hand, leaves them live until someone
 remembers. FA-021 covers the follow-up (new keys for anything that used them, usage check).
+
+## D-023 · 2026-10-26 · ASSUMPTION — A substitution nobody chose carries no savings fee
+
+When a named model cannot be served as asked — its provider's circuit is open, or the
+organisation's keys cannot reach it — and the plan and the key's allow-list both permit it, the
+router serves the cheapest reachable model at the requested tier or above (integration review,
+release 2). That substitute usually costs less than the named model, and the difference used to
+be booked as savings with the plan's savings share (20% on Pro) charged on it: a fee for a swap
+forced by a missing key or an outage. Such a request (`RoutingDecision::forced_substitution`) is
+now billed at the served model's own price with no savings claimed and no fee
+(`SavingsBreakdown::passthrough`, the rule `/v1/embeddings` already follows), and the routing
+explanation says so. Plan-ceiling and allow-list substitutions are the organisation's own
+configuration and keep the usual attribution, as do runtime fallbacks after a provider error.
+**Founder to confirm**, or to choose the alternative: keep the requested model's baseline and
+charge the share as before.

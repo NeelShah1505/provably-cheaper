@@ -559,7 +559,6 @@ async fn stream_messages(
 ) -> Result<Response> {
     use crate::engine::classifier::Classifier;
     use crate::engine::router::{Router, RoutingInputs};
-    use crate::metering::savings::SavingsBreakdown;
     use crate::metering::usage::UsageEvent;
     use crate::money::MicroCents;
     use crate::types::{CacheOutcome, TokenUsage};
@@ -825,6 +824,7 @@ async fn stream_messages(
     let auth_for_cache = auth_for_stream.clone();
     let served_model_for_meter = served_model.clone();
     let last_user_message = request_for_stream.last_user_message();
+    let forced_substitution = decision.forced_substitution;
     let meter = crate::routes::stream_meter::StreamMeter::new(move |progress| async move {
         let served_model = served_model_for_meter;
         let disconnected = progress.disconnected();
@@ -850,8 +850,12 @@ async fn stream_messages(
                     .cost_of(&requested_model, &tokens)
             })
             .unwrap_or(actual_cost);
-        let savings =
-            SavingsBreakdown::compute(baseline_cost, actual_cost, auth_for_stream.savings_share_bp);
+        let savings = crate::routes::openai_compat::savings_for(
+            forced_substitution,
+            baseline_cost,
+            actual_cost,
+            auth_for_stream.savings_share_bp,
+        );
 
         // Record downgrade in regret detector
         if served_model != requested_model {

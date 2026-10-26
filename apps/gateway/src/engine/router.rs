@@ -66,6 +66,21 @@ pub struct RoutingDecision {
     /// the fallback chain (LQ-002). Set for the passthrough hint, policy passthrough and a
     /// policy pin; never for a model the router chose itself.
     pub exact: bool,
+    /// True when the router moved the request off the model it names only because that
+    /// model cannot be served as asked — its provider's circuit is open, or the
+    /// organisation's credentials cannot reach it — while the plan and the key's
+    /// allow-list both permit it (`passthrough_capped`'s like-for-like rule).
+    ///
+    /// Such a substitution is not a cost optimisation the caller chose, so it is billed
+    /// with no savings claimed and no savings fee
+    /// (`routes::openai_compat::savings_for_decision`). Since a credential gap or an open
+    /// circuit is served by the cheapest reachable model at the requested tier or above,
+    /// the substitute usually costs less than the model named, and the difference was
+    /// booked as savings with the savings share charged on it — a fee for a swap forced by
+    /// a missing key or an outage (integration review, release 2). ASSUMPTION, for the
+    /// founder: no fee on these. A plan-ceiling or allow-list substitution is the
+    /// organisation's own configuration and keeps the usual attribution.
+    pub forced_substitution: bool,
     /// A human-readable account of *why*, in the customer's terms.
     ///
     /// Returned on `X-Aegis-Routing-Explanation` and stored on the usage record. A
@@ -278,6 +293,7 @@ impl Router {
                     // (`refuse_unpriced_on_the_pool`, applied to every decision).
                     return Ok(RoutingDecision {
                         exact: false,
+                        forced_substitution: false,
                         served_model: request.model.clone(),
                         provider: infer_provider(&request.model),
                         reason: RoutingReason::Passthrough,
@@ -353,6 +369,7 @@ impl Router {
                     if let Some(model) = pricing.get_pinnable(pinned) {
                         return Ok(RoutingDecision {
                             exact: true,
+                            forced_substitution: false,
                             served_model: model.model_id.clone(),
                             provider: model.provider.clone(),
                             reason: RoutingReason::Policy,
@@ -442,6 +459,7 @@ impl Router {
                 {
                     return Ok(RoutingDecision {
                         exact: false,
+                        forced_substitution: false,
                         served_model: pinned.model_id.clone(),
                         provider: pinned.provider.clone(),
                         reason: RoutingReason::Complexity,
@@ -478,6 +496,7 @@ impl Router {
                 ));
                 return Ok(RoutingDecision {
                     exact: false,
+                    forced_substitution: false,
                     served_model: requested.model_id.clone(),
                     provider: requested.provider.clone(),
                     reason: RoutingReason::Complexity,
@@ -559,6 +578,7 @@ impl Router {
     ) -> RoutingDecision {
         RoutingDecision {
             exact,
+            forced_substitution: false,
             served_model: requested.model_id.clone(),
             provider: requested.provider.clone(),
             reason,
@@ -633,6 +653,7 @@ impl Router {
             };
             return Ok(RoutingDecision {
                 exact: false,
+                forced_substitution: false,
                 served_model: requested.model_id.clone(),
                 provider: requested.provider.clone(),
                 reason,
@@ -695,6 +716,11 @@ impl Router {
         match fallback {
             Some(model) => Ok(RoutingDecision {
                 exact: false,
+                // Within the plan and the allow-list, only an outage or a credential gap
+                // reaches here: a substitution nobody chose, billed without a savings fee.
+                forced_substitution: allowed_by_plan
+                    && allowed_by_list
+                    && (!provider_up || !provider_configured),
                 served_model: model.model_id.clone(),
                 provider: model.provider.clone(),
                 // Substitution, not policy. Recording an outage-driven substitution as
@@ -725,6 +751,7 @@ impl Router {
                 }
                 Ok(RoutingDecision {
                     exact: false,
+                    forced_substitution: false,
                     served_model: requested.model_id.clone(),
                     provider: requested.provider.clone(),
                     reason: RoutingReason::Passthrough,
@@ -924,6 +951,7 @@ impl Router {
 
         Some(RoutingDecision {
             exact: false,
+            forced_substitution: false,
             served_model: model.model_id.clone(),
             provider: model.provider.clone(),
             reason,
@@ -998,6 +1026,11 @@ fn substitution_reason(provider_up: bool) -> RoutingReason {
     }
 }
 
+/// How a substitution nobody chose is billed, in the customer's terms
+/// (`RoutingDecision::forced_substitution`).
+const FORCED_SUBSTITUTION_BILLING: &str = "It is billed at the served model's own price, \
+     with no savings claimed and no savings fee.";
+
 /// The customer-facing sentence explaining a substitution.
 fn substitution_explanation(
     requested: &crate::metering::pricing::ModelPricing,
@@ -1030,14 +1063,27 @@ fn substitution_explanation(
                 served.model_id, requested.model_id
             )
         };
+        // Within the plan and the allow-list nobody chose this substitution, so it is
+        // billed at the served model's price with no savings and no fee
+        // (`RoutingDecision::forced_substitution`); outside them the plan or the list
+        // chose it, and the usual attribution against the requested model applies.
+        let billing = if allowed_by_plan && allowed_by_list {
+            FORCED_SUBSTITUTION_BILLING
+        } else {
+            "Its price can differ from the model you asked for — compare x-aegis-cost \
+             against x-aegis-baseline-cost."
+        };
         return format!(
             "{} was unavailable ({} circuit is open), so this request was served by \
-             {chosen}. This substitution was not a cost optimisation, and its price can \
-             differ from the model you asked for — compare x-aegis-cost against \
-             x-aegis-baseline-cost.",
+             {chosen}. This substitution was not a cost optimisation. {billing}",
             requested.model_id, requested.provider
         );
     }
+    let billing = if allowed_by_plan && allowed_by_list {
+        format!(" {FORCED_SUBSTITUTION_BILLING}")
+    } else {
+        String::new()
+    };
     let chosen = if like_for_like {
         format!(
             "the cheapest model your keys can reach at its tier or above, {}",
@@ -1059,14 +1105,14 @@ fn substitution_explanation(
             return format!(
                 "{} answered in the last 24 hours that {} does not exist for {whose}, so \
                  this request was served by {chosen}. Send X-Aegis-Routing-Hint: \
-                 passthrough to ask {} anyway.",
+                 passthrough to ask {} anyway.{billing}",
                 requested.provider, requested.model_id, requested.provider
             );
         }
         Some(_) => {
             return format!(
                 "{} provider ({}) has no credentials configured for your organisation, so \
-                 this request was served by {chosen}.",
+                 this request was served by {chosen}.{billing}",
                 requested.model_id, requested.provider
             );
         }
@@ -1630,10 +1676,11 @@ mod tests {
             "the explanation must say the provider was down: {joined}"
         );
         assert!(
-            joined.contains("not a cost optimisation") && joined.contains("x-aegis-baseline-cost"),
-            "an outage substitution's price can differ from the model requested — the \
-             customer must be told where to compare: {joined}"
+            joined.contains("not a cost optimisation") && joined.contains("no savings fee"),
+            "an outage substitution nobody chose must say it is billed without a savings \
+             fee: {joined}"
         );
+        assert!(decision.forced_substitution);
     }
 
     #[test]
@@ -3449,5 +3496,84 @@ mod tests {
             .max()
             .unwrap();
         assert_eq!(served.blended_per_mtok(), best_mid);
+    }
+
+    // ---- A substitution nobody chose is marked, so it is billed without a savings fee ----
+
+    #[test]
+    fn only_a_credential_gap_or_an_outage_marks_a_forced_substitution() {
+        // Integration review (release 2): the like-for-like substitute is usually cheaper
+        // than the named model, so the difference was booked as savings and the savings
+        // share charged on a swap the caller never chose. The flag is what the metering
+        // reads (`routes::openai_compat::savings_for_decision`).
+        let table = runtime_pricing();
+        let model = "anthropic/claude-sonnet-4-6";
+
+        // A credential gap: the org has no Anthropic key.
+        let openai_only = RoutingInputs {
+            configured_providers: Some(["openai".to_string()].into()),
+            ..RoutingInputs::default()
+        };
+        let gap = Router::new()
+            .route(&complex_naming(model), &table, &healthy(), &openai_only)
+            .unwrap();
+        assert_ne!(gap.served_model, model);
+        assert!(gap.forced_substitution, "{gap:?}");
+        assert!(
+            gap.explanation.join(" ").contains("no savings fee"),
+            "{:?}",
+            gap.explanation
+        );
+
+        // An open circuit.
+        let outage = Router::new()
+            .route(
+                &complex_naming(model),
+                &table,
+                &circuit_open("anthropic"),
+                &RoutingInputs::default(),
+            )
+            .unwrap();
+        assert_eq!(outage.reason, RoutingReason::ProviderUnavailable);
+        assert!(outage.forced_substitution, "{outage:?}");
+
+        // A plan-ceiling substitution is the organisation's own configuration: not forced,
+        // even when the provider is also down.
+        for health in [healthy(), circuit_open("anthropic")] {
+            let capped = Router::new()
+                .route(
+                    &complex_naming(model),
+                    &table,
+                    &health,
+                    &RoutingInputs {
+                        plan_tier_ceiling: Some(ModelTier::Cheap),
+                        ..RoutingInputs::default()
+                    },
+                )
+                .unwrap();
+            assert_ne!(capped.served_model, model);
+            assert!(!capped.forced_substitution, "{capped:?}");
+        }
+
+        // Served as asked, or downgraded by the router to save money: not forced.
+        let served = Router::new()
+            .route(
+                &complex_naming(model),
+                &table,
+                &healthy(),
+                &RoutingInputs::default(),
+            )
+            .unwrap();
+        assert_eq!(served.served_model, model);
+        assert!(!served.forced_substitution);
+        let downgraded = Router::new()
+            .route(
+                &simple_request(),
+                &table,
+                &healthy(),
+                &RoutingInputs::default(),
+            )
+            .unwrap();
+        assert!(!downgraded.forced_substitution, "{downgraded:?}");
     }
 }

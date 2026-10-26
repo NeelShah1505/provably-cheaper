@@ -26,7 +26,7 @@ use crate::engine::classifier::Classifier;
 use crate::engine::compressor::{self, CompressorConfig};
 use crate::engine::fallback::{self, FallbackChain};
 use crate::engine::policy::RoutingPolicy;
-use crate::engine::router::{Router, RoutingInputs};
+use crate::engine::router::{Router, RoutingDecision, RoutingInputs};
 use crate::enterprise::residency;
 use crate::error::{AegisError, Result};
 use crate::metering::savings::SavingsBreakdown;
@@ -347,6 +347,44 @@ pub(crate) fn conversation_affinity_key(
     }
     let hash = format!("{:x}", hasher.finalize());
     Some(format!("aegis:affinity:{org_id}:{hash}"))
+}
+
+/// The savings attribution for a request a provider served under `decision`.
+///
+/// A substitution the router made only because the named model could not be served as
+/// asked — its provider's circuit open, or the organisation's credentials unable to reach
+/// it ([`RoutingDecision::forced_substitution`]) — claims no savings and so carries no
+/// fee: the cheaper like-for-like substitute is not a cost optimisation the caller chose
+/// (integration review, release 2; ASSUMPTION, for the founder). Everything else is
+/// attributed against the requested model as usual. Shared by `/v1/chat/completions`
+/// (both shapes) and `/v1/messages` streaming, so the endpoints cannot drift apart.
+pub(crate) fn savings_for_decision(
+    decision: &RoutingDecision,
+    baseline_cost: MicroCents,
+    actual_cost: MicroCents,
+    savings_share_bp: u32,
+) -> SavingsBreakdown {
+    savings_for(
+        decision.forced_substitution,
+        baseline_cost,
+        actual_cost,
+        savings_share_bp,
+    )
+}
+
+/// [`savings_for_decision`] for a caller that kept only the decision's flag (a stream's
+/// metering closure).
+pub(crate) fn savings_for(
+    forced_substitution: bool,
+    baseline_cost: MicroCents,
+    actual_cost: MicroCents,
+    savings_share_bp: u32,
+) -> SavingsBreakdown {
+    if forced_substitution {
+        SavingsBreakdown::passthrough(actual_cost)
+    } else {
+        SavingsBreakdown::compute(baseline_cost, actual_cost, savings_share_bp)
+    }
 }
 
 /// The longest `model` a request may name, in bytes. Real ids are far shorter (the
@@ -1001,7 +1039,8 @@ pub async fn execute_with_headroom(
             MicroCents::ZERO
         });
 
-    let savings = SavingsBreakdown::compute(baseline_cost, actual_cost, auth.savings_share_bp);
+    let savings =
+        savings_for_decision(&decision, baseline_cost, actual_cost, auth.savings_share_bp);
     state.metrics.record_savings(savings.gross_savings.as_i64());
 
     // A routing decision that cost more than the requested model is a bug in our
@@ -3055,6 +3094,7 @@ async fn stream_chat(
     let auth_for_cache = auth_for_stream.clone();
     let served_model_for_meter = served_model.clone();
     let last_user_message = request_for_stream.last_user_message();
+    let forced_substitution = decision.forced_substitution;
     let meter = crate::routes::stream_meter::StreamMeter::new(move |progress| async move {
         let served_model = served_model_for_meter;
         let disconnected = progress.disconnected();
@@ -3093,8 +3133,12 @@ async fn stream_chat(
                 );
                 MicroCents::ZERO
             });
-        let savings =
-            SavingsBreakdown::compute(baseline_cost, actual_cost, auth_for_stream.savings_share_bp);
+        let savings = savings_for(
+            forced_substitution,
+            baseline_cost,
+            actual_cost,
+            auth_for_stream.savings_share_bp,
+        );
 
         // Record downgrade in regret detector
         if served_model != requested_model {
@@ -4628,6 +4672,41 @@ mod tests {
     }
 
     #[test]
+    fn a_forced_substitution_claims_no_savings_and_charges_no_fee() {
+        // Integration review (release 2): a credential gap or an outage served by a
+        // cheaper like-for-like model was attributed savings against the named model, and
+        // the savings share charged on them.
+        let baseline = MicroCents(10_000);
+        let actual = MicroCents(1_000);
+        let forced = savings_for(true, baseline, actual, 2_000);
+        assert_eq!(forced, SavingsBreakdown::passthrough(actual));
+        assert_eq!(forced.aegis_fee, MicroCents::ZERO);
+        assert_eq!(forced.gross_savings, MicroCents::ZERO);
+        // Every other decision keeps the usual attribution.
+        let chosen = savings_for(false, baseline, actual, 2_000);
+        assert_eq!(chosen, SavingsBreakdown::compute(baseline, actual, 2_000));
+        assert!(chosen.aegis_fee > MicroCents::ZERO);
+        let decision = |forced_substitution| crate::engine::router::RoutingDecision {
+            exact: false,
+            forced_substitution,
+            served_model: "openai/gpt-5.1".into(),
+            provider: "openai".into(),
+            reason: RoutingReason::Policy,
+            complexity_score: None,
+            candidates_considered: 1,
+            explanation: Vec::new(),
+        };
+        assert_eq!(
+            savings_for_decision(&decision(true), baseline, actual, 2_000),
+            forced
+        );
+        assert_eq!(
+            savings_for_decision(&decision(false), baseline, actual, 2_000),
+            chosen
+        );
+    }
+
+    #[test]
     fn the_fallback_chain_never_ends_on_a_named_model_the_credentials_cannot_serve() {
         // Track Q review round 3: a named model substituted because the org's credentials
         // cannot serve it was appended as the chain's last attempt anyway, so an outage of
@@ -4636,6 +4715,7 @@ mod tests {
         let state = AppState::for_tests();
         let decision = crate::engine::router::RoutingDecision {
             exact: false,
+            forced_substitution: false,
             served_model: "openai/gpt-5.1".into(),
             provider: "openai".into(),
             reason: RoutingReason::Policy,
@@ -4705,6 +4785,7 @@ mod tests {
         let request = NormalizedRequest::simple("mock/mock-premium", "What is 2+2?");
         let decision = |reason, exact| crate::engine::router::RoutingDecision {
             exact,
+            forced_substitution: false,
             served_model: "mock/mock-premium".into(),
             provider: "mock".into(),
             reason,

@@ -6384,6 +6384,120 @@ async fn lq004_a_named_model_the_keys_cannot_reach_is_served_like_for_like_never
 }
 
 #[tokio::test]
+async fn lq004_a_substitution_forced_by_a_credential_gap_or_an_outage_claims_no_savings_and_no_fee()
+{
+    let Some(pool) = common::test_pool().await else {
+        return skip(
+            "lq004_a_substitution_forced_by_a_credential_gap_or_an_outage_claims_no_savings_and_no_fee",
+        );
+    };
+    // Integration review (release 2): a credential gap or an open circuit is served by the
+    // cheapest reachable model at the requested tier or above, which usually costs less
+    // than the model named. The difference was booked as savings and the savings share
+    // (20% on Pro) charged on it — a fee for a swap forced by a missing key or an outage.
+    let (base, _seen) = reach_fake_any_provider().await;
+    let state = streaming_state(pool.clone(), |_| {});
+    let fixture = common::create_org_on_plan(&pool, "forced-sub-fee", "pro").await;
+    let (key, _) = create_key(&pool, &fixture, "forced-sub-fee").await;
+    for provider in ["openai", "anthropic"] {
+        reach_add_credential(&pool, &state, &fixture, provider, &format!("{base}/v1")).await;
+    }
+    let scope = aegis_gateway::engine::reachability::credential_scope(fixture.org_id, true);
+    // A credential gap: Anthropic told this org's key Fable 5.1 ($10 / $50) does not
+    // exist, so the cheapest reachable frontier model serves it.
+    aegis_gateway::engine::reachability::mark_unavailable(
+        state.store.as_ref(),
+        &scope,
+        "anthropic/claude-fable-5-1",
+    )
+    .await;
+
+    let send = |model: &'static str| {
+        let state = state.clone();
+        let key = key.clone();
+        async move {
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", format!("Bearer {key}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({
+                        "model": model,
+                        "messages": [{"role": "user", "content": REACH_COMPLEX_PROMPT}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let response = build_router(state).oneshot(request).await.unwrap();
+            let status = response.status();
+            let headers = response.headers().clone();
+            (status, headers)
+        }
+    };
+
+    let (status, headers) = send("anthropic/claude-fable-5-1").await;
+    assert_eq!(status, StatusCode::OK);
+    let gap_served = pq_header(&headers, "x-aegis-model").to_string();
+    assert_ne!(gap_served, "anthropic/claude-fable-5-1");
+
+    // An outage: Anthropic's circuit is open (the circuit is global).
+    for _ in 0..aegis_gateway::engine::fallback::FAILURE_THRESHOLD {
+        state.health.record_failure("anthropic");
+    }
+    let (status, headers) = send("anthropic/claude-sonnet-4-6").await;
+    assert_eq!(status, StatusCode::OK);
+    let outage_served = pq_header(&headers, "x-aegis-model").to_string();
+    assert!(!outage_served.starts_with("anthropic/"), "{outage_served}");
+    assert_eq!(
+        pq_header(&headers, "x-aegis-routing"),
+        "provider_unavailable"
+    );
+    assert!(
+        pq_header(&headers, "x-aegis-routing-explanation").contains("no savings fee"),
+        "the customer is told how the substitution is billed"
+    );
+
+    let pricing = state.pricing();
+    let events = pq_usage_events(&state).await;
+    assert_eq!(events.len(), 2, "{events:?}");
+    for (requested, served) in [
+        ("anthropic/claude-fable-5-1", gap_served.as_str()),
+        ("anthropic/claude-sonnet-4-6", outage_served.as_str()),
+    ] {
+        let event = events
+            .iter()
+            .find(|e| e.requested_model == requested)
+            .unwrap_or_else(|| panic!("no usage event for {requested}: {events:?}"));
+        assert_eq!(event.served_model, served);
+        assert!(event.actual_cost_mc > 0, "{event:?}");
+        // Not vacuous: billed against the requested model, as before the fix, this
+        // request would have carried a savings fee.
+        let tokens = aegis_gateway::types::TokenUsage {
+            input_tokens: event.input_tokens,
+            output_tokens: event.output_tokens,
+            ..Default::default()
+        };
+        let requested_cost = pricing.cost_of(requested, &tokens).unwrap();
+        let old = aegis_gateway::metering::savings::SavingsBreakdown::compute(
+            requested_cost,
+            aegis_gateway::money::MicroCents::new(event.actual_cost_mc),
+            aegis_gateway::money::savings_share_basis_points("pro"),
+        );
+        assert!(
+            old.aegis_fee.as_i64() > 0,
+            "{requested}: the substitute {served} must be cheaper for this test to bite"
+        );
+        // The fix: no savings claimed, no fee.
+        assert_eq!(event.aegis_fee_mc, 0, "{requested} -> {served}");
+        assert_eq!(event.gross_savings_mc, 0, "{requested} -> {served}");
+        assert_eq!(event.baseline_cost_mc, event.actual_cost_mc);
+    }
+
+    cleanup(&pool, &fixture).await;
+}
+
+#[tokio::test]
 async fn lq004_a_404_for_an_id_the_catalogue_does_not_know_marks_nothing() {
     let Some(pool) = common::test_pool().await else {
         return skip("lq004_a_404_for_an_id_the_catalogue_does_not_know_marks_nothing");
