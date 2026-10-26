@@ -1221,3 +1221,125 @@ async fn one_organisations_provider_listing_never_narrows_another_organisations_
     cleanup(&pool, &narrowed).await;
     cleanup(&pool, &untouched).await;
 }
+
+#[tokio::test]
+async fn explicit_routing_feedback_cannot_touch_another_organisations_request() {
+    // `POST /v1/feedback` takes a request id and teaches routing v2 an ability offset for
+    // the model that served it. The request id is the caller's only input, so the lookup
+    // is scoped to the caller's organisation: another tenant's id must be
+    // indistinguishable from one that never existed, or a competitor could both learn
+    // which model served a request and move the estimate Aegis routes that org by.
+    let Some((state, pool)) = setup().await else {
+        return skip("explicit_routing_feedback_cannot_touch_another_organisations_request");
+    };
+
+    let owner = create_org(&pool, "feedback-owner").await;
+    let other = create_org(&pool, "feedback-other").await;
+    let (owner_key, _) = create_key(&pool, &owner, "feedback-owner").await;
+    let (other_key, _) = create_key(&pool, &other, "feedback-other").await;
+
+    let request_id = Uuid::new_v4();
+    let event = aegis_gateway::metering::usage::UsageEvent {
+        request_id,
+        org_id: owner.org_id,
+        api_key_id: None,
+        team_id: None,
+        user_id: None,
+        requested_model: "auto".into(),
+        served_model: "openai/gpt-4.1-mini".into(),
+        provider: "openai".into(),
+        input_tokens: 100,
+        output_tokens: 50,
+        cached_input_tokens: 0,
+        cache_write_tokens: 0,
+        tokens_estimated: false,
+        baseline_cost_mc: 2_000,
+        actual_cost_mc: 1_000,
+        input_cost_mc: 0,
+        output_cost_mc: 0,
+        gross_savings_mc: 1_000,
+        aegis_fee_mc: 0,
+        routing_savings_mc: 1_000,
+        compression_savings_mc: 0,
+        cache_savings_mc: 0,
+        latency_ms: 100,
+        gateway_overhead_ms: 0.5,
+        cache_hit: false,
+        cache_type: None,
+        routing_reason: "complexity".into(),
+        complexity_score: None,
+        status_code: 200,
+        error_type: None,
+        tokens_saved_by_compression: 0,
+        techniques_fired: None,
+        cache_bust_hits: 0,
+        explanation: Vec::new(),
+        // What routing v2 records for a scored decision: the task it routed as and the
+        // served model's predicted acceptance, which is what the rating corrects.
+        decision: Some(serde_json::json!({
+            "task": "coding",
+            "scored": true,
+            "served": {"model": "openai/gpt-4.1-mini", "p_accept": 0.9},
+        })),
+        region: None,
+        reserved_mc: 0,
+        reserved_tokens: 0,
+        created_at: chrono::Utc::now(),
+    };
+    repo::insert_usage_record(&pool, &event)
+        .await
+        .expect("insert");
+
+    let rate = |key: &str| {
+        let state = state.clone();
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/feedback")
+            .header("authorization", format!("Bearer {key}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::json!({"request_id": request_id, "rating": "down"}).to_string(),
+            ))
+            .unwrap();
+        async move {
+            use tower::ServiceExt;
+            let response = aegis_gateway::build_router(state)
+                .oneshot(request)
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let body: serde_json::Value =
+                serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            (status, body)
+        }
+    };
+
+    let (status, body) = rate(&other_key).await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::NOT_FOUND,
+        "CROSS-TENANT: another organisation rated this request: {body}"
+    );
+    assert!(
+        !body.to_string().contains("gpt-4.1-mini"),
+        "CROSS-TENANT: the refusal named the model that served another org's request: {body}"
+    );
+
+    let (status, body) = rate(&owner_key).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(body["recorded"], true, "{body}");
+    assert_eq!(body["model"], "openai/gpt-4.1-mini", "{body}");
+    assert_eq!(body["task"], "coding", "{body}");
+
+    // One answer, one rating: the deployment-wide estimate pools every organisation's
+    // evidence, so a repeated rating must not be able to move it twice.
+    let (status, body) = rate(&owner_key).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(body["recorded"], false, "{body}");
+
+    cleanup(&pool, &owner).await;
+    cleanup(&pool, &other).await;
+}
