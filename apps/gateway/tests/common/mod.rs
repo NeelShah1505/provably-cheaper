@@ -36,7 +36,8 @@ pub async fn test_pool() -> Option<PgPool> {
             let url = std::env::var("AEGIS_TEST_DATABASE_URL").ok()?;
 
             let pool = match sqlx::postgres::PgPoolOptions::new()
-                .max_connections(20)
+                .max_connections(8)
+                .acquire_timeout(std::time::Duration::from_secs(60))
                 .connect(&url)
                 .await
             {
