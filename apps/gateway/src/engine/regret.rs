@@ -48,6 +48,19 @@ pub struct DispatchedRecord {
     pub band: Complexity,
     pub cost: MicroCents,
     pub dispatched_at: Instant,
+    /// What routing v2 planned for the answer, when v2 served it: a re-ask is then a
+    /// negative served-answer observation for that model on that task in the v2 feedback
+    /// book, which needs the task and the acceptance the planner predicted.
+    pub v2: Option<RegretV2>,
+}
+
+/// Routing v2's view of a dispatched answer, carried so a later re-ask can be attributed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegretV2 {
+    /// [`crate::engine::routing::TaskType::as_str`] of the answered request.
+    pub task: String,
+    /// The planner's predicted acceptance for the model that answered.
+    pub p_accept: f64,
 }
 
 /// Who a potential regret is attributed to: the specific human where the key has an
@@ -99,6 +112,31 @@ impl RegretDetector {
         band: Complexity,
         cost: MicroCents,
     ) {
+        self.record_downgrade_with(
+            subject,
+            zero_retention,
+            prompt,
+            requested_model,
+            served_model,
+            band,
+            cost,
+            None,
+        );
+    }
+
+    /// [`RegretDetector::record_downgrade`], carrying routing v2's plan for the answer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_downgrade_with(
+        &self,
+        subject: &RegretSubject,
+        zero_retention: bool,
+        prompt: &str,
+        requested_model: &str,
+        served_model: &str,
+        band: Complexity,
+        cost: MicroCents,
+        v2: Option<RegretV2>,
+    ) {
         if zero_retention || requested_model == served_model {
             return;
         }
@@ -110,6 +148,7 @@ impl RegretDetector {
             band,
             cost,
             dispatched_at: Instant::now(),
+            v2,
         };
 
         let mut entries = self.recent.entry(subject.clone()).or_default();
@@ -127,6 +166,16 @@ impl RegretDetector {
         subject: &RegretSubject,
         new_prompt: &str,
     ) -> Option<(Complexity, String, MicroCents)> {
+        self.check_and_consume_record(subject, new_prompt)
+            .map(|r| (r.band, r.served_model, r.cost))
+    }
+
+    /// [`RegretDetector::check_and_consume_regret`], returning the whole consumed record.
+    pub fn check_and_consume_record(
+        &self,
+        subject: &RegretSubject,
+        new_prompt: &str,
+    ) -> Option<DispatchedRecord> {
         let mut entries = self.recent.get_mut(subject)?;
         let cutoff = Instant::now() - REGRET_WINDOW;
         entries.retain(|r| r.dispatched_at > cutoff);
@@ -159,10 +208,7 @@ impl RegretDetector {
             false
         });
 
-        match_idx.map(|idx| {
-            let removed = entries.remove(idx);
-            (removed.band, removed.served_model, removed.cost)
-        })
+        match_idx.map(|idx| entries.remove(idx))
     }
 
     /// Record a downgrade locally and propagate it to the shared store for cross-replica sync.
@@ -178,7 +224,8 @@ impl RegretDetector {
         band: Complexity,
         cost: MicroCents,
     ) {
-        self.record_downgrade(
+        self.record_downgrade_distributed_with(
+            store,
             subject,
             zero_retention,
             prompt,
@@ -186,6 +233,34 @@ impl RegretDetector {
             served_model,
             band,
             cost,
+            None,
+        )
+        .await;
+    }
+
+    /// [`RegretDetector::record_downgrade_distributed`], carrying routing v2's plan.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_downgrade_distributed_with(
+        &self,
+        store: Option<&dyn crate::store::KvStore>,
+        subject: &RegretSubject,
+        zero_retention: bool,
+        prompt: &str,
+        requested_model: &str,
+        served_model: &str,
+        band: Complexity,
+        cost: MicroCents,
+        v2: Option<RegretV2>,
+    ) {
+        self.record_downgrade_with(
+            subject,
+            zero_retention,
+            prompt,
+            requested_model,
+            served_model,
+            band,
+            cost,
+            v2.clone(),
         );
 
         if zero_retention || requested_model == served_model {
@@ -200,6 +275,8 @@ impl RegretDetector {
                 "requested_model": requested_model,
                 "band": band.as_str(),
                 "cost_mc": cost.0,
+                "v2_task": v2.as_ref().map(|v| v.task.clone()),
+                "v2_p_accept": v2.as_ref().map(|v| v.p_accept),
             });
             if let Ok(json) = serde_json::to_string(&payload) {
                 let key = format!("aegis:regret:subject:{}", subject.cache_key());
@@ -215,7 +292,20 @@ impl RegretDetector {
         subject: &RegretSubject,
         new_prompt: &str,
     ) -> Option<(Complexity, String, MicroCents)> {
-        if let Some(res) = self.check_and_consume_regret(subject, new_prompt) {
+        self.check_and_consume_record_distributed(store, subject, new_prompt)
+            .await
+            .map(|r| (r.band, r.served_model, r.cost))
+    }
+
+    /// [`RegretDetector::check_and_consume_regret_distributed`], returning the whole record
+    /// (including routing v2's plan for the answer, when v2 served it).
+    pub async fn check_and_consume_record_distributed(
+        &self,
+        store: Option<&dyn crate::store::KvStore>,
+        subject: &RegretSubject,
+        new_prompt: &str,
+    ) -> Option<DispatchedRecord> {
+        if let Some(res) = self.check_and_consume_record(subject, new_prompt) {
             if let Some(store) = store {
                 let key = format!("aegis:regret:subject:{}", subject.cache_key());
                 let _ = store.del(&key).await;
@@ -230,6 +320,21 @@ impl RegretDetector {
 
         let sample = parsed.get("prompt_sample")?.as_str()?.to_string();
         let served_model = parsed.get("served_model")?.as_str()?.to_string();
+        let requested_model = parsed
+            .get("requested_model")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let v2 = match (
+            parsed.get("v2_task").and_then(|v| v.as_str()),
+            parsed.get("v2_p_accept").and_then(|v| v.as_f64()),
+        ) {
+            (Some(task), Some(p_accept)) => Some(RegretV2 {
+                task: task.to_string(),
+                p_accept,
+            }),
+            _ => None,
+        };
         let band_str = parsed.get("band")?.as_str()?;
         let band = match band_str {
             "simple" => Complexity::Simple,
@@ -252,7 +357,15 @@ impl RegretDetector {
 
         if matches {
             let _ = store.del(&key).await;
-            Some((band, served_model, MicroCents(cost_mc)))
+            Some(DispatchedRecord {
+                prompt_sample: sample,
+                served_model,
+                requested_model,
+                band,
+                cost: MicroCents(cost_mc),
+                dispatched_at: Instant::now(),
+                v2,
+            })
         } else {
             None
         }

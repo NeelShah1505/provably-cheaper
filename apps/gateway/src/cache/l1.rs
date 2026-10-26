@@ -161,12 +161,36 @@ impl L1MemoryCache {
                 response: response.clone(),
                 served_model: served_model.to_string(),
                 stored_at: chrono::Utc::now().timestamp(),
+                expires_at: None,
             },
             expires_at: Instant::now() + self.ttl,
             org_id,
         };
 
         shard.lru.put(key, entry);
+    }
+
+    /// Store an entry exactly as it stands, keeping its `stored_at` and its absolute
+    /// expiry. Cache v2 refills this tier from a lower one with the entry it found, so a
+    /// refill cannot restart the clock on an answer (audit A-011); the residency window
+    /// itself stays this tier's own short TTL.
+    pub fn put_entry(&self, fingerprint: &Fingerprint, org_id: Uuid, entry: CachedResponse) {
+        if estimated_entry_bytes(&entry.response) > self.max_entry_bytes {
+            return;
+        }
+        let key = fingerprint.cache_key(org_id);
+        let shard_idx = Self::shard_index(&key);
+        let Ok(mut shard) = self.shards[shard_idx].lock() else {
+            return;
+        };
+        shard.lru.put(
+            key,
+            CacheEntry {
+                cached: entry,
+                expires_at: Instant::now() + self.ttl,
+                org_id,
+            },
+        );
     }
 
     /// Invalidate all entries belonging to a given organisation.

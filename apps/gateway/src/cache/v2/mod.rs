@@ -19,9 +19,12 @@
 //! their existing implementations and are keyed by these keys.
 
 pub mod admission;
+pub mod engine;
 pub mod guard;
 pub mod key;
 pub mod rules;
+
+pub use engine::CacheControl;
 
 /// Cosine similarity above which two short questions in the same context are candidates
 /// for the same answer. Set a priori for bge-small-class embeddings and *not* tuned on the

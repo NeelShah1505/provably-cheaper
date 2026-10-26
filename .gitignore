@@ -75,5 +75,11 @@ scratch/
 # Agent worktrees (Claude Code workflows create one per parallel task; merged, then removed).
 .claude/worktrees/
 
-# scripts/eval.sh scratch output; dated result folders are committed deliberately
+# scripts/eval.sh scratch output; dated result folders are committed deliberately.
+# 567302a had to delete 410 lines of .eval-out/ that a `git add -A` had committed by
+# accident, so every scratch --out directory an agent or a reviewer uses is listed here
+# rather than only the script's own default (track R review round 3).
 docs/evals/results/latest/
+.eval-out/
+.review-evals/
+.eval-scratch/

@@ -1,0 +1,3098 @@
+[
+  {
+    "strategy": "always-best",
+    "mode": "quality",
+    "scenario": "normal",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.9979381443298969,
+    "pass_rate_sd": 0.0046104494381438805,
+    "quality_retention": 1.0,
+    "cost_per_request_usd": 0.08666061855670103,
+    "cost_vs_best": 1.0,
+    "quality_vs_passthrough": 1.004149377593361,
+    "cost_vs_passthrough": 5.933203744249308,
+    "latency_p50_ms": 4534.173333333333,
+    "latency_p95_ms": 19538.013333333332,
+    "routing_accuracy": 0.0,
+    "under_routed": 0.010309278350515464,
+    "over_routed": 0.9896907216494846,
+    "escalation_rate": 0.0,
+    "fallback_rate": 0.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 0.0,
+    "fallback_success_rate": null,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00955125
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.010046666666666666
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00405
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.14521875
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.01176
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.031732
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.13520333333333334
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.9714285714285714,
+        "cost_per_request_usd": 0.03384142857142857
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.249763
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.013118
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.15701142857142858
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.006875
+      }
+    }
+  },
+  {
+    "strategy": "passthrough",
+    "mode": "quality",
+    "scenario": "normal",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.9938144329896907,
+    "pass_rate_sd": 0.009220898876287804,
+    "quality_retention": 0.9958677685950413,
+    "cost_per_request_usd": 0.0146060412371134,
+    "cost_vs_best": 0.16854300696638622,
+    "quality_vs_passthrough": 1.0,
+    "cost_vs_passthrough": 1.0,
+    "latency_p50_ms": 3879.097777777778,
+    "latency_p95_ms": 17367.436363636363,
+    "routing_accuracy": 0.020618556701030927,
+    "under_routed": 0.030927835051546393,
+    "over_routed": 0.9484536082474226,
+    "escalation_rate": 0.0,
+    "fallback_rate": 0.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 2.0,
+    "fallback_success_rate": null,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.003081
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0022
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.001741875
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.975,
+        "cost_per_request_usd": 0.024177
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0023325
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0064895
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.01770525
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.9714285714285714,
+        "cost_per_request_usd": 0.0067482857142857145
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.035230300000000006
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.003476
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.038453428571428576
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.001347
+      }
+    }
+  },
+  {
+    "strategy": "legacy",
+    "mode": "quality",
+    "scenario": "normal",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.9340206185567009,
+    "pass_rate_sd": 0.02137777459105952,
+    "quality_retention": 0.9359504132231404,
+    "cost_per_request_usd": 0.011796103092783504,
+    "cost_vs_best": 0.1361183809813849,
+    "quality_vs_passthrough": 0.9398340248962654,
+    "cost_vs_passthrough": 0.8076180876999067,
+    "latency_p50_ms": 2075.7085714285713,
+    "latency_p95_ms": 17202.76,
+    "routing_accuracy": 0.13814432989690723,
+    "under_routed": 0.18556701030927836,
+    "over_routed": 0.6762886597938145,
+    "escalation_rate": 0.0,
+    "fallback_rate": 0.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 3.0,
+    "fallback_success_rate": null,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0028266
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0003455
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.000152125
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.9,
+        "cost_per_request_usd": 0.0176989
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0005235
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 0.98,
+        "cost_per_request_usd": 0.00319638
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 0.95,
+        "cost_per_request_usd": 0.00109475
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.8,
+        "cost_per_request_usd": 0.0030318571428571426
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 0.74,
+        "cost_per_request_usd": 0.0297917
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0028236
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.06488228571428571
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.000127
+      }
+    }
+  },
+  {
+    "strategy": "v2",
+    "mode": "quality",
+    "scenario": "normal",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.9938144329896907,
+    "pass_rate_sd": 0.00564662430417695,
+    "quality_retention": 0.9958677685950413,
+    "cost_per_request_usd": 0.007911449484536082,
+    "cost_vs_best": 0.0912923265065286,
+    "quality_vs_passthrough": 1.0,
+    "cost_vs_passthrough": 0.5416559734497659,
+    "latency_p50_ms": 1704.28,
+    "latency_p95_ms": 17202.76,
+    "routing_accuracy": 0.41237113402061853,
+    "under_routed": 0.07216494845360824,
+    "over_routed": 0.5154639175257731,
+    "escalation_rate": 0.0,
+    "fallback_rate": 0.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 0.0,
+    "fallback_success_rate": null,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.001154875
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0004185
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.000427125
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.9875,
+        "cost_per_request_usd": 0.009856
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0004035
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 0.96,
+        "cost_per_request_usd": 0.0017323599999999998
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0063065
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.004911
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0367066
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0010218
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.01318357142857143
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00027375
+      }
+    }
+  },
+  {
+    "strategy": "always-best",
+    "mode": "balanced",
+    "scenario": "normal",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.9979381443298969,
+    "pass_rate_sd": 0.0046104494381438805,
+    "quality_retention": 1.0,
+    "cost_per_request_usd": 0.08666061855670103,
+    "cost_vs_best": 1.0,
+    "quality_vs_passthrough": 1.004149377593361,
+    "cost_vs_passthrough": 5.933203744249308,
+    "latency_p50_ms": 4534.173333333333,
+    "latency_p95_ms": 19538.013333333332,
+    "routing_accuracy": 0.0,
+    "under_routed": 0.010309278350515464,
+    "over_routed": 0.9896907216494846,
+    "escalation_rate": 0.0,
+    "fallback_rate": 0.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 0.0,
+    "fallback_success_rate": null,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00955125
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.010046666666666666
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00405
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.14521875
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.01176
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.031732
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.13520333333333334
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.9714285714285714,
+        "cost_per_request_usd": 0.03384142857142857
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.249763
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.013118
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.15701142857142858
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.006875
+      }
+    }
+  },
+  {
+    "strategy": "passthrough",
+    "mode": "balanced",
+    "scenario": "normal",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.9938144329896907,
+    "pass_rate_sd": 0.009220898876287804,
+    "quality_retention": 0.9958677685950413,
+    "cost_per_request_usd": 0.0146060412371134,
+    "cost_vs_best": 0.16854300696638622,
+    "quality_vs_passthrough": 1.0,
+    "cost_vs_passthrough": 1.0,
+    "latency_p50_ms": 3879.097777777778,
+    "latency_p95_ms": 17367.436363636363,
+    "routing_accuracy": 0.020618556701030927,
+    "under_routed": 0.030927835051546393,
+    "over_routed": 0.9484536082474226,
+    "escalation_rate": 0.0,
+    "fallback_rate": 0.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 2.0,
+    "fallback_success_rate": null,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.003081
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0022
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.001741875
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.975,
+        "cost_per_request_usd": 0.024177
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0023325
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0064895
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.01770525
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.9714285714285714,
+        "cost_per_request_usd": 0.0067482857142857145
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.035230300000000006
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.003476
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.038453428571428576
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.001347
+      }
+    }
+  },
+  {
+    "strategy": "legacy",
+    "mode": "balanced",
+    "scenario": "normal",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.8927835051546392,
+    "pass_rate_sd": 0.013831348314431698,
+    "quality_retention": 0.8946280991735538,
+    "cost_per_request_usd": 0.004928597938144329,
+    "cost_vs_best": 0.05687240663900415,
+    "quality_vs_passthrough": 0.8983402489626556,
+    "cost_vs_passthrough": 0.3374355760150086,
+    "latency_p50_ms": 1654.24,
+    "latency_p95_ms": 11850.44,
+    "routing_accuracy": 0.21030927835051547,
+    "under_routed": 0.21855670103092784,
+    "over_routed": 0.5711340206185567,
+    "escalation_rate": 0.0,
+    "fallback_rate": 0.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 4.0,
+    "fallback_success_rate": null,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 0.95,
+        "cost_per_request_usd": 0.0007094
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00019846666666666668
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0000495
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.8,
+        "cost_per_request_usd": 0.009316175
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0002414
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 0.98,
+        "cost_per_request_usd": 0.0005878999999999999
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 0.9,
+        "cost_per_request_usd": 0.00157555
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.6571428571428571,
+        "cost_per_request_usd": 0.0005801714285714285
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 0.7,
+        "cost_per_request_usd": 0.00429914
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0003568
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.035228942857142856
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00014069999999999998
+      }
+    }
+  },
+  {
+    "strategy": "v2",
+    "mode": "balanced",
+    "scenario": "normal",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.9793814432989691,
+    "pass_rate_sd": 0.012626235787542154,
+    "quality_retention": 0.9814049586776861,
+    "cost_per_request_usd": 0.005902441237113402,
+    "cost_vs_best": 0.06810984430317105,
+    "quality_vs_passthrough": 0.9854771784232366,
+    "cost_vs_passthrough": 0.4041095832398119,
+    "latency_p50_ms": 1472.1885714285713,
+    "latency_p95_ms": 15374.287272727272,
+    "routing_accuracy": 0.5463917525773195,
+    "under_routed": 0.12371134020618557,
+    "over_routed": 0.32989690721649484,
+    "escalation_rate": 0.006185567010309278,
+    "fallback_rate": 0.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 0.0,
+    "fallback_success_rate": null,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.000259375
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00012533333333333334
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00025275
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.9875,
+        "cost_per_request_usd": 0.008852375
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00010325
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 0.94,
+        "cost_per_request_usd": 0.00033948
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0036395
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.9142857142857143,
+        "cost_per_request_usd": 0.003330714285714286
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 0.94,
+        "cost_per_request_usd": 0.0339401
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0001242
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0021021428571428575
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.000129
+      }
+    }
+  },
+  {
+    "strategy": "always-best",
+    "mode": "economy",
+    "scenario": "normal",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.9979381443298969,
+    "pass_rate_sd": 0.0046104494381438805,
+    "quality_retention": 1.0,
+    "cost_per_request_usd": 0.08666061855670103,
+    "cost_vs_best": 1.0,
+    "quality_vs_passthrough": 1.004149377593361,
+    "cost_vs_passthrough": 5.933203744249308,
+    "latency_p50_ms": 4534.173333333333,
+    "latency_p95_ms": 19538.013333333332,
+    "routing_accuracy": 0.0,
+    "under_routed": 0.010309278350515464,
+    "over_routed": 0.9896907216494846,
+    "escalation_rate": 0.0,
+    "fallback_rate": 0.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 0.0,
+    "fallback_success_rate": null,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00955125
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.010046666666666666
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00405
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.14521875
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.01176
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.031732
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.13520333333333334
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.9714285714285714,
+        "cost_per_request_usd": 0.03384142857142857
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.249763
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.013118
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.15701142857142858
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.006875
+      }
+    }
+  },
+  {
+    "strategy": "passthrough",
+    "mode": "economy",
+    "scenario": "normal",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.9938144329896907,
+    "pass_rate_sd": 0.009220898876287804,
+    "quality_retention": 0.9958677685950413,
+    "cost_per_request_usd": 0.0146060412371134,
+    "cost_vs_best": 0.16854300696638622,
+    "quality_vs_passthrough": 1.0,
+    "cost_vs_passthrough": 1.0,
+    "latency_p50_ms": 3879.097777777778,
+    "latency_p95_ms": 17367.436363636363,
+    "routing_accuracy": 0.020618556701030927,
+    "under_routed": 0.030927835051546393,
+    "over_routed": 0.9484536082474226,
+    "escalation_rate": 0.0,
+    "fallback_rate": 0.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 2.0,
+    "fallback_success_rate": null,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.003081
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0022
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.001741875
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.975,
+        "cost_per_request_usd": 0.024177
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0023325
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0064895
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.01770525
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.9714285714285714,
+        "cost_per_request_usd": 0.0067482857142857145
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.035230300000000006
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.003476
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.038453428571428576
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.001347
+      }
+    }
+  },
+  {
+    "strategy": "legacy",
+    "mode": "economy",
+    "scenario": "normal",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.8948453608247423,
+    "pass_rate_sd": 0.0169398729125309,
+    "quality_retention": 0.8966942148760331,
+    "cost_per_request_usd": 0.005194577319587629,
+    "cost_vs_best": 0.05994161368913929,
+    "quality_vs_passthrough": 0.9004149377593361,
+    "cost_vs_passthrough": 0.35564580677674684,
+    "latency_p50_ms": 1751.6,
+    "latency_p95_ms": 15552.12,
+    "routing_accuracy": 0.18144329896907216,
+    "under_routed": 0.21855670103092784,
+    "over_routed": 0.6,
+    "escalation_rate": 0.0,
+    "fallback_rate": 0.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 4.0,
+    "fallback_success_rate": null,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.002798875
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00019846666666666668
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0000495
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.8375,
+        "cost_per_request_usd": 0.0096373125
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0002414
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 0.94,
+        "cost_per_request_usd": 0.00073772
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 0.9166666666666666,
+        "cost_per_request_usd": 0.0039938000000000005
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.6571428571428571,
+        "cost_per_request_usd": 0.0008632000000000001
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 0.64,
+        "cost_per_request_usd": 0.0032337399999999997
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00043132
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.032618799999999996
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00014069999999999998
+      }
+    }
+  },
+  {
+    "strategy": "v2",
+    "mode": "economy",
+    "scenario": "normal",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.9608247422680412,
+    "pass_rate_sd": 0.008625361098289448,
+    "quality_retention": 0.9628099173553718,
+    "cost_per_request_usd": 0.005452659793814433,
+    "cost_vs_best": 0.06291969621987895,
+    "quality_vs_passthrough": 0.9668049792531119,
+    "cost_vs_passthrough": 0.3733153771988148,
+    "latency_p50_ms": 1105.24,
+    "latency_p95_ms": 15703.36,
+    "routing_accuracy": 0.6907216494845361,
+    "under_routed": 0.15876288659793814,
+    "over_routed": 0.15051546391752577,
+    "escalation_rate": 0.02268041237113402,
+    "fallback_rate": 0.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 0.0,
+    "fallback_success_rate": null,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.000105375
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00008616666666666667
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0000395
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.9125,
+        "cost_per_request_usd": 0.0072598625
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00010325
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 0.94,
+        "cost_per_request_usd": 0.00043044
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0036280833333333334
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.9142857142857143,
+        "cost_per_request_usd": 0.0020895714285714285
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 0.88,
+        "cost_per_request_usd": 0.033818980000000005
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0001238
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0013075714285714288
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00005775
+      }
+    }
+  },
+  {
+    "strategy": "always-best",
+    "mode": "quality",
+    "scenario": "outage",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.9938144329896907,
+    "pass_rate_sd": 0.009220898876287804,
+    "quality_retention": 1.0,
+    "cost_per_request_usd": 0.012112567010309277,
+    "cost_vs_best": 1.0,
+    "quality_vs_passthrough": 1.196029776674938,
+    "cost_vs_passthrough": 1.1315108492887362,
+    "latency_p50_ms": 4478.102857142858,
+    "latency_p95_ms": 15909.674285714285,
+    "routing_accuracy": 0.020618556701030927,
+    "under_routed": 0.030927835051546393,
+    "over_routed": 0.9484536082474226,
+    "escalation_rate": 0.0,
+    "fallback_rate": 1.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 2.0,
+    "fallback_success_rate": 0.9938144329896907,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0020365
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0019811666666666667
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.000555625
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.975,
+        "cost_per_request_usd": 0.0208319375
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0023325
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0048629
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0175005
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.9714285714285714,
+        "cost_per_request_usd": 0.0067482857142857145
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.033418
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0022175999999999997
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.020446428571428574
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.001347
+      }
+    }
+  },
+  {
+    "strategy": "passthrough",
+    "mode": "quality",
+    "scenario": "outage",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.8309278350515464,
+    "pass_rate_sd": 0.00922089887628781,
+    "quality_retention": 0.8360995850622407,
+    "cost_per_request_usd": 0.010704773195876288,
+    "cost_vs_best": 0.883774115492217,
+    "quality_vs_passthrough": 1.0,
+    "cost_vs_passthrough": 1.0,
+    "latency_p50_ms": 2672.2571428571428,
+    "latency_p95_ms": 15789.674285714285,
+    "routing_accuracy": 0.020618556701030927,
+    "under_routed": 0.18556701030927836,
+    "over_routed": 0.7938144329896907,
+    "escalation_rate": 0.0,
+    "fallback_rate": 0.16494845360824742,
+    "no_answer_rate": 0.16494845360824742,
+    "critical_downgrades": 2.0,
+    "fallback_success_rate": 0.0,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 0.625,
+        "cost_per_request_usd": 0.001155375
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 0.8333333333333334,
+        "cost_per_request_usd": 0.001557
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 0.875,
+        "cost_per_request_usd": 0.000151875
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.8,
+        "cost_per_request_usd": 0.0195198125
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0023325
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 0.8,
+        "cost_per_request_usd": 0.003251
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 0.9166666666666666,
+        "cost_per_request_usd": 0.0174745
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.9714285714285714,
+        "cost_per_request_usd": 0.0067482857142857145
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 0.7,
+        "cost_per_request_usd": 0.0316826
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 0.8,
+        "cost_per_request_usd": 0.0007496
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 0.8571428571428571,
+        "cost_per_request_usd": 0.01164457142857143
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.001347
+      }
+    }
+  },
+  {
+    "strategy": "legacy",
+    "mode": "quality",
+    "scenario": "outage",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.9195876288659794,
+    "pass_rate_sd": 0.008625361098289461,
+    "quality_retention": 0.9253112033195021,
+    "cost_per_request_usd": 0.008328849484536082,
+    "cost_vs_best": 0.6876205083073813,
+    "quality_vs_passthrough": 1.1066997518610422,
+    "cost_vs_passthrough": 0.7780500653432374,
+    "latency_p50_ms": 1805.24,
+    "latency_p95_ms": 14360.942857142856,
+    "routing_accuracy": 0.07835051546391752,
+    "under_routed": 0.17938144329896907,
+    "over_routed": 0.7422680412371134,
+    "escalation_rate": 0.0,
+    "fallback_rate": 0.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 3.0,
+    "fallback_success_rate": null,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.001091375
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00036930000000000003
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0004342
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.8,
+        "cost_per_request_usd": 0.0075601125000000005
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00047725
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 0.96,
+        "cost_per_request_usd": 0.00111926
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 0.9166666666666666,
+        "cost_per_request_usd": 0.0029282333333333333
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.6857142857142857,
+        "cost_per_request_usd": 0.003314885714285714
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 0.9,
+        "cost_per_request_usd": 0.02987014
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00044239999999999997
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.04270614285714285
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0003038
+      }
+    }
+  },
+  {
+    "strategy": "v2",
+    "mode": "quality",
+    "scenario": "outage",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.9876288659793815,
+    "pass_rate_sd": 0.0169398729125309,
+    "quality_retention": 0.9937759336099585,
+    "cost_per_request_usd": 0.00825742474226804,
+    "cost_vs_best": 0.6817237613826995,
+    "quality_vs_passthrough": 1.1885856079404467,
+    "cost_vs_passthrough": 0.77137783222245,
+    "latency_p50_ms": 2118.4266666666667,
+    "latency_p95_ms": 15789.674285714285,
+    "routing_accuracy": 0.30927835051546393,
+    "under_routed": 0.05979381443298969,
+    "over_routed": 0.6309278350515464,
+    "escalation_rate": 0.002061855670103093,
+    "fallback_rate": 0.012371134020618556,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 0.8,
+    "fallback_success_rate": 1.0,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0015516500000000001
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0004185
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.000424125
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.95,
+        "cost_per_request_usd": 0.0111707
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0004035
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 0.96,
+        "cost_per_request_usd": 0.00189556
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.006327833333333333
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0049991714285714285
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.036719
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.001025
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.014140285714285715
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00028175
+      }
+    }
+  },
+  {
+    "strategy": "always-best",
+    "mode": "balanced",
+    "scenario": "outage",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.9938144329896907,
+    "pass_rate_sd": 0.009220898876287804,
+    "quality_retention": 1.0,
+    "cost_per_request_usd": 0.012112567010309277,
+    "cost_vs_best": 1.0,
+    "quality_vs_passthrough": 1.196029776674938,
+    "cost_vs_passthrough": 1.1315108492887362,
+    "latency_p50_ms": 4478.102857142858,
+    "latency_p95_ms": 15909.674285714285,
+    "routing_accuracy": 0.020618556701030927,
+    "under_routed": 0.030927835051546393,
+    "over_routed": 0.9484536082474226,
+    "escalation_rate": 0.0,
+    "fallback_rate": 1.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 2.0,
+    "fallback_success_rate": 0.9938144329896907,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0020365
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0019811666666666667
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.000555625
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.975,
+        "cost_per_request_usd": 0.0208319375
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0023325
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0048629
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0175005
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.9714285714285714,
+        "cost_per_request_usd": 0.0067482857142857145
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.033418
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0022175999999999997
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.020446428571428574
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.001347
+      }
+    }
+  },
+  {
+    "strategy": "passthrough",
+    "mode": "balanced",
+    "scenario": "outage",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.8309278350515464,
+    "pass_rate_sd": 0.00922089887628781,
+    "quality_retention": 0.8360995850622407,
+    "cost_per_request_usd": 0.010704773195876288,
+    "cost_vs_best": 0.883774115492217,
+    "quality_vs_passthrough": 1.0,
+    "cost_vs_passthrough": 1.0,
+    "latency_p50_ms": 2672.2571428571428,
+    "latency_p95_ms": 15789.674285714285,
+    "routing_accuracy": 0.020618556701030927,
+    "under_routed": 0.18556701030927836,
+    "over_routed": 0.7938144329896907,
+    "escalation_rate": 0.0,
+    "fallback_rate": 0.16494845360824742,
+    "no_answer_rate": 0.16494845360824742,
+    "critical_downgrades": 2.0,
+    "fallback_success_rate": 0.0,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 0.625,
+        "cost_per_request_usd": 0.001155375
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 0.8333333333333334,
+        "cost_per_request_usd": 0.001557
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 0.875,
+        "cost_per_request_usd": 0.000151875
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.8,
+        "cost_per_request_usd": 0.0195198125
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0023325
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 0.8,
+        "cost_per_request_usd": 0.003251
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 0.9166666666666666,
+        "cost_per_request_usd": 0.0174745
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.9714285714285714,
+        "cost_per_request_usd": 0.0067482857142857145
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 0.7,
+        "cost_per_request_usd": 0.0316826
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 0.8,
+        "cost_per_request_usd": 0.0007496
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 0.8571428571428571,
+        "cost_per_request_usd": 0.01164457142857143
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.001347
+      }
+    }
+  },
+  {
+    "strategy": "legacy",
+    "mode": "balanced",
+    "scenario": "outage",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.8742268041237115,
+    "pass_rate_sd": 0.022349982874926604,
+    "quality_retention": 0.8796680497925312,
+    "cost_per_request_usd": 0.004747181443298969,
+    "cost_vs_best": 0.3919219963248531,
+    "quality_vs_passthrough": 1.0521091811414394,
+    "cost_vs_passthrough": 0.44346399091647143,
+    "latency_p50_ms": 1634.9333333333334,
+    "latency_p95_ms": 12701.56,
+    "routing_accuracy": 0.15670103092783505,
+    "under_routed": 0.2288659793814433,
+    "over_routed": 0.6144329896907217,
+    "escalation_rate": 0.0,
+    "fallback_rate": 0.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 4.0,
+    "fallback_success_rate": null,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 0.975,
+        "cost_per_request_usd": 0.000664675
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00020396666666666667
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.000069675
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.775,
+        "cost_per_request_usd": 0.0066908625
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0002493
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 0.94,
+        "cost_per_request_usd": 0.0007296799999999999
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 0.8833333333333333,
+        "cost_per_request_usd": 0.002833766666666667
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.6285714285714286,
+        "cost_per_request_usd": 0.0007496857142857143
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 0.7,
+        "cost_per_request_usd": 0.00552108
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00045672000000000003
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 0.9142857142857143,
+        "cost_per_request_usd": 0.034335199999999996
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 0.95,
+        "cost_per_request_usd": 0.0002341
+      }
+    }
+  },
+  {
+    "strategy": "v2",
+    "mode": "balanced",
+    "scenario": "outage",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.9690721649484535,
+    "pass_rate_sd": 0.012626235787542154,
+    "quality_retention": 0.9751037344398339,
+    "cost_per_request_usd": 0.006370884536082475,
+    "cost_vs_best": 0.525973109635643,
+    "quality_vs_passthrough": 1.1662531017369726,
+    "cost_vs_passthrough": 0.595144279986864,
+    "latency_p50_ms": 1501.72,
+    "latency_p95_ms": 15374.287272727272,
+    "routing_accuracy": 0.3731958762886598,
+    "under_routed": 0.13195876288659794,
+    "over_routed": 0.4948453608247423,
+    "escalation_rate": 0.016494845360824743,
+    "fallback_rate": 0.012371134020618556,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 0.8,
+    "fallback_success_rate": 0.8333333333333334,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.000421725
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.000206
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.000253875
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.9125,
+        "cost_per_request_usd": 0.0100295625
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0001935
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 0.92,
+        "cost_per_request_usd": 0.0007354400000000001
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0037038333333333333
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.9142857142857143,
+        "cost_per_request_usd": 0.0033218571428571425
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 0.98,
+        "cost_per_request_usd": 0.0342286
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00032092000000000004
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.004375428571428572
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.000129
+      }
+    }
+  },
+  {
+    "strategy": "always-best",
+    "mode": "economy",
+    "scenario": "outage",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.9938144329896907,
+    "pass_rate_sd": 0.009220898876287804,
+    "quality_retention": 1.0,
+    "cost_per_request_usd": 0.012112567010309277,
+    "cost_vs_best": 1.0,
+    "quality_vs_passthrough": 1.196029776674938,
+    "cost_vs_passthrough": 1.1315108492887362,
+    "latency_p50_ms": 4478.102857142858,
+    "latency_p95_ms": 15909.674285714285,
+    "routing_accuracy": 0.020618556701030927,
+    "under_routed": 0.030927835051546393,
+    "over_routed": 0.9484536082474226,
+    "escalation_rate": 0.0,
+    "fallback_rate": 1.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 2.0,
+    "fallback_success_rate": 0.9938144329896907,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0020365
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0019811666666666667
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.000555625
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.975,
+        "cost_per_request_usd": 0.0208319375
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0023325
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0048629
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0175005
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.9714285714285714,
+        "cost_per_request_usd": 0.0067482857142857145
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.033418
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0022175999999999997
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.020446428571428574
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.001347
+      }
+    }
+  },
+  {
+    "strategy": "passthrough",
+    "mode": "economy",
+    "scenario": "outage",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.8309278350515464,
+    "pass_rate_sd": 0.00922089887628781,
+    "quality_retention": 0.8360995850622407,
+    "cost_per_request_usd": 0.010704773195876288,
+    "cost_vs_best": 0.883774115492217,
+    "quality_vs_passthrough": 1.0,
+    "cost_vs_passthrough": 1.0,
+    "latency_p50_ms": 2672.2571428571428,
+    "latency_p95_ms": 15789.674285714285,
+    "routing_accuracy": 0.020618556701030927,
+    "under_routed": 0.18556701030927836,
+    "over_routed": 0.7938144329896907,
+    "escalation_rate": 0.0,
+    "fallback_rate": 0.16494845360824742,
+    "no_answer_rate": 0.16494845360824742,
+    "critical_downgrades": 2.0,
+    "fallback_success_rate": 0.0,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 0.625,
+        "cost_per_request_usd": 0.001155375
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 0.8333333333333334,
+        "cost_per_request_usd": 0.001557
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 0.875,
+        "cost_per_request_usd": 0.000151875
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.8,
+        "cost_per_request_usd": 0.0195198125
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0023325
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 0.8,
+        "cost_per_request_usd": 0.003251
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 0.9166666666666666,
+        "cost_per_request_usd": 0.0174745
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.9714285714285714,
+        "cost_per_request_usd": 0.0067482857142857145
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 0.7,
+        "cost_per_request_usd": 0.0316826
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 0.8,
+        "cost_per_request_usd": 0.0007496
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 0.8571428571428571,
+        "cost_per_request_usd": 0.01164457142857143
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.001347
+      }
+    }
+  },
+  {
+    "strategy": "legacy",
+    "mode": "economy",
+    "scenario": "outage",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.8824742268041238,
+    "pass_rate_sd": 0.009220898876287804,
+    "quality_retention": 0.8879668049792532,
+    "cost_per_request_usd": 0.005325651546391753,
+    "cost_vs_best": 0.4396798417593043,
+    "quality_vs_passthrough": 1.0620347394540943,
+    "cost_vs_passthrough": 0.4975025111642076,
+    "latency_p50_ms": 1701.56,
+    "latency_p95_ms": 11850.44,
+    "routing_accuracy": 0.15463917525773196,
+    "under_routed": 0.22474226804123712,
+    "over_routed": 0.6206185567010309,
+    "escalation_rate": 0.0,
+    "fallback_rate": 0.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 4.0,
+    "fallback_success_rate": null,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0010986
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00020396666666666667
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.000069675
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.775,
+        "cost_per_request_usd": 0.009847325
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0002493
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 0.94,
+        "cost_per_request_usd": 0.00126932
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 0.9,
+        "cost_per_request_usd": 0.0038485666666666666
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.6,
+        "cost_per_request_usd": 0.0006057142857142857
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 0.7,
+        "cost_per_request_usd": 0.00431946
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00045792
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0339896
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 0.95,
+        "cost_per_request_usd": 0.0002341
+      }
+    }
+  },
+  {
+    "strategy": "v2",
+    "mode": "economy",
+    "scenario": "outage",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.9422680412371134,
+    "pass_rate_sd": 0.01725072219657891,
+    "quality_retention": 0.9481327800829875,
+    "cost_per_request_usd": 0.0058645175257731955,
+    "cost_vs_best": 0.48416801498656503,
+    "quality_vs_passthrough": 1.1339950372208436,
+    "cost_vs_passthrough": 0.5478413618358897,
+    "latency_p50_ms": 1350.56,
+    "latency_p95_ms": 14836.693333333335,
+    "routing_accuracy": 0.5216494845360825,
+    "under_routed": 0.18144329896907216,
+    "over_routed": 0.29690721649484536,
+    "escalation_rate": 0.0288659793814433,
+    "fallback_rate": 0.010309278350515464,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 0.8,
+    "fallback_success_rate": 1.0,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00020784999999999998
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00009366666666666668
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.000089375
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.9125,
+        "cost_per_request_usd": 0.0086922625
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00010325
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 0.94,
+        "cost_per_request_usd": 0.00048422000000000005
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 0.9666666666666667,
+        "cost_per_request_usd": 0.00362675
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.8,
+        "cost_per_request_usd": 0.0021821714285714285
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 0.82,
+        "cost_per_request_usd": 0.034183580000000005
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0001238
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.002863
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00007375
+      }
+    }
+  },
+  {
+    "strategy": "always-best",
+    "mode": "quality",
+    "scenario": "stream",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.9979381443298969,
+    "pass_rate_sd": 0.0046104494381438805,
+    "quality_retention": 1.0,
+    "cost_per_request_usd": 0.08666061855670103,
+    "cost_vs_best": 1.0,
+    "quality_vs_passthrough": 1.004149377593361,
+    "cost_vs_passthrough": 5.933203744249308,
+    "latency_p50_ms": 4534.173333333333,
+    "latency_p95_ms": 19538.013333333332,
+    "routing_accuracy": 0.0,
+    "under_routed": 0.010309278350515464,
+    "over_routed": 0.9896907216494846,
+    "escalation_rate": 0.0,
+    "fallback_rate": 0.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 0.0,
+    "fallback_success_rate": null,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00955125
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.010046666666666666
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00405
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.14521875
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.01176
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.031732
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.13520333333333334
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.9714285714285714,
+        "cost_per_request_usd": 0.03384142857142857
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.249763
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.013118
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.15701142857142858
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.006875
+      }
+    }
+  },
+  {
+    "strategy": "passthrough",
+    "mode": "quality",
+    "scenario": "stream",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.9938144329896907,
+    "pass_rate_sd": 0.009220898876287804,
+    "quality_retention": 0.9958677685950413,
+    "cost_per_request_usd": 0.0146060412371134,
+    "cost_vs_best": 0.16854300696638622,
+    "quality_vs_passthrough": 1.0,
+    "cost_vs_passthrough": 1.0,
+    "latency_p50_ms": 3879.097777777778,
+    "latency_p95_ms": 17367.436363636363,
+    "routing_accuracy": 0.020618556701030927,
+    "under_routed": 0.030927835051546393,
+    "over_routed": 0.9484536082474226,
+    "escalation_rate": 0.0,
+    "fallback_rate": 0.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 2.0,
+    "fallback_success_rate": null,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.003081
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0022
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.001741875
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.975,
+        "cost_per_request_usd": 0.024177
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0023325
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0064895
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.01770525
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.9714285714285714,
+        "cost_per_request_usd": 0.0067482857142857145
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.035230300000000006
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.003476
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.038453428571428576
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.001347
+      }
+    }
+  },
+  {
+    "strategy": "legacy",
+    "mode": "quality",
+    "scenario": "stream",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.9340206185567009,
+    "pass_rate_sd": 0.02137777459105952,
+    "quality_retention": 0.9359504132231404,
+    "cost_per_request_usd": 0.011796103092783504,
+    "cost_vs_best": 0.1361183809813849,
+    "quality_vs_passthrough": 0.9398340248962654,
+    "cost_vs_passthrough": 0.8076180876999067,
+    "latency_p50_ms": 2075.7085714285713,
+    "latency_p95_ms": 17202.76,
+    "routing_accuracy": 0.13814432989690723,
+    "under_routed": 0.18556701030927836,
+    "over_routed": 0.6762886597938145,
+    "escalation_rate": 0.0,
+    "fallback_rate": 0.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 3.0,
+    "fallback_success_rate": null,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0028266
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0003455
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.000152125
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.9,
+        "cost_per_request_usd": 0.0176989
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0005235
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 0.98,
+        "cost_per_request_usd": 0.00319638
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 0.95,
+        "cost_per_request_usd": 0.00109475
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.8,
+        "cost_per_request_usd": 0.0030318571428571426
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 0.74,
+        "cost_per_request_usd": 0.0297917
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0028236
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.06488228571428571
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.000127
+      }
+    }
+  },
+  {
+    "strategy": "v2",
+    "mode": "quality",
+    "scenario": "stream",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.9938144329896907,
+    "pass_rate_sd": 0.00564662430417695,
+    "quality_retention": 0.9958677685950413,
+    "cost_per_request_usd": 0.007971047422680413,
+    "cost_vs_best": 0.09198004301648333,
+    "quality_vs_passthrough": 1.0,
+    "cost_vs_passthrough": 0.5457363356216113,
+    "latency_p50_ms": 1701.56,
+    "latency_p95_ms": 17202.76,
+    "routing_accuracy": 0.4020618556701031,
+    "under_routed": 0.07216494845360824,
+    "over_routed": 0.5257731958762887,
+    "escalation_rate": 0.0,
+    "fallback_rate": 0.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 0.0,
+    "fallback_success_rate": null,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.001154875
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0005253333333333334
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.000427
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.9875,
+        "cost_per_request_usd": 0.0101719375
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0004035
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 0.96,
+        "cost_per_request_usd": 0.0017323599999999998
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0063065
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.004909857142857143
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.036719
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0010218
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.01318357142857143
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00026625
+      }
+    }
+  },
+  {
+    "strategy": "always-best",
+    "mode": "balanced",
+    "scenario": "stream",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.9979381443298969,
+    "pass_rate_sd": 0.0046104494381438805,
+    "quality_retention": 1.0,
+    "cost_per_request_usd": 0.08666061855670103,
+    "cost_vs_best": 1.0,
+    "quality_vs_passthrough": 1.004149377593361,
+    "cost_vs_passthrough": 5.933203744249308,
+    "latency_p50_ms": 4534.173333333333,
+    "latency_p95_ms": 19538.013333333332,
+    "routing_accuracy": 0.0,
+    "under_routed": 0.010309278350515464,
+    "over_routed": 0.9896907216494846,
+    "escalation_rate": 0.0,
+    "fallback_rate": 0.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 0.0,
+    "fallback_success_rate": null,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00955125
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.010046666666666666
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00405
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.14521875
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.01176
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.031732
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.13520333333333334
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.9714285714285714,
+        "cost_per_request_usd": 0.03384142857142857
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.249763
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.013118
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.15701142857142858
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.006875
+      }
+    }
+  },
+  {
+    "strategy": "passthrough",
+    "mode": "balanced",
+    "scenario": "stream",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.9938144329896907,
+    "pass_rate_sd": 0.009220898876287804,
+    "quality_retention": 0.9958677685950413,
+    "cost_per_request_usd": 0.0146060412371134,
+    "cost_vs_best": 0.16854300696638622,
+    "quality_vs_passthrough": 1.0,
+    "cost_vs_passthrough": 1.0,
+    "latency_p50_ms": 3879.097777777778,
+    "latency_p95_ms": 17367.436363636363,
+    "routing_accuracy": 0.020618556701030927,
+    "under_routed": 0.030927835051546393,
+    "over_routed": 0.9484536082474226,
+    "escalation_rate": 0.0,
+    "fallback_rate": 0.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 2.0,
+    "fallback_success_rate": null,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.003081
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0022
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.001741875
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.975,
+        "cost_per_request_usd": 0.024177
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0023325
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0064895
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.01770525
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.9714285714285714,
+        "cost_per_request_usd": 0.0067482857142857145
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.035230300000000006
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.003476
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.038453428571428576
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.001347
+      }
+    }
+  },
+  {
+    "strategy": "legacy",
+    "mode": "balanced",
+    "scenario": "stream",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.8927835051546392,
+    "pass_rate_sd": 0.013831348314431698,
+    "quality_retention": 0.8946280991735538,
+    "cost_per_request_usd": 0.004928597938144329,
+    "cost_vs_best": 0.05687240663900415,
+    "quality_vs_passthrough": 0.8983402489626556,
+    "cost_vs_passthrough": 0.3374355760150086,
+    "latency_p50_ms": 1654.24,
+    "latency_p95_ms": 11850.44,
+    "routing_accuracy": 0.21030927835051547,
+    "under_routed": 0.21855670103092784,
+    "over_routed": 0.5711340206185567,
+    "escalation_rate": 0.0,
+    "fallback_rate": 0.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 4.0,
+    "fallback_success_rate": null,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 0.95,
+        "cost_per_request_usd": 0.0007094
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00019846666666666668
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0000495
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.8,
+        "cost_per_request_usd": 0.009316175
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0002414
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 0.98,
+        "cost_per_request_usd": 0.0005878999999999999
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 0.9,
+        "cost_per_request_usd": 0.00157555
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.6571428571428571,
+        "cost_per_request_usd": 0.0005801714285714285
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 0.7,
+        "cost_per_request_usd": 0.00429914
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0003568
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.035228942857142856
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00014069999999999998
+      }
+    }
+  },
+  {
+    "strategy": "v2",
+    "mode": "balanced",
+    "scenario": "stream",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.9855670103092784,
+    "pass_rate_sd": 0.009220898876287817,
+    "quality_retention": 0.987603305785124,
+    "cost_per_request_usd": 0.005942775257731959,
+    "cost_vs_best": 0.06857526932886673,
+    "quality_vs_passthrough": 0.991701244813278,
+    "cost_vs_passthrough": 0.40687104474493685,
+    "latency_p50_ms": 1472.1885714285713,
+    "latency_p95_ms": 17202.84,
+    "routing_accuracy": 0.5463917525773195,
+    "under_routed": 0.12371134020618557,
+    "over_routed": 0.32989690721649484,
+    "escalation_rate": 0.0,
+    "fallback_rate": 0.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 0.0,
+    "fallback_success_rate": null,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.000259375
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00012533333333333334
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00025275
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.9875,
+        "cost_per_request_usd": 0.008955125
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00010325
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 0.96,
+        "cost_per_request_usd": 0.00031326
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0036395
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.9428571428571428,
+        "cost_per_request_usd": 0.0035844285714285717
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 0.96,
+        "cost_per_request_usd": 0.03401556
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0001242
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0021021428571428575
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.000129
+      }
+    }
+  },
+  {
+    "strategy": "always-best",
+    "mode": "economy",
+    "scenario": "stream",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.9979381443298969,
+    "pass_rate_sd": 0.0046104494381438805,
+    "quality_retention": 1.0,
+    "cost_per_request_usd": 0.08666061855670103,
+    "cost_vs_best": 1.0,
+    "quality_vs_passthrough": 1.004149377593361,
+    "cost_vs_passthrough": 5.933203744249308,
+    "latency_p50_ms": 4534.173333333333,
+    "latency_p95_ms": 19538.013333333332,
+    "routing_accuracy": 0.0,
+    "under_routed": 0.010309278350515464,
+    "over_routed": 0.9896907216494846,
+    "escalation_rate": 0.0,
+    "fallback_rate": 0.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 0.0,
+    "fallback_success_rate": null,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00955125
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.010046666666666666
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00405
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.14521875
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.01176
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.031732
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.13520333333333334
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.9714285714285714,
+        "cost_per_request_usd": 0.03384142857142857
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.249763
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.013118
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.15701142857142858
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.006875
+      }
+    }
+  },
+  {
+    "strategy": "passthrough",
+    "mode": "economy",
+    "scenario": "stream",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.9938144329896907,
+    "pass_rate_sd": 0.009220898876287804,
+    "quality_retention": 0.9958677685950413,
+    "cost_per_request_usd": 0.0146060412371134,
+    "cost_vs_best": 0.16854300696638622,
+    "quality_vs_passthrough": 1.0,
+    "cost_vs_passthrough": 1.0,
+    "latency_p50_ms": 3879.097777777778,
+    "latency_p95_ms": 17367.436363636363,
+    "routing_accuracy": 0.020618556701030927,
+    "under_routed": 0.030927835051546393,
+    "over_routed": 0.9484536082474226,
+    "escalation_rate": 0.0,
+    "fallback_rate": 0.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 2.0,
+    "fallback_success_rate": null,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.003081
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0022
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.001741875
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.975,
+        "cost_per_request_usd": 0.024177
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0023325
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0064895
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.01770525
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.9714285714285714,
+        "cost_per_request_usd": 0.0067482857142857145
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.035230300000000006
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.003476
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.038453428571428576
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.001347
+      }
+    }
+  },
+  {
+    "strategy": "legacy",
+    "mode": "economy",
+    "scenario": "stream",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.8948453608247423,
+    "pass_rate_sd": 0.0169398729125309,
+    "quality_retention": 0.8966942148760331,
+    "cost_per_request_usd": 0.005194577319587629,
+    "cost_vs_best": 0.05994161368913929,
+    "quality_vs_passthrough": 0.9004149377593361,
+    "cost_vs_passthrough": 0.35564580677674684,
+    "latency_p50_ms": 1751.6,
+    "latency_p95_ms": 15552.12,
+    "routing_accuracy": 0.18144329896907216,
+    "under_routed": 0.21855670103092784,
+    "over_routed": 0.6,
+    "escalation_rate": 0.0,
+    "fallback_rate": 0.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 4.0,
+    "fallback_success_rate": null,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.002798875
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00019846666666666668
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0000495
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.8375,
+        "cost_per_request_usd": 0.0096373125
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0002414
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 0.94,
+        "cost_per_request_usd": 0.00073772
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 0.9166666666666666,
+        "cost_per_request_usd": 0.0039938000000000005
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.6571428571428571,
+        "cost_per_request_usd": 0.0008632000000000001
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 0.64,
+        "cost_per_request_usd": 0.0032337399999999997
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00043132
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.032618799999999996
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00014069999999999998
+      }
+    }
+  },
+  {
+    "strategy": "v2",
+    "mode": "economy",
+    "scenario": "stream",
+    "items": 97,
+    "seeds": 5,
+    "pass_rate": 0.9463917525773196,
+    "pass_rate_sd": 0.0046104494381438805,
+    "quality_retention": 0.9483471074380165,
+    "cost_per_request_usd": 0.005347313402061855,
+    "cost_vs_best": 0.061704076097301004,
+    "quality_vs_passthrough": 0.9522821576763485,
+    "cost_vs_passthrough": 0.36610285533595055,
+    "latency_p50_ms": 1105.24,
+    "latency_p95_ms": 14834.893333333333,
+    "routing_accuracy": 0.6804123711340206,
+    "under_routed": 0.16494845360824742,
+    "over_routed": 0.15463917525773196,
+    "escalation_rate": 0.006185567010309278,
+    "fallback_rate": 0.0,
+    "no_answer_rate": 0.0,
+    "critical_downgrades": 0.0,
+    "fallback_success_rate": null,
+    "by_task": {
+      "agentic": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.000105575
+      },
+      "chat": {
+        "items": 6,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00008616666666666667
+      },
+      "classification": {
+        "items": 8,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0000395
+      },
+      "coding": {
+        "items": 16,
+        "pass_rate": 0.8625,
+        "cost_per_request_usd": 0.006727525
+      },
+      "creative": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00010325
+      },
+      "extraction": {
+        "items": 10,
+        "pass_rate": 0.9,
+        "cost_per_request_usd": 0.00026984
+      },
+      "factual_qa": {
+        "items": 12,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0036280833333333334
+      },
+      "math": {
+        "items": 7,
+        "pass_rate": 0.9142857142857143,
+        "cost_per_request_usd": 0.0020895714285714285
+      },
+      "reasoning": {
+        "items": 10,
+        "pass_rate": 0.86,
+        "cost_per_request_usd": 0.0338093
+      },
+      "rewrite": {
+        "items": 5,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0001238
+      },
+      "summarization": {
+        "items": 7,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.0013075714285714288
+      },
+      "translation": {
+        "items": 4,
+        "pass_rate": 1.0,
+        "cost_per_request_usd": 0.00005775
+      }
+    }
+  }
+]

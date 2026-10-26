@@ -38,3 +38,56 @@ pub use health::{Admission, CallOutcome, HealthBook};
 pub use planner::{plan, Affinity, Mode, Objective, PlanError, PlanInput, PlannedModel, RoutePlan};
 pub use profile::{analyze, DifficultyModel, Features, ProfileHints, TaskProfile, TaskType};
 pub use registry::Registry;
+
+/// Routing v2's process-wide state on the request path: the registry and difficulty model
+/// it plans with, and the health and feedback it learns.
+///
+/// One per process, shared through `AppState`. Health and feedback are in memory, per
+/// replica, exactly as the offline eval runs them: a replica that restarts relearns its
+/// breakers within one open interval, and feedback offsets are shrunk toward zero until
+/// evidence accumulates (see [`feedback`]), so losing them costs a little routing
+/// precision, never correctness.
+pub struct RoutingEngine {
+    pub registry: Registry,
+    pub difficulty_model: &'static DifficultyModel,
+    /// Per `(provider, credential scope)` circuit breakers. The scope is `byok:<org_id>`
+    /// when the organisation's own key is used and `pool` for the deployment's keys, so one
+    /// tenant's revoked key or exhausted quota never takes a provider away from another
+    /// (audit A-018).
+    pub health: HealthBook,
+    pub feedback: FeedbackBook,
+}
+
+impl RoutingEngine {
+    /// An engine around `registry`, with fresh health and feedback.
+    pub fn new(registry: Registry) -> RoutingEngine {
+        let difficulty_model = DifficultyModel::embedded();
+        // The feedback book learns on the same logistic scale the planner predicts with,
+        // as the offline eval does (`apps/eval/src/routing/v2.rs`).
+        let tau = planner::effective_sharpness(registry.sharpness, difficulty_model.residual_sd);
+        RoutingEngine {
+            registry,
+            difficulty_model,
+            health: HealthBook::new(),
+            feedback: FeedbackBook::new(tau),
+        }
+    }
+
+    /// The engine for a running gateway: the registry from `AEGIS_MODEL_PROFILES_PATH`, or
+    /// the compiled-in one. An unreadable or invalid profiles file is an error, so the
+    /// process refuses to start rather than routing on nonsense.
+    pub fn load() -> anyhow::Result<RoutingEngine> {
+        Ok(RoutingEngine::new(Registry::load()?))
+    }
+
+    /// The engine with the compiled-in registry. Tests and tools.
+    pub fn embedded() -> RoutingEngine {
+        RoutingEngine::new(Registry::embedded())
+    }
+}
+
+impl Default for RoutingEngine {
+    fn default() -> Self {
+        RoutingEngine::embedded()
+    }
+}

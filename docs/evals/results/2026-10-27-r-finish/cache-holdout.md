@@ -1,0 +1,11 @@
+| strategy | embedder | hit rate (should-hit) | false-hit rate | false hits | exact | semantic | $ saved | $ of false hits |
+|---|---|---|---|---|---|---|---|---|
+| legacy | bge-small-en-v1.5 (onnx, mean-pooled) | 95.0% | 48.0% | 24 | 16 | 27 | $0.0077 | $0.0133 |
+| v2 | bge-small-en-v1.5 (onnx, mean-pooled) | 70.0% | 0.0% | 0 | 6 | 8 | $0.0054 | $0.0000 |
+
+Per category (correct / cases):
+
+| strategy | context | exact | format | near_duplicate | nondeterministic | paraphrase | personal | quality_tier | time_sensitive |
+|---|---|---|---|---|---|---|---|---|---|
+| legacy | 1/4 | 4/4 | 2/2 | 4/14 | 0/2 | 13/14 | 1/4 | 1/3 | 0/3 |
+| v2 | 4/4 | 4/4 | 2/2 | 14/14 | 2/2 | 8/14 | 4/4 | 3/3 | 3/3 |

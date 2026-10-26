@@ -207,6 +207,92 @@ flowchart LR
     STORE[Answer] --> PG{admission.rs<br/>complete · checked ·<br/>not a fallback} --> SAVE[Store with<br/>served model, TTL ≤ 30 d]
 ```
 
+### In the request path
+
+On the `v2` strategy (`AEGIS_ROUTING_STRATEGY`, the default), both wire formats —
+`/v1/chat/completions` and `/v1/messages`, streaming and not — run this policy over the
+existing tiers (`cache::v2::engine`). The legacy strategy keeps the legacy cache, and the
+two key spaces never meet: a v2 key is stored under its own `v2:` stem, because the two are
+built from different fields.
+
+The order is fixed by what each question needs to know:
+
+1. **plan first.** Admission compares the stored answer's model with the model *this*
+   request would be served by, which is a question the legacy cache asked before routing
+   had run, and therefore not at all (A-009). An exact routing decision — a passthrough, a
+   policy pin (LQ-002) — is served only by its own model's answers.
+2. **PII redaction is already done** (LQ-023/LQ-024), so no key and no embedding is ever
+   computed over a secret. Two requests differing only in the email they carry redact to
+   the same text and are one entry.
+3. **`rules::decide`**, on the task from the plan's profile, the caller's identity (the
+   key's assignee, the session user, or the caller-declared `user`) and the organisation's
+   zero-retention setting.
+4. **exact tiers** L1 → Redis → durable Postgres, under `key::exact_key`. A lower tier's
+   hit refills the tiers above it *with the entry as it stands*, so a refill cannot restart
+   an answer's clock: every v2 entry carries an absolute expiry from `decide`, capped at
+   `rules::MAX_AGE`, and that wins over any tier's own TTL (A-011).
+5. **semantic tier** only if the rules allow it, restricted to the request's own
+   `key::context_key` namespace (a keyword payload filter in Qdrant, indexed), up to three
+   candidates at or above the threshold, each one put to `guard::check` and then to
+   admission. The matched vector is never re-upserted, so a hit cannot extend an entry's
+   life (A-011).
+6. **store** only what `admission::admit` passes. A streamed answer is judged on the finish
+   reason the provider actually reported, not the `stop` the stream accumulator substitutes
+   for a missing one. The durable write is spawned, never awaited (A-023).
+
+Cache-hit savings are priced on the same baseline a miss would use
+(`anchor_model_for_scoped`), so a hit on `auto`, `balanced` or `economy` reports its real
+saving instead of the `$0` a virtual name used to price at (A-038). Those savings **do**
+carry the savings-share fee: a hit's actual cost is a measured `$0`, not an estimate, so
+unlike the compression figures A-020 keeps out of the fee there is nothing approximate to
+over-bill. The fee is pinned by
+`a_cache_hit_charges_the_savings_share_fee_on_its_measured_saving`.
+
+### Per-request control and invalidation
+
+| what the caller sends | effect |
+|---|---|
+| `Cache-Control: no-cache` | the lookup is skipped; the answer may still be stored |
+| `Cache-Control: no-store` | neither read nor stored |
+| `x-aegis-cache: bypass` | the same as `no-store`, for clients whose SDK owns `Cache-Control` |
+
+All three are honoured on **every** strategy and both wire formats, streaming and not:
+the header is the caller's instruction about their own data, so it cannot depend on which
+pipeline an operator has selected. They were `v2`-only for one review round — a caller who
+sent `no-store` while the deployment was on the `legacy` kill switch was served from cache
+and stored anyway — which is pinned now by
+`cache_control_is_honoured_on_the_kill_switch_too` (track R review round 4).
+
+The response's `x-aegis-cache` header reports `exact`, `semantic`, `miss`, `skipped` (the
+rules refused this request, including `skip_epoch_unavailable` when the cache epoch cannot
+be read — the key would be wrong, so CLAUDE.md rule 4 says skip) or `bypass` (the caller
+asked for it).
+
+`POST /api/cache/purge` (owner/admin) clears everything an organisation has cached. It
+bumps an org-level **cache epoch** — a Redis counter read once per cacheable request (a
+`GET`, after the rules decide, so a request nothing will cache pays nothing for it) and
+folded into every key, so one increment orphans every entry in every tier, including the
+in-process L1 of replicas this process cannot reach — and then deletes the content itself:
+L1, Redis, the encrypted durable rows and the organisation's vector collections. Turning
+zero retention on runs the same purge (A-033).
+
+Each tier is best-effort so one dependency being down cannot leave the others untouched,
+but a failure is **reported**, never swallowed: the response names the tiers that failed
+and answers `207` (the epoch moved, so the answers are unaddressable but some content
+survives) or `500` (the epoch did not move — nothing outside this replica was invalidated,
+so the operator must retry). The `cache.purged` audit row records the same, so the trail
+matches what happened.
+
+**Data at rest in the two durable tiers differs, deliberately.** The durable Postgres tier
+encrypts the stored answer per tenant (`KeyScope::Tenant`, `cache/durable.rs`). The
+semantic tier stores the redacted question *and* the answer unencrypted in Qdrant, because
+a vector store has nowhere to put a per-tenant key and the payload is what the salient-token
+guard compares. PII redaction runs before either (LQ-023), so this is not a secrets
+exposure — but an operator with Qdrant access, or a Qdrant compromise, can read customers'
+questions as text. **Qdrant must therefore be on a private network with encryption at
+rest**; see the deploy runbook. The nightly expiry sweep is also scoped to the org ids this
+deployment knows, so a Qdrant shared with another Aegis install is safe.
+
 ### Alternatives considered
 
 | option | decision |
@@ -276,16 +362,13 @@ usually is not).
 
 ## What is next
 
-1. **Request-path integration** behind a per-org strategy switch with shadow mode (v2
-   decisions logged next to the legacy ones on live traffic) and an A/B bucket, before
-   making v2 the default.
-2. **Live evals** on the same datasets with provider keys (FA-001), replacing the simulated
+1. **Live evals** on the same datasets with provider keys (FA-001), replacing the simulated
    quality profile with measured answer quality.
-3. **Difficulty estimation** — the measured headroom (≈2 points): a small-model difficulty
+2. **Difficulty estimation** — the measured headroom (≈2 points): a small-model difficulty
    rater for requests the lexical model is unsure about.
-4. **Cache verification** for high-similarity guard rejections, to recover missed
+3. **Cache verification** for high-similarity guard rejections, to recover missed
    paraphrases without serving wrong answers.
-5. **Joint tuning** (P4): compression budgets that let routing use a cheaper,
+4. **Joint tuning** (P4): compression budgets that let routing use a cheaper,
    smaller-window model when a conversation can be safely compacted.
 
 ## Sources

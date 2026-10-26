@@ -82,7 +82,7 @@ impl Default for MockBehavior {
 }
 
 /// A record of one call the mock received.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RecordedCall {
     /// The model the router actually selected — the thing most routing tests assert on.
     pub model: String,
@@ -98,20 +98,47 @@ pub struct RecordedCall {
     /// Every message's text as the provider received it — recorded so a test can prove
     /// what left the gateway, e.g. that PII was redacted before the call (LQ-023).
     pub sent_text: String,
+    /// The messages exactly as the provider received them — so a test can prove a request
+    /// reached the provider byte-identical, or that a compacted one still pairs every
+    /// tool result with its call.
+    pub messages: Vec<crate::types::Message>,
 }
 
 /// Scriptable in-process provider.
-#[derive(Default)]
 pub struct MockProvider {
+    /// The provider id it registers under: `mock` unless built with
+    /// [`MockProvider::serving`], which lets one mock stand in for a real provider so a
+    /// test can route over the real catalogue's model ids without any network call.
+    id: &'static str,
     behavior: Mutex<MockBehavior>,
     calls: Mutex<Vec<RecordedCall>>,
     call_count: AtomicU64,
+}
+
+impl Default for MockProvider {
+    fn default() -> Self {
+        MockProvider {
+            id: "mock",
+            behavior: Mutex::new(MockBehavior::default()),
+            calls: Mutex::new(Vec::new()),
+            call_count: AtomicU64::new(0),
+        }
+    }
 }
 
 impl MockProvider {
     /// A mock that succeeds with default content.
     pub fn new() -> MockProvider {
         MockProvider::default()
+    }
+
+    /// A mock registered under a real provider's id (`openai`, `anthropic`, `google`):
+    /// every `<provider>/<model>` the router picks for that provider is answered here.
+    pub fn serving(provider_id: &'static str) -> MockProvider {
+        MockProvider {
+            id: provider_id,
+            ..MockProvider::default()
+        }
     }
 
     /// A mock that returns `content`.
@@ -190,6 +217,7 @@ impl MockProvider {
                 idempotency_key: idempotency_key.map(|k| k.to_string()),
                 max_tokens: request.max_tokens,
                 sent_text: request.all_text(),
+                messages: request.messages.clone(),
             });
         }
     }
@@ -248,7 +276,7 @@ const MOCK_MODELS: &[&str] = &["mock-model", "mock-cheap", "mock-premium"];
 #[async_trait]
 impl Provider for MockProvider {
     fn id(&self) -> &'static str {
-        "mock"
+        self.id
     }
 
     fn supported_models(&self) -> &[&'static str] {

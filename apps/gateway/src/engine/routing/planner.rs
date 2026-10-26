@@ -401,7 +401,22 @@ pub fn plan(input: &PlanInput) -> Result<RoutePlan, PlanError> {
         target
     };
 
-    let single = choose(&acceptable, input.objective.mode);
+    // An unprofiled model's ability is its pricing tier's default — a guess, not evidence.
+    // It stays routable (a catalogue model nobody has profiled yet still serves when it is
+    // the cheapest acceptable option), but it never wins against a profiled acceptable
+    // model that costs the same or less: on a tie, or when the latency rule would pick it,
+    // the guess loses to the measurement.
+    let preferred: Vec<&Scored> = acceptable
+        .iter()
+        .copied()
+        .filter(|s| {
+            s.profiled
+                || !acceptable
+                    .iter()
+                    .any(|other| other.profiled && other.cost_mc <= s.cost_mc)
+        })
+        .collect();
+    let single = choose(&preferred, input.objective.mode);
 
     // Cascade: a cheaper first attempt whose detectable failures escalate to `single`.
     let prior = input.registry.task_prior(profile.task);
@@ -429,6 +444,18 @@ pub fn plan(input: &PlanInput) -> Result<RoutePlan, PlanError> {
     }
 
     let primary = cascade_from.unwrap_or(single);
+    // The named model's ability floor, reported as a fact. `objective_for` pins
+    // `max_ability_drop` to zero for a model the caller named, but when `acceptable` comes
+    // out empty the branch above re-selects on `p >= best_p - 0.002` with no ability test
+    // at all, and `degraded`'s 0.005 slack hides it on an easy prompt: the registry scored
+    // the served model 0.07 below the model named and nothing said so. The selection is
+    // deliberately unchanged — a request nothing can serve at the floor still gets the
+    // best there is, rather than an error — but it is reported as degraded, which is also
+    // what stops it being billed as a routing win (track R review round 3, CLAUDE.md
+    // rule 4).
+    if !within_drop(primary) {
+        degraded = true;
+    }
 
     // Escalation ladder: strictly better predicted acceptance at each step.
     let mut escalation: Vec<&Scored> = Vec::new();
@@ -869,6 +896,41 @@ mod tests {
             sonnet_with < sonnet_without / 2,
             "a cached prefix is far cheaper to reuse"
         );
+    }
+
+    #[test]
+    fn an_unprofiled_model_never_beats_a_profiled_one_at_equal_or_lower_cost() {
+        // Two models at the same price: one profiled, one only known by its tier. The tier
+        // default must not win the tie (nor the latency rule) against a measured model.
+        let mut pricing = PricingTable::new();
+        let profiled = PricingTable::with_seed_data()
+            .get("openai/gpt-4.1-mini")
+            .expect("seeded")
+            .clone();
+        let mut unprofiled = profiled.clone();
+        unprofiled.model_id = "openai/aaa-unprofiled".into();
+        pricing.insert(profiled.clone());
+        pricing.insert(unprofiled);
+        let registry = Registry::embedded();
+        assert!(registry.profile("openai/aaa-unprofiled").is_none());
+        let eligible = |_: &ModelPricing| true;
+        for mode in [Mode::Quality, Mode::Balanced, Mode::Economy, Mode::Speed] {
+            let request = NormalizedRequest::simple("auto", "thanks!");
+            let plan = plan(&PlanInput {
+                request: &request,
+                objective: Objective::preset(mode),
+                pricing: &pricing,
+                registry: &registry,
+                difficulty_model: DifficultyModel::embedded(),
+                eligible: &eligible,
+                feedback: None,
+                critical_hint: false,
+                affinity: None,
+                difficulty_hint: None,
+            })
+            .expect("plan");
+            assert_eq!(plan.primary.model_id, profiled.model_id, "{mode:?}");
+        }
     }
 
     #[test]

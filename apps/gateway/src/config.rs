@@ -101,6 +101,67 @@ impl Environment {
     }
 }
 
+/// Which router serves inference traffic (`AEGIS_ROUTING_STRATEGY`).
+///
+/// Routing v2 and compression v2 were built and measured offline (`docs/ai-architecture.md`)
+/// while production still ran the legacy pillars; live QA on 2026-10-25 then showed the
+/// legacy router sending a multi-step word problem to `gpt-4o-mini`, which answered it wrong,
+/// and legacy compression dropping every planted fact from a session that fit the window.
+/// v2 is therefore the default, and `legacy` stays as the production kill switch: it runs
+/// the pre-v2 pipeline unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutingStrategy {
+    /// Routing v2 plans every request and compression v2 fits it to the routed model.
+    V2,
+    /// The pre-v2 pipeline, exactly as it ran before v2 reached the request path.
+    Legacy,
+    /// Legacy serves; the v2 plan is computed (never called) and recorded next to it, so
+    /// the two can be compared on live traffic at no risk.
+    Shadow,
+    /// v2 serves this percentage (0..=100) of conversations, chosen by a deterministic hash
+    /// of the organisation and the conversation, so one conversation never flips between
+    /// routers mid-session.
+    Ab(u8),
+}
+
+impl RoutingStrategy {
+    /// Parse `AEGIS_ROUTING_STRATEGY`. Unset is `v2`. A malformed value is a startup error,
+    /// like every other setting here: a misspelled kill switch that silently meant "v2"
+    /// would be the worst possible reading of it.
+    pub fn parse(raw: Option<&str>) -> Result<RoutingStrategy> {
+        let Some(raw) = raw.map(str::trim).filter(|r| !r.is_empty()) else {
+            return Ok(RoutingStrategy::V2);
+        };
+        let lowered = raw.to_ascii_lowercase();
+        match lowered.as_str() {
+            "v2" => return Ok(RoutingStrategy::V2),
+            "legacy" | "v1" => return Ok(RoutingStrategy::Legacy),
+            "shadow" => return Ok(RoutingStrategy::Shadow),
+            _ => {}
+        }
+        if let Some(share) = lowered.strip_prefix("ab:") {
+            if let Ok(share) = share.trim().parse::<u8>() {
+                if share <= 100 {
+                    return Ok(RoutingStrategy::Ab(share));
+                }
+            }
+        }
+        Err(AegisError::Config(format!(
+            "AEGIS_ROUTING_STRATEGY must be v2, legacy, shadow or ab:<0-100> (got `{raw}`)"
+        )))
+    }
+
+    /// The configured value, as written in the environment.
+    pub fn as_label(self) -> String {
+        match self {
+            RoutingStrategy::V2 => "v2".to_string(),
+            RoutingStrategy::Legacy => "legacy".to_string(),
+            RoutingStrategy::Shadow => "shadow".to_string(),
+            RoutingStrategy::Ab(share) => format!("ab:{share}"),
+        }
+    }
+}
+
 /// Complete gateway configuration.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -311,6 +372,14 @@ pub struct Config {
 
     /// Evaluate semantic caching across all prompt complexities (including Simple queries).
     pub semantic_cache_evaluate_all: bool,
+
+    /// Which router serves inference traffic. See [`RoutingStrategy`].
+    ///
+    /// Deployment-wide only. A per-organisation override would need the organisation's
+    /// settings on the request path, and the key lookup (`repo::resolve_key`) does not
+    /// load them; adding a query to every request for it is not worth it while this is
+    /// an operator switch.
+    pub routing_strategy: RoutingStrategy,
 }
 
 impl Config {
@@ -435,6 +504,7 @@ impl Config {
             semantic_cache_evaluate_all: opt("AEGIS_SEMANTIC_CACHE_EVALUATE_ALL")
                 .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
                 .unwrap_or(false),
+            routing_strategy: RoutingStrategy::parse(opt("AEGIS_ROUTING_STRATEGY").as_deref())?,
         };
 
         config.validate()?;
@@ -494,6 +564,9 @@ impl Config {
             default_org_plan: "free".to_string(),
             plan_floor: None,
             semantic_cache_evaluate_all: false,
+            // The production default, so the suite exercises what production runs. Tests
+            // that characterise the legacy pipeline set `RoutingStrategy::Legacy`.
+            routing_strategy: RoutingStrategy::V2,
         }
     }
 
@@ -1197,6 +1270,49 @@ mod tests {
         // the unset case only.
         if env::var("AEGIS_MASTER_KEY").is_err() {
             assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn the_routing_strategy_defaults_to_v2_and_parses_every_documented_value() {
+        assert_eq!(RoutingStrategy::parse(None).unwrap(), RoutingStrategy::V2);
+        assert_eq!(
+            RoutingStrategy::parse(Some("  ")).unwrap(),
+            RoutingStrategy::V2
+        );
+        assert_eq!(
+            RoutingStrategy::parse(Some("v2")).unwrap(),
+            RoutingStrategy::V2
+        );
+        assert_eq!(
+            RoutingStrategy::parse(Some("LEGACY")).unwrap(),
+            RoutingStrategy::Legacy
+        );
+        assert_eq!(
+            RoutingStrategy::parse(Some("shadow")).unwrap(),
+            RoutingStrategy::Shadow
+        );
+        assert_eq!(
+            RoutingStrategy::parse(Some("ab:25")).unwrap(),
+            RoutingStrategy::Ab(25)
+        );
+        assert_eq!(
+            RoutingStrategy::parse(Some("ab:0")).unwrap(),
+            RoutingStrategy::Ab(0)
+        );
+        assert_eq!(
+            RoutingStrategy::parse(Some("ab:100")).unwrap(),
+            RoutingStrategy::Ab(100)
+        );
+        assert_eq!(RoutingStrategy::Ab(25).as_label(), "ab:25");
+    }
+
+    #[test]
+    fn a_malformed_routing_strategy_refuses_to_start() {
+        // A misspelled kill switch must not quietly mean "v2".
+        for raw in ["legcy", "ab:", "ab:101", "ab:-1", "ab:fifty", "v3"] {
+            let err = RoutingStrategy::parse(Some(raw)).expect_err(raw);
+            assert!(format!("{err}").contains("AEGIS_ROUTING_STRATEGY"), "{err}");
         }
     }
 }

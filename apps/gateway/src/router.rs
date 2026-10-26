@@ -9,7 +9,9 @@
 //! `tests/route_surface.rs`.
 
 use crate::middleware::security_headers;
-use crate::routes::{admin, anthropic_compat, enterprise, health, management, openai_compat};
+use crate::routes::{
+    admin, anthropic_compat, enterprise, feedback, health, management, openai_compat,
+};
 use crate::AppState;
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, patch, post, put};
@@ -76,7 +78,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/messages", post(anthropic_compat::messages))
         .route("/v1/v1/messages", post(anthropic_compat::messages))
         .route("/api/v1/messages", post(anthropic_compat::messages))
-        .route("/api/messages", post(anthropic_compat::messages));
+        .route("/api/messages", post(anthropic_compat::messages))
+        // Explicit ratings for routing v2's feedback book (API key or session).
+        .route("/v1/feedback", post(feedback::submit))
+        .route("/feedback", post(feedback::submit))
+        .route("/api/v1/feedback", post(feedback::submit));
 
     let api = Router::new()
         .route("/api/auth/signup", post(management::signup))
@@ -115,6 +121,8 @@ pub fn build_router(state: AppState) -> Router {
             "/api/org",
             get(management::get_org).patch(management::update_org),
         )
+        // Clear everything this organisation has cached, in every tier (LQ-022/LQ-032).
+        .route("/api/cache/purge", post(management::purge_cache))
         .route(
             "/api/org/settings/email",
             get(management::get_email_settings).post(management::save_email_settings),

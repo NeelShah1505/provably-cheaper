@@ -45,6 +45,17 @@ impl Fingerprint {
     pub fn org_prefix(org_id: Uuid) -> String {
         format!("aegis:cache:{org_id}:")
     }
+
+    /// A cache v2 key ([`crate::cache::v2::key`]) as a tier key.
+    ///
+    /// The `v2:` stem keeps the two key spaces apart: a v1 fingerprint and a v2 key are
+    /// built from different fields, so an entry stored by one must never be read by the
+    /// other (the legacy fingerprint missed images and tool blocks entirely, audit A-005).
+    /// It stays inside the same `aegis:cache:{org}:` prefix, so one org-wide invalidation
+    /// still clears both.
+    pub fn v2(digest: &str) -> Fingerprint {
+        Fingerprint(format!("v2:{digest}"))
+    }
 }
 
 impl std::fmt::Display for Fingerprint {

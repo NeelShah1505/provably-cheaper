@@ -28,12 +28,14 @@
 //! what the REST client already sends as Qdrant's whole payload.
 
 use crate::cache::semantic::{
-    collection_name, is_org_collection, Embedding, SemanticEntry, SemanticHit, VectorStore,
+    collection_name, is_legacy_collection, is_org_collection, Embedding, SemanticEntry,
+    SemanticHit, VectorStore,
 };
 use crate::error::{AegisError, Result};
 use async_trait::async_trait;
 use qdrant_client::qdrant::{
-    CountPointsBuilder, CreateCollectionBuilder, Distance, PointStruct, SearchPointsBuilder,
+    Condition, CountPointsBuilder, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder,
+    DeletePointsBuilder, Distance, FieldType, Filter, PointStruct, Range, SearchPointsBuilder,
     UpsertPointsBuilder, VectorParamsBuilder,
 };
 use qdrant_client::{Payload, Qdrant};
@@ -41,6 +43,15 @@ use uuid::Uuid;
 
 /// The payload key the whole [`SemanticEntry`] is stored under, JSON-encoded.
 const ENTRY_KEY: &str = "entry";
+
+/// Cache v2's context key, mirrored out of the JSON blob as its own keyword payload field
+/// so Qdrant can filter a search to one namespace server-side (and index it).
+const NAMESPACE_KEY: &str = "namespace";
+
+/// `SemanticEntry::stored_at`, mirrored out of the JSON blob as its own numeric payload
+/// field so the nightly sweep can range-delete expired points (audit A-055) — Qdrant
+/// cannot look inside the JSON string the entry is stored as.
+const STORED_AT_KEY: &str = "stored_at";
 
 /// Qdrant accessed over its native gRPC port (default 6334) instead of REST (default 6333).
 pub struct QdrantGrpcVectorStore {
@@ -65,6 +76,25 @@ impl QdrantGrpcVectorStore {
             .client
             .create_collection(CreateCollectionBuilder::new(collection).vectors_config(
                 VectorParamsBuilder::new(vector_len as u64, Distance::Cosine),
+            ))
+            .await;
+        // The namespace filter cache v2 searches with, and the stored_at range the nightly
+        // sweep deletes on, are both payload fields: indexed here so neither has to scan
+        // the organisation's whole collection. Idempotent, like the create above.
+        let _ = self
+            .client
+            .create_field_index(CreateFieldIndexCollectionBuilder::new(
+                collection,
+                NAMESPACE_KEY,
+                FieldType::Keyword,
+            ))
+            .await;
+        let _ = self
+            .client
+            .create_field_index(CreateFieldIndexCollectionBuilder::new(
+                collection,
+                STORED_AT_KEY,
+                FieldType::Integer,
             ))
             .await;
     }
@@ -137,9 +167,13 @@ impl VectorStore for QdrantGrpcVectorStore {
 
         let raw = serde_json::to_string(&entry)
             .map_err(|e| AegisError::Internal(format!("semantic cache encode: {e}")))?;
-        let payload: Payload = serde_json::json!({ ENTRY_KEY: raw })
-            .try_into()
-            .map_err(|e| AegisError::Internal(format!("qdrant payload encode: {e}")))?;
+        let payload: Payload = serde_json::json!({
+            ENTRY_KEY: raw,
+            NAMESPACE_KEY: entry.namespace,
+            STORED_AT_KEY: entry.stored_at,
+        })
+        .try_into()
+        .map_err(|e| AegisError::Internal(format!("qdrant payload encode: {e}")))?;
 
         let point = PointStruct::new(entry.id.to_string(), embedding, payload);
 
@@ -148,6 +182,55 @@ impl VectorStore for QdrantGrpcVectorStore {
             .await
             .map_err(|e| AegisError::Store(format!("qdrant grpc upsert: {e}")))?;
         Ok(())
+    }
+
+    async fn search_namespace(
+        &self,
+        org_id: Uuid,
+        embedding_model: &str,
+        embedding: &[f32],
+        threshold: f32,
+        namespace: &str,
+        limit: usize,
+    ) -> Result<Vec<SemanticHit>> {
+        if namespace.is_empty() {
+            return Ok(Vec::new());
+        }
+        let collection = collection_name(org_id, embedding_model, embedding.len());
+        let response = match self
+            .client
+            .search_points(
+                SearchPointsBuilder::new(collection, embedding.to_vec(), limit as u64)
+                    .score_threshold(threshold)
+                    .filter(Filter::must([Condition::matches(
+                        NAMESPACE_KEY,
+                        namespace.to_string(),
+                    )]))
+                    .with_payload(true),
+            )
+            .await
+        {
+            Ok(response) => response,
+            // A collection that does not exist yet is an organisation with no entries, as
+            // in `search`.
+            Err(_) => return Ok(Vec::new()),
+        };
+
+        Ok(response
+            .result
+            .into_iter()
+            .filter_map(|point| {
+                let similarity = point.score;
+                let raw = point.payload.get(ENTRY_KEY).and_then(|v| v.as_str())?;
+                match serde_json::from_str::<SemanticEntry>(raw) {
+                    Ok(entry) => Some(SemanticHit { entry, similarity }),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "discarding malformed semantic cache payload");
+                        None
+                    }
+                }
+            })
+            .collect())
     }
 
     async fn drop_collection(&self, org_id: Uuid) -> Result<()> {
@@ -174,5 +257,71 @@ impl VectorStore for QdrantGrpcVectorStore {
             }
         }
         Ok(total)
+    }
+
+    /// Delete points stored before `cutoff_unix`, in every collection the organisation has.
+    ///
+    /// This backend had no implementation at all, so the default `Ok(0)` meant an
+    /// operator who opened the gRPC port silently lost the semantic tier's only expiry
+    /// story (audit A-055). Entries written before `STORED_AT_KEY` existed carry no such
+    /// field and are not matched by the range; they age out of Qdrant only when their
+    /// collection is dropped, which `SemanticCache::get`'s own lazy expiry already makes
+    /// harmless.
+    async fn purge_expired(&self, org_id: Uuid, cutoff_unix: i64) -> Result<u64> {
+        for collection in self.org_collections(org_id).await? {
+            let _ = self
+                .client
+                .delete_points(DeletePointsBuilder::new(collection).points(Filter::must([
+                    Condition::range(
+                        STORED_AT_KEY,
+                        Range {
+                            lt: Some(cutoff_unix as f64),
+                            ..Default::default()
+                        },
+                    ),
+                ])))
+                .await;
+        }
+        // Qdrant's delete does not report how many points went, as in the REST backend.
+        Ok(0)
+    }
+
+    async fn purge_expired_sweep(
+        &self,
+        cutoff_unix: i64,
+        own_orgs: &std::collections::HashSet<Uuid>,
+    ) -> Result<u64> {
+        // One listing for the whole sweep (A-055), restricted to this deployment's own
+        // tenants so a shared Qdrant is safe (see the trait's note).
+        let collections = self
+            .client
+            .list_collections()
+            .await
+            .map_err(|e| AegisError::Store(format!("qdrant grpc list: {e}")))?
+            .collections
+            .into_iter()
+            .map(|collection| collection.name)
+            .filter(|name| {
+                crate::cache::semantic::owning_org(name).is_some_and(|org| own_orgs.contains(&org))
+            });
+        for collection in collections {
+            if is_legacy_collection(&collection) {
+                let _ = self.client.delete_collection(collection).await;
+                continue;
+            }
+            let _ = self
+                .client
+                .delete_points(DeletePointsBuilder::new(collection).points(Filter::must([
+                    Condition::range(
+                        STORED_AT_KEY,
+                        Range {
+                            lt: Some(cutoff_unix as f64),
+                            ..Default::default()
+                        },
+                    ),
+                ])))
+                .await;
+        }
+        Ok(0)
     }
 }

@@ -550,20 +550,98 @@ impl NormalizedRequest {
     ///
     /// Deliberately an estimate: running a real tokenizer for every candidate model on
     /// the hot path would blow the sub-millisecond budget, and this figure is used only
-    /// for routing and pre-flight budget projection. Actual billing always uses the token
-    /// counts the provider reports. Four characters per token is the long-standing
-    /// approximation for English text and code; message framing adds a few tokens each.
+    /// for routing, context-window fitting and pre-flight budget projection. Actual billing
+    /// always uses the token counts the provider reports. Four characters per token is the
+    /// long-standing approximation for English text and code; message framing adds a few
+    /// tokens each.
+    ///
+    /// Everything a provider bills as input counts (audit A-049): assistant `tool_calls`,
+    /// Anthropic `tool_use` / `tool_result` blocks and documents (by their JSON), and
+    /// images at a flat [`IMAGE_INPUT_TOKENS`] each. The previous version counted only
+    /// `text` fields, so a tool-heavy Claude Code conversation estimated about a third of
+    /// its real size: under-reserved budgets, and routing to models whose window it did
+    /// not fit. Routing v2's profile (`engine::routing::profile::estimate_input_tokens`)
+    /// delegates here, so the router, the budget projection and compression agree.
     pub fn estimated_input_tokens(&self) -> u64 {
-        let text_tokens = self.all_text().chars().count() as u64 / 4;
-        let framing = self.messages.len() as u64 * 4;
-        let tool_tokens = self
+        let mut chars: u64 = 0;
+        let mut images: u64 = 0;
+        for m in &self.messages {
+            match &m.content {
+                Some(Content::Text(t)) => chars += t.chars().count() as u64,
+                Some(Content::Parts(parts)) => {
+                    for p in parts {
+                        let (part_chars, part_images) = estimate_part(p);
+                        chars += part_chars;
+                        images += part_images;
+                    }
+                }
+                None => {}
+            }
+            if let Some(calls) = &m.tool_calls {
+                chars += calls.to_string().chars().count() as u64;
+            }
+        }
+        let tools: u64 = self
             .tools
             .iter()
-            .map(|t| t.to_string().chars().count() as u64 / 4)
-            .sum::<u64>();
-        text_tokens + framing + tool_tokens
+            .map(|t| t.to_string().chars().count() as u64)
+            .sum();
+        (chars + tools) / 4 + self.messages.len() as u64 * 4 + images * IMAGE_INPUT_TOKENS
     }
 }
+
+/// One content part's text length and image count, without ever measuring binary.
+///
+/// A part that is neither text nor a recognised image used to be stringified whole, so an
+/// Anthropic `document` block or a `tool_result` nesting an image counted its base64 payload
+/// at a character each: a 2 MB PDF estimated about 500,000 tokens and could refuse a request
+/// on a budget projection it never deserved (review of track R, round 3). Binary is charged
+/// like an image; everything else keeps its JSON, which is what the provider actually reads.
+fn estimate_part(part: &serde_json::Value) -> (u64, u64) {
+    let kind = part.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    if kind.contains("image") || kind == "document" {
+        return (0, 1);
+    }
+    if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
+        return (text.chars().count() as u64, 0);
+    }
+    // A tool result can nest blocks of its own, including images.
+    if let Some(nested) = part.get("content").and_then(|c| c.as_array()) {
+        let mut chars = 0;
+        let mut images = 0;
+        for inner in nested {
+            let (c, i) = estimate_part(inner);
+            chars += c;
+            images += i;
+        }
+        // The wrapper's own keys (type, tool_use_id) are a handful of tokens.
+        return (chars + 32, images);
+    }
+    // tool_use input and anything else: its JSON, with any inline base64 left out of the
+    // count — `data:` URLs and `source.data` are payload, not prose.
+    let mut copy = part.clone();
+    let mut images = 0;
+    if let Some(data) = copy.pointer_mut("/source/data") {
+        if data.is_string() {
+            *data = serde_json::Value::String(String::new());
+            images += 1;
+        }
+    }
+    let text = copy.to_string();
+    let counted = match text.find("data:") {
+        Some(_) => text
+            .split("data:")
+            .next()
+            .map(|head| head.chars().count() as u64 + 32)
+            .unwrap_or(32),
+        None => text.chars().count() as u64,
+    };
+    (counted, images)
+}
+
+/// Estimated input tokens per image: roughly what a one-megapixel image costs on OpenAI and
+/// Anthropic. Used by [`NormalizedRequest::estimated_input_tokens`].
+pub const IMAGE_INPUT_TOKENS: u64 = 1_200;
 
 /// Check one tool definition: an OpenAI function (`{type, function: {name, parameters}}`)
 /// or an Anthropic custom tool (`{name, input_schema}`). Other kinds (Anthropic server
@@ -913,6 +991,9 @@ pub enum CacheOutcome {
     Miss,
     /// Caching was not attempted (non-deterministic request, or zero-retention org).
     Skipped,
+    /// The caller asked for the cache to be skipped — `Cache-Control: no-store` or
+    /// `x-aegis-cache: bypass` (LQ-022).
+    Bypass,
 }
 
 impl CacheOutcome {
@@ -923,6 +1004,7 @@ impl CacheOutcome {
             CacheOutcome::Semantic => "semantic",
             CacheOutcome::Miss => "miss",
             CacheOutcome::Skipped => "skipped",
+            CacheOutcome::Bypass => "bypass",
         }
     }
 
@@ -1042,7 +1124,120 @@ impl RoutingHint {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a049_a_pdf_or_a_nested_image_is_charged_like_an_image_not_its_base64() {
+        // A 2 MB PDF: measured as text it was ~500k tokens and could refuse a request on a
+        // budget projection it never deserved (review of track R, round 3).
+        let payload = "A".repeat(2_000_000);
+        let document = NormalizedRequest {
+            messages: vec![Message {
+                role: Role::User,
+                content: Some(Content::Parts(vec![
+                    serde_json::json!({"type": "text", "text": "Summarise this contract."}),
+                    serde_json::json!({
+                        "type": "document",
+                        "source": {"type": "base64", "media_type": "application/pdf", "data": payload}
+                    }),
+                ])),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            ..NormalizedRequest::simple("m", "")
+        };
+        let estimate = document.estimated_input_tokens();
+        // Measured as text the payload alone would be 500,000 tokens; as an image it is a
+        // flat IMAGE_INPUT_TOKENS plus the prose beside it.
+        assert!(
+            estimate < IMAGE_INPUT_TOKENS + 1_000,
+            "a PDF must not be counted character by character, got {estimate}"
+        );
+        assert!(
+            estimate >= IMAGE_INPUT_TOKENS,
+            "it still costs an image, got {estimate}"
+        );
+
+        // A tool result that nests an image: the image counts, its bytes do not.
+        let nested = NormalizedRequest {
+            messages: vec![Message {
+                role: Role::User,
+                content: Some(Content::Parts(vec![serde_json::json!({
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_1",
+                    "content": [
+                        {"type": "text", "text": "here is the screenshot"},
+                        {"type": "image", "source": {"type": "base64", "data": "B".repeat(500_000)}}
+                    ]
+                })])),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            ..NormalizedRequest::simple("m", "")
+        };
+        let nested_estimate = nested.estimated_input_tokens();
+        assert!(
+            nested_estimate < IMAGE_INPUT_TOKENS + 1_000,
+            "a nested image must not be counted as text, got {nested_estimate}"
+        );
+
+        // Prose and tool inputs still count, so the A-049 fix itself is not undone.
+        let prose = NormalizedRequest {
+            messages: vec![Message {
+                role: Role::User,
+                content: Some(Content::Parts(vec![serde_json::json!({
+                    "type": "tool_use",
+                    "id": "toolu_2",
+                    "name": "write_file",
+                    "input": {"path": "a.rs", "content": "x".repeat(4_000)}
+                })])),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            ..NormalizedRequest::simple("m", "")
+        };
+        assert!(
+            prose.estimated_input_tokens() > 900,
+            "a tool input is text the provider reads"
+        );
+    }
     use super::*;
+
+    #[test]
+    fn a049_the_input_estimate_counts_tool_calls_tool_blocks_and_images() {
+        // Before A-049 only `text` fields counted, so each of these estimated as framing
+        // alone (4 tokens per message) and a tool-heavy conversation looked tiny.
+        let framing_only = |r: &NormalizedRequest| r.messages.len() as u64 * 4;
+
+        let mut tool_call = NormalizedRequest::simple("auto", "");
+        tool_call.messages[0].role = Role::Assistant;
+        tool_call.messages[0].content = None;
+        tool_call.messages[0].tool_calls = Some(serde_json::json!([{
+            "id": "call_1", "type": "function",
+            "function": {"name": "read_file", "arguments": "x".repeat(400)}
+        }]));
+        assert!(tool_call.estimated_input_tokens() >= framing_only(&tool_call) + 100);
+
+        let mut blocks = NormalizedRequest::simple("auto", "");
+        blocks.messages[0].content = Some(Content::Parts(vec![
+            serde_json::json!({"type": "tool_use", "id": "t1", "name": "grep",
+                "input": {"pattern": "y".repeat(400)}}),
+            serde_json::json!({"type": "tool_result", "tool_use_id": "t1",
+                "content": "z".repeat(4_000)}),
+        ]));
+        assert!(blocks.estimated_input_tokens() >= framing_only(&blocks) + 1_100);
+
+        let mut image = NormalizedRequest::simple("auto", "");
+        image.messages[0].content = Some(Content::Parts(vec![serde_json::json!({
+            "type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}
+        })]));
+        assert_eq!(
+            image.estimated_input_tokens(),
+            framing_only(&image) + IMAGE_INPUT_TOKENS
+        );
+    }
 
     #[test]
     fn complexity_bands_match_the_specified_thresholds() {

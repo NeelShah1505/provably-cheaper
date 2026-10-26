@@ -915,11 +915,31 @@ impl Router {
         let mut explanation = classification.map(|c| c.explain()).unwrap_or_default();
         if let Some(c) = classification {
             if c.domain != TaskDomain::General {
-                explanation.push(format!(
-                    "task domain: {} — routing prefers {} providers for this class of work",
-                    c.domain.as_str(),
-                    c.domain.preferred_providers().join(", ")
-                ));
+                // Only providers this organisation can reach: live QA (2026-10-25) saw
+                // "routing prefers mistral, groq, google providers" for an org with OpenAI,
+                // Anthropic and Google keys only. With none of them configured the line
+                // says nothing true, so it is left out.
+                let preferred: Vec<&str> = c
+                    .domain
+                    .preferred_providers()
+                    .iter()
+                    .copied()
+                    .filter(|p| {
+                        inputs
+                            .configured_providers
+                            .as_ref()
+                            .is_none_or(|configured| {
+                                configured.contains(*p) || configured.contains("openrouter")
+                            })
+                    })
+                    .collect();
+                if !preferred.is_empty() {
+                    explanation.push(format!(
+                        "task domain: {} - routing prefers {} providers for this class of work",
+                        c.domain.as_str(),
+                        preferred.join(", ")
+                    ));
+                }
             }
         }
         if is_virtual {
@@ -964,7 +984,7 @@ impl Router {
 
 /// How close an organisation is to running out of budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BudgetPressure {
+pub(crate) enum BudgetPressure {
     /// Plenty of headroom, or no hard limit at all.
     Comfortable,
     /// Fewer than ten of this request left before the cap.
@@ -983,7 +1003,18 @@ fn budget_pressure(
     requested: &crate::metering::pricing::ModelPricing,
     request: &NormalizedRequest,
 ) -> BudgetPressure {
-    let Some(headroom) = inputs.budget_headroom_mc else {
+    budget_pressure_mc(inputs.budget_headroom_mc, requested, request)
+}
+
+/// [`budget_pressure`] over a headroom figure on its own, so routing v2 steers a near-cap
+/// request by the same judgement rather than losing it to a switch that defaults to v2
+/// (track R review round 3; `routes::pipeline_v2::Planner::budget_tier_ceiling`).
+pub(crate) fn budget_pressure_mc(
+    headroom_mc: Option<i64>,
+    requested: &crate::metering::pricing::ModelPricing,
+    request: &NormalizedRequest,
+) -> BudgetPressure {
+    let Some(headroom) = headroom_mc else {
         return BudgetPressure::Comfortable;
     };
     if headroom <= 0 {
@@ -1015,7 +1046,7 @@ fn budget_pressure(
 /// engineer investigating "why did this customer get a different model" went looking for a
 /// policy that did not exist, and the actual cause (a provider being down) never reached
 /// the usage record at all.
-fn substitution_reason(provider_up: bool) -> RoutingReason {
+pub(crate) fn substitution_reason(provider_up: bool) -> RoutingReason {
     // Only two causes reach here: the provider being down, or the plan/allowlist
     // forbidding the requested model. Both of the latter are policy-shaped — a
     // configuration decision, not an incident — so only availability gets its own reason.
@@ -1032,7 +1063,7 @@ const FORCED_SUBSTITUTION_BILLING: &str = "It is billed at the served model's ow
      with no savings claimed and no savings fee.";
 
 /// The customer-facing sentence explaining a substitution.
-fn substitution_explanation(
+pub(crate) fn substitution_explanation(
     requested: &crate::metering::pricing::ModelPricing,
     served: &crate::metering::pricing::ModelPricing,
     provider_up: bool,
@@ -1162,21 +1193,29 @@ fn refuse_unpriced_on_the_pool(
     pricing: &PricingTable,
     inputs: &RoutingInputs<'_>,
 ) -> Result<()> {
-    if !inputs.pooled_keys {
+    refuse_unpriced_model_on_the_pool(&decision.served_model, pricing, inputs.pooled_keys)
+}
+
+/// [`refuse_unpriced_on_the_pool`] for one model id: routing v2 serves an exact decision
+/// (a passthrough, a pin, an unpriced name) through the same rule (track R).
+pub(crate) fn refuse_unpriced_model_on_the_pool(
+    served_model: &str,
+    pricing: &PricingTable,
+    pooled_keys: bool,
+) -> Result<()> {
+    if !pooled_keys {
         return Ok(());
     }
-    match pricing.billing_row(&decision.served_model) {
+    match pricing.billing_row(served_model) {
         None => Err(AegisError::ModelNotAllowed(format!(
-            "model {} has no price on this platform yet, so it cannot be served on Aegis's \
-             shared provider keys; add your own key for its provider under Providers to use it",
-            decision.served_model
+            "model {served_model} has no price on this platform yet, so it cannot be served on Aegis's \
+             shared provider keys; add your own key for its provider under Providers to use it"
         ))),
         Some(row) if crate::engine::reachability::is_unpriced(row) => {
             Err(AegisError::ModelNotAllowed(format!(
-                "model {} has no verified price on this platform yet, so it cannot be served \
+                "model {served_model} has no verified price on this platform yet, so it cannot be served \
                  on Aegis's shared provider keys; add your own key for its provider under \
-                 Providers to use it",
-                decision.served_model
+                 Providers to use it"
             )))
         }
         Some(_) => Ok(()),
@@ -1336,7 +1375,7 @@ pub(crate) fn is_allowed(model_id: &str, inputs: &RoutingInputs<'_>) -> bool {
 }
 
 /// Best guess at the provider for an unpriced model, from its prefix.
-fn infer_provider(model: &str) -> String {
+pub(crate) fn infer_provider(model: &str) -> String {
     if let Some((provider, _)) = model.split_once('/') {
         return provider.to_string();
     }

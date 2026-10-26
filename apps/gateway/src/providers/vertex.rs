@@ -175,15 +175,22 @@ async fn exchange_token(http: &reqwest::Client, assertion: &str) -> Result<Cache
         })?;
 
     let status = response.status();
+    // Google rate-limits the token endpoint too, and its `Retry-After` is the only thing
+    // that knows for how long (track R review round 3).
+    let retry_after = super::retry_after_header(response.headers());
     let body = response.text().await.unwrap_or_default();
 
     if !status.is_success() {
         return Err(AegisError::Provider {
             provider: "vertex".to_string(),
             status: status.as_u16(),
-            message: format!(
-                "Google rejected the service-account assertion: {}",
-                super::extract_provider_error(&body)
+            message: super::with_retry_after(
+                format!(
+                    "Google rejected the service-account assertion: {}",
+                    super::extract_provider_error(&body)
+                ),
+                status,
+                retry_after,
             ),
         });
     }
@@ -363,13 +370,21 @@ impl Provider for VertexProvider {
         })?;
 
         let status = response.status();
+        // As in the shared `Provider::call`: honour the provider's own `Retry-After` on a
+        // 429 rather than falling back to the 2s default cooldown (track R review
+        // round 3).
+        let retry_after = super::retry_after_header(response.headers());
         let body = response.text().await.unwrap_or_default();
 
         if !status.is_success() {
             return Err(AegisError::Provider {
                 provider: "vertex".to_string(),
                 status: status.as_u16(),
-                message: super::extract_provider_error(&body),
+                message: super::with_retry_after(
+                    super::extract_provider_error(&body),
+                    status,
+                    retry_after,
+                ),
             });
         }
 

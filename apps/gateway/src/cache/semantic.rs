@@ -77,6 +77,32 @@ pub struct SemanticEntry {
     /// entries written before this field existed, which therefore never match.
     #[serde(default)]
     pub embedding_model: String,
+    /// Cache v2's context key for this entry ([`crate::cache::v2::key::context_key`]):
+    /// same system prompt, same earlier turns, same documents, images, tools and format.
+    /// A v2 semantic match is only ever looked for inside one namespace, so a paraphrase
+    /// of a question can hit while the same question about another document cannot. Empty
+    /// on legacy entries, which a namespace search therefore never returns.
+    #[serde(default)]
+    pub namespace: String,
+    /// The question that produced this entry, which cache v2's salient-token guard
+    /// compares against the asker's ([`crate::cache::v2::guard::check`]). Empty on legacy
+    /// entries.
+    #[serde(default)]
+    pub question: String,
+    /// When this entry's own life ends: `stored_at + ttl_for(task)` as `rules::decide`
+    /// set it at store time, as an absolute unix timestamp.
+    ///
+    /// Carried on the entry because the TTL belongs to the answer, not to the asker. A
+    /// semantic hit used to be judged fresh against the *asking* request's TTL, and the
+    /// exact-key back-fill then wrote that expiry into the exact tiers: two questions in
+    /// one namespace that classify differently (a 1-day FactualQa answer, a 7-day Coding
+    /// question) let a one-day answer be served for seven, re-extended by each hit up to
+    /// `rules::MAX_AGE`. That is the sliding-life defect A-011 exists about, and the brief
+    /// forbids it ("TTL from decide(), never extended on hit"). `0` on entries written
+    /// before this field existed, which fall back to the asker's TTL as before (track R
+    /// review round 3).
+    #[serde(default)]
+    pub expires_at: i64,
 }
 
 /// The identity a stored entry must match, beyond cosine similarity, to be served.
@@ -137,6 +163,20 @@ impl SemanticContext {
                 return Err(SemanticReject::SameConversation);
             }
         }
+        // The legacy tier is namespace-blind: it reads the same Qdrant collection through
+        // `VectorStore::search`, which has no namespace filter. Cache v2 is the first
+        // thing here to cache a *personal* request, and the only thing keeping one user's
+        // personal answer away from another's is the `user_scope` folded into
+        // `key::context_key` and matched by `search_namespace`. On `shadow` or `ab:N` a
+        // paraphrase can land on this arm, where every other gate passes (same embedding
+        // model, same requested model, same params digest, and `conversation` is `None` on
+        // every v2 entry) — so user A's answer was servable to user B, and the refresh
+        // below would also slide a v2 entry's `stored_at`, which A-011 exists to prevent.
+        // The legacy tier writes `namespace: String::new()` unconditionally, so this costs
+        // it nothing (track R review round 3, CLAUDE.md rule 2).
+        if !entry.namespace.is_empty() {
+            return Err(SemanticReject::NamespaceMismatch);
+        }
         Ok(())
     }
 }
@@ -151,6 +191,9 @@ pub enum SemanticReject {
     ModelMismatch,
     ParamsMismatch,
     SameConversation,
+    /// A cache v2 entry, which carries a namespace and may only be served through
+    /// `search_namespace`. The namespace-blind legacy tier must never return one.
+    NamespaceMismatch,
 }
 
 impl SemanticReject {
@@ -161,6 +204,7 @@ impl SemanticReject {
             SemanticReject::ModelMismatch => "model_mismatch",
             SemanticReject::ParamsMismatch => "params_mismatch",
             SemanticReject::SameConversation => "same_conversation",
+            SemanticReject::NamespaceMismatch => "namespace_mismatch",
         }
     }
 }
@@ -318,6 +362,32 @@ fn org_collection_prefix(org_id: Uuid) -> String {
     format!("aegis_cache_{}", org_id.simple())
 }
 
+/// Is this the pre-A-036 collection name — `aegis_cache_<org>` with no embedding-model
+/// suffix? Its vectors came from an unrecorded mix of models, so none of them is ever
+/// searched again (`collection_name` always appends a model and a dimension). The nightly
+/// sweep drops the whole collection rather than waiting for every entry to expire
+/// (audit A-055).
+pub(crate) fn is_legacy_collection(name: &str) -> bool {
+    match name.strip_prefix("aegis_cache_") {
+        Some(rest) => rest.len() == 32 && rest.chars().all(|c| c.is_ascii_hexdigit()),
+        None => false,
+    }
+}
+
+/// The organisation a collection name belongs to, if it is one of ours at all.
+///
+/// Every Aegis collection name starts `aegis_cache_<org id as 32 hex chars>`
+/// ([`org_collection_prefix`]), so this both identifies the tenant and rejects a
+/// collection that merely happens to share the prefix.
+pub(crate) fn owning_org(name: &str) -> Option<Uuid> {
+    let rest = name.strip_prefix("aegis_cache_")?;
+    let (hex, tail) = rest.split_at_checked(32)?;
+    if !(tail.is_empty() || tail.starts_with('_')) {
+        return None;
+    }
+    Uuid::parse_str(hex).ok()
+}
+
 /// Whether a collection belongs to `org_id` — one of its per-model collections, or its
 /// pre-A-036 one. Org ids are fixed-width hex, so one organisation's prefix can never be
 /// the start of another organisation's collection name.
@@ -349,6 +419,24 @@ pub trait VectorStore: Send + Sync {
         threshold: f32,
     ) -> Result<Option<SemanticHit>>;
 
+    /// Up to `limit` nearest neighbours at or above `threshold`, best first, restricted to
+    /// one cache v2 namespace ([`SemanticEntry::namespace`]).
+    ///
+    /// Cache v2 needs several candidates, not one: the nearest neighbour may fail the
+    /// salient-token guard while the second passes it, and the single-best `search` would
+    /// turn that into a miss. An entry with no namespace is never returned, and an empty
+    /// `namespace` matches nothing — a request whose context is unknown must not see
+    /// everyone else's answers.
+    async fn search_namespace(
+        &self,
+        org_id: Uuid,
+        embedding_model: &str,
+        embedding: &[f32],
+        threshold: f32,
+        namespace: &str,
+        limit: usize,
+    ) -> Result<Vec<SemanticHit>>;
+
     /// Store an entry in the collection of the model that embedded it
     /// (`entry.embedding_model`) at this embedding's dimension, so a vector can only ever
     /// land among vectors from its own space.
@@ -359,6 +447,30 @@ pub trait VectorStore: Send + Sync {
 
     /// Number of stored vectors for an organisation, across all of its collections.
     async fn count(&self, org_id: Uuid) -> Result<usize>;
+
+    /// Physically delete entries stored before `cutoff_unix` in every collection
+    /// belonging to one of `own_orgs`, and drop any pre-A-036 collection of theirs
+    /// outright (audit A-055).
+    ///
+    /// One sweep, not one call per organisation: `purge_expired` has to list Qdrant's
+    /// collections to find an organisation's, and the nightly job ran it once per tenant,
+    /// so the listing cost grew with the customer count for no reason. Entry expiry does
+    /// not depend on which organisation an entry belongs to, so one pass over the
+    /// collections does the whole job. Returns entries removed where the backend can
+    /// report it; best-effort by design, like `purge_expired`.
+    ///
+    /// `own_orgs` is what keeps that one pass safe on a **shared Qdrant**, which is a
+    /// supported self-hosted shape: filtering on the `aegis_cache_` prefix alone, as the
+    /// first cut of this sweep did, let whichever deployment ran its nightly job first
+    /// range-delete another deployment's points at its own `semantic_cache_ttl` and drop
+    /// another deployment's pre-A-036 collections outright. The replaced per-org loop was
+    /// accidentally safe because it only ever named a known org's collections (track R
+    /// review round 3).
+    async fn purge_expired_sweep(
+        &self,
+        cutoff_unix: i64,
+        own_orgs: &std::collections::HashSet<Uuid>,
+    ) -> Result<u64>;
 
     /// Physically delete entries stored before `cutoff_unix`, in every collection the
     /// organisation has — the pre-A-036 one included, whose entries are never read again
@@ -417,6 +529,36 @@ impl VectorStore for MemoryVectorStore {
         }))
     }
 
+    async fn search_namespace(
+        &self,
+        org_id: Uuid,
+        embedding_model: &str,
+        embedding: &[f32],
+        threshold: f32,
+        namespace: &str,
+        limit: usize,
+    ) -> Result<Vec<SemanticHit>> {
+        if namespace.is_empty() {
+            return Ok(Vec::new());
+        }
+        let name = collection_name(org_id, embedding_model, embedding.len());
+        let Some(collection) = self.collections.get(&name) else {
+            return Ok(Vec::new());
+        };
+        let mut hits: Vec<SemanticHit> = collection
+            .iter()
+            .filter(|(_, entry)| entry.namespace == namespace)
+            .map(|(vector, entry)| SemanticHit {
+                similarity: cosine_similarity(vector, embedding),
+                entry: entry.clone(),
+            })
+            .filter(|hit| hit.similarity >= threshold)
+            .collect();
+        hits.sort_by(|a, b| b.similarity.total_cmp(&a.similarity));
+        hits.truncate(limit);
+        Ok(hits)
+    }
+
     async fn upsert(&self, org_id: Uuid, embedding: Embedding, entry: SemanticEntry) -> Result<()> {
         let name = collection_name(org_id, &entry.embedding_model, embedding.len());
         let mut collection = self.collections.entry(name).or_default();
@@ -457,12 +599,45 @@ impl VectorStore for MemoryVectorStore {
         }
         Ok(removed)
     }
+
+    async fn purge_expired_sweep(
+        &self,
+        cutoff_unix: i64,
+        own_orgs: &std::collections::HashSet<Uuid>,
+    ) -> Result<u64> {
+        let ours = |name: &str| owning_org(name).is_some_and(|org| own_orgs.contains(&org));
+        let mut removed = 0u64;
+        let legacy: Vec<String> = self
+            .collections
+            .iter()
+            .map(|c| c.key().clone())
+            .filter(|name| is_legacy_collection(name) && ours(name))
+            .collect();
+        for name in legacy {
+            if let Some((_, entries)) = self.collections.remove(&name) {
+                removed += entries.len() as u64;
+            }
+        }
+        for mut collection in self.collections.iter_mut() {
+            if !ours(collection.key()) {
+                continue;
+            }
+            let before = collection.len();
+            collection.retain(|(_, entry)| entry.stored_at >= cutoff_unix);
+            removed += (before - collection.len()) as u64;
+        }
+        Ok(removed)
+    }
 }
 
 /// Qdrant-backed vector store.
 pub struct QdrantVectorStore {
     base_url: String,
     http: reqwest::Client,
+    /// Collections whose `namespace` payload index this process has already created, so
+    /// the idempotent index call costs one round trip per collection per process rather
+    /// than one per write.
+    indexed: dashmap::DashSet<String>,
 }
 
 impl QdrantVectorStore {
@@ -471,6 +646,7 @@ impl QdrantVectorStore {
         QdrantVectorStore {
             base_url: base_url.into(),
             http,
+            indexed: dashmap::DashSet::new(),
         }
     }
 
@@ -499,6 +675,78 @@ impl QdrantVectorStore {
             .await
             .map_err(|e| AegisError::Store(format!("qdrant decode: {e}")))?;
         Ok(org_collections_in(&listing, org_id))
+    }
+
+    /// Every `aegis_cache_*` collection, whoever owns it: the nightly sweep's single
+    /// listing (audit A-055).
+    async fn all_aegis_collections(&self) -> Result<Vec<String>> {
+        let response = self
+            .http
+            .get(self.url("/collections"))
+            .send()
+            .await
+            .map_err(|e| AegisError::Store(format!("qdrant list: {e}")))?;
+        if !response.status().is_success() {
+            return Err(AegisError::Store(format!(
+                "qdrant list returned {}",
+                response.status()
+            )));
+        }
+        let listing: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| AegisError::Store(format!("qdrant decode: {e}")))?;
+        Ok(listing
+            .pointer("/result/collections")
+            .and_then(|collections| collections.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|collection| collection.get("name").and_then(|name| name.as_str()))
+            .filter(|name| name.starts_with("aegis_cache_"))
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// Index the `namespace` payload field as a keyword, so cache v2's namespace filter is
+    /// an index lookup rather than a scan of the organisation's whole collection. Called
+    /// on every write and idempotent: Qdrant treats an existing index as a conflict, which
+    /// is as good as success here.
+    ///
+    /// The collection is remembered only *after* a response arrives. It used to be
+    /// inserted into `indexed` before the PUT, with the result discarded, so a Qdrant that
+    /// was briefly unreachable on the first write to a new collection left that replica
+    /// believing the index existed for the rest of the process's life. Correctness was
+    /// unaffected (Qdrant filters without an index) — it was a silent latency cliff, every
+    /// v2 semantic search scanning the organisation's whole collection (track R review
+    /// round 3).
+    async fn ensure_namespace_index(&self, collection: &str) {
+        if self.indexed.contains(collection) {
+            return;
+        }
+        let response = self
+            .http
+            .put(self.url(&format!("/collections/{collection}/index")))
+            .json(&serde_json::json!({
+                "field_name": "namespace", "field_schema": "keyword"
+            }))
+            .send()
+            .await;
+        match response {
+            // 409 included: an index that already exists is the state we wanted.
+            Ok(r) if r.status().is_success() || r.status() == reqwest::StatusCode::CONFLICT => {
+                self.indexed.insert(collection.to_string());
+            }
+            Ok(r) => tracing::debug!(
+                collection,
+                status = %r.status(),
+                "namespace payload index not created; retrying on the next write"
+            ),
+            Err(e) => tracing::debug!(
+                collection,
+                error = %e,
+                "namespace payload index not created; retrying on the next write"
+            ),
+        }
     }
 }
 
@@ -573,6 +821,72 @@ impl VectorStore for QdrantVectorStore {
         }
     }
 
+    async fn search_namespace(
+        &self,
+        org_id: Uuid,
+        embedding_model: &str,
+        embedding: &[f32],
+        threshold: f32,
+        namespace: &str,
+        limit: usize,
+    ) -> Result<Vec<SemanticHit>> {
+        if namespace.is_empty() {
+            return Ok(Vec::new());
+        }
+        let collection = collection_name(org_id, embedding_model, embedding.len());
+        // The namespace is a keyword payload filter, indexed on first write
+        // (`ensure_namespace_index`), so Qdrant narrows to one context before scoring
+        // rather than after.
+        let body = serde_json::json!({
+            "vector": embedding,
+            "limit": limit,
+            "score_threshold": threshold,
+            "with_payload": true,
+            "filter": {"must": [{"key": "namespace", "match": {"value": namespace}}]},
+        });
+
+        let response = self
+            .http
+            .post(self.url(&format!("/collections/{collection}/points/search")))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| AegisError::Store(format!("qdrant search: {e}")))?;
+
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        if !response.status().is_success() {
+            return Err(AegisError::Store(format!(
+                "qdrant search returned {}",
+                response.status()
+            )));
+        }
+
+        let json: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| AegisError::Store(format!("qdrant decode: {e}")))?;
+
+        Ok(json
+            .pointer("/result")
+            .and_then(|r| r.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|point| {
+                let similarity = point.get("score").and_then(|s| s.as_f64())? as f32;
+                let payload = point.get("payload")?;
+                match serde_json::from_value::<SemanticEntry>(payload.clone()) {
+                    Ok(entry) => Some(SemanticHit { entry, similarity }),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "discarding malformed semantic cache payload");
+                        None
+                    }
+                }
+            })
+            .collect())
+    }
+
     async fn upsert(&self, org_id: Uuid, embedding: Embedding, entry: SemanticEntry) -> Result<()> {
         let collection = collection_name(org_id, &entry.embedding_model, embedding.len());
         // Create on first write; Qdrant treats an existing collection as a conflict,
@@ -586,6 +900,7 @@ impl VectorStore for QdrantVectorStore {
             }))
             .send()
             .await;
+        self.ensure_namespace_index(&collection).await;
 
         let body = serde_json::json!({
             "points": [{
@@ -614,11 +929,27 @@ impl VectorStore for QdrantVectorStore {
 
     async fn drop_collection(&self, org_id: Uuid) -> Result<()> {
         for collection in self.org_collections(org_id).await? {
-            self.http
+            let response = self
+                .http
                 .delete(self.url(&format!("/collections/{collection}")))
                 .send()
                 .await
                 .map_err(|e| AegisError::Store(format!("qdrant drop: {e}")))?;
+            // `reqwest` answers `Ok` for a 500 too, so ignoring the status reported a
+            // vector-tier purge that did not happen: `purge_org` set `vectors_dropped`,
+            // `failed_tiers` stayed empty, the route answered 200 and the audit row said
+            // `complete: true` while the questions and answers were still in Qdrant — in
+            // the one tier that stores them as plaintext. Checked the way `purge_expired`
+            // checks it, so a failure reaches `failed_tiers` and the operator is told to
+            // retry (track R review round 3, A-033).
+            if !response.status().is_success()
+                && response.status() != reqwest::StatusCode::NOT_FOUND
+            {
+                return Err(AegisError::Store(format!(
+                    "qdrant drop returned {}",
+                    response.status()
+                )));
+            }
         }
         Ok(())
     }
@@ -676,6 +1007,47 @@ impl VectorStore for QdrantVectorStore {
             }
         }
         // Qdrant's delete endpoint does not report the number removed.
+        Ok(0)
+    }
+
+    async fn purge_expired_sweep(
+        &self,
+        cutoff_unix: i64,
+        own_orgs: &std::collections::HashSet<Uuid>,
+    ) -> Result<u64> {
+        // One listing for the whole sweep (A-055), restricted to this deployment's own
+        // tenants so a shared Qdrant is safe (see the trait's note).
+        for collection in self.all_aegis_collections().await? {
+            if !owning_org(&collection).is_some_and(|org| own_orgs.contains(&org)) {
+                continue;
+            }
+            if is_legacy_collection(&collection) {
+                let _ = self
+                    .http
+                    .delete(self.url(&format!("/collections/{collection}")))
+                    .send()
+                    .await;
+                continue;
+            }
+            let response = self
+                .http
+                .post(self.url(&format!("/collections/{collection}/points/delete")))
+                .json(&serde_json::json!({
+                    "filter": {"must": [{"key": "stored_at", "range": {"lt": cutoff_unix}}]}
+                }))
+                .send()
+                .await
+                .map_err(|e| AegisError::Store(format!("qdrant purge: {e}")))?;
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                continue;
+            }
+            if !response.status().is_success() {
+                return Err(AegisError::Store(format!(
+                    "qdrant purge returned {}",
+                    response.status()
+                )));
+            }
+        }
         Ok(0)
     }
 }
@@ -781,6 +1153,13 @@ impl<'a> SemanticCache<'a> {
             return Ok(false);
         }
         let entry = SemanticEntry {
+            // The legacy semantic tier has no notion of a cache v2 namespace or a stored
+            // question, so its entries are never returned by a namespace search.
+            namespace: String::new(),
+            question: String::new(),
+            // The legacy tier has no per-task TTL either: it expires on the collection's
+            // own `semantic_cache_ttl`, as it always has.
+            expires_at: 0,
             id: Uuid::new_v4(),
             response: response.clone(),
             served_model: served_model.to_string(),
@@ -1445,6 +1824,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_namespace_blind_legacy_tier_never_returns_a_cache_v2_entry() {
+        // Track R review round 3, CLAUDE.md rule 2: cache v2 is the first thing here to
+        // cache a personal request, and a user scope folded into `key::context_key` is all
+        // that keeps one user's personal answer away from another's. The legacy tier reads
+        // the same collection through `VectorStore::search`, which has no namespace
+        // filter, so on `shadow` or `ab:N` user B's paraphrase could be served user A's
+        // answer — and the sliding refresh would reset a v2 entry's `stored_at`, which
+        // A-011 forbids.
+        let store = MemoryVectorStore::new();
+        let cache = SemanticCache::new(&store, DEFAULT_SIMILARITY_THRESHOLD);
+        let context = context_for("openai/gpt-4o", Some(0.0));
+        // A v2-shaped entry: identical on every legacy gate, and scoped to one user.
+        let stored_at = chrono::Utc::now().timestamp();
+        let v2_entry = SemanticEntry {
+            namespace: "org:1:epoch:0:user:key:A".into(),
+            question: "what does HTTP 409 mean".into(),
+            expires_at: stored_at + 86_400,
+            id: Uuid::new_v4(),
+            response: response("user A's personal answer"),
+            served_model: "openai/gpt-4o".into(),
+            stored_at,
+            requested_model: context.requested_model.clone(),
+            params_digest: context.params_digest.clone(),
+            conversation: None,
+            embedding_model: TEST_EMBEDDING_MODEL.into(),
+        };
+        store
+            .upsert(org(), vec![1.0, 0.0, 0.0], v2_entry.clone())
+            .await
+            .unwrap();
+
+        assert!(
+            cache
+                .get(&[1.0, 0.0, 0.0], org(), false, &context, TEST_TTL)
+                .await
+                .unwrap()
+                .is_none(),
+            "the legacy tier must not reach a namespaced entry"
+        );
+        // And the refresh did not slide it (A-011).
+        let found = store
+            .search(org(), TEST_EMBEDDING_MODEL, &[1.0, 0.0, 0.0], 0.0)
+            .await
+            .unwrap()
+            .expect("the entry is still stored");
+        assert_eq!(found.entry.stored_at, stored_at);
+
+        // The same entry without a namespace is a legacy entry and does hit, proving the
+        // miss above was this guard's.
+        let mut legacy = v2_entry;
+        legacy.namespace = String::new();
+        store
+            .upsert(org(), vec![1.0, 0.0, 0.0], legacy)
+            .await
+            .unwrap();
+        assert!(cache
+            .get(&[1.0, 0.0, 0.0], org(), false, &context, TEST_TTL)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
     async fn a_repeat_inside_the_same_conversation_is_suppressed() {
         let store = MemoryVectorStore::new();
         let cache = SemanticCache::new(&store, DEFAULT_SIMILARITY_THRESHOLD);
@@ -1499,6 +1941,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_nightly_sweep_only_touches_this_deployments_own_organisations() {
+        // Track R review round 3: the sweep filtered on the `aegis_cache_` prefix alone,
+        // so on a Qdrant shared between two Aegis deployments (a supported self-hosted
+        // shape) whichever ran its nightly job first range-deleted the *other*
+        // deployment's points at its own TTL, and dropped its pre-A-036 collections
+        // outright. The per-org loop it replaced was accidentally safe because it only
+        // ever named a known org's collections.
+        let store = MemoryVectorStore::new();
+        let ours = Uuid::new_v4();
+        let theirs = Uuid::new_v4();
+        let stale = chrono::Utc::now().timestamp() - 90 * 86_400;
+        let entry = |org: Uuid| SemanticEntry {
+            namespace: String::new(),
+            question: String::new(),
+            expires_at: 0,
+            id: Uuid::new_v4(),
+            response: response("old"),
+            served_model: "m".into(),
+            stored_at: stale,
+            requested_model: format!("{org}"),
+            params_digest: String::new(),
+            conversation: None,
+            embedding_model: TEST_EMBEDDING_MODEL.into(),
+        };
+        for org in [ours, theirs] {
+            store
+                .upsert(org, vec![1.0, 0.0, 0.0], entry(org))
+                .await
+                .unwrap();
+        }
+
+        let own_orgs = std::collections::HashSet::from([ours]);
+        let removed = store
+            .purge_expired_sweep(chrono::Utc::now().timestamp(), &own_orgs)
+            .await
+            .unwrap();
+        assert_eq!(removed, 1, "only our own expired entry went");
+        assert_eq!(store.count(ours).await.unwrap(), 0);
+        assert_eq!(
+            store.count(theirs).await.unwrap(),
+            1,
+            "another deployment's entries are not this sweep's to delete"
+        );
+    }
+
+    #[test]
+    fn a_collection_name_identifies_the_organisation_that_owns_it() {
+        let org = Uuid::new_v4();
+        assert_eq!(owning_org(&org_collection_prefix(org)), Some(org));
+        assert_eq!(
+            owning_org(&collection_name(org, TEST_EMBEDDING_MODEL, 384)),
+            Some(org)
+        );
+        // Not ours, however much it looks like it.
+        assert_eq!(owning_org("aegis_cache_not_a_uuid_at_all_really"), None);
+        assert_eq!(owning_org("other_product_cache_abc"), None);
+        // A longer hex run is a different name, not this org's with a suffix.
+        assert_eq!(
+            owning_org(&format!("{}deadbeef", org_collection_prefix(org))),
+            None
+        );
+    }
+
+    #[tokio::test]
     async fn a_legacy_entry_without_identity_never_matches() {
         // Entries written before the guard fields existed deserialize with empty
         // model/params. They can never equal a real context, so they age out unserved
@@ -1507,6 +2013,9 @@ mod tests {
         // collection boundary.)
         let store = MemoryVectorStore::new();
         let legacy = SemanticEntry {
+            namespace: String::new(),
+            question: String::new(),
+            expires_at: 0,
             id: Uuid::new_v4(),
             response: response("old world"),
             served_model: "m".into(),
@@ -1660,6 +2169,9 @@ mod tests {
         let context = context_embedded_by("openai/text-embedding-3-small");
         let now = chrono::Utc::now().timestamp();
         let entry = |embedding_model: &str| SemanticEntry {
+            namespace: String::new(),
+            question: String::new(),
+            expires_at: 0,
             id: Uuid::new_v4(),
             response: response("x"),
             served_model: "m".into(),
@@ -1706,6 +2218,9 @@ mod tests {
             vec![(
                 vec![1.0, 0.0],
                 SemanticEntry {
+                    namespace: String::new(),
+                    question: String::new(),
+                    expires_at: 0,
                     id: Uuid::new_v4(),
                     response: response("old world"),
                     served_model: "m".into(),

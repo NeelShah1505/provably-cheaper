@@ -729,6 +729,7 @@ async fn run_probes(
                 probe.request.clone(),
                 RoutingHint::Auto,
                 None,
+                aegis_gateway::cache::v2::CacheControl::default(),
             )
             .await
             {

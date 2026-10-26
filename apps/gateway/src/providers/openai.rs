@@ -441,6 +441,7 @@ pub async fn open_stream(
 
     let status = response.status();
     if !status.is_success() {
+        let retry_after = super::retry_after_header(response.headers());
         // No short whole-request timeout bounds this read any more, so it gets the same
         // allowance as any other silence on a stream. A provider that sends an error
         // status and then stalls must not hold the attempt open for the full ceiling.
@@ -452,7 +453,11 @@ pub async fn open_stream(
         return Err(AegisError::Provider {
             provider: provider_id.to_string(),
             status: status.as_u16(),
-            message: super::extract_provider_error(&body),
+            message: super::with_retry_after(
+                super::extract_provider_error(&body),
+                status,
+                retry_after,
+            ),
         });
     }
 

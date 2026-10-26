@@ -6441,9 +6441,21 @@ async fn lq004_a_substitution_forced_by_a_credential_gap_or_an_outage_claims_no_
     let gap_served = pq_header(&headers, "x-aegis-model").to_string();
     assert_ne!(gap_served, "anthropic/claude-fable-5-1");
 
-    // An outage: Anthropic's circuit is open (the circuit is global).
+    // An outage: Anthropic's circuit is open — in the process-wide breaker the legacy
+    // router reads, and in routing v2's per-credential one for this organisation's own key
+    // (`engine::routing::health`), which is the book v2 decides a named model on since
+    // another tenant's incident must not substitute this tenant's (A-018, track R review
+    // round 1).
     for _ in 0..aegis_gateway::engine::fallback::FAILURE_THRESHOLD {
         state.health.record_failure("anthropic");
+    }
+    for _ in 0..5 {
+        state.routing_v2.health.record(
+            "anthropic",
+            &scope,
+            aegis_gateway::engine::routing::health::CallOutcome::ProviderError,
+            std::time::Instant::now(),
+        );
     }
     let (status, headers) = send("anthropic/claude-sonnet-4-6").await;
     assert_eq!(status, StatusCode::OK);
@@ -7149,6 +7161,107 @@ async fn pq015_an_unpriced_model_is_refused_on_the_pooled_keys_and_passed_throug
     cleanup(&pool, &byok).await;
 }
 
+#[tokio::test]
+async fn pq015_a_named_unverified_model_is_refused_on_the_pooled_keys_by_routing_v2() {
+    let Some(pool) = common::test_pool().await else {
+        return skip("pq015_a_named_unverified_model_is_refused_on_the_pooled_keys_by_routing_v2");
+    };
+    // Track R review round 1: routing v2's named-model passthrough
+    // (`pipeline_v2::named_model_route`) skipped `refuse_unpriced_model_on_the_pool`,
+    // which the `Directive::Exact` branch and the legacy router both apply. A row whose
+    // price is a placeholder (`UNVERIFIED`, `LEGACY_DISCOVERED`) *is* loaded, unlike a
+    // "discovered, unpriced" one, so `pricing.get` found it, `servable` was true with
+    // `Unpriced` among the reasons, and the request was dispatched on Aegis's own key and
+    // metered at $0 — the hole the release 2a guard exists to close.
+    let catalogue_lock = pq_catalogue_write_lock(&pool).await;
+    let unique = &uuid::Uuid::new_v4().simple().to_string()[..10];
+    let unverified = format!("mock/unverified-{unique}");
+    sqlx::query(
+        "INSERT INTO model_pricing
+            (model_id, provider, display_name, tier, input_cost_per_mtok_mc,
+             output_cost_per_mtok_mc, context_window, is_active, source)
+         VALUES ($1, 'mock', 'MOCK (unverified)', 'mid', 2500000, 10000000, 128000, true, $2)",
+    )
+    .bind(&unverified)
+    .bind(format!(
+        "listed 2026-10-20 — {}",
+        aegis_gateway::metering::pricing::UNVERIFIED
+    ))
+    .execute(&pool)
+    .await
+    .expect("an unverified row");
+
+    let mock = Arc::new(aegis_gateway::providers::mock::MockProvider::returning(
+        "ok",
+    ));
+    let mut registry = aegis_gateway::providers::ProviderRegistry::with_builtins();
+    registry.register(mock.clone());
+    let state = AppState {
+        providers: Arc::new(registry),
+        ..streaming_state(pool.clone(), |config| {
+            config
+                .shared_provider_keys
+                .insert("mock".into(), vec!["pooled-mock-key".into()]);
+        })
+    };
+    aegis_gateway::workers::pricing_refresh::refresh_once(&state)
+        .await
+        .expect("refresh");
+    let row = state
+        .pricing()
+        .get(&unverified)
+        .expect("the unverified row is loaded, so the planner can see it")
+        .clone();
+    assert!(aegis_gateway::engine::reachability::is_unpriced(&row));
+
+    // A pooled-keys org naming it: refused, with nothing dispatched and no usage record.
+    let pooled = create_org(&pool, "r-pooled-unverified").await;
+    let (pooled_key, _) = create_key(&pool, &pooled, "r-pooled-unverified").await;
+    let (status, _, body) = pq_send(
+        &state,
+        &pooled_key,
+        "/v1/chat/completions",
+        serde_json::json!({"model": unverified, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body.to_string()
+            .contains("no verified price on this platform"),
+        "{body}"
+    );
+    assert_eq!(mock.call_count(), 0, "nothing reached the pooled provider");
+
+    // Its own key for the provider: passed through as named, as the legacy router does.
+    let (byok, byok_key) = org_with_byok_provider_endpoint(
+        &pool,
+        &state,
+        "r-byok-unverified",
+        "mock",
+        "http://mock.invalid",
+    )
+    .await;
+    let (status, headers, body) = pq_send(
+        &state,
+        &byok_key,
+        "/v1/chat/completions",
+        serde_json::json!({"model": unverified, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(pq_header(&headers, "x-aegis-model"), unverified);
+    assert_eq!(mock.call_count(), 1);
+
+    sqlx::query("DELETE FROM model_pricing WHERE model_id = $1")
+        .bind(&unverified)
+        .execute(&pool)
+        .await
+        .unwrap();
+    drop(catalogue_lock);
+    cleanup(&pool, &pooled).await;
+    cleanup(&pool, &byok).await;
+}
+
 // ---------------------------------------------------------------------------------------
 // Reachability, track Q review round 3 fix: on the shared `pool` scope no tenant can place
 // a mark for another. Only HTTP 404/410 opening with the provider's own not-found sentence
@@ -7664,6 +7777,318 @@ async fn lq004_a_listing_longer_than_any_real_one_is_neither_recorded_nor_refres
         .execute(&pool)
         .await
         .unwrap();
+    cleanup(&pool, &fixture).await;
+}
+
+/// A-033: turning zero retention on, and `POST /api/cache/purge`, must remove the content
+/// from every tier — not only from Redis, which is all the switch used to clear.
+#[tokio::test]
+async fn a033_purging_and_zero_retention_clear_every_cache_tier() {
+    let Some((state, pool)) = setup().await else {
+        return skip("a033_purging_and_zero_retention_clear_every_cache_tier");
+    };
+    let fixture = common::create_org_on_plan(&pool, "a033-purge", "pro").await;
+    let headers = owner_session(&pool, &fixture).await;
+
+    // One durable row and one hot entry for this organisation, as a served answer leaves.
+    let response = aegis_gateway::types::NormalizedResponse {
+        id: "r".into(),
+        model: "openai/gpt-4o-mini".into(),
+        content: "Canberra.".into(),
+        finish_reason: Some("stop".into()),
+        tool_calls: None,
+        usage: aegis_gateway::types::TokenUsage {
+            input_tokens: 5,
+            output_tokens: 5,
+            ..Default::default()
+        },
+        raw: None,
+    };
+    let seed = |state: &AppState| {
+        let state = state.clone();
+        let response = response.clone();
+        async move {
+            let fingerprint = aegis_gateway::cache::fingerprint::Fingerprint::v2("a033");
+            aegis_gateway::cache::durable::DurableCache::new(
+                state.db.as_ref().unwrap(),
+                state.config.master_keys(),
+                7,
+            )
+            .promote(
+                fingerprint.as_str(),
+                fixture.org_id,
+                false,
+                &response,
+                "openai/gpt-4o-mini",
+            )
+            .await
+            .expect("durable write");
+            aegis_gateway::cache::exact::ExactCache::new(
+                state.store.as_ref(),
+                Duration::from_secs(300),
+            )
+            .put_by_fingerprint(
+                &fingerprint,
+                fixture.org_id,
+                false,
+                &response,
+                "openai/gpt-4o-mini",
+            )
+            .await
+            .expect("redis write");
+            fingerprint
+        }
+    };
+    let durable = |state: &AppState, fingerprint: String| {
+        let state = state.clone();
+        async move {
+            aegis_gateway::cache::durable::DurableCache::new(
+                state.db.as_ref().unwrap(),
+                state.config.master_keys(),
+                7,
+            )
+            .get(&fingerprint, fixture.org_id, false)
+            .await
+            .expect("durable read")
+        }
+    };
+
+    let fingerprint = seed(&state).await;
+    assert!(
+        durable(&state, fingerprint.as_str().to_string())
+            .await
+            .is_some(),
+        "the fixture seeded a durable row"
+    );
+
+    let purge = management::purge_cache(State(state.clone()), headers.clone()).await;
+    assert_eq!(purge.status(), StatusCode::OK);
+    let purged = body_json(purge).await;
+    assert_eq!(purged["epoch"], 1, "the epoch moved");
+    assert!(purged["durable_rows"].as_u64().unwrap() >= 1);
+    assert!(
+        durable(&state, fingerprint.as_str().to_string())
+            .await
+            .is_none(),
+        "the durable row is gone, not merely unaddressable"
+    );
+    assert!(
+        aegis_gateway::cache::exact::ExactCache::new(
+            state.store.as_ref(),
+            Duration::from_secs(300)
+        )
+        .get_by_fingerprint(&fingerprint, fixture.org_id, false)
+        .await
+        .expect("redis read")
+        .is_none(),
+        "the Redis entry is gone"
+    );
+
+    // And the same when zero retention is switched on, which used to clear Redis only.
+    let fingerprint = seed(&state).await;
+    let response = management::update_org(
+        State(state.clone()),
+        headers.clone(),
+        Json(serde_json::from_value(serde_json::json!({ "zero_retention": true })).unwrap()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        durable(&state, fingerprint.as_str().to_string())
+            .await
+            .is_none(),
+        "zero retention must not leave an encrypted durable row behind (A-033)"
+    );
+
+    cleanup(&pool, &fixture).await;
+}
+
+/// A-033: a semantic store that refuses the drop is reported, through the router, as a
+/// partial purge — 207 with `failed_tiers == ["semantic"]` and the epoch moved anyway.
+///
+/// Track R review round 4: `QdrantVectorStore::drop_collection` checks the HTTP status so a
+/// refused purge reaches `failed_tiers`, and the unit path was covered, but the shape the
+/// dashboard and an operator actually read was never exercised end to end. The epoch
+/// assertion is the other half of the contract: a drop that failed must still invalidate
+/// every key, or a partial purge would leave the old answers servable as well as stored.
+#[tokio::test]
+async fn a033_a_semantic_store_that_refuses_the_drop_is_reported_as_a_partial_purge() {
+    let Some((state, pool)) = setup().await else {
+        return skip("a033_a_semantic_store_that_refuses_the_drop_is_reported_as_a_partial_purge");
+    };
+    let state = AppState {
+        semantic_store: Arc::new(common::UndroppableVectorStore::new()),
+        ..state
+    };
+    let fixture = common::create_org_on_plan(&pool, "a033-partial-purge", "pro").await;
+    let headers = owner_session(&pool, &fixture).await;
+
+    let before = aegis_gateway::cache::v2::engine::read_epoch(&state, fixture.org_id).await;
+    let purge = management::purge_cache(State(state.clone()), headers).await;
+    assert_eq!(
+        purge.status(),
+        StatusCode::MULTI_STATUS,
+        "a tier whose content survived is a partial purge, not a success"
+    );
+    let purged = body_json(purge).await;
+    assert_eq!(
+        purged["failed_tiers"],
+        serde_json::json!(["semantic"]),
+        "{purged}"
+    );
+    assert_eq!(
+        purged["vectors_dropped"],
+        serde_json::json!(false),
+        "{purged}"
+    );
+    let after = aegis_gateway::cache::v2::engine::read_epoch(&state, fixture.org_id).await;
+    assert_ne!(
+        after, before,
+        "the epoch still moved, so nothing stored is addressable: {purged}"
+    );
+
+    cleanup(&pool, &fixture).await;
+}
+
+/// A-033 / track R review round 5: enabling zero retention while a cache tier refuses the
+/// purge returns 503 from inside the handler, *after* `repo::update_org_settings` has
+/// already committed the setting — and the early return used to skip the
+/// `org.settings_updated` audit row entirely. The retention change landed with no record of
+/// who turned it on or when, in the one handler whose own comment says "retention toggles
+/// are exactly the changes an auditor asks about", and precisely in the incident where the
+/// record matters most.
+#[tokio::test]
+async fn a033_zero_retention_is_audited_even_when_the_purge_could_not_finish() {
+    let Some((state, pool)) = setup().await else {
+        return skip("a033_zero_retention_is_audited_even_when_the_purge_could_not_finish");
+    };
+    let state = AppState {
+        semantic_store: Arc::new(common::UndroppableVectorStore::new()),
+        ..state
+    };
+    let fixture = common::create_org_on_plan(&pool, "a033-audit-partial", "pro").await;
+    let headers = owner_session(&pool, &fixture).await;
+
+    let response = management::update_org(
+        State(state.clone()),
+        headers,
+        Json(serde_json::from_value(serde_json::json!({ "zero_retention": true })).unwrap()),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a purge that left content behind is still not a success"
+    );
+
+    let audit = repo::list_audit_logs(&pool, fixture.org_id, 100, 0)
+        .await
+        .expect("the audit log reads back");
+    let entry = audit
+        .iter()
+        .find(|e| e.action == "org.settings_updated")
+        .expect("the committed retention change is recorded whatever the purge did");
+    assert_eq!(
+        entry.user_id,
+        Some(fixture.user_id),
+        "the actor is recorded"
+    );
+    let metadata = entry.metadata.clone().unwrap_or_default();
+    assert_eq!(
+        metadata["zero_retention"],
+        serde_json::json!(true),
+        "{metadata}"
+    );
+    assert_eq!(
+        metadata["purge_failed_tiers"],
+        serde_json::json!(["semantic"]),
+        "and the row says what the purge could not remove: {metadata}"
+    );
+
+    cleanup(&pool, &fixture).await;
+}
+
+/// LQ-022: only an owner or admin may purge an organisation's cache. A gateway API key is
+/// not a dashboard session, and no session at all is not an owner.
+#[tokio::test]
+async fn lq022_purging_a_cache_needs_an_owner_session() {
+    let Some((state, pool)) = setup().await else {
+        return skip("lq022_purging_a_cache_needs_an_owner_session");
+    };
+    let fixture = common::create_org_on_plan(&pool, "lq022-purge", "pro").await;
+
+    let response = management::purge_cache(State(state.clone()), HeaderMap::new()).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let (token, _) = create_key(&pool, &fixture, "purge-key").await;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::AUTHORIZATION,
+        axum::http::HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+    );
+    let response = management::purge_cache(State(state.clone()), headers).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::FORBIDDEN,
+        "an inference key authenticates but cannot administer an organisation"
+    );
+
+    // The realistic privilege escalation for a destructive org-wide route: a logged-in
+    // member of the same organisation. `require_writer` is what refuses them, and until
+    // now nothing pinned it on this route — an inference key fails on a different check,
+    // so a refactor to a plain `authenticate_management` would have kept every assertion
+    // above green (track R review round 3).
+    let member = repo::create_user(
+        &pool,
+        &format!("lq022-member-{}@aegis-test.local", uuid::Uuid::new_v4()),
+        Some("$argon2id$fake"),
+        None,
+    )
+    .await
+    .expect("member user");
+    repo::add_member(&pool, fixture.org_id, member.id, "member", None)
+        .await
+        .expect("membership");
+    let generated = aegis_gateway::crypto::generate_session_token();
+    repo::create_session(
+        &pool,
+        member.id,
+        &generated.hash,
+        chrono::Utc::now() + chrono::Duration::days(1),
+    )
+    .await
+    .expect("member session");
+    let mut member_headers = HeaderMap::new();
+    member_headers.insert(
+        axum::http::header::COOKIE,
+        axum::http::HeaderValue::from_str(&format!("aegis_session={}", generated.plaintext))
+            .unwrap(),
+    );
+    let response = management::purge_cache(State(state.clone()), member_headers).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::FORBIDDEN,
+        "a member session is not an owner or admin"
+    );
+
+    // And a purge an owner *is* allowed to run does not reach another organisation's
+    // epoch, which is what keeps one tenant's purge out of another's keys.
+    let other = common::create_org_on_plan(&pool, "lq022-purge-other", "pro").await;
+    let before = aegis_gateway::cache::v2::engine::read_epoch(&state, other.org_id).await;
+    let owner = owner_session(&pool, &fixture).await;
+    let purge = management::purge_cache(State(state.clone()), owner).await;
+    assert_eq!(purge.status(), StatusCode::OK);
+    assert_eq!(
+        aegis_gateway::cache::v2::engine::read_epoch(&state, other.org_id).await,
+        before,
+        "another organisation's cache epoch is untouched"
+    );
+
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(member.id)
+        .execute(&pool)
+        .await;
+    cleanup(&pool, &other).await;
     cleanup(&pool, &fixture).await;
 }
 

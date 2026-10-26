@@ -21,33 +21,40 @@ use aegis_gateway::db::pool;
 use aegis_gateway::store::RedisStore;
 use aegis_gateway::AppState;
 use sqlx::PgPool;
-use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 /// Connect to the test database, or return `None` when one is not configured.
 ///
 /// Prints a clearly marked notice so a skipped run is visible in the output rather than
 /// looking like a pass.
-/// Each test builds its own small pool on purpose. A `static` pool shared between tests
-/// deadlocks: every `#[tokio::test]` runs on a runtime of its own, and a `PgPool` keeps its
-/// connections and reaper on the runtime that created it, so the first test to finish takes
-/// that runtime down and every later acquire waits forever on I/O that can no longer
-/// complete (CI hung here for 46 minutes on 2026-10-26, commits c9f387a and 576e100).
 ///
-/// What a shared pool was trying to solve — running out of connections — is handled without
-/// sharing one: a pool of two connections that keeps none idle, and the migrations run once
-/// per process rather than once per test. `cargo test` runs one test binary at a time and
-/// parallelises tests inside it up to the core count, so the ceiling is a few cores' worth of
-/// pools, well inside Postgres's default 100 (the CI Postgres allows 500 anyway). Five is the
-/// floor, not a guess: `a008_a_new_key_reports_the_copy_it_stored_not_the_one_it_offered` and
-/// its two siblings hold one connection on an INSERT queued behind a row lock while polling
-/// `pg_stat_activity` on another, and time out with fewer.
+/// # Why one pool per test and not one per process
+///
+/// A process-wide `OnceCell<PgPool>` looks like the obvious cure for connection
+/// exhaustion, but it cannot work here: every `#[tokio::test]` builds its own runtime and
+/// drops it when the test returns, and a `PgPool`'s sockets are registered with the I/O
+/// driver of the runtime that opened them. Once that runtime is gone those connections are
+/// dead while still occupying slots, so the next test to borrow one either panics ("a Tokio
+/// 1.x context was found, but it is being shutdown") or waits out `acquire_timeout`
+/// (`PoolTimedOut`, surfacing as 500s). That is what six DB-backed suites did here, and what
+/// hung CI for 46 minutes on 2026-10-26 (commits c9f387a and 576e100).
+///
+/// What is shared process-wide is the *work*, not the pool: migrations and partition
+/// maintenance run once ([`SCHEMA_READY`]) instead of once per test, and each pool holds at
+/// most five connections and none while idle — five because
+/// `a008_turning_reveal_off_during_an_in_flight_create_leaves_no_copy` and its two siblings
+/// hold one connection on an INSERT queued behind a row lock while polling
+/// `pg_stat_activity` on another, and time out with fewer — so a whole suite's worth of
+/// concurrent tests fits well inside the ceiling of either CI's Postgres
+/// (`.gitlab-ci.yml` and `.github/workflows/ci.yml` both raise it; the GitHub runner's
+/// default is 100 — track R review round 1).
 pub async fn test_pool() -> Option<PgPool> {
     let url = std::env::var("AEGIS_TEST_DATABASE_URL").ok()?;
 
     let pool = match sqlx::postgres::PgPoolOptions::new()
         .max_connections(5)
         .min_connections(0)
+        .acquire_timeout(std::time::Duration::from_secs(60))
         .connect(&url)
         .await
     {
@@ -58,11 +65,11 @@ pub async fn test_pool() -> Option<PgPool> {
         }
     };
 
-    // Once per process, not once per test: the schema is the same for all of them, and
-    // sqlx serialises concurrent migrations behind an advisory lock anyway. The cell holds
-    // a unit, never the pool, so nothing outlives the runtime that created it.
-    static MIGRATED: OnceCell<()> = OnceCell::const_new();
-    MIGRATED
+    // Once per process, not once per test: the schema is the same for every test in this
+    // binary, and `sqlx`'s migrator takes a lock on the whole database while it runs, so
+    // doing it per test was pure contention. The cell holds a unit, never the pool, so
+    // nothing outlives the runtime that created it.
+    SCHEMA_READY
         .get_or_init(|| async {
             pool::migrate(&pool).await.expect("migrations must apply");
             pool::maintain_partitions(&pool)
@@ -73,6 +80,9 @@ pub async fn test_pool() -> Option<PgPool> {
 
     Some(pool)
 }
+
+/// Whether this test binary has already migrated the test database ([`test_pool`]).
+static SCHEMA_READY: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 
 /// Connect to a real Redis instance, or return `None` when one is not configured.
 ///
@@ -239,3 +249,92 @@ pub async fn setup() -> Option<(AppState, PgPool)> {
 /// touch `repo` directly.
 #[allow(unused_imports)]
 pub use aegis_gateway::db::repo;
+
+/// A semantic store whose `drop_collection` always fails, and which otherwise behaves like
+/// the in-memory one.
+///
+/// Qdrant refusing a drop (auth, or a locked collection) is the one part of the purge
+/// contract a caller can act on: `POST /api/cache/purge` answers 207 with
+/// `failed_tiers == ["semantic"]`, so the operator knows the answers are unaddressable but
+/// still stored. The unit path was covered and the route-level shape was not, which is how
+/// a regression in it would have shipped silently (A-033, track R review round 4).
+pub struct UndroppableVectorStore {
+    inner: aegis_gateway::cache::semantic::MemoryVectorStore,
+}
+
+impl UndroppableVectorStore {
+    pub fn new() -> UndroppableVectorStore {
+        UndroppableVectorStore {
+            inner: aegis_gateway::cache::semantic::MemoryVectorStore::new(),
+        }
+    }
+}
+
+impl Default for UndroppableVectorStore {
+    fn default() -> UndroppableVectorStore {
+        UndroppableVectorStore::new()
+    }
+}
+
+#[async_trait::async_trait]
+impl aegis_gateway::cache::semantic::VectorStore for UndroppableVectorStore {
+    async fn search(
+        &self,
+        org_id: Uuid,
+        embedding_model: &str,
+        embedding: &[f32],
+        threshold: f32,
+    ) -> aegis_gateway::error::Result<Option<aegis_gateway::cache::semantic::SemanticHit>> {
+        self.inner
+            .search(org_id, embedding_model, embedding, threshold)
+            .await
+    }
+
+    async fn search_namespace(
+        &self,
+        org_id: Uuid,
+        embedding_model: &str,
+        embedding: &[f32],
+        threshold: f32,
+        namespace: &str,
+        limit: usize,
+    ) -> aegis_gateway::error::Result<Vec<aegis_gateway::cache::semantic::SemanticHit>> {
+        self.inner
+            .search_namespace(
+                org_id,
+                embedding_model,
+                embedding,
+                threshold,
+                namespace,
+                limit,
+            )
+            .await
+    }
+
+    async fn upsert(
+        &self,
+        org_id: Uuid,
+        embedding: aegis_gateway::cache::semantic::Embedding,
+        entry: aegis_gateway::cache::semantic::SemanticEntry,
+    ) -> aegis_gateway::error::Result<()> {
+        self.inner.upsert(org_id, embedding, entry).await
+    }
+
+    async fn drop_collection(&self, _org_id: Uuid) -> aegis_gateway::error::Result<()> {
+        Err(aegis_gateway::error::AegisError::Internal(
+            "qdrant refused the drop".into(),
+        ))
+    }
+
+    async fn count(&self, org_id: Uuid) -> aegis_gateway::error::Result<usize> {
+        self.inner.count(org_id).await
+    }
+
+    async fn purge_expired_sweep(
+        &self,
+        cutoff_unix: i64,
+        own_orgs: &std::collections::HashSet<Uuid>,
+    ) -> aegis_gateway::error::Result<u64> {
+        self.inner.purge_expired_sweep(cutoff_unix, own_orgs).await
+    }
+}

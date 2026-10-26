@@ -114,13 +114,20 @@ async fn do_chat_post(
     })?;
 
     let status = response.status();
+    // As in the shared `Provider::call`: honour the provider's own `Retry-After` on a 429
+    // rather than falling back to the 2s default cooldown (track R review round 3).
+    let retry_after = super::retry_after_header(response.headers());
     let body_str = response.text().await.unwrap_or_default();
 
     if !status.is_success() {
         return Err(AegisError::Provider {
             provider: provider.id().to_string(),
             status: status.as_u16(),
-            message: super::extract_provider_error(&body_str),
+            message: super::with_retry_after(
+                super::extract_provider_error(&body_str),
+                status,
+                retry_after,
+            ),
         });
     }
 

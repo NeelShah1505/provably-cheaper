@@ -251,6 +251,14 @@ pub struct Metrics {
     fallback_total: CounterVec,
     tokens_total: CounterVec,
     cache_bust_total: CounterVec,
+    routing_v2_decisions_total: CounterVec,
+    routing_escalations_total: CounterVec,
+    routing_degraded_total: CounterVec,
+    routing_shadow_agreement_total: CounterVec,
+    compression_v2_total: CounterVec,
+    cache_v2_lookups_total: CounterVec,
+    cache_v2_guard_rejections_total: CounterVec,
+    cache_v2_admission_rejections_total: CounterVec,
     overhead: Histogram,
     latency: Histogram,
     provider_latency: HistogramVec,
@@ -282,6 +290,14 @@ impl Metrics {
             fallback_total: CounterVec::default(),
             tokens_total: CounterVec::default(),
             cache_bust_total: CounterVec::default(),
+            routing_v2_decisions_total: CounterVec::default(),
+            routing_escalations_total: CounterVec::default(),
+            routing_degraded_total: CounterVec::default(),
+            routing_shadow_agreement_total: CounterVec::default(),
+            compression_v2_total: CounterVec::default(),
+            cache_v2_lookups_total: CounterVec::default(),
+            cache_v2_guard_rejections_total: CounterVec::default(),
+            cache_v2_admission_rejections_total: CounterVec::default(),
             overhead: Histogram::new(OVERHEAD_BUCKETS_MS),
             latency: Histogram::new(LATENCY_BUCKETS_MS),
             provider_latency: HistogramVec::default(),
@@ -355,6 +371,63 @@ impl Metrics {
     /// is the pattern that matched — see [`crate::engine::cache_bust`].
     pub fn record_cache_bust(&self, kind: &str) {
         self.cache_bust_total.inc(&format!("kind=\"{kind}\""), 1);
+    }
+
+    /// Record a routing v2 decision: the task the profile assigned, the objective's mode
+    /// and the model that served. The v2 counterpart of `aegis_routing_decisions_total`,
+    /// labelled by what v2 decides on rather than by the legacy reason enum.
+    pub fn record_routing_v2_decision(&self, task: &str, mode: &str, model: &str) {
+        self.routing_v2_decisions_total.inc(
+            &format!("task=\"{task}\",mode=\"{mode}\",model=\"{model}\""),
+            1,
+        );
+    }
+
+    /// Record an escalation: an output check rejected an answer and the plan's next model
+    /// was called. `check` is the check that failed (`empty`, `refusal`, ...).
+    pub fn record_routing_escalation(&self, task: &str, check: &str) {
+        self.routing_escalations_total
+            .inc(&format!("task=\"{task}\",check=\"{check}\""), 1);
+    }
+
+    /// Record a request served below the routing bar: the plan was degraded, or an outage
+    /// fallback below the bar answered. Every one also carries `x-aegis-degraded`.
+    pub fn record_routing_degraded(&self) {
+        self.routing_degraded_total.inc("", 1);
+    }
+
+    /// Record, in shadow mode, whether v2 would have chosen the model legacy served.
+    pub fn record_routing_shadow_agreement(&self, agreed: bool) {
+        self.routing_shadow_agreement_total
+            .inc(&format!("agreed=\"{agreed}\""), 1);
+    }
+
+    /// Record what compression v2 did to a request: `none`, `lossless`, `compacted`,
+    /// `replanned` (routed to a larger window instead), `does_not_fit` or `off`.
+    pub fn record_compression_v2(&self, action: &str) {
+        self.compression_v2_total
+            .inc(&format!("action=\"{action}\""), 1);
+    }
+
+    /// Record a cache v2 lookup result: `exact`, `semantic`, `miss`, `bypass` or
+    /// `skip_<reason>` ([`crate::cache::v2::rules::NoCache`]).
+    pub fn record_cache_v2_lookup(&self, result: &str) {
+        self.cache_v2_lookups_total
+            .inc(&format!("result=\"{result}\""), 1);
+    }
+
+    /// Record a semantic candidate the salient-token guard refused
+    /// ([`crate::cache::v2::guard::Mismatch`]).
+    pub fn record_cache_v2_guard_rejection(&self, reason: &str) {
+        self.cache_v2_guard_rejections_total
+            .inc(&format!("reason=\"{reason}\""), 1);
+    }
+
+    /// Record an answer cache v2 refused to store, or a stored answer it refused to serve
+    /// ([`crate::cache::v2::admission::Reject`], plus `ability` for the quality rule).
+    pub fn record_cache_v2_admission_rejection(&self, reason: &str) {
+        self.cache_v2_admission_rejections_total
+            .inc(&format!("reason=\"{reason}\""), 1);
     }
 
     /// Record a circuit breaker transition.
@@ -548,6 +621,46 @@ impl Metrics {
             "System prompts found to contain a provider-prefix-cache-busting pattern, by kind",
             &mut out,
         );
+        self.routing_v2_decisions_total.render(
+            "aegis_routing_v2_decisions_total",
+            "Routing v2 decisions by task type, objective mode and served model",
+            &mut out,
+        );
+        self.routing_escalations_total.render(
+            "aegis_routing_escalations_total",
+            "Routing v2 escalations after a failed output check, by task and check",
+            &mut out,
+        );
+        self.routing_degraded_total.render(
+            "aegis_routing_degraded_total",
+            "Requests served below the routing quality bar (x-aegis-degraded)",
+            &mut out,
+        );
+        self.routing_shadow_agreement_total.render(
+            "aegis_routing_shadow_agreement_total",
+            "Shadow mode: whether routing v2's primary matched the model legacy served",
+            &mut out,
+        );
+        self.compression_v2_total.render(
+            "aegis_compression_v2_total",
+            "Compression v2 outcomes by action",
+            &mut out,
+        );
+        self.cache_v2_lookups_total.render(
+            "aegis_cache_v2_lookups_total",
+            "Cache v2 lookups by result: exact, semantic, miss, bypass or skip_<reason>",
+            &mut out,
+        );
+        self.cache_v2_guard_rejections_total.render(
+            "aegis_cache_v2_guard_rejections_total",
+            "Semantic candidates refused by the cache v2 salient-token guard, by reason",
+            &mut out,
+        );
+        self.cache_v2_admission_rejections_total.render(
+            "aegis_cache_v2_admission_rejections_total",
+            "Answers cache v2 refused to store, by reason",
+            &mut out,
+        );
         self.provider_latency.render(
             "aegis_provider_latency_ms",
             "Upstream provider latency by provider and model",
@@ -575,6 +688,26 @@ impl Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routing_v2_and_compression_v2_series_render_with_their_labels() {
+        let m = Metrics::new();
+        m.record_routing_v2_decision("coding", "balanced", "openai/gpt-5");
+        m.record_routing_escalation("coding", "refusal");
+        m.record_routing_degraded();
+        m.record_routing_shadow_agreement(false);
+        m.record_compression_v2("none");
+        let out = m.render();
+        for line in [
+            r#"aegis_routing_v2_decisions_total{task="coding",mode="balanced",model="openai/gpt-5"} 1"#,
+            r#"aegis_routing_escalations_total{task="coding",check="refusal"} 1"#,
+            "aegis_routing_degraded_total 1",
+            r#"aegis_routing_shadow_agreement_total{agreed="false"} 1"#,
+            r#"aegis_compression_v2_total{action="none"} 1"#,
+        ] {
+            assert!(out.contains(line), "missing {line}\n{out}");
+        }
+    }
 
     #[test]
     fn counters_accumulate_per_label_set() {
@@ -663,6 +796,26 @@ mod tests {
             m.record_usage_event();
         }
         assert_eq!(m.total_requests(), m.total_usage_events());
+    }
+
+    #[test]
+    fn the_cache_v2_series_render_with_their_labels() {
+        let m = Metrics::new();
+        m.record_cache_v2_lookup("exact");
+        m.record_cache_v2_lookup("skip_time_sensitive");
+        m.record_cache_v2_lookup("bypass");
+        m.record_cache_v2_guard_rejection("numbers");
+        m.record_cache_v2_admission_rejection("unfinished");
+        let out = m.render();
+        for series in [
+            r#"aegis_cache_v2_lookups_total{result="exact"} 1"#,
+            r#"aegis_cache_v2_lookups_total{result="skip_time_sensitive"} 1"#,
+            r#"aegis_cache_v2_lookups_total{result="bypass"} 1"#,
+            r#"aegis_cache_v2_guard_rejections_total{reason="numbers"} 1"#,
+            r#"aegis_cache_v2_admission_rejections_total{reason="unfinished"} 1"#,
+        ] {
+            assert!(out.contains(series), "missing {series} in\n{out}");
+        }
     }
 
     #[test]

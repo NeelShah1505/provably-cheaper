@@ -270,7 +270,7 @@ impl AegisError {
     ///
     /// Internal errors (database, crypto, config) are deliberately opaque: their detail
     /// goes to our logs, never to a caller who might be probing us.
-    fn client_message(&self) -> String {
+    pub(crate) fn client_message(&self) -> String {
         match self {
             AegisError::Database(_) | AegisError::Crypto | AegisError::Config(_) => {
                 "An internal error occurred. If this persists, contact support with the \
@@ -317,6 +317,13 @@ impl AegisError {
             } => format!(
                 "{feature} requires the {required_plan} plan or higher. Upgrade to unlock \
                  it — nothing about your current usage or data changes until you do."
+            ),
+            // The adapters carry a provider's `Retry-After` in the message, for want of a
+            // field on this variant; it is Aegis's own retry bookkeeping, so the caller
+            // gets the provider's text without it (track R review round 4).
+            AegisError::Provider { message, .. } => format!(
+                "provider error: {}",
+                crate::providers::strip_retry_after_marker(message)
             ),
             other => other.to_string(),
         }

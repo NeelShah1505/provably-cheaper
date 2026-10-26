@@ -161,6 +161,9 @@ services:
       SMTP_SECURE: ${SMTP_SECURE:-}
       SMTP_FROM: ${SMTP_FROM:-}
       RUST_LOG: ${RUST_LOG:-info,aegis_gateway=info}
+      # The routing kill switch (decision D-021). `v2` is the default; set `legacy` to restore
+      # the previous router without rolling back the image, then restart the gateway.
+      AEGIS_ROUTING_STRATEGY: ${AEGIS_ROUTING_STRATEGY:-v2}
     healthcheck:
       # The binary checks its own dependencies and exits non-zero if any are unreachable,
       # so this is a real readiness signal rather than "the port is open".

@@ -99,6 +99,16 @@ impl StreamAccumulator {
     }
 
     /// Assembles the accumulated data into a canonical [`NormalizedResponse`].
+    /// The finish reason the provider actually reported, if it reported one.
+    ///
+    /// [`StreamAccumulator::finish`] substitutes `stop` for a missing reason so clients
+    /// always see one; cache v2's admission must not be fooled by that substitution — a
+    /// stream that never reported a reason may have been cut off (audit A-011), so it
+    /// asks here instead.
+    pub fn reported_finish_reason(&self) -> Option<&str> {
+        self.finish_reason.as_deref()
+    }
+
     pub fn finish(
         self,
         response_id: String,

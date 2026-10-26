@@ -1397,6 +1397,59 @@ pub struct UpdateOrgRequest {
 }
 
 /// `PATCH /api/org`
+/// `POST /api/cache/purge` — drop everything this organisation has cached.
+///
+/// Owner/admin only, like the rest of this route. There was no way to do this at all: a
+/// customer who had just corrected the document behind an answer had to wait out the TTL
+/// (LQ-032's neighbour in the live QA). It bumps the organisation's cache epoch, which
+/// orphans every key in every tier at once, and then deletes the content itself.
+pub async fn purge_cache(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    match async {
+        let context = require_writer(&state, &headers).await?;
+        let purged = crate::cache::v2::engine::purge_org(&state, context.org_id).await;
+
+        // A purge is exactly the change an auditor asks about after a complaint that a
+        // stale answer was served.
+        audit(
+            &state,
+            &context,
+            "cache.purged",
+            "organization",
+            Some(context.org_id),
+            Some(serde_json::json!({
+                "epoch": purged.epoch,
+                "redis_entries": purged.redis_entries,
+                "durable_rows": purged.durable_rows,
+                "vectors_dropped": purged.vectors_dropped,
+                // The record has to match what actually happened: a purge that
+                // invalidated nothing must not leave an audit row saying it succeeded
+                // (track R review round 3).
+                "failed_tiers": purged.failed_tiers,
+                "complete": purged.failed_tiers.is_empty(),
+            })),
+        )
+        .await;
+
+        // 200 only when every tier was actually invalidated. 500 when the epoch did not
+        // move, because then nothing outside this replica was invalidated at all and the
+        // operator must retry; 207 when the epoch moved but a tier's content survived, so
+        // the answers are unaddressable but still stored.
+        let status = if purged.failed_tiers.is_empty() {
+            StatusCode::OK
+        } else if purged.nothing_invalidated() {
+            StatusCode::INTERNAL_SERVER_ERROR
+        } else {
+            StatusCode::MULTI_STATUS
+        };
+        Ok::<_, AegisError>(respond(status, purged))
+    }
+    .await
+    {
+        Ok(response) => response,
+        Err(e) => e.into_response(),
+    }
+}
+
 pub async fn update_org(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1434,11 +1487,20 @@ pub async fn update_org(
             org.allow_key_reveal = Some(allow);
         }
 
-        // Enabling zero retention must not leave previously cached responses readable.
+        // Enabling zero retention must not leave previously cached responses readable —
+        // in any tier. This used to clear Redis alone, so L1, the encrypted durable rows
+        // and the organisation's vectors survived the switch (audit A-033).
+        //
+        // The purge runs *after* the audit line below, because the setting is already
+        // committed by this point and the partial-purge branch returns 503 from inside the
+        // handler: writing the line afterwards meant the one change an auditor always asks
+        // about landed with no record of who turned it on or when, in exactly the incident
+        // where the record matters most (track R review round 5).
+        let mut failed_tiers: Vec<&'static str> = Vec::new();
         if request.zero_retention == Some(true) {
-            let cache =
-                crate::cache::exact::ExactCache::new(state.store.as_ref(), state.config.cache_ttl);
-            let _ = cache.invalidate_org(context.org_id).await;
+            failed_tiers = crate::cache::v2::engine::purge_org(&state, context.org_id)
+                .await
+                .failed_tiers;
         }
 
         // Retention toggles are exactly the changes an auditor asks about.
@@ -1451,9 +1513,28 @@ pub async fn update_org(
             Some(serde_json::json!({
                 "zero_retention": org.zero_retention,
                 "content_capture": org.content_capture,
+                // Empty unless the zero-retention purge below left content behind.
+                "purge_failed_tiers": failed_tiers,
             })),
         )
         .await;
+
+        // Enabling zero retention on an organisation whose cached answers could not be
+        // dropped must not report success: the setting would be on while the content it
+        // exists to remove is still there. Surfaced rather than swallowed (track R review
+        // round 3).
+        if !failed_tiers.is_empty() {
+            // The setting itself is already committed and deliberately left on: it is the
+            // safe direction, since nothing further will be cached either way. What failed
+            // is removing what was cached *before*, so the message says exactly that
+            // rather than claiming nothing changed.
+            return Err(AegisError::ServiceUnavailable(format!(
+                "Zero retention is now on, but this organisation's previously cached \
+                 responses could not be removed from {}. They may still be served \
+                 until this succeeds — retry POST /api/cache/purge.",
+                failed_tiers.join(", ")
+            )));
+        }
 
         Ok::<_, AegisError>(respond(StatusCode::OK, org))
     }

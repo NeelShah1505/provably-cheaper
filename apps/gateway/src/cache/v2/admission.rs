@@ -67,8 +67,17 @@ pub fn serves(
     if cached_model == serving_model {
         return true;
     }
-    let (Some(cached), Some(serving)) = (pricing.get(cached_model), pricing.get(serving_model))
-    else {
+    // `billing_row`, not `get`: a dated snapshot id has no row of its own under its own
+    // name, so `get` returned None and the entry was rejected as an ability mismatch —
+    // an answer from `claude-haiku-4-5-20251001` could never serve a request planned onto
+    // `claude-haiku-4-5`, or the reverse. Pure hit-rate loss, and it was counted as
+    // `admission_rejections_total{reason="ability"}`, which reads as a correctness
+    // rejection. Same reason the billing path moved to `billing_row` (pipeline_v2.rs's
+    // `served_pricing`; track R review round 3).
+    let (Some(cached), Some(serving)) = (
+        pricing.billing_row(cached_model),
+        pricing.billing_row(serving_model),
+    ) else {
         return false;
     };
     let a = registry.ability(cached, task, 0);
@@ -158,5 +167,27 @@ mod tests {
             "mock/unknown",
             "openai/gpt-5-nano"
         ));
+    }
+
+    #[test]
+    fn a_dated_snapshots_answer_serves_its_base_model_and_the_reverse() {
+        // Track R review round 3: `serves` resolved both models with `pricing.get`, which
+        // has no row for a dated snapshot id under its own name. So an answer served by
+        // `claude-haiku-4-5-20251001` was rejected for a request planned onto
+        // `claude-haiku-4-5` — the same model — as an *ability* mismatch, and the
+        // provider was called again. `billing_row` resolves the snapshot to its base row,
+        // exactly as the billing path does.
+        let registry = Registry::embedded();
+        let pricing = PricingTable::with_seed_data();
+        let base = "anthropic/claude-haiku-4-5";
+        let dated = "anthropic/claude-haiku-4-5-20251001";
+        assert!(
+            pricing.get(dated).is_none() && pricing.billing_row(dated).is_some(),
+            "the fixture only means something while the snapshot has no row of its own"
+        );
+        for task in [TaskType::Coding, TaskType::FactualQa] {
+            assert!(serves(&registry, &pricing, task, dated, base), "{task:?}");
+            assert!(serves(&registry, &pricing, task, base, dated), "{task:?}");
+        }
     }
 }

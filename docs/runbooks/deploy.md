@@ -89,6 +89,27 @@ listing Cloudflare's ranges too reaches the real visitor. Find the proxy network
 with `docker network inspect coolify`. The gateway's first log line shows the setting it
 loaded (`trusted_proxies=...`).
 
+Optional, and worth knowing before this deploy: which request path serves inference.
+
+```
+# Unset means v2 (routing v2 + compression v2 + cache v2), which is the default from
+# release 2b onwards: deploying it moves every live request onto the new router and the
+# new cache.
+AEGIS_ROUTING_STRATEGY=v2      # or: legacy | shadow | ab:<0-100>
+```
+
+* `legacy` is the **kill switch**: the previous router, classifier and cache, unchanged.
+  Setting it needs only a gateway restart — no migration, no data change — so it is the
+  first thing to reach for if routing or caching misbehaves after a deploy.
+* `shadow` serves every request on legacy and records what v2 *would* have planned
+  (`aegis_routing_shadow_agreement_total`), which compares the two on real traffic at no
+  risk.
+* `ab:<0-100>` serves v2 for that percentage of conversations, split deterministically per
+  conversation, for a staged rollout or a demo on a slice of traffic.
+
+Per-request cache control (`Cache-Control: no-store`, `x-aegis-cache: bypass`) is honoured
+on `v2` only; on `legacy` the directives are ignored.
+
 ### 5. Services
 
 Add through Coolify, in this order:
@@ -97,7 +118,15 @@ Add through Coolify, in this order:
    `pg_stat_statements` (Part 4 requires both).
 2. **Redis 7** with AOF persistence. The usage stream is the only copy of a metered
    request between emission and persistence — losing it on restart loses revenue.
-3. **Qdrant** with a volume.
+3. **Qdrant** with a volume, on the private Docker network with **encryption at rest on
+   that volume** and no published port. The semantic cache tier stores the redacted
+   question and the answer as plaintext payload (the durable Postgres tier encrypts the
+   same class of content per tenant; a vector store has nowhere to put a per-tenant key).
+   PII redaction runs before anything is stored, so this is not a secrets exposure, but
+   anyone who can read the Qdrant volume can read customers' questions. If this Qdrant is
+   **shared with another Aegis install**, that is supported: the nightly expiry sweep only
+   touches collections belonging to org ids in this deployment's own `organizations`
+   table.
 4. **aegis-gateway** from the GitHub repository, Dockerfile at `apps/gateway/Dockerfile`.
 5. **aegis-web** from `apps/web/Dockerfile`.
 
@@ -192,6 +221,21 @@ curl -s https://api.aegis.dev/api/admin/metrics -H "Cookie: $ADMIN_SESSION" | jq
 # Or directly:
 docker service update --rollback aegis-gateway
 ```
+
+If the symptom is routing, caching or compression rather than the build, set
+`AEGIS_ROUTING_STRATEGY=legacy` and restart the gateway instead of rolling back the image:
+it is the one switch that reverts the whole v2 request path without touching data.
+
+**Known limitation of the `legacy` arm — budget pressure and a high-stakes prompt.** Under
+`Critical` budget pressure (an organisation within about one request of its monthly cap)
+legacy's gate is its own classifier's band, which calls some production-incident prompts
+`Medium` rather than `Complex`, so such a request can be steered to a cheap model — the
+downgrade CLAUDE.md rule 4 says never to make. v2 reads the critical profile and leaves
+those requests alone. Pre-existing behaviour of the legacy pipeline, not introduced by the
+kill switch, and pinned (for v2) by
+`a_near_cap_organisation_is_steered_on_both_strategies_and_v2_alone_spares_a_high_stakes_one`.
+If the switch has to be thrown while an organisation is near its cap, raise that
+organisation's budget for the duration (track R review round 4).
 
 **Migrations are not automatically reversed.** If the bad deploy included a migration,
 check whether it is backward-compatible before rolling back the image — an old binary
