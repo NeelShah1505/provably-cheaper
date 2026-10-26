@@ -1263,8 +1263,14 @@ mod tests {
     #[test]
     fn the_routing_strategy_defaults_to_v2_and_parses_every_documented_value() {
         assert_eq!(RoutingStrategy::parse(None).unwrap(), RoutingStrategy::V2);
-        assert_eq!(RoutingStrategy::parse(Some("  ")).unwrap(), RoutingStrategy::V2);
-        assert_eq!(RoutingStrategy::parse(Some("v2")).unwrap(), RoutingStrategy::V2);
+        assert_eq!(
+            RoutingStrategy::parse(Some("  ")).unwrap(),
+            RoutingStrategy::V2
+        );
+        assert_eq!(
+            RoutingStrategy::parse(Some("v2")).unwrap(),
+            RoutingStrategy::V2
+        );
         assert_eq!(
             RoutingStrategy::parse(Some("LEGACY")).unwrap(),
             RoutingStrategy::Legacy

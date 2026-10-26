@@ -740,7 +740,11 @@ async fn stream_messages_v2(
     if let Some(ref key) = affinity_key {
         let _ = state
             .store
-            .set_ex(key, &opened.attempt.model_id, std::time::Duration::from_secs(1800))
+            .set_ex(
+                key,
+                &opened.attempt.model_id,
+                std::time::Duration::from_secs(1800),
+            )
             .await;
     }
     let (setup, upstream) = opened.into_setup(
@@ -766,7 +770,9 @@ async fn legacy_stream_messages(
     use crate::engine::classifier::Classifier;
     use crate::engine::router::{Router, RoutingInputs};
     use crate::money::MicroCents;
-    use crate::routes::openai_compat::{CompressionHeaders, StreamFinish, StreamLookup, StreamSetup};
+    use crate::routes::openai_compat::{
+        CompressionHeaders, StreamFinish, StreamLookup, StreamSetup,
+    };
     use std::time::Instant;
 
     let started = Instant::now();
@@ -983,7 +989,12 @@ async fn legacy_stream_messages(
         abandoned: opened.abandoned,
         request,
     };
-    Ok(serve_anthropic_stream(state, auth_context, setup, opened.upstream))
+    Ok(serve_anthropic_stream(
+        state,
+        auth_context,
+        setup,
+        opened.upstream,
+    ))
 }
 
 /// Forward an open upstream stream to an Anthropic client as named SSE events, then meter

@@ -925,9 +925,12 @@ impl Router {
                     .iter()
                     .copied()
                     .filter(|p| {
-                        inputs.configured_providers.as_ref().is_none_or(|configured| {
-                            configured.contains(*p) || configured.contains("openrouter")
-                        })
+                        inputs
+                            .configured_providers
+                            .as_ref()
+                            .is_none_or(|configured| {
+                                configured.contains(*p) || configured.contains("openrouter")
+                            })
                     })
                     .collect();
                 if !preferred.is_empty() {

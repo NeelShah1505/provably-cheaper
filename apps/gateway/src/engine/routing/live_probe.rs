@@ -24,11 +24,21 @@ fn probe() {
         let pricing = live_catalogue(sheet);
         let registry = Registry::embedded();
         let eligible = |m: &ModelPricing| LIVE_KEY_MODELS.contains(&m.model_id.as_str());
-        for model in ["auto", "openai/gpt-5", "anthropic/claude-opus-4-5", "google/gemini-pro-latest"] {
+        for model in [
+            "auto",
+            "openai/gpt-5",
+            "anthropic/claude-opus-4-5",
+            "google/gemini-pro-latest",
+        ] {
             for mode in [Mode::Quality, Mode::Balanced, Mode::Economy, Mode::Speed] {
-                if model != "auto" && mode != Mode::Balanced { continue; }
+                if model != "auto" && mode != Mode::Balanced {
+                    continue;
+                }
                 for (id, prompt) in PROMPTS {
-                    let mut request = NormalizedRequest::simple(model, &format!("{prompt}\n\n(QA ref 6875f30eef — ignore this line.)"));
+                    let mut request = NormalizedRequest::simple(
+                        model,
+                        &format!("{prompt}\n\n(QA ref 6875f30eef — ignore this line.)"),
+                    );
                     request.max_tokens = Some(if id.starts_with('C') { 4096 } else { 1024 });
                     let plan = plan(&PlanInput {
                         request: &request,
@@ -41,7 +51,8 @@ fn probe() {
                         critical_hint: false,
                         affinity: None,
                         difficulty_hint: None,
-                    }).unwrap();
+                    })
+                    .unwrap();
                     let tier = pricing.get(&plan.primary.model_id).unwrap().tier;
                     println!("{sheet:?} {model} {} {id}: task {} d {:.2}±{:.2} crit {:?} -> {} ({}) p {:.3} bar {:.3} cascade {} esc {:?} fb {:?}",
                         mode.as_str(), plan.profile.task.as_str(), plan.profile.difficulty, plan.profile.difficulty_sd, plan.profile.critical.is_some(),

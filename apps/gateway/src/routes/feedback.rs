@@ -35,14 +35,22 @@ pub struct FeedbackRequest {
 }
 
 /// `POST /v1/feedback` with `{"request_id": "<uuid>", "rating": "up" | "down"}`.
-pub async fn submit(State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+pub async fn submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
     match handle(&state, &headers, body).await {
         Ok(response) => response,
         Err(error) => error.into_response(),
     }
 }
 
-async fn handle(state: &AppState, headers: &HeaderMap, body: axum::body::Bytes) -> Result<Response> {
+async fn handle(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response> {
     let auth = auth::authenticate_management(state, headers).await?;
     let limit = rate_limit::check(state.store.as_ref(), &auth, &state.config).await?;
     if !limit.allowed {
@@ -87,7 +95,10 @@ async fn handle(state: &AppState, headers: &HeaderMap, body: axum::body::Bytes) 
         )));
     };
 
-    let rated_key = format!("aegis:feedback:rated:{}:{}", auth.org_id, feedback.request_id);
+    let rated_key = format!(
+        "aegis:feedback:rated:{}:{}",
+        auth.org_id, feedback.request_id
+    );
     let ratings = state.store.incr_by(&rated_key, 1, Some(RATED_TTL)).await?;
     if ratings > 1 {
         return Ok(respond(
@@ -114,7 +125,13 @@ async fn handle(state: &AppState, headers: &HeaderMap, body: axum::body::Bytes) 
         negative,
         "explicit routing feedback recorded"
     );
-    Ok(respond(&row.served_model, Some(task), feedback.rating, true, None))
+    Ok(respond(
+        &row.served_model,
+        Some(task),
+        feedback.rating,
+        true,
+        None,
+    ))
 }
 
 fn respond(

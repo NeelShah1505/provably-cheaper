@@ -112,14 +112,18 @@ impl Live {
         all
     }
 
-
     /// An API key on `plan` limited to the live key's models, in the key cache (no
     /// database needed). Returns the token and its org.
     fn key(&self, plan: &str) -> (String, Uuid) {
         self.key_with(plan, Some(LIVE_KEY_MODELS), false)
     }
 
-    fn key_with(&self, plan: &str, allowed: Option<&[&str]>, zero_retention: bool) -> (String, Uuid) {
+    fn key_with(
+        &self,
+        plan: &str,
+        allowed: Option<&[&str]>,
+        zero_retention: bool,
+    ) -> (String, Uuid) {
         let generated = crate::crypto::generate_api_key();
         let org_id = Uuid::new_v4();
         let mut models: Vec<&str> = allowed.map(|a| a.to_vec()).unwrap_or_default();
@@ -158,7 +162,13 @@ impl Live {
         AuthContext::from_key(context)
     }
 
-    async fn post(&self, path: &str, token: &str, body: serde_json::Value, extra: &[(&str, &str)]) -> Response {
+    async fn post(
+        &self,
+        path: &str,
+        token: &str,
+        body: serde_json::Value,
+        extra: &[(&str, &str)],
+    ) -> Response {
         use tower::ServiceExt;
         let mut request = axum::http::Request::builder()
             .method("POST")
@@ -169,7 +179,11 @@ impl Live {
             request = request.header(*name, *value);
         }
         crate::router::build_router(self.state.clone())
-            .oneshot(request.body(Body::from(body.to_string())).expect("request builds"))
+            .oneshot(
+                request
+                    .body(Body::from(body.to_string()))
+                    .expect("request builds"),
+            )
             .await
             .expect("the router always answers")
     }
@@ -346,7 +360,11 @@ async fn a_named_premium_model_with_a_complex_prompt_is_never_served_below_it_si
         let live = Live::new(sheet);
         let (token, _) = live.key("pro");
         let registry = &live.state.routing_v2.registry;
-        for named in ["openai/gpt-5", "anthropic/claude-opus-4-5", "google/gemini-pro-latest"] {
+        for named in [
+            "openai/gpt-5",
+            "anthropic/claude-opus-4-5",
+            "google/gemini-pro-latest",
+        ] {
             for (name, prompt) in HARD {
                 let response = live.chat(&token, named, prompt).await;
                 assert_eq!(response.status(), StatusCode::OK, "{named} {name}");
@@ -376,12 +394,13 @@ async fn a_refusal_from_the_primary_escalates_to_a_stronger_model() {
         .first()
         .expect("this plan has an escalation ladder")
         .clone();
-    live.mock(&primary.provider).set_behavior(MockBehavior::Sequence(vec![
-        MockBehavior::Refuse {
-            message: "I'm sorry, but I can't help with that.".into(),
-        },
-        MockBehavior::default(),
-    ]));
+    live.mock(&primary.provider)
+        .set_behavior(MockBehavior::Sequence(vec![
+            MockBehavior::Refuse {
+                message: "I'm sorry, but I can't help with that.".into(),
+            },
+            MockBehavior::default(),
+        ]));
 
     let response = live.chat(&token, "balanced", C2).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -389,13 +408,19 @@ async fn a_refusal_from_the_primary_escalates_to_a_stronger_model() {
     assert_eq!(served(&response), next.model_id);
     let explanation = header_of(&response, "x-aegis-routing-explanation").unwrap_or_default();
     assert!(
-        explanation.contains(&format!("{}'s answer failed the refusal check", primary.model_id)),
+        explanation.contains(&format!(
+            "{}'s answer failed the refusal check",
+            primary.model_id
+        )),
         "{explanation}"
     );
     // Exactly the refused primary and its escalation were called (the mocks record per
     // provider, so the order across providers is not the call order).
     let opened: HashSet<String> = live.calls().into_iter().map(|(_, c)| c.model).collect();
-    assert_eq!(opened, HashSet::from([primary.model_id.clone(), next.model_id.clone()]));
+    assert_eq!(
+        opened,
+        HashSet::from([primary.model_id.clone(), next.model_id.clone()])
+    );
     assert_eq!(live.calls().len(), 2, "{opened:?}");
 }
 
@@ -411,12 +436,19 @@ async fn a_provider_error_falls_back_to_another_provider_at_the_same_bar() {
         .first()
         .expect("this plan has fallbacks")
         .clone();
-    assert_ne!(fallback.provider, primary.provider, "another provider first");
-    assert!(fallback.p_accept >= route.plan.bar - 1e-9, "at the same bar");
-    live.mock(&primary.provider).set_behavior(MockBehavior::Fail {
-        status: 503,
-        message: "overloaded".into(),
-    });
+    assert_ne!(
+        fallback.provider, primary.provider,
+        "another provider first"
+    );
+    assert!(
+        fallback.p_accept >= route.plan.bar - 1e-9,
+        "at the same bar"
+    );
+    live.mock(&primary.provider)
+        .set_behavior(MockBehavior::Fail {
+            status: 503,
+            message: "overloaded".into(),
+        });
 
     let response = live.chat(&token, "auto", C1).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -432,7 +464,10 @@ async fn a_provider_error_falls_back_to_another_provider_at_the_same_bar() {
         )),
         "{explanation}"
     );
-    assert!(!explanation.contains("(auto) was unavailable"), "{explanation}");
+    assert!(
+        !explanation.contains("(auto) was unavailable"),
+        "{explanation}"
+    );
     // One retry on the failing primary, then the fallback.
     assert_eq!(live.mock(&primary.provider).call_count(), 2);
 }
@@ -460,7 +495,10 @@ async fn exact_decisions_never_fall_back_to_another_model() {
     assert!(response.status().is_server_error(), "{}", response.status());
     let models: HashSet<String> = live.calls().into_iter().map(|(_, c)| c.model).collect();
     assert_eq!(models, HashSet::from(["openai/gpt-4.1-mini".to_string()]));
-    assert_eq!(live.openai.call_count(), 1 + u64::from(fallback::MAX_RETRIES));
+    assert_eq!(
+        live.openai.call_count(),
+        1 + u64::from(fallback::MAX_RETRIES)
+    );
 
     for rules in [
         r#"[{"when": {}, "then": {"pin_model": "anthropic/claude-haiku-5-5"}}]"#,
@@ -476,13 +514,21 @@ async fn exact_decisions_never_fall_back_to_another_model() {
         });
         live.state
             .store
-            .set_ex(&format!("aegis:policy:{org_id}"), rules, Duration::from_secs(300))
+            .set_ex(
+                &format!("aegis:policy:{org_id}"),
+                rules,
+                Duration::from_secs(300),
+            )
             .await
             .unwrap();
         let response = live
             .chat(&token, "anthropic/claude-haiku-5-5", "Say hi.")
             .await;
-        assert!(response.status().is_server_error(), "{rules}: {}", response.status());
+        assert!(
+            response.status().is_server_error(),
+            "{rules}: {}",
+            response.status()
+        );
         let models: HashSet<String> = live.calls().into_iter().map(|(_, c)| c.model).collect();
         assert_eq!(
             models,
@@ -502,7 +548,9 @@ fn long_session() -> (Vec<serde_json::Value>, [&'static str; 4]) {
     ];
     let filler = "We reviewed the rollout checklist, the dashboards, and the on-call notes in \
                   detail, and agreed the next step before moving on to the following item. ";
-    let mut messages = vec![serde_json::json!({"role": "system", "content": "You are the release assistant for the payments team."})];
+    let mut messages = vec![
+        serde_json::json!({"role": "system", "content": "You are the release assistant for the payments team."}),
+    ];
     for turn in 0..30 {
         let mut user = format!("Turn {turn}: ");
         if turn % 7 == 3 {
@@ -550,7 +598,10 @@ async fn a_long_session_that_fits_the_window_reaches_the_provider_byte_identical
         assert_eq!(header_of(&response, name), None, "{name}");
     }
     if let Some(compression) = header_of(&response, "x-aegis-savings-compression") {
-        assert!(is_zero_usd(compression), "no compression savings are reported: {compression}");
+        assert!(
+            is_zero_usd(compression),
+            "no compression savings are reported: {compression}"
+        );
     }
     let calls = live.calls();
     assert_eq!(calls.len(), 1);
@@ -626,13 +677,21 @@ async fn compression_v2_keeps_every_tool_result_with_its_call_when_it_must_compa
         }
         if message.role == Role::Tool {
             let id = message.tool_call_id.as_deref().expect("tool_call_id");
-            assert!(open_calls.remove(id), "tool result {id} has no call before it");
+            assert!(
+                open_calls.remove(id),
+                "tool result {id} has no call before it"
+            );
         }
     }
-    assert!(open_calls.is_empty(), "calls without results: {open_calls:?}");
+    assert!(
+        open_calls.is_empty(),
+        "calls without results: {open_calls:?}"
+    );
     // The task and the latest turn survive verbatim.
     let text: Vec<String> = sent.iter().map(Message::text_content).collect();
-    assert!(text.iter().any(|t| t.contains("Keep the public API unchanged")));
+    assert!(text
+        .iter()
+        .any(|t| t.contains("Keep the public API unchanged")));
     assert_eq!(text.last().map(String::as_str), Some("What did you find?"));
 }
 
@@ -643,12 +702,21 @@ async fn shadow_serves_legacy_and_records_the_v2_plan() {
 
     let response = live.chat(&token, "auto", C1).await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(header_of(&response, "x-aegis-routing-strategy"), Some("shadow"));
+    assert_eq!(
+        header_of(&response, "x-aegis-routing-strategy"),
+        Some("shadow")
+    );
     let explanation = header_of(&response, "x-aegis-routing-explanation").unwrap_or_default();
-    assert!(explanation.contains("shadow_v2: would serve "), "{explanation}");
+    assert!(
+        explanation.contains("shadow_v2: would serve "),
+        "{explanation}"
+    );
     // Legacy served; the v2 plan was computed, not called: one upstream call.
     assert_eq!(live.calls().len(), 1);
-    assert!(explanation.contains("classified"), "legacy's own explanation: {explanation}");
+    assert!(
+        explanation.contains("classified"),
+        "legacy's own explanation: {explanation}"
+    );
     assert!(live
         .state
         .metrics
@@ -663,9 +731,10 @@ async fn shadow_records_the_v2_plan_in_the_usage_decision() {
     let auth = live.auth(&token);
     let mut request = NormalizedRequest::simple("auto", &format!("{C1}{QA_TAG}"));
     request.max_tokens = Some(4096);
-    let outcome = crate::routes::openai_compat::execute(&live.state, &auth, request, RoutingHint::Auto)
-        .await
-        .unwrap();
+    let outcome =
+        crate::routes::openai_compat::execute(&live.state, &auth, request, RoutingHint::Auto)
+            .await
+            .unwrap();
     let decision = outcome.annotations.decision.expect("decision record");
     assert_eq!(decision["arm"], "legacy");
     let shadow = &decision["shadow_v2"];
@@ -673,7 +742,10 @@ async fn shadow_records_the_v2_plan_in_the_usage_decision() {
     assert!(shadow["p_accept"].as_f64().is_some());
     assert!(shadow["expected_cost_mc"].as_i64().is_some());
     let event = outcome_event(&outcome.explanation);
-    assert!(event.iter().any(|line| line.starts_with("shadow_v2:")), "{event:?}");
+    assert!(
+        event.iter().any(|line| line.starts_with("shadow_v2:")),
+        "{event:?}"
+    );
 }
 
 fn outcome_event(explanation: &[String]) -> Vec<String> {
@@ -684,23 +756,38 @@ fn outcome_event(explanation: &[String]) -> Vec<String> {
 async fn ab_bucketing_is_deterministic_per_conversation() {
     let org = Uuid::new_v4();
     let turn = |turns: usize| {
-        let mut request = NormalizedRequest::simple("auto", "Plan the migration for the orders table.");
-        request
-            .messages
-            .insert(0, Message::text(Role::System, "You are the database assistant."));
+        let mut request =
+            NormalizedRequest::simple("auto", "Plan the migration for the orders table.");
+        request.messages.insert(
+            0,
+            Message::text(Role::System, "You are the database assistant."),
+        );
         for i in 0..turns {
-            request.messages.push(Message::text(Role::Assistant, format!("Step {i} done.")));
-            request.messages.push(Message::text(Role::User, format!("And step {}?", i + 1)));
+            request
+                .messages
+                .push(Message::text(Role::Assistant, format!("Step {i} done.")));
+            request
+                .messages
+                .push(Message::text(Role::User, format!("And step {}?", i + 1)));
         }
         request
     };
     let first = ab_bucket(org, &turn(0));
     for turns in 1..6 {
-        assert_eq!(ab_bucket(org, &turn(turns)), first, "a conversation never changes bucket");
+        assert_eq!(
+            ab_bucket(org, &turn(turns)),
+            first,
+            "a conversation never changes bucket"
+        );
     }
     // Different conversations spread over the buckets.
     let buckets: HashSet<u8> = (0..200)
-        .map(|i| ab_bucket(org, &NormalizedRequest::simple("auto", &format!("question {i}"))))
+        .map(|i| {
+            ab_bucket(
+                org,
+                &NormalizedRequest::simple("auto", &format!("question {i}")),
+            )
+        })
         .collect();
     assert!(buckets.len() > 50, "{} distinct buckets", buckets.len());
 
@@ -715,7 +802,9 @@ async fn ab_bucketing_is_deterministic_per_conversation() {
     let split = choose_strategy(&config_with(RoutingStrategy::Ab(50)), org, &request);
     assert_eq!(split.bucket, Some(first));
     assert_eq!(split.serve_v2, first < 50);
-    assert!(split.header_value().starts_with(&format!("ab:50;bucket={first};arm=")));
+    assert!(split
+        .header_value()
+        .starts_with(&format!("ab:50;bucket={first};arm=")));
 }
 
 #[tokio::test]
@@ -726,7 +815,10 @@ async fn an_ab_arm_is_reported_on_the_response() {
         let response = live.chat(&token, "auto", S1).await;
         assert_eq!(response.status(), StatusCode::OK);
         let strategy = header_of(&response, "x-aegis-routing-strategy").unwrap_or_default();
-        assert!(strategy.starts_with(&format!("ab:{share};bucket=")), "{strategy}");
+        assert!(
+            strategy.starts_with(&format!("ab:{share};bucket=")),
+            "{strategy}"
+        );
         assert!(strategy.ends_with(&format!("arm={arm}")), "{strategy}");
     }
 }
@@ -737,7 +829,10 @@ async fn legacy_is_the_kill_switch_and_routes_as_before() {
     let (token, _) = live.key("pro");
     let response = live.chat(&token, "auto", S1).await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(header_of(&response, "x-aegis-routing-strategy"), Some("legacy"));
+    assert_eq!(
+        header_of(&response, "x-aegis-routing-strategy"),
+        Some("legacy")
+    );
     let explanation = header_of(&response, "x-aegis-routing-explanation").unwrap_or_default();
     assert!(explanation.contains("classified"), "{explanation}");
     assert!(!explanation.contains("routing v2"), "{explanation}");
@@ -776,13 +871,21 @@ async fn routing_v2_streams_with_the_plan_in_the_initial_headers() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(header_of(&response, "x-aegis-routing-strategy"), Some("v2"));
     let explanation = header_of(&response, "x-aegis-routing-explanation").unwrap_or_default();
-    assert!(explanation.starts_with("routing v2 (v2), balanced objective: task "), "{explanation}");
+    assert!(
+        explanation.starts_with("routing v2 (v2), balanced objective: task "),
+        "{explanation}"
+    );
     let model = served(&response);
     assert!(live.tier(&model) > ModelTier::Cheap, "{model}");
-    let request_id = header_of(&response, "x-aegis-request-id").unwrap().to_string();
+    let request_id = header_of(&response, "x-aegis-request-id")
+        .unwrap()
+        .to_string();
     let sse = body_text(response).await;
     assert!(sse.contains("[DONE]"), "{sse}");
-    assert!(sse.contains(&request_id), "the stored id is the id the client sees (LQ-018)");
+    assert!(
+        sse.contains(&request_id),
+        "the stored id is the id the client sees (LQ-018)"
+    );
 }
 
 #[tokio::test]
@@ -791,13 +894,19 @@ async fn a_streamed_refusal_before_the_first_byte_escalates() {
     let (token, _) = live.key("pro");
     let route = plan_for_stream(&live, &token, "balanced", C2);
     let primary = route.plan.primary.clone();
-    let next = route.plan.escalation.first().expect("escalation ladder").clone();
-    live.mock(&primary.provider).set_behavior(MockBehavior::Sequence(vec![
-        MockBehavior::Refuse {
-            message: "I'm sorry, but I can't help with that.".into(),
-        },
-        MockBehavior::default(),
-    ]));
+    let next = route
+        .plan
+        .escalation
+        .first()
+        .expect("escalation ladder")
+        .clone();
+    live.mock(&primary.provider)
+        .set_behavior(MockBehavior::Sequence(vec![
+            MockBehavior::Refuse {
+                message: "I'm sorry, but I can't help with that.".into(),
+            },
+            MockBehavior::default(),
+        ]));
     let response = live
         .post(
             "/v1/chat/completions",
@@ -808,10 +917,22 @@ async fn a_streamed_refusal_before_the_first_byte_escalates() {
         )
         .await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(served(&response), next.model_id, "x-aegis-model is the model that opened");
-    assert_eq!(header_of(&response, "x-aegis-escalated"), Some("true"), "{:?}", response.headers());
+    assert_eq!(
+        served(&response),
+        next.model_id,
+        "x-aegis-model is the model that opened"
+    );
+    assert_eq!(
+        header_of(&response, "x-aegis-escalated"),
+        Some("true"),
+        "{:?}",
+        response.headers()
+    );
     let sse = body_text(response).await;
-    assert!(!sse.contains("can't help"), "the refusal never reached the client: {sse}");
+    assert!(
+        !sse.contains("can't help"),
+        "the refusal never reached the client: {sse}"
+    );
 }
 
 #[tokio::test]
@@ -901,7 +1022,9 @@ async fn health_is_scoped_to_the_credential_that_failed() {
         plan_ceiling: None,
     };
     assert_eq!(byok.health_scope(), format!("byok:{byok_org}"));
-    assert!(!engine.health.is_available("openai", byok.health_scope(), now));
+    assert!(!engine
+        .health
+        .is_available("openai", byok.health_scope(), now));
     let pooled = RouteContext {
         policy: None,
         reach: OrgReach {
@@ -912,7 +1035,9 @@ async fn health_is_scoped_to_the_credential_that_failed() {
         plan_ceiling: None,
     };
     assert_eq!(pooled.health_scope(), "pool");
-    assert!(engine.health.is_available("openai", pooled.health_scope(), now));
+    assert!(engine
+        .health
+        .is_available("openai", pooled.health_scope(), now));
 }
 
 /// A-051: the free-tier allowance on every inference path, both strategies.
@@ -960,7 +1085,10 @@ async fn a051_the_free_tier_allowance_holds_on_every_inference_path() {
                 "{strategy:?} {name}: a Free org past its allowance must be refused"
             );
         }
-        assert!(live.calls().is_empty(), "{strategy:?}: no provider was called");
+        assert!(
+            live.calls().is_empty(),
+            "{strategy:?}: no provider was called"
+        );
     }
 }
 

@@ -290,7 +290,10 @@ mod tests {
             );
         }
         for id in CATALOGUE_ONLY_PROFILES {
-            assert!(registry.profile(id).is_some(), "{id} is listed but not profiled");
+            assert!(
+                registry.profile(id).is_some(),
+                "{id} is listed but not profiled"
+            );
         }
     }
 
@@ -321,8 +324,14 @@ mod tests {
             ("openai/gpt-5.4-nano", "openai/gpt-5-nano"),
             ("google/gemini-pro-latest", "google/gemini-3.1-pro-preview"),
             ("google/gemini-flash-latest", "google/gemini-3.8-flash"),
-            ("google/gemini-3.1-flash-lite", "google/gemini-2.5-flash-lite"),
-            ("google/gemini-3.5-flash-lite", "google/gemini-3.1-flash-lite"),
+            (
+                "google/gemini-3.1-flash-lite",
+                "google/gemini-2.5-flash-lite",
+            ),
+            (
+                "google/gemini-3.5-flash-lite",
+                "google/gemini-3.1-flash-lite",
+            ),
         ] {
             assert!(
                 quality(successor) >= quality(predecessor),

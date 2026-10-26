@@ -3268,7 +3268,11 @@ pub async fn list_requests(
     .bind(user_id)
     .fetch_all(pool)
     .await
-    .map(|rows| rows.into_iter().map(RequestLogRow::split_decision).collect())
+    .map(|rows| {
+        rows.into_iter()
+            .map(RequestLogRow::split_decision)
+            .collect()
+    })
     .map_err(AegisError::Database)
 }
 

@@ -28,11 +28,11 @@
 pub mod checks;
 pub mod feedback;
 pub mod health;
+#[cfg(test)]
+mod live_probe;
 pub mod planner;
 pub mod profile;
 pub mod registry;
-#[cfg(test)]
-mod live_probe;
 
 pub use checks::{assess, CheckFailure, ResponseView};
 pub use feedback::{AbilityAdjuster, FeedbackBook};

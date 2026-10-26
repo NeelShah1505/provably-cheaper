@@ -2615,7 +2615,10 @@ pub(crate) async fn resolve_credential(
 ///
 /// An estimate is always marked as such on the usage record, so a customer disputing an
 /// invoice can see exactly which figures came from the provider and which did not.
-pub(crate) fn resolve_usage(response: &NormalizedResponse, request: &NormalizedRequest) -> TokenUsage {
+pub(crate) fn resolve_usage(
+    response: &NormalizedResponse,
+    request: &NormalizedRequest,
+) -> TokenUsage {
     if !response.usage.estimated && response.usage.total() > 0 {
         return response.usage;
     }
@@ -3089,7 +3092,9 @@ pub(crate) async fn stream_cache_lookup(
             tier.explanation().to_string(),
             &clock,
         );
-        return StreamLookup::Hit(replay(outcome, hit.response, hit.served_model, reservation).await);
+        return StreamLookup::Hit(
+            replay(outcome, hit.response, hit.served_model, reservation).await,
+        );
     }
 
     // ---- [5b-Streaming] Semantic cache: lookup replayed as SSE ----------------------
@@ -3155,7 +3160,13 @@ pub(crate) async fn stream_cache_lookup(
                     &clock,
                 );
                 return StreamLookup::Hit(
-                    replay(outcome, hit.entry.response, hit.entry.served_model, reservation).await,
+                    replay(
+                        outcome,
+                        hit.entry.response,
+                        hit.entry.served_model,
+                        reservation,
+                    )
+                    .await,
                 );
             }
         }
@@ -3926,7 +3937,10 @@ pub(crate) fn insert_routing_headers(
         headers.insert(HeaderName::from_static("x-aegis-routing-strategy"), value);
     }
     if let Some(value) = explanation.and_then(|e| HeaderValue::from_str(e).ok()) {
-        headers.insert(HeaderName::from_static("x-aegis-routing-explanation"), value);
+        headers.insert(
+            HeaderName::from_static("x-aegis-routing-explanation"),
+            value,
+        );
     }
     if degraded {
         headers.insert(
@@ -5481,7 +5495,11 @@ mod tests {
                 outcome.served_model, "mock/mock-cheap",
                 "{strategy:?}: still routed to the cheaper model"
             );
-            assert_eq!(outcome.routing_reason, RoutingReason::Complexity, "{strategy:?}");
+            assert_eq!(
+                outcome.routing_reason,
+                RoutingReason::Complexity,
+                "{strategy:?}"
+            );
         }
     }
 
@@ -6132,7 +6150,11 @@ mod tests {
             outcome.savings.aegis_fee + outcome.savings.customer_net,
             outcome.savings.gross_savings
         );
-        let decision = outcome.annotations.decision.as_ref().expect("decision record");
+        let decision = outcome
+            .annotations
+            .decision
+            .as_ref()
+            .expect("decision record");
         assert_eq!(decision["arm"], "v2");
         assert_eq!(decision["served"]["model"], "mock/mock-cheap");
         assert_eq!(decision["attempts"][0]["result"], "ok");

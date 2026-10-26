@@ -32,6 +32,7 @@ use crate::engine::classifier::Classifier;
 use crate::engine::compression::{self, Report as CompressionReport};
 use crate::engine::fallback;
 use crate::engine::policy::{PolicyContext, RoutingPolicy};
+use crate::engine::reachability;
 use crate::engine::regret::{RegretSubject, RegretV2};
 use crate::engine::router::{
     infer_provider, is_allowed_model, refuse_unpriced_model_on_the_pool, RoutingInputs,
@@ -47,12 +48,10 @@ use crate::middleware::auth::AuthContext;
 use crate::middleware::budget;
 use crate::money::MicroCents;
 use crate::providers::{Credential, Provider};
-use crate::engine::reachability;
 use crate::routes::openai_compat::{
     apply_pii_policy, cache_lookup, cache_store, clamp_max_tokens, conversation_affinity_key,
     is_reasoning_model, learn_availability, load_org_reach, resolve_credential, resolve_usage,
-    AbandonedAttempts, CacheLookup, OrgReach, OverheadClock, PipelineOutcome,
-    RoutingAnnotations,
+    AbandonedAttempts, CacheLookup, OrgReach, OverheadClock, PipelineOutcome, RoutingAnnotations,
 };
 use crate::types::{
     CacheOutcome, Complexity, ModelTier, NormalizedRequest, NormalizedResponse, RoutingHint,
@@ -101,7 +100,11 @@ impl StrategyChoice {
 }
 
 /// Decide which router serves `request`.
-pub fn choose_strategy(config: &Config, org_id: Uuid, request: &NormalizedRequest) -> StrategyChoice {
+pub fn choose_strategy(
+    config: &Config,
+    org_id: Uuid,
+    request: &NormalizedRequest,
+) -> StrategyChoice {
     let configured = config.routing_strategy;
     match configured {
         RoutingStrategy::V2 => StrategyChoice {
@@ -510,7 +513,11 @@ impl Planner<'_> {
     }
 
     /// The largest context window among eligible models with the request's capabilities.
-    fn largest_window(&self, request: &NormalizedRequest, tier_ceiling: Option<ModelTier>) -> Option<u64> {
+    fn largest_window(
+        &self,
+        request: &NormalizedRequest,
+        tier_ceiling: Option<ModelTier>,
+    ) -> Option<u64> {
         let inputs = RoutingInputs {
             allowed_models: self.auth.allowed_models.clone(),
             ..Default::default()
@@ -529,7 +536,13 @@ impl Planner<'_> {
 
     /// A plan holding only `model_id`, for an exact decision: the planner scores it (task,
     /// difficulty, predicted acceptance), and there is nothing else to fall back to.
-    fn exact_plan(&self, request: &NormalizedRequest, model_id: &str, provider: &str, mode: Mode) -> (RoutePlan, bool) {
+    fn exact_plan(
+        &self,
+        request: &NormalizedRequest,
+        model_id: &str,
+        provider: &str,
+        mode: Mode,
+    ) -> (RoutePlan, bool) {
         let engine = &self.state.routing_v2;
         let only = |m: &ModelPricing| m.model_id == model_id;
         let scored = routing::plan(&PlanInput {
@@ -603,9 +616,7 @@ fn nothing_available(auth: &AuthContext) -> AegisError {
                 .to_string(),
         )
     } else {
-        AegisError::ModelNotAllowed(
-            "no available models match provider configuration".to_string(),
-        )
+        AegisError::ModelNotAllowed("no available models match provider configuration".to_string())
     }
 }
 
@@ -698,8 +709,9 @@ pub fn route_request(
                     }
                     let after = report.tokens_after;
                     let max_tokens = request.max_tokens;
-                    let fits_compacted =
-                        |m: &ModelPricing| compression::fits(after, max_tokens, u64::from(m.context_window));
+                    let fits_compacted = |m: &ModelPricing| {
+                        compression::fits(after, max_tokens, u64::from(m.context_window))
+                    };
                     let plan = planner
                         .plan(&compacted, mode, tier_ceiling, &fits_compacted)
                         .map_err(|_| context_too_large(tokens, request.max_tokens, window))?;
@@ -737,13 +749,19 @@ impl Fitted {
     /// Tokens compression removed, estimated (chars/4). Zero when nothing changed.
     pub fn tokens_saved(&self) -> u64 {
         match self.action {
-            "lossless" | "compacted" => self.report.tokens_before.saturating_sub(self.report.tokens_after),
+            "lossless" | "compacted" => self
+                .report
+                .tokens_before
+                .saturating_sub(self.report.tokens_after),
             _ => 0,
         }
     }
 
     fn explanation(&self, model: &str) -> String {
-        let window = self.window.map(|w| format!("{w}-token")).unwrap_or_else(|| "unknown".into());
+        let window = self
+            .window
+            .map(|w| format!("{w}-token"))
+            .unwrap_or_else(|| "unknown".into());
         match self.action {
             "compacted" => format!(
                 "compacted {} earlier turns into {} quoted lines to fit {model}'s {window} window \
@@ -817,7 +835,8 @@ pub fn fit(planner: &Planner<'_>, request: NormalizedRequest, route: &mut Route)
 
     let tokens = report.tokens_after;
     if !route.exact {
-        let whole = |m: &ModelPricing| compression::fits(tokens, max_tokens, u64::from(m.context_window));
+        let whole =
+            |m: &ModelPricing| compression::fits(tokens, max_tokens, u64::from(m.context_window));
         if let Ok(plan) = planner.plan(&cleaned, route.mode, route.tier_ceiling, &whole) {
             let new_window = planner
                 .pricing
@@ -942,7 +961,12 @@ pub struct AttemptRecord {
 }
 
 impl AttemptRecord {
-    fn skipped(planned: &PlannedModel, provider: &str, role: &'static str, result: &'static str) -> AttemptRecord {
+    fn skipped(
+        planned: &PlannedModel,
+        provider: &str,
+        role: &'static str,
+        result: &'static str,
+    ) -> AttemptRecord {
         AttemptRecord {
             model: planned.model_id.clone(),
             provider: provider.to_string(),
@@ -1058,19 +1082,28 @@ impl Executor<'_> {
         retries_allowed: u32,
         clock: &mut OverheadClock,
     ) -> Result<Answer> {
-        let (provider, credential) = match credential_for(self.state, self.auth, &planned.model_id).await {
-            Ok(found) => found,
-            Err((result, error)) => {
-                self.attempts
-                    .push(AttemptRecord::skipped(planned, &planned.provider, role, result));
-                return Err(error);
-            }
-        };
+        let (provider, credential) =
+            match credential_for(self.state, self.auth, &planned.model_id).await {
+                Ok(found) => found,
+                Err((result, error)) => {
+                    self.attempts.push(AttemptRecord::skipped(
+                        planned,
+                        &planned.provider,
+                        role,
+                        result,
+                    ));
+                    return Err(error);
+                }
+            };
         let engine = &self.state.routing_v2;
         let scope = self.ctx.health_scope().to_string();
         if engine.health.admit(provider.id(), &scope, Instant::now()) == Admission::Rejected {
-            self.attempts
-                .push(AttemptRecord::skipped(planned, provider.id(), role, "circuit_open"));
+            self.attempts.push(AttemptRecord::skipped(
+                planned,
+                provider.id(),
+                role,
+                "circuit_open",
+            ));
             return Err(AegisError::AllProvidersFailed(format!(
                 "{} is cooling down after provider errors",
                 provider.id()
@@ -1087,8 +1120,12 @@ impl Executor<'_> {
         let mut retries = 0u32;
         loop {
             let Some(timeout) = self.deadline.budget_for(base_timeout) else {
-                self.attempts
-                    .push(AttemptRecord::skipped(planned, provider.id(), role, "deadline"));
+                self.attempts.push(AttemptRecord::skipped(
+                    planned,
+                    provider.id(),
+                    role,
+                    "deadline",
+                ));
                 return Err(AegisError::ProviderTimeout(base_timeout.as_secs()));
             };
             let started = Instant::now();
@@ -1107,9 +1144,12 @@ impl Executor<'_> {
             let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
             match result {
                 Ok(response) => {
-                    engine
-                        .health
-                        .record(provider.id(), &scope, CallOutcome::Success, Instant::now());
+                    engine.health.record(
+                        provider.id(),
+                        &scope,
+                        CallOutcome::Success,
+                        Instant::now(),
+                    );
                     // A success clears an earlier "no such model" mark (release 2a,
                     // `engine::reachability`), as on the legacy path.
                     learn_availability(
@@ -1132,8 +1172,12 @@ impl Executor<'_> {
                     // (PQ-006), as on the legacy path.
                     let model = self.pricing.billing_row(&planned.model_id);
                     let cost = self.pricing.metered_cost(&planned.model_id, &tokens);
-                    let input_cost = model.map(|m| m.input_cost_of(&tokens)).unwrap_or(MicroCents::ZERO);
-                    let output_cost = model.map(|m| m.output_cost_of(&tokens)).unwrap_or(MicroCents::ZERO);
+                    let input_cost = model
+                        .map(|m| m.input_cost_of(&tokens))
+                        .unwrap_or(MicroCents::ZERO);
+                    let output_cost = model
+                        .map(|m| m.output_cost_of(&tokens))
+                        .unwrap_or(MicroCents::ZERO);
                     self.attempts.push(AttemptRecord {
                         model: planned.model_id.clone(),
                         provider: provider.id().to_string(),
@@ -1159,15 +1203,21 @@ impl Executor<'_> {
                     });
                 }
                 Err(error) => {
-                    engine
-                        .health
-                        .record(provider.id(), &scope, call_outcome(&error), Instant::now());
+                    engine.health.record(
+                        provider.id(),
+                        &scope,
+                        call_outcome(&error),
+                        Instant::now(),
+                    );
                     self.state
                         .metrics
                         .record_provider_error(provider.id(), error.error_type());
                     if retries < retries_allowed && fallback::is_retryable(&error) {
-                        let delay =
-                            retry_delay(retries, crate::providers::retry_after_of(&error), jitter());
+                        let delay = retry_delay(
+                            retries,
+                            crate::providers::retry_after_of(&error),
+                            jitter(),
+                        );
                         // A retry must still be able to finish: after a timeout it needs the
                         // whole timeout again (the same rule as `retry_fits_deadline`).
                         let needs = match error {
@@ -1247,9 +1297,13 @@ pub async fn observe_regret(state: &AppState, auth: &AuthContext, request: &Norm
     else {
         return;
     };
-    state
-        .bandit
-        .record(record.band, &record.served_model, false, MicroCents::ZERO, record.cost);
+    state.bandit.record(
+        record.band,
+        &record.served_model,
+        false,
+        MicroCents::ZERO,
+        record.cost,
+    );
     if let Some(v2) = &record.v2 {
         if let Some(task) = routing::TaskType::parse(&v2.task) {
             let engine = &state.routing_v2;
@@ -1338,7 +1392,8 @@ pub async fn execute(
     // ---- [5a]/[5b] Cache: after planning, before compression -------------------------
     // The legacy tiers for now. Cache v2 replaces this lookup in this slot: its admission
     // rule compares the cached answer's model with `route.plan.primary`.
-    let miss = match cache_lookup(state, auth, &request, request_id, &requested_model, &clock).await {
+    let miss = match cache_lookup(state, auth, &request, request_id, &requested_model, &clock).await
+    {
         CacheLookup::Hit(outcome) => {
             let mut outcome = *outcome;
             outcome.annotations.strategy = Some(choice.header_value());
@@ -1380,9 +1435,17 @@ pub async fn execute(
         attempts: Vec::new(),
     };
     let retries = retries_for(&route);
-    let candidates: Vec<(PlannedModel, &'static str)> = std::iter::once((route.plan.primary.clone(), "primary"))
-        .chain(route.plan.fallbacks.iter().cloned().map(|f| (f, "fallback")))
-        .collect();
+    let candidates: Vec<(PlannedModel, &'static str)> =
+        std::iter::once((route.plan.primary.clone(), "primary"))
+            .chain(
+                route
+                    .plan
+                    .fallbacks
+                    .iter()
+                    .cloned()
+                    .map(|f| (f, "fallback")),
+            )
+            .collect();
     let mut answer: Option<Answer> = None;
     let mut last_error: Option<AegisError> = None;
     for (planned, role) in &candidates {
@@ -1417,7 +1480,12 @@ pub async fn execute(
     let mut unresolved: Option<CheckFailure> = None;
     let mut escalation_notes: Vec<String> = Vec::new();
     loop {
-        let failure = checks::assess(&request, &route.plan.profile, &view(&answer.response), false);
+        let failure = checks::assess(
+            &request,
+            &route.plan.profile,
+            &view(&answer.response),
+            false,
+        );
         if let Some(failure) = failure {
             executor.attempts[answer.record].check = Some(failure.as_str());
         }
@@ -1451,7 +1519,8 @@ pub async fn execute(
             unresolved = Some(failure);
             break;
         };
-        let spent: i64 = earlier.iter().map(|a| a.cost.as_i64()).sum::<i64>() + answer.cost.as_i64();
+        let spent: i64 =
+            earlier.iter().map(|a| a.cost.as_i64()).sum::<i64>() + answer.cost.as_i64();
         if budget_headroom_mc.is_some_and(|headroom| spent + next.expected_cost_mc > headroom) {
             escalation_notes.push(format!(
                 "{}'s answer failed the {} check; escalating to {} would exceed the budget headroom",
@@ -1462,8 +1531,13 @@ pub async fn execute(
             unresolved = Some(failure);
             break;
         }
-        state.metrics.record_routing_escalation(task.as_str(), failure.as_str());
-        match executor.call(&next, "escalation", RETRIES_WITH_FALLBACKS, &mut clock).await {
+        state
+            .metrics
+            .record_routing_escalation(task.as_str(), failure.as_str());
+        match executor
+            .call(&next, "escalation", RETRIES_WITH_FALLBACKS, &mut clock)
+            .await
+        {
             Ok(better) => {
                 escalation_notes.push(format!(
                     "{}'s answer failed the {} check; escalated to {}",
@@ -1500,15 +1574,27 @@ pub async fn execute(
 
     // ---- [8]/[9] Metering: every attempt is billed ------------------------------------
     let served_model = answer.planned.model_id.clone();
-    let tokens = earlier.iter().fold(answer.tokens, |sum, a| add_usage(sum, a.tokens));
+    let tokens = earlier
+        .iter()
+        .fold(answer.tokens, |sum, a| add_usage(sum, a.tokens));
     let actual_cost = earlier.iter().fold(answer.cost, |sum, a| sum + a.cost);
-    let input_cost = earlier.iter().fold(answer.input_cost, |sum, a| sum + a.input_cost);
-    let output_cost = earlier.iter().fold(answer.output_cost, |sum, a| sum + a.output_cost);
+    let input_cost = earlier
+        .iter()
+        .fold(answer.input_cost, |sum, a| sum + a.input_cost);
+    let output_cost = earlier
+        .iter()
+        .fold(answer.output_cost, |sum, a| sum + a.output_cost);
     // The baseline is what one call to the requested model would have cost for the answer
     // served, priced on the provider-reported tokens. Compression's estimated saving is not
     // added back (audit A-020): it is reported on its own, as an estimate, and the
     // savings-share fee is charged on measured savings only.
-    let baseline_cost = baseline(&pricing, &requested_model, ctx.plan_ceiling, auth, &answer.tokens);
+    let baseline_cost = baseline(
+        &pricing,
+        &requested_model,
+        ctx.plan_ceiling,
+        auth,
+        &answer.tokens,
+    );
     let savings = SavingsBreakdown::compute(baseline_cost, actual_cost, auth.savings_share_bp);
     state.metrics.record_savings(savings.gross_savings.as_i64());
     if savings.is_overspend() {
@@ -1545,7 +1631,16 @@ pub async fn execute(
                 .await;
         }
     }
-    record_dispatch(state, auth, &request, &requested_model, &route, &answer.planned, actual_cost).await;
+    record_dispatch(
+        state,
+        auth,
+        &request,
+        &requested_model,
+        &route,
+        &answer.planned,
+        actual_cost,
+    )
+    .await;
 
     // ---- Decision, explanation, metrics ----------------------------------------------
     let fallback_served = answer.role == "fallback";
@@ -1556,13 +1651,17 @@ pub async fn execute(
     let routing_reason = if fallback_served {
         RoutingReason::Fallback
     } else if route.reason == RoutingReason::Complexity
-        && pricing.get(&requested_model).is_some_and(|m| m.model_id == served_model)
+        && pricing
+            .get(&requested_model)
+            .is_some_and(|m| m.model_id == served_model)
     {
         RoutingReason::Passthrough
     } else {
         route.reason
     };
-    state.metrics.record_routing(routing_reason.as_str(), &served_model);
+    state
+        .metrics
+        .record_routing(routing_reason.as_str(), &served_model);
     state
         .metrics
         .record_routing_v2_decision(task.as_str(), route.mode.as_str(), &served_model);
@@ -1575,7 +1674,15 @@ pub async fn execute(
             .record_fallback(&route.plan.primary.provider, &answer.provider);
     }
 
-    let mut explanation = steps(&choice, &route, &fitted, &attempts, &answer.planned.model_id, unresolved, &escalation_notes);
+    let mut explanation = steps(
+        &choice,
+        &route,
+        &fitted,
+        &attempts,
+        &answer.planned.model_id,
+        unresolved,
+        &escalation_notes,
+    );
     if token_limit_enforced {
         explanation.push(format!(
             "max_tokens was capped at {} by Aegis's platform-wide token circuit breaker",
@@ -1671,7 +1778,11 @@ pub fn baseline(
     tokens: &TokenUsage,
 ) -> MicroCents {
     pricing
-        .anchor_model_for_scoped(requested_model, plan_ceiling, auth.allowed_models.as_deref())
+        .anchor_model_for_scoped(
+            requested_model,
+            plan_ceiling,
+            auth.allowed_models.as_deref(),
+        )
         .and_then(|m| pricing.cost_of(&m.model_id, tokens))
         .or_else(|| pricing.cost_of(requested_model, tokens))
         .unwrap_or_else(|| {
@@ -1759,7 +1870,10 @@ pub fn steps(
     )];
     out.extend(route.notes.iter().cloned());
     if route.exact {
-        out.push(format!("exact: only {} may answer; no fallback, no escalation", plan.primary.model_id));
+        out.push(format!(
+            "exact: only {} may answer; no fallback, no escalation",
+            plan.primary.model_id
+        ));
     } else {
         out.push(format!(
             "{} {} (predicted acceptance {:.3} ≥ bar {:.3} vs {} {:.3}; est. {} micro-cents) from {} capable candidates",
@@ -1774,7 +1888,10 @@ pub fn steps(
         ));
         if plan.cascade {
             if let Some(next) = plan.escalation.first() {
-                out.push(format!("cascade: escalates to {} when an output check fails", next.model_id));
+                out.push(format!(
+                    "cascade: escalates to {} when an output check fails",
+                    next.model_id
+                ));
             }
         }
         if plan.degraded {
@@ -1816,7 +1933,9 @@ pub fn steps(
 
 fn attempt_failure_text(attempt: &AttemptRecord) -> String {
     match (attempt.result, attempt.status) {
-        ("circuit_open", _) => "was skipped (its circuit is open after provider errors)".to_string(),
+        ("circuit_open", _) => {
+            "was skipped (its circuit is open after provider errors)".to_string()
+        }
         ("no_credential", _) => "has no credential configured for its provider".to_string(),
         ("no_adapter", _) => "has no provider adapter".to_string(),
         ("deadline", _) => "was not tried (request deadline)".to_string(),
@@ -2137,7 +2256,10 @@ impl OpenedStream {
         fingerprint: crate::cache::fingerprint::Fingerprint,
         reservation: budget::Reservation,
         plan_ceiling: Option<ModelTier>,
-    ) -> (crate::routes::openai_compat::StreamSetup, crate::providers::ChunkStream) {
+    ) -> (
+        crate::routes::openai_compat::StreamSetup,
+        crate::providers::ChunkStream,
+    ) {
         use crate::routes::openai_compat::{CompressionHeaders, StreamFinish, StreamSetup};
         let OpenedStream {
             attempt,
@@ -2256,7 +2378,9 @@ pub async fn open_planned(
     } else {
         route.reason
     };
-    state.metrics.record_routing(routing_reason.as_str(), &attempt.model_id);
+    state
+        .metrics
+        .record_routing(routing_reason.as_str(), &attempt.model_id);
     state
         .metrics
         .record_routing_v2_decision(task.as_str(), route.mode.as_str(), &attempt.model_id);
@@ -2272,7 +2396,15 @@ pub async fn open_planned(
         .metrics
         .record_ttft_ms(&attempt.provider_id, &attempt.model_id, attempt.ttft_ms);
 
-    let explanation = steps(&choice, &route, &fitted, &attempts, &served.model_id, None, &[]);
+    let explanation = steps(
+        &choice,
+        &route,
+        &fitted,
+        &attempts,
+        &served.model_id,
+        None,
+        &[],
+    );
     let decision = decision_record(
         &choice, &route, &fitted, &attempts, &served, degraded, escalated, None, 0,
     );
@@ -2348,7 +2480,14 @@ async fn open_stream(
     let retries_allowed = retries_for(route);
     let mut queue: VecDeque<(PlannedModel, &'static str)> =
         std::iter::once((route.plan.primary.clone(), "primary"))
-            .chain(route.plan.fallbacks.iter().cloned().map(|f| (f, "fallback")))
+            .chain(
+                route
+                    .plan
+                    .fallbacks
+                    .iter()
+                    .cloned()
+                    .map(|f| (f, "fallback")),
+            )
             .collect();
     let mut ladder: VecDeque<PlannedModel> = route.plan.escalation.iter().cloned().collect();
     // Every open is a billable upstream call, so one request-wide bound covers them all,
@@ -2370,14 +2509,24 @@ async fn open_stream(
         let (provider, credential) = match credential_for(state, auth, &planned.model_id).await {
             Ok(found) => found,
             Err((result, error)) => {
-                attempts.push(AttemptRecord::skipped(&planned, &planned.provider, role, result));
+                attempts.push(AttemptRecord::skipped(
+                    &planned,
+                    &planned.provider,
+                    role,
+                    result,
+                ));
                 last_error = Some(error);
                 continue;
             }
         };
         let scope = ctx.health_scope().to_string();
         if engine.health.admit(provider.id(), &scope, Instant::now()) == Admission::Rejected {
-            attempts.push(AttemptRecord::skipped(&planned, provider.id(), role, "circuit_open"));
+            attempts.push(AttemptRecord::skipped(
+                &planned,
+                provider.id(),
+                role,
+                "circuit_open",
+            ));
             continue;
         }
         let base = stream_timeouts_for(&state.config, &planned.model_id);
@@ -2394,7 +2543,12 @@ async fn open_stream(
                 }));
             }
             let Some(response_timeout) = deadline.budget_for(base.response) else {
-                attempts.push(AttemptRecord::skipped(&planned, provider.id(), role, "deadline"));
+                attempts.push(AttemptRecord::skipped(
+                    &planned,
+                    provider.id(),
+                    role,
+                    "deadline",
+                ));
                 break;
             };
             opens += 1;
@@ -2416,25 +2570,26 @@ async fn open_stream(
             {
                 Ok(mut upstream) => {
                     let ttft_ms = opened_at.elapsed().as_secs_f64() * 1_000.0;
-                    let record = |result: &'static str, check: Option<&'static str>| AttemptRecord {
-                        model: planned.model_id.clone(),
-                        provider: provider.id().to_string(),
-                        role,
-                        result,
-                        status: None,
-                        check,
-                        retries,
-                        input_tokens: 0,
-                        output_tokens: 0,
-                        cost_mc: 0,
-                    };
+                    let record =
+                        |result: &'static str, check: Option<&'static str>| AttemptRecord {
+                            model: planned.model_id.clone(),
+                            provider: provider.id().to_string(),
+                            role,
+                            result,
+                            status: None,
+                            check,
+                            retries,
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            cost_mc: 0,
+                        };
                     // The last candidate's reply, whatever it is, is the answer; while a
                     // later one exists, the first chunk is screened before anything reaches
                     // the client.
                     let later = !queue.is_empty()
-                        || ladder
-                            .iter()
-                            .any(|m| m.model_id != planned.model_id && m.p_accept > planned.p_accept);
+                        || ladder.iter().any(|m| {
+                            m.model_id != planned.model_id && m.p_accept > planned.p_accept
+                        });
                     let stream: crate::providers::ChunkStream = if later {
                         let first = tokio::time::timeout(
                             timeouts.response.saturating_sub(dispatched.elapsed()),
@@ -2442,7 +2597,9 @@ async fn open_stream(
                         )
                         .await
                         .unwrap_or_else(|_| {
-                            Some(Err(AegisError::ProviderTimeout(timeouts.response.as_secs())))
+                            Some(Err(AegisError::ProviderTimeout(
+                                timeouts.response.as_secs(),
+                            )))
                         });
                         match first {
                             Some(Ok(chunk)) => {
@@ -2485,7 +2642,9 @@ async fn open_stream(
                                         );
                                     }
                                     if escalate(&mut queue, &mut ladder, &planned) {
-                                        state.metrics.record_routing_escalation(task.as_str(), "refusal");
+                                        state
+                                            .metrics
+                                            .record_routing_escalation(task.as_str(), "refusal");
                                     }
                                     last_error = Some(AegisError::AllProvidersFailed(format!(
                                         "{} declined the request and no later candidate could serve it",
@@ -2533,7 +2692,9 @@ async fn open_stream(
                                     );
                                 }
                                 if escalate(&mut queue, &mut ladder, &planned) {
-                                    state.metrics.record_routing_escalation(task.as_str(), "empty");
+                                    state
+                                        .metrics
+                                        .record_routing_escalation(task.as_str(), "empty");
                                 }
                                 last_error = Some(AegisError::Provider {
                                     provider: provider.id().to_string(),
@@ -2578,15 +2739,21 @@ async fn open_stream(
                     });
                 }
                 Err(error) => {
-                    engine
-                        .health
-                        .record(provider.id(), &scope, call_outcome(&error), Instant::now());
+                    engine.health.record(
+                        provider.id(),
+                        &scope,
+                        call_outcome(&error),
+                        Instant::now(),
+                    );
                     state
                         .metrics
                         .record_provider_error(provider.id(), error.error_type());
                     if retries < retries_allowed && fallback::is_retryable(&error) {
-                        let delay =
-                            retry_delay(retries, crate::providers::retry_after_of(&error), jitter());
+                        let delay = retry_delay(
+                            retries,
+                            crate::providers::retry_after_of(&error),
+                            jitter(),
+                        );
                         let needs = match error {
                             AegisError::ProviderTimeout(_) => base.response,
                             _ => MIN_ATTEMPT,
@@ -2642,7 +2809,9 @@ async fn open_stream(
         );
     }
     Err(last_error.unwrap_or_else(|| {
-        AegisError::AllProvidersFailed("no configured provider could serve this request".to_string())
+        AegisError::AllProvidersFailed(
+            "no configured provider could serve this request".to_string(),
+        )
     }))
 }
 
