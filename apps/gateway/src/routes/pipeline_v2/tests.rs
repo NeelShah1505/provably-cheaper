@@ -12,6 +12,7 @@ use crate::types::{Content, Message, Role};
 use axum::body::Body;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
+use std::collections::HashSet;
 use std::sync::RwLock;
 
 /// The live QA prompts (docs/qa/2026-10-25-live, phase P2), with the request tag the QA
@@ -220,13 +221,15 @@ fn plan_for(live: &Live, token: &str, model: &str, prompt: &str) -> Route {
     let auth = live.auth(token);
     let ctx = RouteContext {
         policy: None,
-        configured_providers: Some(
-            ["openai", "anthropic", "google"]
-                .into_iter()
-                .map(String::from)
-                .collect(),
-        ),
-        byok_providers: HashSet::new(),
+        reach: OrgReach {
+            configured_providers: Some(
+                ["openai", "anthropic", "google"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+            ),
+            ..OrgReach::default()
+        },
         plan_ceiling: None,
     };
     let pricing = live.state.pricing();
@@ -870,20 +873,29 @@ async fn health_is_scoped_to_the_credential_that_failed() {
             now,
         );
     }
+    // The scope is the one `engine::reachability` keeps learned unavailability under.
     let byok = RouteContext {
         policy: None,
-        configured_providers: Some(HashSet::from(["openai".to_string()])),
-        byok_providers: HashSet::from(["openai".to_string()]),
+        reach: OrgReach {
+            configured_providers: Some(HashSet::from(["openai".to_string()])),
+            scope: crate::engine::reachability::credential_scope(byok_org, true),
+            ..OrgReach::default()
+        },
         plan_ceiling: None,
     };
-    assert_eq!(byok.health_scope(byok_org, "openai"), format!("byok:{byok_org}"));
-    assert!(!engine.health.is_available("openai", &byok.health_scope(byok_org, "openai"), now));
+    assert_eq!(byok.health_scope(), format!("byok:{byok_org}"));
+    assert!(!engine.health.is_available("openai", byok.health_scope(), now));
     let pooled = RouteContext {
-        byok_providers: HashSet::new(),
-        ..byok
+        policy: None,
+        reach: OrgReach {
+            configured_providers: Some(HashSet::from(["openai".to_string()])),
+            scope: crate::engine::reachability::credential_scope(Uuid::new_v4(), false),
+            ..OrgReach::default()
+        },
+        plan_ceiling: None,
     };
-    assert_eq!(pooled.health_scope(Uuid::new_v4(), "openai"), "pool");
-    assert!(engine.health.is_available("openai", "pool", now));
+    assert_eq!(pooled.health_scope(), "pool");
+    assert!(engine.health.is_available("openai", pooled.health_scope(), now));
 }
 
 /// A-051: the free-tier allowance on every inference path, both strategies.

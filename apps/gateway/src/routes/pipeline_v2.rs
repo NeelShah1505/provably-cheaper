@@ -2711,3 +2711,6 @@ pub async fn stream_chat(
     );
     Ok(serve_openai_stream(state, auth, setup, upstream))
 }
+
+#[cfg(test)]
+mod tests;
