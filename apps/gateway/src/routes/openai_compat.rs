@@ -3414,20 +3414,43 @@ async fn stream_chat(
 /// Returns `Ok(Ok(reservation))` to proceed, `Ok(Err(error))` when a hard limit refuses the
 /// request (already metered and counted), and `Err` only for a genuine internal failure.
 ///
-/// Shared by `/v1/chat/completions`, `/v1/messages`, and `/v1/embeddings` so all three
-/// enforce identically — before this existed each passed `None` for every limit, which
-/// meant org, team, and regional budgets were configurable, listed on the dashboard, and
-/// enforced nowhere.
+/// Shared by `/v1/chat/completions` and `/v1/messages`, and through
+/// [`reserve_projection`] by `/v1/embeddings`, so all three enforce identically — before
+/// this existed each passed `None` for every limit, which meant org, team, and regional
+/// budgets were configurable, listed on the dashboard, and enforced nowhere. (The doc said
+/// embeddings shared it before it did; it did not call it at all — integration review,
+/// release 2.)
 pub(crate) async fn reserve_budget(
     state: &AppState,
     auth: &AuthContext,
     request: &NormalizedRequest,
     path: &str,
 ) -> Result<std::result::Result<(budget::Reservation, Option<i64>), AegisError>> {
-    let region = Some(state.config.region.as_str());
-    let limits = budget::load_limits(state.store.as_ref(), state.db.as_ref(), auth, region).await;
     let projected = budget::project_cost(request, &state.pricing());
     let projected_tokens = budget::project_tokens(request);
+    reserve_projection(
+        state,
+        auth,
+        projected,
+        projected_tokens,
+        &request.model,
+        path,
+    )
+    .await
+}
+
+/// [`reserve_budget`] for a projection the caller made itself: `projected` money and
+/// `projected_tokens` tokens, refusing as `model` on `path`.
+pub(crate) async fn reserve_projection(
+    state: &AppState,
+    auth: &AuthContext,
+    projected: MicroCents,
+    projected_tokens: i64,
+    model: &str,
+    path: &str,
+) -> Result<std::result::Result<(budget::Reservation, Option<i64>), AegisError>> {
+    let region = Some(state.config.region.as_str());
+    let limits = budget::load_limits(state.store.as_ref(), state.db.as_ref(), auth, region).await;
 
     match budget::check_and_reserve(
         state.store.as_ref(),
@@ -3461,8 +3484,7 @@ pub(crate) async fn reserve_budget(
                 projected_mc = projected.as_i64(),
                 "request refused: hard budget would be exceeded"
             );
-            record_rejection_for_model(state, auth, &request.model, path, 402, "budget_exceeded")
-                .await;
+            record_rejection_for_model(state, auth, model, path, 402, "budget_exceeded").await;
             Ok(Err(budget::denial_to_error(&breaches)))
         }
     }
@@ -3839,12 +3861,66 @@ pub async fn embeddings(
         return e.into_response();
     }
 
-    let request: serde_json::Value = match serde_json::from_slice(&body) {
+    // Rate limit, free-tier allowance and budget, as for chat completions. Embeddings
+    // skipped all three: an organisation at or over its hard budget, or a free one on the
+    // pooled keys, could send unlimited embedding requests, each added to spend only after
+    // it was served (integration review, release 2).
+    let limit = match rate_limit::check(state.store.as_ref(), &auth_context, &state.config).await {
+        Ok(limit) => limit,
+        Err(e) => return e.into_response(),
+    };
+    if !limit.allowed {
+        state.metrics.record_rate_limited(limit.scope);
+        record_rejection(
+            &state,
+            &auth_context,
+            "/v1/embeddings",
+            429,
+            "rate_limit_exceeded",
+        )
+        .await;
+        return limit.into_error().into_response();
+    }
+
+    if body.len() > state.config.max_body_bytes {
+        return AegisError::PayloadTooLarge.into_response();
+    }
+    let mut request: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
         Err(e) => {
             return AegisError::BadRequest(format!("invalid request body: {e}")).into_response()
         }
     };
+
+    match budget::check_free_tier_allowance(state.store.as_ref(), &auth_context, &state.config)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            record_rejection(
+                &state,
+                &auth_context,
+                "/v1/embeddings",
+                402,
+                "free_tier_exhausted",
+            )
+            .await;
+            return AegisError::BudgetExceeded {
+                spend_micro_cents: usage::current_spend(state.store.as_ref(), auth_context.org_id)
+                    .await
+                    .as_i64(),
+                limit_micro_cents: 0,
+                also_exceeded: Vec::new(),
+            }
+            .into_response();
+        }
+        Err(e) => return e.into_response(),
+    }
+
+    // The organisation's PII policy covers what it embeds, as it covers what it chats:
+    // embedding input went to the provider unredacted even with `redact_pii` on
+    // (integration review, release 2).
+    let pii_redacted = redact_embedding_pii_if_required(&state, &auth_context, &mut request).await;
 
     let model = state
         .pricing()
@@ -3874,6 +3950,28 @@ pub async fn embeddings(
         map.insert("model".into(), serde_json::json!(bare));
     }
 
+    // Projected at the served model's price on the input's estimated tokens: embeddings
+    // bill input only, and the estimate is the one the usage event falls back to.
+    let projected_tokens = (embedding_input_chars(&request["input"]) / 4).max(1);
+    let projected = state
+        .pricing()
+        .cost(&model, projected_tokens, 0)
+        .unwrap_or(MicroCents::ZERO);
+    let reservation = match reserve_projection(
+        &state,
+        &auth_context,
+        projected,
+        projected_tokens as i64,
+        &model,
+        "/v1/embeddings",
+    )
+    .await
+    {
+        Ok(Ok((reservation, _))) => reservation,
+        Ok(Err(refusal)) => return refusal.into_response(),
+        Err(e) => return e.into_response(),
+    };
+
     let mut builder = state.http.post(&url).json(&payload);
     for (name, value) in provider.auth_headers(&credential) {
         builder = builder.header(name, value);
@@ -3893,7 +3991,7 @@ pub async fn embeddings(
                     // every embedding was free to the customer and invisible to budgets
                     // (2026-10-25 pricing review).
                     if status.is_success() {
-                        let event = embedding_usage_event(
+                        let mut event = embedding_usage_event(
                             &state,
                             &auth_context,
                             &request,
@@ -3903,6 +4001,17 @@ pub async fn embeddings(
                             started.elapsed().as_secs_f64() * 1000.0,
                             provider_ms,
                         );
+                        if pii_redacted {
+                            event.explanation.push(
+                                "the organisation's PII policy redacted the input before the \
+                                 provider received it"
+                                    .to_string(),
+                            );
+                        }
+                        // The held projection becomes the real cost, as for a chat
+                        // completion.
+                        event.reserved_tokens = reservation.reserved_tokens();
+                        event.reserved_mc = reservation.commit();
                         match usage::emit(state.store.as_ref(), &event).await {
                             Ok(_) => state.metrics.record_usage_event(),
                             Err(e) => tracing::error!(
@@ -3913,23 +4022,71 @@ pub async fn embeddings(
                                  billable, but could not be persisted"
                             ),
                         }
+                    } else {
+                        // Refused by the provider: nothing to bill, so the projection goes
+                        // back.
+                        reservation.release(state.store.as_ref()).await;
                     }
                     (status, Json(json)).into_response()
                 }
-                Err(_) => AegisError::Provider {
-                    provider: provider.id().to_string(),
-                    status: 502,
-                    message: crate::providers::extract_provider_error(&text),
+                Err(_) => {
+                    reservation.release(state.store.as_ref()).await;
+                    AegisError::Provider {
+                        provider: provider.id().to_string(),
+                        status: 502,
+                        message: crate::providers::extract_provider_error(&text),
+                    }
+                    .into_response()
                 }
-                .into_response(),
             }
         }
-        Err(e) => AegisError::Provider {
-            provider: provider.id().to_string(),
-            status: 502,
-            message: e.to_string(),
+        Err(e) => {
+            reservation.release(state.store.as_ref()).await;
+            AegisError::Provider {
+                provider: provider.id().to_string(),
+                status: 502,
+                message: e.to_string(),
+            }
+            .into_response()
         }
-        .into_response(),
+    }
+}
+
+/// Apply the organisation's PII policy to an embeddings request's `input`, in place: a
+/// string, an array of strings, or anything nested — token-id arrays are numbers and pass
+/// untouched. True when the policy required redaction for this request.
+async fn redact_embedding_pii_if_required(
+    state: &AppState,
+    auth: &AuthContext,
+    request: &mut serde_json::Value,
+) -> bool {
+    let Some(policy) = load_policy(state, auth).await else {
+        return false;
+    };
+    let context = crate::engine::policy::PolicyContext {
+        complexity: None,
+        model_requested: request["model"].as_str().unwrap_or_default().to_string(),
+        team: auth.team_name.clone(),
+        user: auth.user_email.clone(),
+        routing_mode: None,
+        requires_tools: false,
+        estimated_input_tokens: embedding_input_chars(&request["input"]) / 4,
+    };
+    if !policy.redacts_pii_for(&context) {
+        return false;
+    }
+    if let Some(input) = request.get_mut("input") {
+        redact_embedding_input(input);
+    }
+    true
+}
+
+/// Redact every string in an embeddings `input`; returns how many changed.
+fn redact_embedding_input(input: &mut serde_json::Value) -> usize {
+    match input {
+        serde_json::Value::String(text) => usize::from(crate::engine::pii::redact_in_place(text)),
+        serde_json::Value::Array(items) => items.iter_mut().map(redact_embedding_input).sum(),
+        _ => 0,
     }
 }
 

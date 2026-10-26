@@ -5351,6 +5351,128 @@ async fn pq018_an_embedding_request_is_metered_and_counts_against_the_budget() {
     cleanup(&pool, &fixture).await;
 }
 
+/// A loopback OpenAI embeddings endpoint that records every request body it receives.
+async fn embeddings_fake_recording() -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback port");
+    let address = listener.local_addr().expect("bound address");
+    let app = axum::Router::new().route(
+        "/v1/embeddings",
+        axum::routing::post(move |Json(body): Json<serde_json::Value>| {
+            let sink = Arc::clone(&sink);
+            async move {
+                sink.lock().unwrap().push(body.clone());
+                Json(serde_json::json!({
+                    "object": "list", "model": body["model"],
+                    "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+                    "usage": {"prompt_tokens": 1_000, "total_tokens": 1_000}
+                }))
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{address}/v1"), seen)
+}
+
+/// Integration review (release 2): `/v1/embeddings` never loaded the organisation's policy,
+/// so embedding input reached the provider unredacted with `redact_pii` on; and it skipped
+/// the budget reservation, so an organisation over its hard budget could embed without
+/// limit, each request added to spend only after it was served.
+#[tokio::test]
+async fn embeddings_follow_the_pii_policy_and_the_hard_budget() {
+    let Some(pool) = common::test_pool().await else {
+        return skip("embeddings_follow_the_pii_policy_and_the_hard_budget");
+    };
+    let (base_url, seen) = embeddings_fake_recording().await;
+    let state = streaming_state(pool.clone(), |_| {});
+    let (fixture, key) = org_with_byok_endpoint(&pool, &state, "embed-policy", &base_url).await;
+    repo::create_policy(
+        &pool,
+        fixture.org_id,
+        "redact",
+        &serde_json::json!([{"when": {}, "then": {"redact_pii": true}}]),
+    )
+    .await
+    .expect("policy");
+
+    let (status, _, body) = pq_send(
+        &state,
+        &key,
+        "/v1/embeddings",
+        serde_json::json!({
+            "model": "text-embedding-3-small",
+            "input": ["contact a.b@example.com", "card 4111 1111 1111 1111", "no pii here"]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let sent = seen.lock().unwrap().last().cloned().expect("forwarded");
+    let forwarded = sent["input"].to_string();
+    assert!(!forwarded.contains("a.b@example.com"), "{forwarded}");
+    assert!(!forwarded.contains("4111 1111 1111 1111"), "{forwarded}");
+    assert!(forwarded.contains("[REDACTED:EMAIL]"), "{forwarded}");
+    assert!(forwarded.contains("no pii here"), "{forwarded}");
+
+    // Reserved before dispatch and committed into the event: the key's spend counter holds
+    // exactly the metered cost.
+    let events = pq_usage_events(&state).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    let spend: i64 = state
+        .store
+        .get(&aegis_gateway::metering::usage::key_spend_key(
+            events[0].api_key_id.expect("key"),
+            events[0].created_at,
+        ))
+        .await
+        .unwrap()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    assert_eq!(spend, events[0].actual_cost_mc);
+
+    // Over a hard organisation budget, the request is refused before the provider is
+    // called.
+    repo::create_budget(
+        &pool,
+        repo::NewBudget {
+            org_id: fixture.org_id,
+            team_id: None,
+            api_key_id: None,
+            user_id: None,
+            region: None,
+            period: "monthly",
+            limit_mc: 1,
+            limit_tokens: None,
+            hard_limit: true,
+        },
+    )
+    .await
+    .expect("budget");
+    // As the budgets API does after a write: the limits are cached per key.
+    aegis_gateway::middleware::budget::invalidate_limits(state.store.as_ref(), fixture.org_id)
+        .await;
+    let calls_before = seen.lock().unwrap().len();
+    let (status, _, body) = pq_send(
+        &state,
+        &key,
+        "/v1/embeddings",
+        serde_json::json!({"model": "text-embedding-3-small", "input": "one more"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{body}");
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        calls_before,
+        "the provider is never called over a hard budget"
+    );
+
+    cleanup(&pool, &fixture).await;
+}
+
 #[tokio::test]
 async fn pq018_an_embedding_response_without_usage_is_billed_as_a_flagged_estimate() {
     let Some(pool) = common::test_pool().await else {
