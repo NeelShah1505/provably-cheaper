@@ -153,10 +153,18 @@ pub struct StreamReplayer;
 
 impl StreamReplayer {
     /// Convert a cached response into an iterator of SSE Bytes chunks.
+    ///
+    /// `client_wants_usage` is `request.wants_stream_usage()`, and the stream is shaped the
+    /// same way the live path shapes it (LQ-034): usage arrives as OpenAI's own trailing
+    /// `choices: []` chunk when the client asked for it, and not at all when it did not.
+    /// A cache hit used to attach `usage` to the finish chunk either way, so an SDK
+    /// waiting for the usage-only chunk reported nothing for a cached turn, and a client
+    /// that never asked for usage received it on every hit.
     pub fn to_sse_chunks(
         response: &NormalizedResponse,
         request_id: &Uuid,
         served_model: &str,
+        client_wants_usage: bool,
     ) -> Vec<Bytes> {
         let mut chunks = Vec::new();
         let created = chrono::Utc::now().timestamp();
@@ -251,13 +259,18 @@ impl StreamReplayer {
                 "delta": {},
                 "finish_reason": finish_reason
             }],
-            "usage": {
-                "prompt_tokens": response.usage.input_tokens,
-                "completion_tokens": response.usage.output_tokens,
-                "total_tokens": response.usage.total(),
-            }
         });
         chunks.push(Bytes::from(format!("data: {final_payload}\n\n")));
+
+        // 3b. The usage chunk, in the shape and only in the cases the live path uses.
+        if client_wants_usage {
+            let usage = crate::routes::openai_compat::openai_usage_chunk(
+                request_id,
+                model_name,
+                &response.usage,
+            );
+            chunks.push(Bytes::from(format!("data: {usage}\n\n")));
+        }
 
         // 4. Final [DONE] sentinel
         chunks.push(Bytes::from_static(b"data: [DONE]\n\n"));
@@ -574,7 +587,7 @@ mod tests {
             raw: None,
         };
 
-        let chunks = StreamReplayer::to_sse_chunks(&resp, &Uuid::new_v4(), "gpt-4o");
+        let chunks = StreamReplayer::to_sse_chunks(&resp, &Uuid::new_v4(), "gpt-4o", false);
         assert!(chunks.len() >= 3);
         assert_eq!(
             chunks.last().unwrap(),
@@ -587,6 +600,61 @@ mod tests {
             .collect::<String>();
         assert!(combined.contains("Paris"));
         assert!(combined.contains("\"finish_reason\":\"stop\""));
+    }
+
+    /// LQ-034: a cache hit must end the way the live path ends, so the same client does
+    /// not get two stream shapes depending on which answered.
+    #[test]
+    fn lq034_a_replayed_stream_carries_usage_only_when_the_client_asked() {
+        let resp = NormalizedResponse {
+            id: "chatcmpl-test".into(),
+            model: "gpt-4o".into(),
+            content: "Paris.".into(),
+            finish_reason: Some("stop".into()),
+            tool_calls: None,
+            usage: TokenUsage {
+                input_tokens: 8,
+                output_tokens: 7,
+                cached_input_tokens: 4,
+                ..Default::default()
+            },
+            raw: None,
+        };
+        let payloads = |wants: bool| -> Vec<serde_json::Value> {
+            StreamReplayer::to_sse_chunks(&resp, &Uuid::new_v4(), "gpt-4o", wants)
+                .iter()
+                .filter_map(|chunk| {
+                    String::from_utf8_lossy(chunk)
+                        .strip_prefix("data: ")
+                        .map(str::trim)
+                        .filter(|data| *data != "[DONE]")
+                        .and_then(|data| serde_json::from_str(data).ok())
+                })
+                .collect()
+        };
+
+        let silent = payloads(false);
+        assert!(
+            silent.iter().all(|p| p.get("usage").is_none()),
+            "a client that did not ask gets no usage: {silent:?}"
+        );
+
+        let asked = payloads(true);
+        let last = asked.last().expect("at least the usage chunk");
+        assert_eq!(
+            last["choices"],
+            serde_json::json!([]),
+            "OpenAI's usage chunk carries no choices: {last}"
+        );
+        assert_eq!(last["usage"]["prompt_tokens"], 12, "input plus cached");
+        assert_eq!(last["usage"]["completion_tokens"], 7);
+        assert_eq!(last["usage"]["prompt_tokens_details"]["cached_tokens"], 4);
+        assert!(
+            asked[..asked.len() - 1]
+                .iter()
+                .all(|p| p.get("usage").is_none()),
+            "and no other chunk does: {asked:?}"
+        );
     }
 
     #[test]

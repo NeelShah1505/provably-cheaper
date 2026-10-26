@@ -2859,6 +2859,7 @@ async fn stream_chat(
             &hit.response,
             &request_id,
             &hit.served_model,
+            request.wants_stream_usage(),
         );
 
         let sse_stream = async_stream::stream! {
@@ -2972,6 +2973,7 @@ async fn stream_chat(
                     &hit.entry.response,
                     &request_id,
                     &hit.entry.served_model,
+                    request.wants_stream_usage(),
                 );
 
                 let sse_stream = async_stream::stream! {
@@ -3688,7 +3690,7 @@ pub fn to_openai_response(outcome: &PipelineOutcome) -> serde_json::Value {
 
 /// Token counts in OpenAI's `usage` shape. OpenAI's `prompt_tokens` includes the cached
 /// part, reported again under `prompt_tokens_details.cached_tokens`.
-fn openai_usage(tokens: &TokenUsage) -> serde_json::Value {
+pub(crate) fn openai_usage(tokens: &TokenUsage) -> serde_json::Value {
     let mut usage = serde_json::json!({
         "prompt_tokens": tokens.total_input(),
         "completion_tokens": tokens.output_tokens,
@@ -3704,7 +3706,11 @@ fn openai_usage(tokens: &TokenUsage) -> serde_json::Value {
 /// OpenAI's final usage chunk (`choices: []`), sent when the client asked for
 /// `stream_options.include_usage` and the provider that served the stream did not send
 /// one in OpenAI's shape (LQ-034: a Claude-served stream ended with none).
-fn openai_usage_chunk(request_id: &Uuid, model: &str, tokens: &TokenUsage) -> serde_json::Value {
+pub(crate) fn openai_usage_chunk(
+    request_id: &Uuid,
+    model: &str,
+    tokens: &TokenUsage,
+) -> serde_json::Value {
     serde_json::json!({
         "id": format!("chatcmpl-{request_id}"),
         "object": "chat.completion.chunk",
