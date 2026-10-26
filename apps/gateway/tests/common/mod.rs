@@ -21,33 +21,42 @@ use aegis_gateway::db::pool;
 use aegis_gateway::store::RedisStore;
 use aegis_gateway::AppState;
 use sqlx::PgPool;
+use tokio::sync::OnceCell;
 use uuid::Uuid;
+
+static SHARED_POOL: OnceCell<Option<PgPool>> = OnceCell::const_new();
 
 /// Connect to the test database, or return `None` when one is not configured.
 ///
 /// Prints a clearly marked notice so a skipped run is visible in the output rather than
 /// looking like a pass.
 pub async fn test_pool() -> Option<PgPool> {
-    let url = std::env::var("AEGIS_TEST_DATABASE_URL").ok()?;
+    SHARED_POOL
+        .get_or_init(|| async {
+            let url = std::env::var("AEGIS_TEST_DATABASE_URL").ok()?;
 
-    let pool = match sqlx::postgres::PgPoolOptions::new()
-        .max_connections(5)
-        .connect(&url)
+            let pool = match sqlx::postgres::PgPoolOptions::new()
+                .max_connections(8)
+                .acquire_timeout(std::time::Duration::from_secs(60))
+                .connect(&url)
+                .await
+            {
+                Ok(pool) => pool,
+                Err(e) => {
+                    // A configured-but-unreachable database is a real failure, not a skip.
+                    panic!("AEGIS_TEST_DATABASE_URL is set but unreachable: {e}");
+                }
+            };
+
+            pool::migrate(&pool).await.expect("migrations must apply");
+            pool::maintain_partitions(&pool)
+                .await
+                .expect("usage partitions must exist");
+
+            Some(pool)
+        })
         .await
-    {
-        Ok(pool) => pool,
-        Err(e) => {
-            // A configured-but-unreachable database is a real failure, not a skip.
-            panic!("AEGIS_TEST_DATABASE_URL is set but unreachable: {e}");
-        }
-    };
-
-    pool::migrate(&pool).await.expect("migrations must apply");
-    pool::maintain_partitions(&pool)
-        .await
-        .expect("usage partitions must exist");
-
-    Some(pool)
+        .clone()
 }
 
 /// Connect to a real Redis instance, or return `None` when one is not configured.

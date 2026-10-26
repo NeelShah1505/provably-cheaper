@@ -9,7 +9,7 @@
  */
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import ts from "typescript";
 
@@ -21,12 +21,22 @@ const { STATIC_CATALOG } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`
 );
 
-const sheet = JSON.parse(
-  readFileSync(
-    new URL("../../../docs/pricing/official-prices-2026-10-25.json", import.meta.url),
-    "utf8",
-  ),
-);
+const candidates = [
+  new URL("../../../docs/pricing/official-prices-2026-10-25.json", import.meta.url),
+  new URL("/docs/pricing/official-prices-2026-10-25.json", import.meta.url),
+  new URL("./official-prices-2026-10-25.json", import.meta.url),
+];
+const resolvedUrl = candidates.find((u) => {
+  try {
+    return existsSync(u);
+  } catch {
+    return false;
+  }
+});
+if (!resolvedUrl) {
+  throw new Error("Could not find official-prices-2026-10-25.json in any expected location");
+}
+const sheet = JSON.parse(readFileSync(resolvedUrl, "utf8"));
 const official = new Map(sheet.models.map((model) => [model.id, model]));
 
 test("every static entry for a model on the official sheet carries the sheet's price", () => {

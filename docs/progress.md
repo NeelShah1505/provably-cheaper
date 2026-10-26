@@ -13,19 +13,15 @@ Resume protocol: read `CLAUDE.md`, this file, and `docs/roadmap.md`, then contin
   official rows wrong on `/v1/models`), cross-provider tools (P0 for agents), legacy compression
   fact loss (LQ-033), time-sensitive cache (LQ-032), Claude thinking truncation (LQ-035), retired
   models (LQ-036), streamed usage (LQ-034), stale nginx cache (FA-017, founder).
-- **Release 2a in flight (2026-10-26 03:30 IST).** Integration worktree `.claude/worktrees/integration-r2`
-  (branch `integration-r2`) holds merged and checked tracks **C** (org secrets sealed), **D** (CSP
-  follow-ups), **G** (legacy scripts), **P** (dashboard); web lint/typecheck/72 unit/build/98 smoke pass.
-  Approved, waiting to merge after Q: **S** (`track-s`: migration 0030 revokes keys published in git
-  history, disables the seed admin; D-022, FA-021). Approved: **Q** (pricing at official prices +
-  model reachability, migrations 0028/0029; final isolation fix in workflow run `wf_3f76232d-197`,
-  script `scratchpad/wave7q.js`) and **H** (PII hardening; final fix run `wf_ccac255d-ec0`, script `scratchpad/wave7h.js`; earlier run `wf_13f729af-7d6`, script
-  `scratchpad/wave7.js`). Release 2b: **X** (tools, worktree `wf_ec75c059-18b-1`) and **R** (pillars v2,
-  worktree `wf_5f297119-5b2-1`) are paused at WIP commits until 2a ships.
-- Integration of Q and S, then evals, E2E and a three-lens review of the merged branch: workflow run
-  `wf_eb2e3c49-4ab`, script `scratchpad/wave6_integrate.js`.
-- A recurring watchdog (every 30 min) resumes workflows the session limit stops; `caffeinate` keeps
-  the Mac awake while plugged in.
+- **Release 2a pushed to `origin/main` 2026-10-26 07:52 IST (`5044a03`)**: tracks C, D, G, P, Q, S plus
+  integration fixes (like-for-like substitution on outages, abandoned streams metered, /v1/embeddings
+  budgets/rate limit/PII, migration 0031 seed-only prices). Three-lens integration review approved
+  round 2; full suite 1497 passed, 0 failed; E2E 104 passed; evals recorded by the integration agent.
+  Deploy watch: scratchpad `deploy_watch3.log`. After it is live: `tools/batch_03_release2.py`.
+- **Running:** **H** PII hardening final fix (run `wf_ccac255d-ec0`, script `scratchpad/wave7h.js`) →
+  merge into the next deploy. **Release 2b** (run `wf_c0e7bb90-686`, script `scratchpad/wave8.js`):
+  **X** tools + provider fixes and **R** pillars v2 (stage 1 then cache v2), both merging `5044a03` first.
+- A recurring watchdog (every 30 min) resumes workflows the session limit stops.
 - **Next:** merge Q → C → X → R → P → D → G in an integration worktree with the full real-DB
   suite after each, evals, E2E; deploy (push `origin/main`); run `tools/batch_03_release2.py`
   (catalogue, cost vs the official record, Claude, retired, stream, validation, tools,
