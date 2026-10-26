@@ -7149,6 +7149,107 @@ async fn pq015_an_unpriced_model_is_refused_on_the_pooled_keys_and_passed_throug
     cleanup(&pool, &byok).await;
 }
 
+#[tokio::test]
+async fn pq015_a_named_unverified_model_is_refused_on_the_pooled_keys_by_routing_v2() {
+    let Some(pool) = common::test_pool().await else {
+        return skip("pq015_a_named_unverified_model_is_refused_on_the_pooled_keys_by_routing_v2");
+    };
+    // Track R review round 1: routing v2's named-model passthrough
+    // (`pipeline_v2::named_model_route`) skipped `refuse_unpriced_model_on_the_pool`,
+    // which the `Directive::Exact` branch and the legacy router both apply. A row whose
+    // price is a placeholder (`UNVERIFIED`, `LEGACY_DISCOVERED`) *is* loaded, unlike a
+    // "discovered, unpriced" one, so `pricing.get` found it, `servable` was true with
+    // `Unpriced` among the reasons, and the request was dispatched on Aegis's own key and
+    // metered at $0 — the hole the release 2a guard exists to close.
+    let catalogue_lock = pq_catalogue_write_lock(&pool).await;
+    let unique = &uuid::Uuid::new_v4().simple().to_string()[..10];
+    let unverified = format!("mock/unverified-{unique}");
+    sqlx::query(
+        "INSERT INTO model_pricing
+            (model_id, provider, display_name, tier, input_cost_per_mtok_mc,
+             output_cost_per_mtok_mc, context_window, is_active, source)
+         VALUES ($1, 'mock', 'MOCK (unverified)', 'mid', 2500000, 10000000, 128000, true, $2)",
+    )
+    .bind(&unverified)
+    .bind(format!(
+        "listed 2026-10-20 — {}",
+        aegis_gateway::metering::pricing::UNVERIFIED
+    ))
+    .execute(&pool)
+    .await
+    .expect("an unverified row");
+
+    let mock = Arc::new(aegis_gateway::providers::mock::MockProvider::returning(
+        "ok",
+    ));
+    let mut registry = aegis_gateway::providers::ProviderRegistry::with_builtins();
+    registry.register(mock.clone());
+    let state = AppState {
+        providers: Arc::new(registry),
+        ..streaming_state(pool.clone(), |config| {
+            config
+                .shared_provider_keys
+                .insert("mock".into(), vec!["pooled-mock-key".into()]);
+        })
+    };
+    aegis_gateway::workers::pricing_refresh::refresh_once(&state)
+        .await
+        .expect("refresh");
+    let row = state
+        .pricing()
+        .get(&unverified)
+        .expect("the unverified row is loaded, so the planner can see it")
+        .clone();
+    assert!(aegis_gateway::engine::reachability::is_unpriced(&row));
+
+    // A pooled-keys org naming it: refused, with nothing dispatched and no usage record.
+    let pooled = create_org(&pool, "r-pooled-unverified").await;
+    let (pooled_key, _) = create_key(&pool, &pooled, "r-pooled-unverified").await;
+    let (status, _, body) = pq_send(
+        &state,
+        &pooled_key,
+        "/v1/chat/completions",
+        serde_json::json!({"model": unverified, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body.to_string()
+            .contains("no verified price on this platform"),
+        "{body}"
+    );
+    assert_eq!(mock.call_count(), 0, "nothing reached the pooled provider");
+
+    // Its own key for the provider: passed through as named, as the legacy router does.
+    let (byok, byok_key) = org_with_byok_provider_endpoint(
+        &pool,
+        &state,
+        "r-byok-unverified",
+        "mock",
+        "http://mock.invalid",
+    )
+    .await;
+    let (status, headers, body) = pq_send(
+        &state,
+        &byok_key,
+        "/v1/chat/completions",
+        serde_json::json!({"model": unverified, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(pq_header(&headers, "x-aegis-model"), unverified);
+    assert_eq!(mock.call_count(), 1);
+
+    sqlx::query("DELETE FROM model_pricing WHERE model_id = $1")
+        .bind(&unverified)
+        .execute(&pool)
+        .await
+        .unwrap();
+    drop(catalogue_lock);
+    cleanup(&pool, &pooled).await;
+    cleanup(&pool, &byok).await;
+}
+
 // ---------------------------------------------------------------------------------------
 // Reachability, track Q review round 3 fix: on the shared `pool` scope no tenant can place
 // a mark for another. Only HTTP 404/410 opening with the provider's own not-found sentence

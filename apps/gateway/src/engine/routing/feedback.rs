@@ -304,7 +304,10 @@ mod tests {
             book.record_explicit("attacker", "m", TaskType::Coding, 0.9, true);
         }
         let attacker = book.offset("attacker", "m", TaskType::Coding);
-        assert!(attacker < -0.1, "the rater's own estimate moves: {attacker}");
+        assert!(
+            attacker < -0.1,
+            "the rater's own estimate moves: {attacker}"
+        );
         let bystander = book.offset("other-org", "m", TaskType::Coding);
         assert_eq!(bystander, 0.0, "another organisation is untouched");
     }

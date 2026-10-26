@@ -1467,7 +1467,11 @@ impl Executor<'_> {
         }
         // A last-resort attempt gets no retries: the provider is already failing, and one
         // request must not become a retry storm against it (track R review round 1).
-        let retries_allowed = if self.bypass_breaker { 0 } else { retries_allowed };
+        let retries_allowed = if self.bypass_breaker {
+            0
+        } else {
+            retries_allowed
+        };
         let base_timeout = if is_reasoning_model(&planned.model_id) {
             self.state.config.provider_timeout_reasoning
         } else {

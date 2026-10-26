@@ -37,13 +37,19 @@ use uuid::Uuid;
 /// dead while still occupying slots, so the next test to borrow one either panics ("a Tokio
 /// 1.x context was found, but it is being shutdown") or waits out `acquire_timeout`
 /// (`PoolTimedOut`, surfacing as 500s). That is what six DB-backed suites did here.
-/// Exhaustion is solved where it belongs instead — the test Postgres is configured for 500
-/// connections (`.gitlab-ci.yml`) — and each pool is small and closes with its test.
+///
+/// What is shared process-wide is the *work*, not the pool: migrations and partition
+/// maintenance run once ([`SCHEMA_READY`]) instead of once per test, and each pool holds at
+/// most two connections and none while idle, so a whole suite's worth of concurrent tests
+/// fits well inside the ceiling of either CI's Postgres (`.gitlab-ci.yml` and
+/// `.github/workflows/ci.yml` both raise it; the GitHub runner's default is 100 — track R
+/// review round 1).
 pub async fn test_pool() -> Option<PgPool> {
     let url = std::env::var("AEGIS_TEST_DATABASE_URL").ok()?;
 
     let pool = match sqlx::postgres::PgPoolOptions::new()
-        .max_connections(5)
+        .max_connections(2)
+        .min_connections(0)
         .acquire_timeout(std::time::Duration::from_secs(60))
         .connect(&url)
         .await
@@ -55,13 +61,22 @@ pub async fn test_pool() -> Option<PgPool> {
         }
     };
 
-    pool::migrate(&pool).await.expect("migrations must apply");
-    pool::maintain_partitions(&pool)
-        .await
-        .expect("usage partitions must exist");
+    // The schema is the same for every test in this binary, and `sqlx`'s migrator takes a
+    // lock on the whole database while it runs: doing it per test was pure contention.
+    SCHEMA_READY
+        .get_or_init(|| async {
+            pool::migrate(&pool).await.expect("migrations must apply");
+            pool::maintain_partitions(&pool)
+                .await
+                .expect("usage partitions must exist");
+        })
+        .await;
 
     Some(pool)
 }
+
+/// Whether this test binary has already migrated the test database ([`test_pool`]).
+static SCHEMA_READY: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 
 /// Connect to a real Redis instance, or return `None` when one is not configured.
 ///

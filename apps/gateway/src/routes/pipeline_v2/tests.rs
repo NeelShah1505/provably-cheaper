@@ -995,6 +995,166 @@ async fn retired_models_are_never_routed_to() {
     }
 }
 
+/// Open every pooled-key circuit this gateway's three mock providers serve, so nothing
+/// the live key may use is admitted and the request path reaches its last resort
+/// ([`breaker_bypassed`]).
+fn open_every_circuit(live: &Live) {
+    let now = Instant::now();
+    for provider in ["openai", "anthropic", "google"] {
+        for _ in 0..5 {
+            live.state
+                .routing_v2
+                .health
+                .record(provider, "pool", CallOutcome::ProviderError, now);
+        }
+        assert!(!live
+            .state
+            .routing_v2
+            .health
+            .is_available(provider, "pool", now));
+    }
+}
+
+#[tokio::test]
+async fn a_request_nothing_can_serve_is_tried_once_rather_than_refused_untried() {
+    // LQ-004 / CLAUDE.md rule 4: when every model the caller may use is behind an open
+    // circuit there is nowhere to steer to, so one attempt is made instead of returning an
+    // error with nothing tried. Non-streaming and streaming.
+    for stream in [false, true] {
+        let live = Live::new(PriceSheet::Production20261025);
+        let (token, _) = live.key("pro");
+        open_every_circuit(&live);
+        let response = live
+            .post(
+                "/v1/chat/completions",
+                &token,
+                serde_json::json!({"model": "auto", "stream": stream, "max_tokens": 1024,
+                    "messages": [{"role": "user", "content": S2}]}),
+                &[],
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK, "stream={stream}");
+        let calls = live.calls();
+        assert_eq!(
+            calls.len(),
+            1,
+            "stream={stream}: one last-resort attempt, no retry storm: {calls:?}"
+        );
+        assert_eq!(calls[0].1.streamed, stream);
+    }
+}
+
+#[tokio::test]
+async fn a_second_last_resort_call_is_refused_while_the_probe_lease_is_held() {
+    // Track R review round 1: the bypass skipped `HealthBook::admit` altogether, so every
+    // concurrent request was dispatched to the dead provider with its full retry budget.
+    // The lease is taken here to stand in for a probe already in flight.
+    for stream in [false, true] {
+        let live = Live::new(PriceSheet::Production20261025);
+        let (token, _) = live.key("pro");
+        open_every_circuit(&live);
+        let now = Instant::now();
+        for provider in ["openai", "anthropic", "google"] {
+            assert!(live
+                .state
+                .routing_v2
+                .health
+                .claim_last_resort_probe(provider, "pool", now));
+        }
+        let response = live
+            .post(
+                "/v1/chat/completions",
+                &token,
+                serde_json::json!({"model": "auto", "stream": stream, "max_tokens": 1024,
+                    "messages": [{"role": "user", "content": S2}]}),
+                &[],
+            )
+            .await;
+        assert!(
+            response.status().is_server_error(),
+            "stream={stream}: {}",
+            response.status()
+        );
+        assert!(
+            live.calls().is_empty(),
+            "stream={stream}: nothing was dispatched: {:?}",
+            live.calls()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_last_resort_call_obeys_a_rate_limit_retry_after() {
+    // The cooldown is set from the provider's own 429 `Retry-After`
+    // (`engine::routing::health`): an instruction the gateway was given, not a guess about
+    // the provider's health, so the last resort does not call through it.
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, _) = live.key("pro");
+    let now = Instant::now();
+    for provider in ["openai", "anthropic", "google"] {
+        live.state.routing_v2.health.record(
+            provider,
+            "pool",
+            CallOutcome::RateLimited {
+                retry_after: Some(Duration::from_secs(60)),
+            },
+            now,
+        );
+    }
+    let response = live.chat(&token, "auto", S2).await;
+    assert!(response.status().is_server_error(), "{}", response.status());
+    assert!(
+        live.calls().is_empty(),
+        "nothing was called through the cooldown: {:?}",
+        live.calls()
+    );
+}
+
+#[tokio::test]
+async fn the_last_resort_explanation_reads_as_one_sentence() {
+    // The note is stored on the usage record and rendered in the dashboard's request log,
+    // where a run of spaces from source indentation is visible (LQ-039).
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, _) = live.key("pro");
+    open_every_circuit(&live);
+    let route = plan_for(&live, &token, "auto", S2);
+    let note = route
+        .notes
+        .iter()
+        .find(|note| note.contains("circuit is open"))
+        .unwrap_or_else(|| panic!("the last-resort note: {:?}", route.notes));
+    assert!(!note.contains("  "), "{note:?}");
+    assert!(note.contains(&route.plan.primary.model_id), "{note:?}");
+}
+
+#[tokio::test]
+async fn a_named_retired_model_is_served_as_named_and_never_chosen_for_anyone_else() {
+    // A-029: a retired row stays priced and an explicit request a provider still answers
+    // is served on it (`RETIRED_MODEL_IDS`, `router::passthrough_capped`) — the exclusion
+    // in `Planner::eligible_with` is about what Aegis *chooses*. Pinned here because the
+    // decision lives in one branch of `named_model_route` that a later tightening of
+    // `servable` would silently change.
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, _) = live.key("pro");
+    let retired = LIVE_KEY_RETIRED_MODELS
+        .iter()
+        .find(|id| live.state.pricing().get(id).is_some())
+        .expect("a retired row is priced");
+    let route = plan_for(&live, &token, retired, S2);
+    assert!(route.exact, "{:?}", route.notes);
+    assert_eq!(route.plan.primary.model_id, **retired);
+    assert!(
+        route.plan.fallbacks.is_empty(),
+        "{:?}",
+        route.plan.fallbacks
+    );
+    assert!(
+        route.notes.iter().any(|n| n.contains("you named")),
+        "{:?}",
+        route.notes
+    );
+}
+
 #[tokio::test]
 async fn health_is_scoped_to_the_credential_that_failed() {
     // A-018: one organisation's own key failing must not take the provider away from an
