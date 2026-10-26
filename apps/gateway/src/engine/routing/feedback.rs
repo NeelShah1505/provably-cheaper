@@ -94,21 +94,20 @@ impl FeedbackBook {
     /// reveals a failure with probability `sensitivity` was watched, and it either fired
     /// (`negative`) or did not.
     ///
-    /// `global` says whether the observation also moves the deployment-wide prior every
-    /// scope is shrunk toward ([`FeedbackBook::term`]). Aegis's own observations — a
-    /// check that ran, a re-ask it detected — do; a rating supplied by a tenant over
-    /// `POST /v1/feedback` does not, or a few thousand thumbs-down on one tenant's own
-    /// cheap requests would move every other organisation's routing (track R review
-    /// round 1).
+    /// `scopes` are the keys it moves: the caller's own scope, and the deployment-wide
+    /// prior every scope is shrunk toward ([`FeedbackBook::term`]) when the observation is
+    /// Aegis's own — a check that ran, a re-ask it detected. A rating supplied by a tenant
+    /// over `POST /v1/feedback` moves only that tenant, or a few thousand thumbs-down on
+    /// one tenant's own cheap requests would re-route every other organisation (track R
+    /// review round 1).
     fn observe(
         &self,
-        scope: &str,
+        scopes: &[&str],
         model: &str,
         task: TaskType,
         p: f64,
         sensitivity: f64,
         negative: bool,
-        global: bool,
     ) {
         let p = p.clamp(1e-6, 1.0 - 1e-6);
         let slope = p * (1.0 - p) / self.tau; // dp/dΔ on the logistic scale
@@ -119,9 +118,11 @@ impl FeedbackBook {
             sensitivity * slope / (1.0 - (1.0 - p) * sensitivity).max(1e-9)
         };
         let mut estimates = self.estimates.write().unwrap_or_else(|e| e.into_inner());
-        for key in [scope, GLOBAL] {
-            if key == GLOBAL && !global && scope != GLOBAL {
-                break;
+        for (i, key) in scopes.iter().enumerate() {
+            // One observation moves a key once, whatever the caller passed (a request on
+            // the deployment-wide scope names it as its own scope too).
+            if scopes[..i].contains(key) {
+                continue;
             }
             for (term, rate) in [(None, MODEL_RATE), (Some(task), TASK_RATE)] {
                 let estimate = estimates
@@ -131,9 +132,6 @@ impl FeedbackBook {
                     - PRIOR_PULL * estimate.offset)
                     .clamp(MIN_OFFSET, MAX_OFFSET);
                 estimate.observations += 1;
-            }
-            if scope == GLOBAL {
-                break;
             }
         }
     }
@@ -148,7 +146,7 @@ impl FeedbackBook {
         detectable: f64,
         rejected: bool,
     ) {
-        self.observe(scope, model, task, p, detectable, rejected, true);
+        self.observe(&[scope, GLOBAL], model, task, p, detectable, rejected);
     }
 
     /// An answer that passed its checks was served; `regret` says whether the user re-asked.
@@ -163,13 +161,12 @@ impl FeedbackBook {
         regret: bool,
     ) {
         self.observe(
-            scope,
+            &[scope, GLOBAL],
             model,
             task,
             p,
             (1.0 - detectable) * REGRET_CAPTURE,
             regret,
-            true,
         );
     }
 
@@ -188,7 +185,7 @@ impl FeedbackBook {
         p: f64,
         negative: bool,
     ) {
-        self.observe(scope, model, task, p, 1.0, negative, false);
+        self.observe(&[scope], model, task, p, 1.0, negative);
     }
 
     fn estimate(&self, scope: &str, model: &str, task: Option<TaskType>) -> Estimate {

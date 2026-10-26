@@ -1156,6 +1156,38 @@ async fn a_named_retired_model_is_served_as_named_and_never_chosen_for_anyone_el
 }
 
 #[tokio::test]
+async fn another_tenants_incident_does_not_substitute_this_tenants_named_model() {
+    // A-018 / track R review round 1: whether a named model is honoured used to depend on
+    // the process-wide `ProviderHealth`, which every organisation's errors feed. One
+    // tenant's incident force-substituted another tenant's named model — claiming no
+    // savings, on a dearer model — while this credential scope's own breaker said the
+    // provider was fine.
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, _) = live.key("pro");
+    for _ in 0..10 {
+        live.state.health.record_failure("openai");
+    }
+    assert!(!live.state.health.is_available("openai"));
+    let now = Instant::now();
+    assert!(live
+        .state
+        .routing_v2
+        .health
+        .is_available("openai", "pool", now));
+
+    // v2 plans freely around the named model, holding it as the quality floor
+    // (`Planner::objective_for`): no forced substitution, and no "unavailable" note.
+    let route = plan_for(&live, &token, "openai/gpt-4.1", C2);
+    assert!(!route.forced_substitution, "{:?}", route.notes);
+    assert!(!route.exact, "{:?}", route.notes);
+    assert!(
+        route.notes.iter().all(|n| !n.contains("unavailable")),
+        "{:?}",
+        route.notes
+    );
+}
+
+#[tokio::test]
 async fn health_is_scoped_to_the_credential_that_failed() {
     // A-018: one organisation's own key failing must not take the provider away from an
     // organisation on the deployment's pooled key.

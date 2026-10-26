@@ -727,12 +727,18 @@ impl Planner<'_> {
             reachability::Surface::Chat,
         );
         let gap = reachability::credential_gap(reasons);
-        let provider_up = self.state.health.is_available(&named.provider)
-            && self.state.routing_v2.health.is_available(
-                &named.provider,
-                self.ctx.health_scope(),
-                now,
-            );
+        // Whether to honour the model the caller named is decided on this credential
+        // scope's health alone (audit A-018, `RouteContext::health_scope`). The legacy
+        // router asks the process-wide `ProviderHealth` here, which is not org-scoped: one
+        // tenant's incident force-substituted every other tenant's named model, on keys
+        // this scope's own breaker says are healthy (track R review round 1). The
+        // process-wide book still filters the *substitute* set below, which is what it is
+        // for: a substitute is chosen because something is already wrong.
+        let provider_up = self.state.routing_v2.health.is_available(
+            &named.provider,
+            self.ctx.health_scope(),
+            now,
+        );
         let allowed_by_plan = tier_ceiling.is_none_or(|ceiling| named.tier <= ceiling);
         let allowed_by_list = is_allowed_model(&named.model_id, &inputs, Some(self.pricing));
         let servable = allowed_by_plan && allowed_by_list && provider_up && gap.is_none();
