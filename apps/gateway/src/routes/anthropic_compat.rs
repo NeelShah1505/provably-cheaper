@@ -324,7 +324,7 @@ async fn handle_messages(
     }
 
     // Per-request cache control (LQ-022), read where the headers are.
-    let cache_control = crate::cache::v2::CacheControl::from_headers(&headers);
+    let cache_control = crate::cache::v2::CacheControl::from_headers(headers);
 
     if request.stream {
         return stream_messages(

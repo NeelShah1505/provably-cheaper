@@ -769,10 +769,7 @@ mod tests {
             headers.insert(name, value.parse().unwrap());
             CacheControl::from_headers(&headers)
         };
-        assert_eq!(
-            CacheControl::from_headers(&HeaderMap::new()).skip_lookup,
-            false
-        );
+        assert!(!CacheControl::from_headers(&HeaderMap::new()).skip_lookup);
         let no_cache = control("cache-control", "no-cache");
         assert!(no_cache.skip_lookup && !no_cache.skip_store && !no_cache.is_bypass());
         let no_store = control("cache-control", "no-store");

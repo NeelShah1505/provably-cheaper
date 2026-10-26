@@ -2968,7 +2968,7 @@ async fn handle_chat(
 
     // Per-request cache control (LQ-022): the live QA had no way to ask for a fresh
     // answer. Read here, where the headers are, and carried through the pipeline.
-    let cache_control = crate::cache::v2::CacheControl::from_headers(&headers);
+    let cache_control = crate::cache::v2::CacheControl::from_headers(headers);
 
     if request.stream {
         return stream_chat(

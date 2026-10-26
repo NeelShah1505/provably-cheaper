@@ -1676,3 +1676,610 @@ async fn the_named_model_quality_floor_is_measured_on_the_live_logs_named_reques
     );
     assert_eq!((with_floor_mc, without_floor_mc), (13_582, 10_854));
 }
+
+// ---------------------------------------------------------------------------
+// Cache v2 in the request path (stage 2)
+//
+// The live QA's cache defects, pinned through the real router: an answer to "what is
+// today's date?" served from L1 on the second ask (LQ-032), a Sonnet request answered by
+// Gemini's reply (LQ-019), no way to skip the cache for one request (LQ-022), and a $0
+// saving reported on every virtual-model hit (A-038).
+// ---------------------------------------------------------------------------
+
+/// A stable, cacheable question: no "now", nothing personal, nothing creative.
+const STABLE: &str = "What does HTTP status 409 mean? Answer in one sentence.";
+
+impl Live {
+    /// As [`Live::chat`], with extra request headers.
+    async fn chat_with(
+        &self,
+        token: &str,
+        model: &str,
+        prompt: &str,
+        extra: &[(&str, &str)],
+    ) -> Response {
+        self.post(
+            "/v1/chat/completions",
+            token,
+            serde_json::json!({
+                "model": model,
+                "messages": [{"role": "user", "content": format!("{prompt}{QA_TAG}")}],
+                "max_tokens": 4096,
+            }),
+            extra,
+        )
+        .await
+    }
+
+    /// Every embedding is the same vector, so similarity is always 1.0 and what decides a
+    /// semantic match is exactly what cache v2 claims decides it: the context namespace,
+    /// the salient-token guard and admission.
+    fn with_constant_embedder(mut self) -> Live {
+        self.state.embedder = Arc::new(crate::cache::embed::ConstantEmbedder(vec![1.0, 0.0, 0.0]));
+        self
+    }
+
+    fn cache_calls(&self) -> usize {
+        self.calls().len()
+    }
+
+    /// A second key in an organisation that already has one — a restricted project key
+    /// beside an unrestricted one, which is how two callers in one tenant end up planned
+    /// onto very different models for the same question.
+    fn key_in_org(&self, org_id: Uuid, plan: &str, allowed: &[&str]) -> String {
+        let generated = crate::crypto::generate_api_key();
+        let context = crate::db::repo::KeyContext {
+            api_key_id: Uuid::new_v4(),
+            org_id,
+            team_id: None,
+            assigned_to_user_id: None,
+            rate_limit_per_minute: 10_000,
+            monthly_budget_mc: None,
+            allowed_models: Some(serde_json::json!(allowed)),
+            plan: plan.to_string(),
+            savings_share_bp: 2_000,
+            zero_retention: false,
+            org_region: "test".into(),
+            team_name: None,
+            user_email: None,
+            key_default_routing_mode: None,
+            team_default_routing_mode: None,
+            org_default_routing_mode: None,
+        };
+        self.state
+            .key_cache
+            .put(&crate::crypto::hash_token(&generated.plaintext), context);
+        generated.plaintext
+    }
+}
+
+fn cache_header(response: &Response) -> Option<&str> {
+    header_of(response, "x-aegis-cache")
+}
+
+#[tokio::test]
+async fn an_exact_repeat_is_served_from_cache_and_priced_on_the_virtual_baseline() {
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, _) = live.key("pro");
+
+    let first = live.chat(&token, "auto", STABLE).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(cache_header(&first), Some("miss"));
+    assert_eq!(live.cache_calls(), 1);
+
+    let second = live.chat(&token, "auto", STABLE).await;
+    assert_eq!(second.status(), StatusCode::OK);
+    assert_eq!(cache_header(&second), Some("exact"));
+    assert_eq!(live.cache_calls(), 1, "the repeat called no provider");
+
+    // A-038: the baseline of a hit on a virtual name used to be `baseline_of("auto")`,
+    // which is $0, so the cache — one of the three savings pillars — reported nothing on
+    // the traffic it serves most of.
+    let savings = header_of(&second, "x-aegis-savings").expect("x-aegis-savings");
+    assert!(
+        !is_zero_usd(savings),
+        "a cache hit on a virtual model must still report its saving: {savings}"
+    );
+}
+
+#[tokio::test]
+async fn a_question_about_today_always_reaches_the_provider() {
+    // LQ-032: the live QA asked this twice and got the first answer back from L1.
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, _) = live.key("pro");
+    let prompt = "What is today's date? Answer in ISO format.";
+
+    for _ in 0..2 {
+        let response = live.chat(&token, "auto", prompt).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(cache_header(&response), Some("skipped"));
+    }
+    assert_eq!(
+        live.cache_calls(),
+        2,
+        "a question about now is never cached"
+    );
+}
+
+#[tokio::test]
+async fn an_economy_answer_never_serves_a_caller_who_asked_for_quality() {
+    // LQ-019/A-009: the key holds the model the caller *asked* for, so an answer economy
+    // routing produced on a cheap model was replayed to a later caller who had asked for
+    // no downgrade. Same request, same key, different routing mode.
+    let live = Live::new(PriceSheet::Production20261025);
+    let (full, org_id) = live.key("pro");
+    // A restricted project key in the same organisation: it can only reach the cheap
+    // models, so the three-boxes puzzle (C7) is answered on a mini model for it and on a
+    // frontier model for the unrestricted key. Same organisation, same question, same
+    // virtual model name — so the same exact key.
+    let restricted = live.key_in_org(org_id, "pro", &["openai/gpt-4o-mini"]);
+
+    let cheap = live.chat(&restricted, "auto", C7).await;
+    assert_eq!(cache_header(&cheap), Some("miss"));
+    assert_eq!(served(&cheap), "openai/gpt-4o-mini");
+
+    let strong = live.chat(&full, "auto", C7).await;
+    assert_eq!(
+        cache_header(&strong),
+        Some("miss"),
+        "a frontier-planned request must not be served by the mini model's answer"
+    );
+    assert!(
+        live.tier(&served(&strong)) >= ModelTier::Premium,
+        "{}",
+        served(&strong)
+    );
+    assert_eq!(live.cache_calls(), 2);
+
+    // The other direction is free: a stronger answer may serve a cheaper request.
+    let cheap_again = live.chat(&restricted, "auto", C7).await;
+    assert_eq!(cache_header(&cheap_again), Some("exact"));
+    assert_eq!(live.cache_calls(), 2);
+}
+
+#[tokio::test]
+async fn a_refusal_is_never_stored() {
+    // A-011: the legacy cache stored any 200, refusals included, and then served them for
+    // a day.
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, _) = live.key("pro");
+    for mock in ["openai", "anthropic", "google"] {
+        live.mock(mock).set_behavior(MockBehavior::Refuse {
+            message: "I'm sorry, but I can't help with that.".into(),
+        });
+    }
+
+    for _ in 0..2 {
+        let response = live.chat(&token, "auto", STABLE).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_ne!(cache_header(&response), Some("exact"));
+    }
+    assert!(
+        live.cache_calls() >= 2,
+        "a refusal must never be served from the cache"
+    );
+}
+
+#[tokio::test]
+async fn no_cache_skips_the_lookup_but_still_stores_while_no_store_does_neither() {
+    // LQ-022: the live QA had no way to ask one request for a fresh answer.
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, _) = live.key("pro");
+
+    live.chat(&token, "auto", STABLE).await;
+    assert_eq!(live.cache_calls(), 1);
+
+    let fresh = live
+        .chat_with(&token, "auto", STABLE, &[("cache-control", "no-cache")])
+        .await;
+    assert_eq!(cache_header(&fresh), Some("miss"), "the lookup was skipped");
+    assert_eq!(live.cache_calls(), 2);
+
+    // ... and it stored, so the next ordinary request is a hit again.
+    let after = live.chat(&token, "auto", STABLE).await;
+    assert_eq!(cache_header(&after), Some("exact"));
+    assert_eq!(live.cache_calls(), 2);
+
+    for header in [("cache-control", "no-store"), ("x-aegis-cache", "bypass")] {
+        let bypassed = live.chat_with(&token, "auto", STABLE, &[header]).await;
+        assert_eq!(
+            cache_header(&bypassed),
+            Some("bypass"),
+            "{header:?} is reported back"
+        );
+    }
+    assert_eq!(live.cache_calls(), 4, "neither bypass read the cache");
+}
+
+#[tokio::test]
+async fn a_bypassed_answer_is_not_stored_either() {
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, _) = live.key("pro");
+
+    let first = live
+        .chat_with(&token, "auto", STABLE, &[("x-aegis-cache", "bypass")])
+        .await;
+    assert_eq!(cache_header(&first), Some("bypass"));
+    let second = live.chat(&token, "auto", STABLE).await;
+    assert_eq!(
+        cache_header(&second),
+        Some("miss"),
+        "a bypassed answer must not have been stored"
+    );
+    assert_eq!(live.cache_calls(), 2);
+}
+
+/// One request carrying `text` and one inline image.
+fn image_body(model: &str, text: &str, image: &str) -> serde_json::Value {
+    serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": text},
+            {"type": "image_url", "image_url": {"url": image}},
+        ]}],
+        "max_tokens": 4096,
+    })
+}
+
+#[tokio::test]
+async fn two_different_images_with_the_same_question_never_share_an_entry() {
+    // A-005: the legacy fingerprint hashed text parts only, so two users asking "what
+    // does this show?" about different screenshots shared one entry.
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, _) = live.key("pro");
+    let question = "What does this diagram show? One sentence.";
+
+    let first = live
+        .post(
+            "/v1/chat/completions",
+            &token,
+            image_body("auto", question, "data:image/png;base64,AAAA"),
+            &[],
+        )
+        .await;
+    assert_eq!(first.status(), StatusCode::OK);
+
+    let other_image = live
+        .post(
+            "/v1/chat/completions",
+            &token,
+            image_body("auto", question, "data:image/png;base64,BBBB"),
+            &[],
+        )
+        .await;
+    assert_eq!(cache_header(&other_image), Some("miss"));
+    assert_eq!(
+        live.cache_calls(),
+        2,
+        "a different image is a different request"
+    );
+
+    let repeat = live
+        .post(
+            "/v1/chat/completions",
+            &token,
+            image_body("auto", question, "data:image/png;base64,AAAA"),
+            &[],
+        )
+        .await;
+    assert_eq!(cache_header(&repeat), Some("exact"));
+}
+
+#[tokio::test]
+async fn a_tool_result_is_part_of_the_key() {
+    // A-005: Anthropic `tool_result` blocks never reached the legacy fingerprint, so two
+    // requests differing only in what a tool returned shared one answer.
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, _) = live.key("pro");
+    let body = |failure: &str| {
+        serde_json::json!({
+            "model": "auto",
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": failure}
+                ]},
+                {"role": "user", "content": "Which test failed? Name it."},
+            ],
+            "max_tokens": 4096,
+        })
+    };
+
+    live.post("/v1/chat/completions", &token, body("test_a FAILED"), &[])
+        .await;
+    let other = live
+        .post("/v1/chat/completions", &token, body("test_b FAILED"), &[])
+        .await;
+    assert_eq!(cache_header(&other), Some("miss"));
+    assert_eq!(live.cache_calls(), 2);
+}
+
+#[tokio::test]
+async fn a_personal_answer_is_never_served_to_another_user_or_another_organisation() {
+    // Engineering rule 2. A personal request is scoped to the asker; the entry is keyed by
+    // the organisation *and* by the key's assignee.
+    let live = Live::new(PriceSheet::Production20261025);
+    let (alice, _) = live.key("pro");
+    let (bob, _) = live.key("pro");
+    let (other_org, _) = live.key("pro");
+    let personal = "Why is my invoice higher than last month?";
+
+    // Each key needs an assignee, or a personal request is not cached at all.
+    for (token, user) in [(&alice, 1u128), (&bob, 2), (&other_org, 3)] {
+        let hash = crate::crypto::hash_token(token);
+        let mut context = live.state.key_cache.get(&hash).expect("seeded key");
+        context.assigned_to_user_id = Some(Uuid::from_u128(user));
+        live.state.key_cache.put(&hash, context);
+    }
+
+    let first = live.chat(&alice, "auto", personal).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let repeat = live.chat(&alice, "auto", personal).await;
+    assert_eq!(
+        cache_header(&repeat),
+        Some("exact"),
+        "the asker's own repeat"
+    );
+
+    for (token, who) in [(&bob, "another user"), (&other_org, "another organisation")] {
+        let response = live.chat(token, "auto", personal).await;
+        assert_eq!(
+            cache_header(&response),
+            Some("miss"),
+            "{who} must never read it"
+        );
+    }
+    assert_eq!(live.cache_calls(), 3);
+}
+
+#[tokio::test]
+async fn a_semantic_hit_needs_the_same_context_and_the_same_salient_tokens() {
+    let live = Live::new(PriceSheet::Production20261025).with_constant_embedder();
+    let (token, _) = live.key("pro");
+
+    // Stored by one wording...
+    live.chat(&token, "auto", "How do I reset my password?")
+        .await;
+    assert_eq!(live.cache_calls(), 1);
+
+    // ... and served to another, inside the same context, past the guard.
+    let reworded = live
+        .chat(&token, "auto", "How can I reset my password?")
+        .await;
+    assert_eq!(cache_header(&reworded), Some("semantic"));
+    assert_eq!(live.cache_calls(), 1);
+
+    // A different number is a different question, however similar the vectors are.
+    live.chat(&token, "auto", "What is 15% of 200?").await;
+    let other_number = live.chat(&token, "auto", "What is 15% of 300?").await;
+    assert_eq!(
+        cache_header(&other_number),
+        Some("miss"),
+        "the guard refuses a numeric mismatch (A-010)"
+    );
+
+    // And a different context is a different namespace: same question, other document.
+    let with_system = live
+        .post(
+            "/v1/chat/completions",
+            &token,
+            serde_json::json!({
+                "model": "auto",
+                "messages": [
+                    {"role": "system", "content": "You are a hotel concierge."},
+                    {"role": "user", "content": "How can I reset my password?"},
+                ],
+                "max_tokens": 4096,
+            }),
+            &[],
+        )
+        .await;
+    assert_eq!(
+        cache_header(&with_system),
+        Some("miss"),
+        "a semantic match never crosses contexts"
+    );
+}
+
+#[tokio::test]
+async fn redaction_precedes_the_key_so_two_secrets_share_one_entry() {
+    // LQ-023/LQ-024: redaction runs before any cache tier sees the request. Two requests
+    // differing only in the email they carry redact to the same text, so they are the
+    // same request as far as the cache is concerned — and neither secret is ever part of
+    // a key.
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, org_id) = live.key("pro");
+    live.state
+        .store
+        .set_ex(
+            &format!("aegis:policy:{org_id}"),
+            r#"[{"when": {}, "then": {"redact_pii": true}}]"#,
+            Duration::from_secs(300),
+        )
+        .await
+        .unwrap();
+
+    let first = live
+        .chat(
+            &token,
+            "auto",
+            "Confirm receipt for priya@fernwood.example.",
+        )
+        .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let second = live
+        .chat(
+            &token,
+            "auto",
+            "Confirm receipt for arjun@fernwood.example.",
+        )
+        .await;
+    assert_eq!(cache_header(&second), Some("exact"));
+    assert_eq!(live.cache_calls(), 1);
+    for (_, call) in live.calls() {
+        assert!(
+            !call.sent_text.contains("@fernwood.example"),
+            "sent: {}",
+            call.sent_text
+        );
+    }
+}
+
+#[tokio::test]
+async fn purging_an_organisations_cache_makes_every_stored_answer_unreachable() {
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, org_id) = live.key("pro");
+
+    live.chat(&token, "auto", STABLE).await;
+    let hit = live.chat(&token, "auto", STABLE).await;
+    assert_eq!(cache_header(&hit), Some("exact"));
+
+    let purged = crate::cache::v2::engine::purge_org(&live.state, org_id).await;
+    assert_eq!(purged.epoch, 1, "the epoch moved");
+
+    let after = live.chat(&token, "auto", STABLE).await;
+    assert_eq!(cache_header(&after), Some("miss"));
+    assert_eq!(live.cache_calls(), 2);
+}
+
+#[tokio::test]
+async fn purging_a_cache_needs_an_owner_or_admin_session() {
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, _) = live.key("pro");
+    // An API key is not a dashboard session: this route is owner/admin only.
+    let response = live
+        .post("/api/cache/purge", &token, serde_json::json!({}), &[])
+        .await;
+    assert!(
+        response.status() == StatusCode::UNAUTHORIZED || response.status() == StatusCode::FORBIDDEN,
+        "{}",
+        response.status()
+    );
+}
+
+#[tokio::test]
+async fn a_zero_retention_organisation_is_never_cached_at_all() {
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, _) = live.key_with("pro", Some(LIVE_KEY_MODELS), true);
+
+    for _ in 0..2 {
+        let response = live.chat(&token, "auto", STABLE).await;
+        assert_eq!(cache_header(&response), Some("skipped"));
+    }
+    assert_eq!(live.cache_calls(), 2);
+}
+
+#[tokio::test]
+async fn a_streamed_repeat_is_replayed_from_the_cache() {
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, _) = live.key("pro");
+
+    live.chat(&token, "auto", STABLE).await;
+    assert_eq!(live.cache_calls(), 1);
+
+    let streamed = live
+        .post(
+            "/v1/chat/completions",
+            &token,
+            serde_json::json!({
+                "model": "auto",
+                "messages": [{"role": "user", "content": format!("{STABLE}{QA_TAG}")}],
+                "max_tokens": 4096,
+                "stream": true,
+            }),
+            &[],
+        )
+        .await;
+    assert_eq!(streamed.status(), StatusCode::OK);
+    assert_eq!(cache_header(&streamed), Some("exact"));
+    let body = body_text(streamed).await;
+    assert!(body.contains("data: "), "{body}");
+    assert!(body.contains("[DONE]"), "{body}");
+    assert_eq!(
+        live.cache_calls(),
+        1,
+        "a streaming repeat opened no upstream stream"
+    );
+}
+
+#[tokio::test]
+async fn an_answer_whose_stream_never_reported_a_finish_reason_is_not_stored() {
+    // A-011, and brief item 5: `StreamAccumulator::finish` substitutes `stop` for a
+    // missing reason so clients always see one. A cut-off stream must not be stored as a
+    // complete answer because of that substitution.
+    use crate::cache::v2::engine as v2;
+
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, _) = live.key("pro");
+    let auth = live.auth(&token);
+    let mut request = NormalizedRequest::simple("auto", STABLE);
+    request.max_tokens = Some(4096);
+    let route = plan_for(&live, &token, "auto", STABLE);
+
+    let decided = v2::decide(
+        &live.state,
+        &auth,
+        &request,
+        route.plan.profile.task,
+        crate::cache::v2::CacheControl::default(),
+    )
+    .await;
+    let store = v2::StreamStore {
+        decided: decided.clone(),
+        profile: route.plan.profile.clone(),
+        via_fallback: false,
+    };
+    let answer = NormalizedResponse {
+        id: "r".into(),
+        model: route.plan.primary.model_id.clone(),
+        content: "A 409 means the request conflicts with the resource's current state.".into(),
+        // What the client is shown — the accumulator's substitution.
+        finish_reason: Some("stop".into()),
+        tool_calls: None,
+        usage: TokenUsage {
+            input_tokens: 10,
+            output_tokens: 10,
+            ..Default::default()
+        },
+        raw: None,
+    };
+    let serving = v2::Serving {
+        task: route.plan.profile.task,
+        model: &route.plan.primary.model_id,
+        exact: route.exact,
+    };
+
+    // Nothing was reported, so nothing is stored.
+    v2::store_stream(
+        &live.state,
+        &auth,
+        &store,
+        &request,
+        &answer,
+        None,
+        &route.plan.primary.model_id,
+    )
+    .await;
+    let mut probe = decided.clone();
+    assert!(
+        v2::lookup(&live.state, &auth, &mut probe, serving)
+            .await
+            .is_none(),
+        "a stream with no finish reason must not be stored"
+    );
+
+    // The same answer, with a reason the provider actually sent, is stored.
+    v2::store_stream(
+        &live.state,
+        &auth,
+        &store,
+        &request,
+        &answer,
+        Some("stop"),
+        &route.plan.primary.model_id,
+    )
+    .await;
+    let mut probe = decided;
+    assert!(v2::lookup(&live.state, &auth, &mut probe, serving)
+        .await
+        .is_some());
+}
