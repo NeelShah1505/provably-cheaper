@@ -449,6 +449,41 @@ pub struct Route {
     pub forced_substitution: bool,
 }
 
+impl Route {
+    /// Only `plan.primary`'s own stored answers may replay for this request.
+    ///
+    /// `exact` is the failover/escalation switch: it says the chain holds one model
+    /// (LQ-002). Cache replay identity is a different question that used to ride the same
+    /// flag, and round 3 made the named-model passthrough branch `exact: false` so it
+    /// could fail over — which also let `admission::serves` replay *another* model's
+    /// answer for a request that named a model by its own id, the LQ-019 shape from the
+    /// live QA, while the route's own note says "<model> is the model you named; it is
+    /// served by it unchanged" (track R review round 5, LQ-019). A request that named its
+    /// model is served from that model's answers only, whether or not the chain may fail
+    /// over. `RoutingReason::Passthrough` marks exactly those two cases: a passthrough
+    /// hint, a policy passthrough or a pin (`Directive::Exact`, also `exact`), and the
+    /// named-model branch of [`Planner::named_model_route`].
+    pub fn serve_only_primary(&self) -> bool {
+        self.exact || self.reason == RoutingReason::Passthrough
+    }
+
+    /// This answer is a substitution nobody chose, so it claims no savings and carries no
+    /// savings-share fee (LQ-004, A-020).
+    ///
+    /// Either the route itself was forced ([`Route::forced_substitution`]), or a request
+    /// that named its own model was answered by one of the cross-provider alternates the
+    /// passthrough branch carries for exactly that case: the named model's provider
+    /// failed. Round 3 added those alternates sorted cheapest-first
+    /// (`same_tier_or_better`), so the alternate can be *cheaper* than the model the
+    /// caller named — and the savings share was then invoiced on a downgrade an upstream
+    /// outage forced, on a response the gateway itself marks `x-aegis-degraded` (track R
+    /// review round 5).
+    pub fn claims_no_savings(&self, role: &str) -> bool {
+        self.forced_substitution
+            || (role == "fallback" && self.reason == RoutingReason::Passthrough)
+    }
+}
+
 /// What [`Planner::named_model_route`] decided about a model the caller named by its own
 /// id, so the caller does not have to infer it from the plan (track R review round 3).
 ///
@@ -1195,24 +1230,50 @@ pub fn route_request(
                 // rare steered case, and any planning error — not only `NoCapableModel` —
                 // relaxes the ceiling, so the error the caller finally sees is always the
                 // one the widest permitted set produces.
-                let holds = steered == tier_ceiling
-                    || planner
-                        .plan_or_last_resort(request, mode, steered, &|_| true)
-                        .is_ok();
-                if !holds {
-                    tier_ceiling
-                } else {
-                    if steered != tier_ceiling {
-                        if let Some(ceiling) = steered {
-                            notes.push(format!(
-                                "this organisation is close to its budget, so this request \
-                                 is limited to {} tier models or below rather than being \
-                                 refused later in the month",
-                                ceiling.as_str()
-                            ));
+                //
+                // The plan must also hold *without* the breakers set aside. A
+                // `last_resort` plan is one every candidate's circuit is open for, and it
+                // is rationed to one probe per 20 seconds per credential
+                // (`claim_last_resort_probe`), so accepting the tightened ceiling on it
+                // turned the wall of 402s this mechanism exists to prevent into a wall of
+                // 503s ("... is cooling down after provider errors") for the near-cap org,
+                // while the untightened ceiling had a healthy higher-tier candidate
+                // (track R review round 5).
+                let held = (steered != tier_ceiling)
+                    .then(|| {
+                        planner
+                            .plan_or_last_resort(request, mode, steered, &|_| true)
+                            .ok()
+                            .filter(|(_, last_resort)| !last_resort)
+                    })
+                    .flatten();
+                match held {
+                    None => tier_ceiling,
+                    Some((steered_plan, _)) => {
+                        // Only say the request was limited when the ceiling actually
+                        // changed the model chosen. Under `Tight` pressure the ceiling is
+                        // `min(Mid)`, which a Simple prompt was going to be served at
+                        // anyway, and the stored explanation then told the customer their
+                        // budget had limited a request it had not (track R review
+                        // round 5). The second plan is one extra call in the already-rare
+                        // steered case, and it is pure.
+                        let load_bearing = planner
+                            .plan_or_last_resort(request, mode, tier_ceiling, &|_| true)
+                            .is_ok_and(|(open, _)| {
+                                open.primary.model_id != steered_plan.primary.model_id
+                            });
+                        if load_bearing {
+                            if let Some(ceiling) = steered {
+                                notes.push(format!(
+                                    "this organisation is close to its budget, so this \
+                                     request is limited to {} tier models or below rather \
+                                     than being refused later in the month",
+                                    ceiling.as_str()
+                                ));
+                            }
                         }
+                        steered
                     }
-                    steered
                 }
             };
             let named_floor =
@@ -2046,9 +2107,10 @@ pub async fn execute(
     let serving = cache_v2::Serving {
         task: route.plan.profile.task,
         model: &route.plan.primary.model_id,
-        // An exact decision is served only by its own model (LQ-002), so only that
-        // model's own answers may replay for it.
-        exact: route.exact,
+        // An exact decision is served only by its own model (LQ-002), and so is any
+        // request that named its model, so only that model's own answers may replay for
+        // it ([`Route::serve_only_primary`], LQ-019).
+        exact: route.serve_only_primary(),
     };
     let mut cache = cache_v2::decide(
         state,
@@ -2276,9 +2338,11 @@ pub async fn execute(
         &answer.tokens,
     );
     // A substitution nobody chose claims no savings and carries no fee (LQ-004); the
-    // same rule the legacy pipeline applies, through the same helper.
+    // same rule the legacy pipeline applies, through the same helper. A fallback that
+    // answered for a model the caller named is one of those: see
+    // [`Route::claims_no_savings`].
     let savings = crate::routes::openai_compat::savings_for(
-        route.forced_substitution,
+        route.claims_no_savings(answer.role),
         baseline_cost,
         actual_cost,
         auth.savings_share_bp,
@@ -2974,6 +3038,10 @@ pub struct OpenedStream {
     pub annotations: RoutingAnnotations,
     pub routing_reason: RoutingReason,
     pub regret_v2: Option<RegretV2>,
+    /// Which candidate answered: `"primary"`, `"fallback"` or `"escalation"`. Carried so
+    /// the metering setup can tell a fallback-served answer from a planned one
+    /// ([`Route::claims_no_savings`]).
+    pub(crate) served_role: &'static str,
 }
 
 impl OpenedStream {
@@ -3002,6 +3070,7 @@ impl OpenedStream {
             annotations,
             routing_reason,
             regret_v2,
+            served_role,
         } = self;
         let saved = fitted.tokens_saved();
         let setup = StreamSetup {
@@ -3037,8 +3106,10 @@ impl OpenedStream {
             regret_v2,
             // An exact decision is served only by its model and a planned one is a
             // routing decision, billed as one; only a substitution the caller did not
-            // choose (an outage, a credential gap: LQ-004) is billed without a fee.
-            forced_substitution: route.forced_substitution,
+            // choose (an outage, a credential gap: LQ-004) is billed without a fee — and
+            // a fallback that answered for a named model is one of those
+            // ([`Route::claims_no_savings`], track R review round 5).
+            forced_substitution: route.claims_no_savings(served_role),
             abandoned: attempt.abandoned,
             request,
         };
@@ -3194,6 +3265,7 @@ pub async fn open_planned(
         },
         routing_reason,
         regret_v2,
+        served_role: role,
     })
 }
 
@@ -3614,7 +3686,9 @@ pub(crate) async fn stream_cache_v2(
     let serving = cache_v2::Serving {
         task: planned.route.plan.profile.task,
         model: &planned.route.plan.primary.model_id,
-        exact: planned.route.exact,
+        // As on the non-streaming path: a named model's request replays only its own
+        // model's answers ([`Route::serve_only_primary`], LQ-019).
+        exact: planned.route.serve_only_primary(),
     };
     let Some(hit) = cache_v2::lookup(state, auth, &mut decided, serving).await else {
         return Ok((reservation, decided));

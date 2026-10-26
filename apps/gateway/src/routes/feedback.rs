@@ -9,8 +9,11 @@
 //!
 //! The lookup is scoped to the caller's organisation: a request id from another
 //! organisation is indistinguishable from one that does not exist (404). Each request can
-//! be rated once, because the deployment-wide estimate pools every organisation's evidence
-//! and repeated ratings of one answer must not be able to move it.
+//! be rated once: an explicit rating moves the rating organisation's own estimate only
+//! (`FeedbackBook::record_explicit`), and repeated ratings of one answer must not be able
+//! to move even that. The deployment-wide estimate is fed by the one signal no tenant can
+//! manufacture, an output check that ran (`FeedbackBook::record_check`); every tenant's own
+//! estimate is shrunk toward it (track R review rounds 1, 4 and 5).
 
 use crate::engine::routing::TaskType;
 use crate::error::{AegisError, Result};

@@ -96,10 +96,11 @@ impl FeedbackBook {
     ///
     /// `scopes` are the keys it moves: the caller's own scope, and the deployment-wide
     /// prior every scope is shrunk toward ([`FeedbackBook::term`]) when the observation is
-    /// Aegis's own — a check that ran, a re-ask it detected. A rating supplied by a tenant
-    /// over `POST /v1/feedback` moves only that tenant, or a few thousand thumbs-down on
-    /// one tenant's own cheap requests would re-route every other organisation (track R
-    /// review round 1).
+    /// one no tenant can manufacture — an output check that ran
+    /// ([`FeedbackBook::record_check`]). A rating supplied by a tenant over
+    /// `POST /v1/feedback`, and a re-ask or its absence, move only that tenant: a few
+    /// thousand thumbs-down on one tenant's own cheap requests would otherwise re-route
+    /// every other organisation (track R review rounds 1, 4 and 5).
     fn observe(
         &self,
         scopes: &[&str],
@@ -152,13 +153,22 @@ impl FeedbackBook {
     /// An answer that passed its checks was served; `regret` says whether the user re-asked.
     /// Only undetectable failures can remain, and the regret signal catches a share of them.
     ///
-    /// A re-ask is written to the asking organisation's own scope only. It is the one
-    /// observation here a caller can produce at will — send a prompt, re-ask the answer,
-    /// repeat — so on the deployment-wide scope a single API key could script the
-    /// candidate ordering of every other tenant for a (model, task) pair, which is what
-    /// CLAUDE.md's org-scoping rule exists to stop (track R review round 4). The positive
-    /// case still feeds both: an answer that passed its automated checks is evidence about
-    /// the model, and it is the signal the deployment-wide prior is built from.
+    /// Written to the asking organisation's own scope only, both polarities, exactly as
+    /// [`FeedbackBook::record_explicit`] is. A re-ask is the one observation here a caller
+    /// can produce at will — send a prompt, re-ask the answer, repeat — so on the
+    /// deployment-wide scope a single API key could script the candidate ordering of every
+    /// other tenant for a (model, task) pair, which is what CLAUDE.md's org-scoping rule
+    /// exists to stop (track R review round 4).
+    ///
+    /// Round 4 scoped only the re-ask and left the accepted case on the shared prior,
+    /// which made the channel one-sided: [`FeedbackBook::observe`]'s positive gradient is
+    /// scaled by `sensitivity`, while its negative is `-slope / (1 - p)` with no such
+    /// factor (about ten times larger at `p = 0.9`), so the deployment-wide offset of every
+    /// model carrying traffic drifted up against `PRIOR_PULL` alone — inflating predicted
+    /// acceptance for the cheap models that carry the most traffic, for every tenant
+    /// including those with no evidence of their own (track R review round 5, LQ-043). The
+    /// shared prior is still fed two-sidedly by [`FeedbackBook::record_check`], and
+    /// [`FeedbackBook::term`]'s shrinkage toward it still serves small tenants.
     pub fn record_served(
         &self,
         scope: &str,
@@ -168,9 +178,8 @@ impl FeedbackBook {
         detectable: f64,
         regret: bool,
     ) {
-        let scopes: &[&str] = if regret { &[scope] } else { &[scope, GLOBAL] };
         self.observe(
-            scopes,
+            &[scope],
             model,
             task,
             p,
@@ -295,9 +304,37 @@ mod tests {
             accepted.record_served("org", "m", TaskType::Coding, 0.9, 0.5, false);
         }
         assert_ne!(
+            accepted.offset("org", "m", TaskType::Coding),
+            0.0,
+            "the serving org's own prior learns from an answer that passed its checks"
+        );
+        assert_eq!(
             accepted.offset("another-org", "m", TaskType::Coding),
             0.0,
-            "an answer that passed its checks is still deployment-wide evidence"
+            "and no other tenant's routing moved on the accepted half either"
+        );
+    }
+
+    #[test]
+    fn a_run_of_accepted_answers_does_not_inflate_the_deployment_wide_prior() {
+        // Track R review round 5: round 4 scoped only the re-ask to the asking org and
+        // left the accepted half on GLOBAL. `observe`'s positive gradient is scaled by
+        // `sensitivity` and its negative is not, so the shared prior saw only the small
+        // positive half of the regret channel and drifted up without bound — inflating
+        // `p_accept` for the models that carry the most traffic, for every tenant.
+        let book = FeedbackBook::new(TAU);
+        for _ in 0..10_000 {
+            book.record_served("busy-org", "m", TaskType::Coding, 0.9, 0.5, false);
+        }
+        assert_eq!(
+            book.offset(GLOBAL, "m", TaskType::Coding),
+            0.0,
+            "the regret channel no longer writes to the deployment-wide prior at all"
+        );
+        assert_eq!(
+            book.offset("quiet-org", "m", TaskType::Coding),
+            0.0,
+            "so a tenant with no traffic of its own borrows no manufactured optimism"
         );
     }
 

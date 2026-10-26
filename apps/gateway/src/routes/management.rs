@@ -1490,24 +1490,17 @@ pub async fn update_org(
         // Enabling zero retention must not leave previously cached responses readable —
         // in any tier. This used to clear Redis alone, so L1, the encrypted durable rows
         // and the organisation's vectors survived the switch (audit A-033).
+        //
+        // The purge runs *after* the audit line below, because the setting is already
+        // committed by this point and the partial-purge branch returns 503 from inside the
+        // handler: writing the line afterwards meant the one change an auditor always asks
+        // about landed with no record of who turned it on or when, in exactly the incident
+        // where the record matters most (track R review round 5).
+        let mut failed_tiers: Vec<&'static str> = Vec::new();
         if request.zero_retention == Some(true) {
-            let purged = crate::cache::v2::engine::purge_org(&state, context.org_id).await;
-            // Enabling zero retention on an organisation whose cached answers could not
-            // be dropped must not report success: the setting would be on while the
-            // content it exists to remove is still there. Surfaced rather than swallowed
-            // (track R review round 3).
-            if !purged.failed_tiers.is_empty() {
-                // The setting itself is already committed and deliberately left on: it is
-                // the safe direction, since nothing further will be cached either way.
-                // What failed is removing what was cached *before*, so the message says
-                // exactly that rather than claiming nothing changed.
-                return Err(AegisError::ServiceUnavailable(format!(
-                    "Zero retention is now on, but this organisation's previously cached \
-                     responses could not be removed from {}. They may still be served \
-                     until this succeeds — retry POST /api/cache/purge.",
-                    purged.failed_tiers.join(", ")
-                )));
-            }
+            failed_tiers = crate::cache::v2::engine::purge_org(&state, context.org_id)
+                .await
+                .failed_tiers;
         }
 
         // Retention toggles are exactly the changes an auditor asks about.
@@ -1520,9 +1513,28 @@ pub async fn update_org(
             Some(serde_json::json!({
                 "zero_retention": org.zero_retention,
                 "content_capture": org.content_capture,
+                // Empty unless the zero-retention purge below left content behind.
+                "purge_failed_tiers": failed_tiers,
             })),
         )
         .await;
+
+        // Enabling zero retention on an organisation whose cached answers could not be
+        // dropped must not report success: the setting would be on while the content it
+        // exists to remove is still there. Surfaced rather than swallowed (track R review
+        // round 3).
+        if !failed_tiers.is_empty() {
+            // The setting itself is already committed and deliberately left on: it is the
+            // safe direction, since nothing further will be cached either way. What failed
+            // is removing what was cached *before*, so the message says exactly that
+            // rather than claiming nothing changed.
+            return Err(AegisError::ServiceUnavailable(format!(
+                "Zero retention is now on, but this organisation's previously cached \
+                 responses could not be removed from {}. They may still be served \
+                 until this succeeds — retry POST /api/cache/purge.",
+                failed_tiers.join(", ")
+            )));
+        }
 
         Ok::<_, AegisError>(respond(StatusCode::OK, org))
     }

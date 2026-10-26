@@ -3802,6 +3802,13 @@ pub(crate) fn serve_openai_stream(
         .map(|_| header_safe(&explanation.join("; ")));
     let degraded = annotations.degraded;
     let escalated = annotations.escalated;
+    // The compression component of the stored savings split. The three components were
+    // never set on the streaming paths, so `usage_summary`'s `SUM(compression_savings_mc)`
+    // and the dashboard's savings breakdown read $0 for every streamed request while the
+    // `x-aegis-compression-*` headers reported the saving (track R review round 5). An
+    // estimate, as on the non-streaming path, and clamped by `SavingsComponents::compute`
+    // to the measured gross saving, so it can never inflate the fee (A-020).
+    let compression_estimate_mc = annotations.compression_estimate_mc;
     let decision_record = annotations.decision;
     let requested_model_header = requested_model.clone();
     // LQ-034: whether the client asked for OpenAI's final usage chunk, and whether the
@@ -3976,10 +3983,22 @@ pub(crate) fn serve_openai_stream(
 
         event.tokens_saved_by_compression = tokens_saved_by_compression;
         event.techniques_fired = techniques_fired;
+        let mut cache_discount = MicroCents::ZERO;
         if let Some(pricing) = state_for_stream.pricing().billing_row(&served_model) {
             event.input_cost_mc = pricing.input_cost_of(&tokens).as_i64();
             event.output_cost_mc = pricing.output_cost_of(&tokens).as_i64();
+            cache_discount = pricing.cache_discount_of(&tokens);
         }
+        // The split the dashboard and the invoice read, exactly as
+        // `PipelineOutcome::usage_event` builds it for the non-streaming paths.
+        let savings_components = crate::metering::savings::SavingsComponents::compute(
+            savings.gross_savings,
+            MicroCents(compression_estimate_mc),
+            cache_discount,
+        );
+        event.routing_savings_mc = savings_components.routing_savings.as_i64();
+        event.compression_savings_mc = savings_components.compression_savings.as_i64();
+        event.cache_savings_mc = savings_components.cache_savings.as_i64();
         event.user_id = auth_for_stream.user_id;
 
         event.error_type = progress.error_type();
@@ -4074,8 +4093,12 @@ pub(crate) fn serve_openai_stream(
                 }
                 Err(e) => {
                     meter.progress().stream_error = Some(e.error_type().to_string());
+                    // `client_message`, not `Display`: the one customer-facing formatter
+                    // (it strips Aegis's own `Retry-After` bookkeeping marker and rewrites
+                    // the internal variants) is what reaches the wire on the non-streaming
+                    // paths too (`error.rs`, track R review round 5).
                     let payload = serde_json::json!({
-                        "error": {"type": e.error_type(), "message": e.to_string()}
+                        "error": {"type": e.error_type(), "message": e.client_message()}
                     });
                     yield Ok(axum::body::Bytes::from(format!("data: {payload}\n\n")));
                     break;

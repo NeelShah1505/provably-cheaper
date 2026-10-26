@@ -1431,6 +1431,7 @@ fn serve_anthropic_stream(
     upstream: crate::providers::ChunkStream,
 ) -> Response {
     use crate::metering::usage::UsageEvent;
+    use crate::money::MicroCents;
     use crate::routes::openai_compat::{StreamFinish, StreamSetup, StreamStoreTarget};
     use crate::types::{CacheOutcome, TokenUsage};
     use futures::StreamExt;
@@ -1477,6 +1478,9 @@ fn serve_anthropic_stream(
         .map(|_| crate::routes::openai_compat::header_safe(&explanation.join("; ")));
     let degraded = annotations.degraded;
     let escalated = annotations.escalated;
+    // The compression component of the stored savings split; see the same line in
+    // `openai_compat::serve_openai_stream` (track R review round 5).
+    let compression_estimate_mc = annotations.compression_estimate_mc;
     let decision_record = annotations.decision;
 
     let mut stop_reason = "end_turn".to_string();
@@ -1609,10 +1613,23 @@ fn serve_anthropic_stream(
 
         event.tokens_saved_by_compression = tokens_saved_by_compression;
         event.techniques_fired = techniques_fired;
+        let mut cache_discount = MicroCents::ZERO;
         if let Some(pricing) = state_for_stream.pricing().billing_row(&served_model) {
             event.input_cost_mc = pricing.input_cost_of(&tokens).as_i64();
             event.output_cost_mc = pricing.output_cost_of(&tokens).as_i64();
+            cache_discount = pricing.cache_discount_of(&tokens);
         }
+        // The split the dashboard and the invoice read, as the non-streaming paths build
+        // it (`PipelineOutcome::usage_event`): all three components were stored as 0 on
+        // every streamed request (track R review round 5).
+        let savings_components = crate::metering::savings::SavingsComponents::compute(
+            savings.gross_savings,
+            MicroCents(compression_estimate_mc),
+            cache_discount,
+        );
+        event.routing_savings_mc = savings_components.routing_savings.as_i64();
+        event.compression_savings_mc = savings_components.compression_savings.as_i64();
+        event.cache_savings_mc = savings_components.cache_savings.as_i64();
         event.user_id = auth_for_stream.user_id;
 
         if disconnected {
@@ -1716,7 +1733,10 @@ fn serve_anthropic_stream(
                         "error",
                         &serde_json::json!({
                             "type": "error",
-                            "error": {"type": e.error_type(), "message": e.to_string()}
+                            // `client_message`, not `Display`: as on the OpenAI-shaped
+                            // stream, the customer-facing formatter is the only thing that
+                            // reaches the wire (track R review round 5).
+                            "error": {"type": e.error_type(), "message": e.client_message()}
                         }),
                     )));
                     break;
