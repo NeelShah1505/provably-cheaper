@@ -13,6 +13,7 @@ providers' pages), never from the gateway's own catalogue, so a wrong catalogue 
 
 import json
 import os
+import re
 import sys
 import time
 import urllib.request
@@ -61,9 +62,35 @@ def official():
     return _OFFICIAL
 
 
+# Price aliases: names a provider serves itself that Aegis bills at another model's price
+# (metering::pricing::PRICE_ALIASES; docs/pricing/2026-10-25-audit.md PQ-004). The request is
+# sent upstream as asked; only the price comes from the target.
+PRICE_ALIASES = {
+    "google/gemini-flash-latest": "google/gemini-3.6-flash",
+    "google/gemini-pro-latest": "google/gemini-3.1-pro-preview",
+    "google/gemini-flash-lite-latest": "google/gemini-3.5-flash-lite",
+    "google/gemini-3.5-flash": "google/gemini-3.6-flash",
+}
+
+
+def official_entry(mid):
+    """The official record's entry for a model id, resolving a dated snapshot to its base.
+
+    Track Q prices `gpt-5.4-2026-03-05` as `gpt-5.4` (verified live), so the check reads the
+    same way; a snapshot whose base is absent stays unknown.
+    """
+    off = official()
+    if mid in off:
+        return off[mid]
+    if mid in PRICE_ALIASES:
+        return off.get(PRICE_ALIASES[mid])
+    base = re.sub(r"[-@](?:\d{4}-\d{2}-\d{2}|\d{8})$", "", mid)
+    return off.get(base)
+
+
 def official_cost(model, usage):
     """USD at the official list price for the usage the gateway reported, or None."""
-    p = official().get(model)
+    p = official_entry(model)
     if not p or not usage:
         return None
     prompt = usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0
@@ -100,7 +127,7 @@ def phase_catalogue():
         if mid.split("/")[0] not in ("openai", "anthropic", "google"):
             continue
         a = m.get("aegis", {})
-        o = off.get(mid)
+        o = official_entry(mid)
         if not o:
             unknown.append(mid)
             continue
@@ -142,8 +169,9 @@ def cost_judge(record, _parsed):
         return "BLOCKED", f"{record['served_model']} not in the official record"
     if got is None:
         return "FAIL", "no x-aegis-cost header"
-    # Six decimals below $0.01; one unit of rounding per line item.
-    tol = max(0.000003, want * 0.002)
+    # x-aegis-cost prints six decimals below $0.01 and four above it (LQ-044), so the
+    # tolerance is half of whatever the header could show, plus a unit of per-line rounding.
+    tol = 0.00005 if want >= 0.01 else max(0.000003, want * 0.002)
     verdict = "PASS" if abs(got - want) <= tol else "FAIL"
     return verdict, f"header ${got:.6f} vs official ${want:.6f} (usage {record['usage']})"
 
