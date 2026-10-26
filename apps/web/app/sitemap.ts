@@ -12,7 +12,8 @@ import type { MetadataRoute } from "next";
  * are set to something honest rather than to whatever would be flattering.
  */
 export default function sitemap(): MetadataRoute.Sitemap {
-  const base = process.env.NEXT_PUBLIC_SITE_URL ?? "https://aegis.dev";
+  // Empty is unset: the image passes this as a build ARG (see app/layout.tsx).
+  const base = process.env.NEXT_PUBLIC_SITE_URL || "https://aegis.dev";
   const lastModified = new Date();
 
   return [
