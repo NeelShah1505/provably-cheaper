@@ -859,21 +859,6 @@ pub fn thinks_by_default(native: &str) -> bool {
     native.starts_with("claude-") && claude_version(native).is_some_and(|(major, _)| major >= 5)
 }
 
-/// Whether a Claude model answers 400 to a forced `tool_choice` (`any` or a named tool):
-/// Fable 5.1 (and Mythos 5.1), Opus 5.5 and Sonnet 5.5, per Anthropic's model reference.
-pub fn rejects_forced_tool_choice(native: &str) -> bool {
-    let Some(version) = claude_version(native) else {
-        return false;
-    };
-    if native.contains("fable") || native.contains("mythos") {
-        version >= (5, 1)
-    } else if native.contains("opus") || native.contains("sonnet") {
-        version >= (5, 5)
-    } else {
-        false
-    }
-}
-
 /// The largest `max_tokens` Claude 5 models accept (128K, Anthropic's model reference).
 pub const CLAUDE_MAX_OUTPUT_TOKENS: u32 = 128_000;
 
@@ -913,7 +898,43 @@ impl Provider for AnthropicProvider {
         // when used. Thinking is never turned off instead: `{type: "disabled"}` and
         // `budget_tokens` are 400s on several of these models. A client that configured
         // thinking itself sized `max_tokens` for it.
-        if thinks_by_default(native) && !request.configures_thinking() {
+        // A client's own `thinking.budget_tokens` must stay *below* `max_tokens` or
+        // Anthropic answers 400, and a 400 ends the fallback chain (the failure class
+        // LQ-035 guards against). The operator's `max_tokens_per_request` clamp runs
+        // before any adapter, so a `/v1/messages` request that was consistent when the
+        // client sent it (32000 / 24000) can reach here inconsistent (16384 / 24000).
+        // The budget is lowered to fit rather than the operator's ceiling lifted; below
+        // Anthropic's 1024 floor there is no budget that fits, so `thinking` is omitted
+        // and the default allowance below applies instead.
+        const MIN_THINKING_BUDGET: u64 = 1024;
+        let mut thinking_omitted = false;
+        if let (Some(max_tokens), Some(budget)) = (
+            map.get("max_tokens").and_then(|v| v.as_u64()),
+            map.get("thinking")
+                .and_then(|t| t.get("budget_tokens"))
+                .and_then(|v| v.as_u64()),
+        ) {
+            if budget >= max_tokens {
+                match max_tokens.checked_sub(MIN_THINKING_BUDGET) {
+                    Some(fitted) if fitted >= MIN_THINKING_BUDGET => {
+                        tracing::info!(
+                            model = %native,
+                            "thinking budget lowered to fit the request's max_tokens"
+                        );
+                        map["thinking"]["budget_tokens"] = serde_json::json!(fitted);
+                    }
+                    _ => {
+                        tracing::info!(
+                            model = %native,
+                            "max_tokens leaves no room for a thinking budget; thinking omitted"
+                        );
+                        map.remove("thinking");
+                        thinking_omitted = true;
+                    }
+                }
+            }
+        }
+        if thinks_by_default(native) && (!request.configures_thinking() || thinking_omitted) {
             if let Some(answer) = map.get("max_tokens").and_then(|v| v.as_u64()) {
                 let answer = answer.min(u64::from(u32::MAX)) as u32;
                 let limit = answer
@@ -922,24 +943,13 @@ impl Provider for AnthropicProvider {
                 map.insert("max_tokens".into(), serde_json::json!(limit));
             }
         }
-        // A forced tool choice is a 400 on these models, and a 400 ends the fallback
-        // chain; the router may have sent a request written for an older model here.
-        // `auto` with the tools still offered is the closest they accept.
-        if rejects_forced_tool_choice(native) {
-            if let Some(choice) = map.get_mut("tool_choice") {
-                if matches!(
-                    choice.get("type").and_then(|t| t.as_str()),
-                    Some("any") | Some("tool")
-                ) {
-                    tracing::info!(model = %native, "forced tool_choice is not accepted by this model; sending auto");
-                    let serial = choice.get("disable_parallel_tool_use").cloned();
-                    *choice = serde_json::json!({"type": "auto"});
-                    if let Some(serial) = serial {
-                        choice["disable_parallel_tool_use"] = serial;
-                    }
-                }
-            }
-        }
+        // A forced `tool_choice` goes upstream as the client set it. An earlier revision
+        // relaxed `any`/`tool` to `auto` for a hardcoded list of models said to answer 400
+        // to it, which no live request or current doc section confirms. Guessing wrong
+        // costs more than the 400 it avoids: the client asked for a call, would silently
+        // receive prose, and would read `tool_calls[0]` of nothing (CLAUDE.md: never
+        // silently downgrade; when unsure, keep the request as sent). If a 400 is ever
+        // observed, the catalogue is where the model's limits belong, not a name table.
         body
     }
 
@@ -1639,7 +1649,7 @@ mod tests {
     }
 
     #[test]
-    fn a_forced_tool_choice_is_translated_and_downgraded_only_where_claude_rejects_it() {
+    fn a_forced_tool_choice_is_translated_into_anthropics_vocabulary() {
         let mut request = tool_loop(Content::Text("q".into()), Content::Text("r".into()));
         request.tool_choice =
             Some(serde_json::json!({"type": "function", "function": {"name": "read_file"}}));
@@ -1658,15 +1668,6 @@ mod tests {
             body["tool_choice"],
             serde_json::json!({"type": "any", "disable_parallel_tool_use": true})
         );
-        // Opus 5.5, Sonnet 5.5 and Fable 5.1 answer 400 to a forced choice.
-        for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"] {
-            let body = AnthropicProvider.build_body(&request, model);
-            assert_eq!(
-                body["tool_choice"],
-                serde_json::json!({"type": "auto", "disable_parallel_tool_use": true}),
-                "{model}"
-            );
-        }
     }
 
     #[test]
@@ -1762,11 +1763,56 @@ mod tests {
         assert!(thinks_by_default("claude-sonnet-5-20260301"));
         assert!(!thinks_by_default("claude-opus-4-8"));
         assert!(!thinks_by_default("claude-3-5-sonnet-20241022"));
-        assert!(rejects_forced_tool_choice("claude-opus-5-5"));
-        assert!(rejects_forced_tool_choice("claude-fable-5-1"));
-        assert!(!rejects_forced_tool_choice("claude-fable-5"));
-        assert!(!rejects_forced_tool_choice("claude-opus-5"));
-        assert!(!rejects_forced_tool_choice("claude-haiku-5-5"));
+    }
+
+    /// A forced choice is the client's instruction, kept whatever the model is: relaxing
+    /// it to `auto` would answer prose to a caller that reads `tool_calls[0]`.
+    #[test]
+    fn a_forced_tool_choice_reaches_every_claude_model_as_sent() {
+        let request = NormalizedRequest {
+            tools: vec![serde_json::json!({
+                "type": "function",
+                "function": {"name": "get_weather", "parameters": {"type": "object"}}
+            })],
+            tool_choice: Some(serde_json::json!("required")),
+            ..NormalizedRequest::simple("claude-opus-5-5", "weather in Paris?")
+        };
+        for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"] {
+            let body = AnthropicProvider.build_body(&request, model);
+            assert_eq!(body["tool_choice"]["type"], "any", "{model}: {body}");
+        }
+    }
+
+    /// The operator's `max_tokens_per_request` clamp runs before the adapter, so a client
+    /// budget that fitted when it was sent can arrive larger than `max_tokens` — a 400
+    /// that ends the fallback chain. The budget is lowered to fit instead.
+    #[test]
+    fn a_client_thinking_budget_is_lowered_to_fit_a_clamped_max_tokens() {
+        let sent = serde_json::json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 32000,
+            "thinking": {"type": "enabled", "budget_tokens": 24000},
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        let parsed: crate::routes::anthropic_compat::AnthropicRequest =
+            serde_json::from_value(sent).unwrap();
+        let mut request = parsed.normalize();
+        // What the clamp leaves the adapter (config default 16384).
+        request.max_tokens = Some(16384);
+        let body = AnthropicProvider.build_body(&request, "claude-sonnet-5-5");
+        assert_eq!(body["max_tokens"], 16384, "the operator's ceiling stands");
+        assert_eq!(body["thinking"]["budget_tokens"], 16384 - 1024);
+        assert_eq!(body["thinking"]["type"], "enabled");
+
+        // Below Anthropic's 1024 floor nothing fits: thinking is omitted and the model's
+        // default allowance applies on top of the answer budget instead.
+        request.max_tokens = Some(1500);
+        let body = AnthropicProvider.build_body(&request, "claude-sonnet-5-5");
+        assert!(body.get("thinking").is_none(), "{body}");
+        assert_eq!(
+            body["max_tokens"],
+            1500 + u64::from(super::super::REASONING_ALLOWANCE_TOKENS)
+        );
     }
 
     // -----------------------------------------------------------------------------------
