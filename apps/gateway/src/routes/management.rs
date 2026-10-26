@@ -1397,6 +1397,43 @@ pub struct UpdateOrgRequest {
 }
 
 /// `PATCH /api/org`
+/// `POST /api/cache/purge` — drop everything this organisation has cached.
+///
+/// Owner/admin only, like the rest of this route. There was no way to do this at all: a
+/// customer who had just corrected the document behind an answer had to wait out the TTL
+/// (LQ-032's neighbour in the live QA). It bumps the organisation's cache epoch, which
+/// orphans every key in every tier at once, and then deletes the content itself.
+pub async fn purge_cache(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    match async {
+        let context = require_writer(&state, &headers).await?;
+        let purged = crate::cache::v2::engine::purge_org(&state, context.org_id).await;
+
+        // A purge is exactly the change an auditor asks about after a complaint that a
+        // stale answer was served.
+        audit(
+            &state,
+            &context,
+            "cache.purged",
+            "organization",
+            Some(context.org_id),
+            Some(serde_json::json!({
+                "epoch": purged.epoch,
+                "redis_entries": purged.redis_entries,
+                "durable_rows": purged.durable_rows,
+                "vectors_dropped": purged.vectors_dropped,
+            })),
+        )
+        .await;
+
+        Ok::<_, AegisError>(respond(StatusCode::OK, purged))
+    }
+    .await
+    {
+        Ok(response) => response,
+        Err(e) => e.into_response(),
+    }
+}
+
 pub async fn update_org(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1434,11 +1471,11 @@ pub async fn update_org(
             org.allow_key_reveal = Some(allow);
         }
 
-        // Enabling zero retention must not leave previously cached responses readable.
+        // Enabling zero retention must not leave previously cached responses readable —
+        // in any tier. This used to clear Redis alone, so L1, the encrypted durable rows
+        // and the organisation's vectors survived the switch (audit A-033).
         if request.zero_retention == Some(true) {
-            let cache =
-                crate::cache::exact::ExactCache::new(state.store.as_ref(), state.config.cache_ttl);
-            let _ = cache.invalidate_org(context.org_id).await;
+            crate::cache::v2::engine::purge_org(&state, context.org_id).await;
         }
 
         // Retention toggles are exactly the changes an auditor asks about.

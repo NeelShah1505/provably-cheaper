@@ -301,6 +301,18 @@ fn org_collection_prefix(org_id: Uuid) -> String {
     format!("aegis_cache_{}", org_id.simple())
 }
 
+/// Is this the pre-A-036 collection name — `aegis_cache_<org>` with no embedding-model
+/// suffix? Its vectors came from an unrecorded mix of models, so none of them is ever
+/// searched again (`collection_name` always appends a model and a dimension). The nightly
+/// sweep drops the whole collection rather than waiting for every entry to expire
+/// (audit A-055).
+pub(crate) fn is_legacy_collection(name: &str) -> bool {
+    match name.strip_prefix("aegis_cache_") {
+        Some(rest) => rest.len() == 32 && rest.chars().all(|c| c.is_ascii_hexdigit()),
+        None => false,
+    }
+}
+
 /// Whether a collection belongs to `org_id` — one of its per-model collections, or its
 /// pre-A-036 one. Org ids are fixed-width hex, so one organisation's prefix can never be
 /// the start of another organisation's collection name.
@@ -360,6 +372,17 @@ pub trait VectorStore: Send + Sync {
 
     /// Number of stored vectors for an organisation, across all of its collections.
     async fn count(&self, org_id: Uuid) -> Result<usize>;
+
+    /// Physically delete entries stored before `cutoff_unix` across **every**
+    /// organisation, and drop any pre-A-036 collection outright (audit A-055).
+    ///
+    /// One sweep, not one call per organisation: `purge_expired` has to list Qdrant's
+    /// collections to find an organisation's, and the nightly job ran it once per tenant,
+    /// so the listing cost grew with the customer count for no reason. Entry expiry does
+    /// not depend on which organisation an entry belongs to, so one pass over the
+    /// collections does the whole job. Returns entries removed where the backend can
+    /// report it; best-effort by design, like `purge_expired`.
+    async fn purge_expired_sweep(&self, cutoff_unix: i64) -> Result<u64>;
 
     /// Physically delete entries stored before `cutoff_unix`, in every collection the
     /// organisation has — the pre-A-036 one included, whose entries are never read again
@@ -488,6 +511,27 @@ impl VectorStore for MemoryVectorStore {
         }
         Ok(removed)
     }
+
+    async fn purge_expired_sweep(&self, cutoff_unix: i64) -> Result<u64> {
+        let mut removed = 0u64;
+        let legacy: Vec<String> = self
+            .collections
+            .iter()
+            .map(|c| c.key().clone())
+            .filter(|name| is_legacy_collection(name))
+            .collect();
+        for name in legacy {
+            if let Some((_, entries)) = self.collections.remove(&name) {
+                removed += entries.len() as u64;
+            }
+        }
+        for mut collection in self.collections.iter_mut() {
+            let before = collection.len();
+            collection.retain(|(_, entry)| entry.stored_at >= cutoff_unix);
+            removed += (before - collection.len()) as u64;
+        }
+        Ok(removed)
+    }
 }
 
 /// Qdrant-backed vector store.
@@ -535,6 +579,36 @@ impl QdrantVectorStore {
             .await
             .map_err(|e| AegisError::Store(format!("qdrant decode: {e}")))?;
         Ok(org_collections_in(&listing, org_id))
+    }
+
+    /// Every `aegis_cache_*` collection, whoever owns it: the nightly sweep's single
+    /// listing (audit A-055).
+    async fn all_aegis_collections(&self) -> Result<Vec<String>> {
+        let response = self
+            .http
+            .get(self.url("/collections"))
+            .send()
+            .await
+            .map_err(|e| AegisError::Store(format!("qdrant list: {e}")))?;
+        if !response.status().is_success() {
+            return Err(AegisError::Store(format!(
+                "qdrant list returned {}",
+                response.status()
+            )));
+        }
+        let listing: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| AegisError::Store(format!("qdrant decode: {e}")))?;
+        Ok(listing
+            .pointer("/result/collections")
+            .and_then(|collections| collections.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|collection| collection.get("name").and_then(|name| name.as_str()))
+            .filter(|name| name.starts_with("aegis_cache_"))
+            .map(str::to_string)
+            .collect())
     }
 
     /// Index the `namespace` payload field as a keyword, so cache v2's namespace filter is
@@ -797,6 +871,39 @@ impl VectorStore for QdrantVectorStore {
             }
         }
         // Qdrant's delete endpoint does not report the number removed.
+        Ok(0)
+    }
+
+    async fn purge_expired_sweep(&self, cutoff_unix: i64) -> Result<u64> {
+        // One listing for the whole sweep (A-055).
+        for collection in self.all_aegis_collections().await? {
+            if is_legacy_collection(&collection) {
+                let _ = self
+                    .http
+                    .delete(self.url(&format!("/collections/{collection}")))
+                    .send()
+                    .await;
+                continue;
+            }
+            let response = self
+                .http
+                .post(self.url(&format!("/collections/{collection}/points/delete")))
+                .json(&serde_json::json!({
+                    "filter": {"must": [{"key": "stored_at", "range": {"lt": cutoff_unix}}]}
+                }))
+                .send()
+                .await
+                .map_err(|e| AegisError::Store(format!("qdrant purge: {e}")))?;
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                continue;
+            }
+            if !response.status().is_success() {
+                return Err(AegisError::Store(format!(
+                    "qdrant purge returned {}",
+                    response.status()
+                )));
+            }
+        }
         Ok(0)
     }
 }

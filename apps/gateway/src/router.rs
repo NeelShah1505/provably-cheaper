@@ -121,6 +121,8 @@ pub fn build_router(state: AppState) -> Router {
             "/api/org",
             get(management::get_org).patch(management::update_org),
         )
+        // Clear everything this organisation has cached, in every tier (LQ-022/LQ-032).
+        .route("/api/cache/purge", post(management::purge_cache))
         .route(
             "/api/org/settings/email",
             get(management::get_email_settings).post(management::save_email_settings),

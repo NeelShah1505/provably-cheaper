@@ -123,6 +123,61 @@ pub async fn bump_epoch(state: &AppState, org_id: Uuid) -> u64 {
     }
 }
 
+/// What one purge removed, for the response body and the audit line.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+pub struct Purged {
+    /// The organisation's new cache epoch: every key computed before it is unreachable.
+    pub epoch: u64,
+    /// Redis entries deleted (both key spaces — one prefix covers v1 and v2).
+    pub redis_entries: u64,
+    /// Durable Postgres rows deleted.
+    pub durable_rows: u64,
+    /// Whether the organisation's vector collections were dropped.
+    pub vectors_dropped: bool,
+}
+
+/// Drop everything cached for one organisation, in every tier.
+///
+/// The epoch bump alone makes every stored key unaddressable, which is what makes this
+/// safe to call on the request path's behalf; the tier deletions are what make "purge"
+/// mean the content is gone rather than merely unreachable (audit A-033). Each tier is
+/// best-effort and independent: a Qdrant that is down must not leave Postgres rows behind.
+pub async fn purge_org(state: &AppState, org_id: Uuid) -> Purged {
+    let mut purged = Purged {
+        epoch: bump_epoch(state, org_id).await,
+        ..Purged::default()
+    };
+
+    state.l1_cache.invalidate_org(org_id);
+
+    let redis = ExactCache::new(state.store.as_ref(), state.config.cache_ttl);
+    match redis.invalidate_org(org_id).await {
+        Ok(count) => purged.redis_entries = count,
+        Err(e) => tracing::error!(%org_id, error = %e, "cache purge: Redis tier failed"),
+    }
+
+    if let Some(pool) = state.db.as_ref() {
+        match crate::db::repo::delete_cache_entries_for_org(pool, org_id).await {
+            Ok(rows) => purged.durable_rows = rows,
+            Err(e) => tracing::error!(%org_id, error = %e, "cache purge: durable tier failed"),
+        }
+    }
+
+    match state.semantic_store.drop_collection(org_id).await {
+        Ok(()) => purged.vectors_dropped = true,
+        Err(e) => tracing::error!(%org_id, error = %e, "cache purge: vector tier failed"),
+    }
+
+    tracing::info!(
+        %org_id,
+        epoch = purged.epoch,
+        redis_entries = purged.redis_entries,
+        durable_rows = purged.durable_rows,
+        "organisation cache purged"
+    );
+    purged
+}
+
 /// What may be cached for this request, and under which keys.
 #[derive(Debug, Clone)]
 pub struct Allowed {

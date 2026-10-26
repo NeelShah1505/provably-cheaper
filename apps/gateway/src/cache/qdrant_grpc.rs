@@ -28,7 +28,8 @@
 //! what the REST client already sends as Qdrant's whole payload.
 
 use crate::cache::semantic::{
-    collection_name, is_org_collection, Embedding, SemanticEntry, SemanticHit, VectorStore,
+    collection_name, is_legacy_collection, is_org_collection, Embedding, SemanticEntry,
+    SemanticHit, VectorStore,
 };
 use crate::error::{AegisError, Result};
 use async_trait::async_trait;
@@ -282,6 +283,38 @@ impl VectorStore for QdrantGrpcVectorStore {
                 .await;
         }
         // Qdrant's delete does not report how many points went, as in the REST backend.
+        Ok(0)
+    }
+
+    async fn purge_expired_sweep(&self, cutoff_unix: i64) -> Result<u64> {
+        // One listing for the whole sweep (A-055).
+        let collections = self
+            .client
+            .list_collections()
+            .await
+            .map_err(|e| AegisError::Store(format!("qdrant grpc list: {e}")))?
+            .collections
+            .into_iter()
+            .map(|collection| collection.name)
+            .filter(|name| name.starts_with("aegis_cache_"));
+        for collection in collections {
+            if is_legacy_collection(&collection) {
+                let _ = self.client.delete_collection(collection).await;
+                continue;
+            }
+            let _ = self
+                .client
+                .delete_points(DeletePointsBuilder::new(collection).points(Filter::must([
+                    Condition::range(
+                        STORED_AT_KEY,
+                        Range {
+                            lt: Some(cutoff_unix as f64),
+                            ..Default::default()
+                        },
+                    ),
+                ])))
+                .await;
+        }
         Ok(0)
     }
 }

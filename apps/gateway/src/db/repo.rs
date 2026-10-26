@@ -4359,6 +4359,20 @@ pub async fn purge_expired_cache_entries(pool: &PgPool) -> Result<u64> {
     Ok(result.rows_affected())
 }
 
+/// Delete every durable-cache row belonging to one organisation. Returns how many went.
+///
+/// `POST /api/cache/purge` and turning zero retention on both come here: an epoch bump
+/// already makes the rows unreachable, but "purge" has to mean the content is gone, not
+/// merely unaddressable (audit A-033).
+pub async fn delete_cache_entries_for_org(pool: &PgPool, org_id: Uuid) -> Result<u64> {
+    let result = sqlx::query("DELETE FROM cache_entries WHERE org_id = $1")
+        .bind(org_id)
+        .execute(pool)
+        .await
+        .map_err(AegisError::Database)?;
+    Ok(result.rows_affected())
+}
+
 // ---------------------------------------------------------------------------
 // Master-key rotation (audit A-039)
 //

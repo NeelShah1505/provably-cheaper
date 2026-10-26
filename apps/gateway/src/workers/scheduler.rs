@@ -178,12 +178,12 @@ async fn purge_expired_cache_entries(state: &AppState) -> Result<()> {
 /// entries lazily, so this is Qdrant collection hygiene, not correctness. The count is
 /// only real for stores that can report it — Qdrant's delete endpoint does not.
 async fn purge_expired_semantic_entries(state: &AppState) -> Result<()> {
-    let pool = state.db()?;
     let cutoff = Utc::now().timestamp() - state.config.semantic_cache_ttl.as_secs() as i64;
-    let mut purged = 0u64;
-    for org_id in crate::db::repo::list_org_ids(pool).await? {
-        purged += state.semantic_store.purge_expired(org_id, cutoff).await?;
-    }
+    // One sweep over the collections, not one per organisation: Qdrant has no prefix
+    // query, so the old per-org loop re-listed every collection in the deployment for
+    // every tenant it purged (audit A-055). The sweep also drops any pre-A-036
+    // collection, whose vectors can never be searched again.
+    let purged = state.semantic_store.purge_expired_sweep(cutoff).await?;
     if purged > 0 {
         tracing::info!(purged, "purged expired semantic cache entries");
     }
