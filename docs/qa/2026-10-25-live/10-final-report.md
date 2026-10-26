@@ -44,7 +44,11 @@ live, which is why the script avoids very long conversations and repeated questi
   across every provider and both API surfaces, usage on every stream, room for Claude's
   thinking, a clear `410 model_retired`, gateway-side validation, a cache fingerprint that
   covers images and tool blocks.
-- **Pending deploy** (`78539c3`): tool traffic skips the semantic cache (LQ-047).
+- **Pending deploy** (`78539c3`, pushed 03:03): tool traffic skips the semantic cache
+  (LQ-047). Both GitLab jobs pass on this commit in GitLab's own images (`ci_gate.sh`), and
+  production still answered tool requests from the semantic tier at 04:30, so the commit has
+  not reached the host. The pipeline's own status is the missing piece and only the founder can
+  read it.
 
 ## Three deploy failures found and fixed
 

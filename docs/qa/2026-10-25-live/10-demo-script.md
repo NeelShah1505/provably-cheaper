@@ -76,6 +76,11 @@ or a missing key claims no savings at all.
 
 This is the part that was broken a day ago and is now live.
 
+> **Use a city nobody demoed with.** Replace Paris and Oslo below with, say, Lisbon or Chennai.
+> A question asked earlier can be answered from the semantic cache, and on a tool request that
+> can hand back a stale tool call instead of an answer (LQ-047). The fix is written and waiting
+> on the deploy pipeline; a city that has not been asked before cannot hit it.
+
 ```bash
 # A tool call comes back in standard OpenAI shape even though Claude served it.
 curl -s $AEGIS/chat/completions -H "authorization: Bearer $KEY" -H 'content-type: application/json' \
@@ -111,10 +116,12 @@ curl -s $AEGIS/chat/completions -H "authorization: Bearer $KEY" -H 'content-type
 1. **A long agent conversation (30+ turns, tens of thousands of tokens).** The compressor
    still truncates and can lose facts planted early in the conversation [LQ-033]. The rebuilt
    compressor is written and reviewed but not yet live.
-2. **The same question twice expecting a fresh answer.** A repeat can be served from cache,
-   including a time-sensitive question such as "what is today's date" [LQ-032]. Tool
-   conversations are safe (they skip the cache), and a demo of caching as a *feature* is fine —
-   just do not ask for today's date.
+2. **A question that has been asked before, expecting a fresh answer.** A repeat can be
+   served from cache, including a time-sensitive question such as "what is today's date"
+   [LQ-032], and on a tool request a near-repeat can return a stale tool call rather than an
+   answer [LQ-047, fix awaiting deploy]. Demoing the cache as a *feature* is fine: ask the same
+   thing twice on purpose and show `x-aegis-cache: exact` with `$0`. Just use wording nobody
+   used earlier when you want a real answer.
 3. **Gemini 2.5 or GPT-4 Turbo.** Their providers retired them. Ask the key's owner to remove
    them from the key's allowed list (FA-019).
 
