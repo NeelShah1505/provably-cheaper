@@ -130,8 +130,18 @@ pub fn openai_messages(messages: &[Message]) -> Vec<serde_json::Value> {
                 }
                 kept.push(part.clone());
             }
-            if message.role == Role::Tool && kept.is_empty() {
-                kept.push(serde_json::json!({"type": "text", "text": "[The tool returned an image, attached below.]"}));
+            // A turn must never go upstream as `content: []`: OpenAI answers 400, and a
+            // provider 400 ends the fallback chain instead of trying the next model. It
+            // happens whenever every part was dropped — a tool result that was only
+            // an image, or a `/v1/messages` turn made only of Anthropic-native blocks
+            // (`search_result`, a `document` with a file id), which `validate()` rightly
+            // accepts as substance.
+            if kept.is_empty() {
+                kept.push(if message.role == Role::Tool {
+                    serde_json::json!({"type": "text", "text": "[The tool returned an image, attached below.]"})
+                } else {
+                    serde_json::json!({"type": "text", "text": "[Content this provider cannot read was omitted.]"})
+                });
             }
             rendered["content"] = serde_json::Value::Array(kept);
         }
