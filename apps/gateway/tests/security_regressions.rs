@@ -6441,9 +6441,21 @@ async fn lq004_a_substitution_forced_by_a_credential_gap_or_an_outage_claims_no_
     let gap_served = pq_header(&headers, "x-aegis-model").to_string();
     assert_ne!(gap_served, "anthropic/claude-fable-5-1");
 
-    // An outage: Anthropic's circuit is open (the circuit is global).
+    // An outage: Anthropic's circuit is open — in the process-wide breaker the legacy
+    // router reads, and in routing v2's per-credential one for this organisation's own key
+    // (`engine::routing::health`), which is the book v2 decides a named model on since
+    // another tenant's incident must not substitute this tenant's (A-018, track R review
+    // round 1).
     for _ in 0..aegis_gateway::engine::fallback::FAILURE_THRESHOLD {
         state.health.record_failure("anthropic");
+    }
+    for _ in 0..5 {
+        state.routing_v2.health.record(
+            "anthropic",
+            &scope,
+            aegis_gateway::engine::routing::health::CallOutcome::ProviderError,
+            std::time::Instant::now(),
+        );
     }
     let (status, headers) = send("anthropic/claude-sonnet-4-6").await;
     assert_eq!(status, StatusCode::OK);
