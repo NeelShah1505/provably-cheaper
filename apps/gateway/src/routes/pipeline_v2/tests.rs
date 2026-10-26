@@ -1561,6 +1561,37 @@ async fn a_named_models_streamed_request_fails_over_and_claims_no_savings() {
             "anthropic={anthropic}: and therefore carries no savings-share fee"
         );
 
+        // The same money assertion as the non-streaming path, on the fixture where the
+        // alternate really is cheaper than the model the caller named: a retired Frontier
+        // model on the exemption list beside the cheap Frontier alternate the chain
+        // reaches (see
+        // `a_cheaper_alternate_answering_for_a_named_model_claims_no_savings_and_no_fee`).
+        let dear = "anthropic/claude-opus-4-1";
+        let live = Live::new(PriceSheet::Production20261025).exempt_retirement(&[dear]);
+        let (token, _) = live.key_with("pro", Some(&[dear, "openai/gpt-5"]), false);
+        live.mock("anthropic").set_behavior(MockBehavior::Fail {
+            status: 503,
+            message: "overloaded".into(),
+        });
+        let response = live.stream(&token, dear, S2, anthropic).await;
+        assert_eq!(response.status(), StatusCode::OK, "anthropic={anthropic}");
+        assert_eq!(served(&response), "openai/gpt-5", "anthropic={anthropic}");
+        assert_eq!(
+            header_of(&response, "x-aegis-degraded"),
+            Some("true"),
+            "anthropic={anthropic}"
+        );
+        let body = body_text(response).await;
+        assert!(!body.is_empty());
+        let rows = usage_rows(&live).await;
+        let row = rows.last().expect("the stream emitted its usage row");
+        assert_eq!(
+            row.gross_savings_mc, 0,
+            "anthropic={anthropic}: a cheaper alternate forced by an outage claims no \
+             savings on the streaming path either: {row:?}"
+        );
+        assert_eq!(row.aegis_fee_mc, 0, "anthropic={anthropic}: and no fee");
+
         // And a 404 is still the caller's own answer on the streaming path: one upstream
         // call, no alternate (`ends_the_chain`, A-029).
         let live = Live::new(PriceSheet::Production20261025).exempt_retirement(&[retired]);
@@ -3643,4 +3674,77 @@ async fn a_compacted_streamed_request_stores_its_savings_split() {
         row.tokens_saved_by_compression, saved,
         "and the stored token count is the one the headers reported"
     );
+}
+
+#[tokio::test]
+async fn a_cheaper_alternate_answering_for_a_named_model_claims_no_savings_and_no_fee() {
+    // Track R review round 5, the billing half of the round-3/round-4 failover change.
+    // `same_tier_or_better` sorts the passthrough branch's cross-provider alternates
+    // ascending by blended price, so the first one tried is the *cheapest* model at the
+    // named model's tier or above — tier >= named.tier does not imply price >= named
+    // price. The route keeps `forced_substitution: false` (the caller's own model was
+    // dispatched first), so `baseline` was the named model, `actual` the cheaper alternate,
+    // and the savings share was invoiced on a downgrade an upstream outage forced — on a
+    // response the gateway itself marks `x-aegis-degraded`.
+    //
+    // The fixture is a retired Frontier model on the operator's exemption list whose
+    // cheapest reachable Frontier alternate costs a fraction of it.
+    let named = "anthropic/claude-opus-4-1";
+    for status in [503, 429, 408, 401] {
+        let live = Live::new(PriceSheet::Production20261025).exempt_retirement(&[named]);
+        // The named model and the cheap Frontier alternate the chain will reach.
+        let (token, _) = live.key_with("pro", Some(&[named, "openai/gpt-5"]), false);
+        let auth = live.auth(&token);
+        assert_eq!(auth.savings_share_bp, 2_000, "the Pro share");
+        let route = plan_for(&live, &token, named, S2);
+        assert_eq!(route.plan.primary.model_id, named, "{:?}", route.notes);
+        let alternate = route
+            .plan
+            .fallbacks
+            .first()
+            .expect("the passthrough branch carries cross-provider redundancy")
+            .model_id
+            .clone();
+        assert!(
+            live.state
+                .pricing()
+                .get(&alternate)
+                .expect("priced")
+                .blended_per_mtok()
+                < live
+                    .state
+                    .pricing()
+                    .get(named)
+                    .expect("priced")
+                    .blended_per_mtok(),
+            "the fixture needs the first alternate to be cheaper than the model named: \
+             {alternate}"
+        );
+        live.mock("anthropic").set_behavior(MockBehavior::Fail {
+            status,
+            message: "upstream".into(),
+        });
+
+        let mut request = NormalizedRequest::simple(named, &format!("{S2}{QA_TAG}"));
+        request.max_tokens = Some(1024);
+        let outcome =
+            crate::routes::openai_compat::execute(&live.state, &auth, request, RoutingHint::Auto)
+                .await
+                .unwrap_or_else(|e| panic!("{status}: the alternate must serve it: {e}"));
+        assert_eq!(outcome.served_model, alternate, "{status}");
+        assert_eq!(
+            outcome.savings.gross_savings,
+            MicroCents::ZERO,
+            "{status}: a substitution an outage forced claims no savings"
+        );
+        assert_eq!(
+            outcome.savings.aegis_fee,
+            MicroCents::ZERO,
+            "{status}: and carries no savings-share fee"
+        );
+        assert!(
+            outcome.annotations.degraded,
+            "{status}: and the response says the answer was degraded"
+        );
+    }
 }
