@@ -57,7 +57,11 @@ pub(crate) async fn check_request(
 ) -> Result<()> {
     request.validate().map_err(AegisError::BadRequest)?;
     let pricing = state.pricing();
-    let Some(retirement) = retirement(&pricing, &request.model) else {
+    let Some(retirement) = retirement_with_exemptions(
+        &pricing,
+        &request.model,
+        &state.config.retirement_exempt_models,
+    ) else {
         return Ok(());
     };
     let refuse = match retirement {
@@ -107,8 +111,30 @@ pub enum Retirement {
 /// behind an aggregator prefix (`openrouter/openai/gpt-4-turbo`) is the aggregator's
 /// catalogue, not ours to retire.
 pub fn retirement(pricing: &PricingTable, model: &str) -> Option<Retirement> {
+    retirement_with_exemptions(pricing, model, &[])
+}
+
+/// [`retirement`], with the operator's `AEGIS_RETIREMENT_EXEMPT` list honoured.
+///
+/// For most of the ~60 names in [`crate::metering::pricing::RETIRED_MODEL_IDS`] the
+/// refusal rests on an offline claim, not on a 404 anyone has seen: live QA proved one
+/// only for the Gemini 2.5 names and `gpt-4-turbo`. A single wrong entry therefore turns a
+/// model a customer was being served yesterday into a `410 model_retired` today, and
+/// without an exemption list the only way back is a code release. With it, it is a config
+/// change (CLAUDE.md: fail safe — when unsure, send it).
+pub fn retirement_with_exemptions(
+    pricing: &PricingTable,
+    model: &str,
+    exempt: &[String],
+) -> Option<Retirement> {
     let bare = model.split_once('/').map_or(model, |(_, bare)| bare);
     if !is_retired(model) || STILL_SERVED.contains(&bare) {
+        return None;
+    }
+    if exempt
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(model) || name.eq_ignore_ascii_case(bare))
+    {
         return None;
     }
     if pricing
@@ -172,6 +198,34 @@ pub fn retired_error(model: &str) -> AegisError {
 mod tests {
     use super::*;
     use crate::routes::openai_compat::OrgReach;
+
+    /// For most retired names the refusal rests on an offline claim, so a wrong entry
+    /// must be undoable by an operator without a code release (round-2 review).
+    #[test]
+    fn lq036_an_operator_can_exempt_a_name_from_the_retirement_refusal() {
+        let pricing = PricingTable::with_seed_data();
+        assert_eq!(
+            retirement(&pricing, "openai/gpt-4-turbo"),
+            Some(Retirement::ShutDown)
+        );
+        // Either spelling the operator wrote in AEGIS_RETIREMENT_EXEMPT, case-insensitive.
+        for exempt in ["openai/gpt-4-turbo", "gpt-4-turbo", "GPT-4-Turbo"] {
+            assert_eq!(
+                retirement_with_exemptions(&pricing, "openai/gpt-4-turbo", &[exempt.to_string()]),
+                None,
+                "{exempt}"
+            );
+        }
+        // An unrelated exemption changes nothing.
+        assert_eq!(
+            retirement_with_exemptions(
+                &pricing,
+                "openai/gpt-4-turbo",
+                &["google/gemini-2.5-pro".to_string()]
+            ),
+            Some(Retirement::ShutDown)
+        );
+    }
 
     #[test]
     fn lq036_shut_down_models_are_refused_with_their_replacement() {
