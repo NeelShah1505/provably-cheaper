@@ -5735,7 +5735,11 @@ mod tests {
     async fn lq023_redaction_happens_before_the_cache_and_the_provider() {
         let mock = Arc::new(MockProvider::returning("noted"));
         let state = test_state(Arc::clone(&mock));
-        let auth = auth_context("pro");
+        let mut auth = auth_context("pro");
+        // "My email is …" is a personal request, and cache v2 caches one only when there
+        // is an identity to scope the entry to (`NoCache::PersonalWithoutUser`). The
+        // caller here is a key with an assignee, as the live QA's was.
+        auth.user_id = Some(Uuid::new_v4());
         let request = NormalizedRequest::simple(
             "mock/mock-premium",
             "My email is priya.kulkarni@fernwood.example, please confirm.",
@@ -6010,7 +6014,9 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(second.cache, CacheOutcome::Miss);
+        // `skipped`, not `miss`: cache v2 reports zero retention as the refusal it is
+        // rather than as a lookup that found nothing.
+        assert_eq!(second.cache, CacheOutcome::Skipped);
     }
 
     #[tokio::test]
@@ -6038,7 +6044,10 @@ mod tests {
         let second = execute(
             &state,
             &auth,
-            NormalizedRequest::simple("mock/mock-premium", "Write me a haiku about autumn."),
+            // Another factual question, not a creative one: cache v2 never caches a
+            // request for variety at all (`rules::NoCache::Creative`), which would make
+            // this a skip rather than the miss the test is about.
+            NormalizedRequest::simple("mock/mock-premium", "How many moons does Mars have?"),
             RoutingHint::Auto,
         )
         .await
@@ -6160,7 +6169,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(second.cache, CacheOutcome::Miss);
+        assert_eq!(second.cache, CacheOutcome::Skipped);
         assert_eq!(
             mock.call_count(),
             2,
@@ -6972,16 +6981,18 @@ mod tests {
         let body = axum::body::Bytes::from(
             serde_json::json!({
                 "model": "mock/mock-premium",
-                "messages": [{"role": "user", "content": "What is the weather?"}],
+                // Not "what is the weather?": that asks about *now*, which cache v2
+                // never caches whatever the temperature is (`NoCache::TimeSensitive`).
+                "messages": [{"role": "user", "content": "What is 19 times 23?"}],
                 "tools": [{
                     "type": "function",
                     "function": {
-                        "name": "get_weather",
-                        "description": "Get current weather",
+                        "name": "calculate",
+                        "description": "Evaluate an arithmetic expression",
                         "parameters": {
                             "type": "object",
                             "properties": {
-                                "city": {"type": "string"}
+                                "expression": {"type": "string"}
                             }
                         }
                     }
