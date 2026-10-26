@@ -7936,7 +7936,11 @@ async fn a033_a_semantic_store_that_refuses_the_drop_is_reported_as_a_partial_pu
         serde_json::json!(["semantic"]),
         "{purged}"
     );
-    assert_eq!(purged["complete"], serde_json::json!(false), "{purged}");
+    assert_eq!(
+        purged["vectors_dropped"],
+        serde_json::json!(false),
+        "{purged}"
+    );
     let after = aegis_gateway::cache::v2::engine::read_epoch(&state, fixture.org_id).await;
     assert_ne!(
         after, before,
