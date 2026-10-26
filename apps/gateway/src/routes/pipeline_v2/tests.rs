@@ -2331,6 +2331,34 @@ async fn lq019_a_passthrough_request_is_never_answered_from_another_models_entry
     assert_eq!(cache_header(&again), Some("exact"));
     assert_eq!(served(&again), named);
     assert_eq!(live.cache_calls(), 2);
+
+    // The no-hint branch, which this test could not see before: round 3 made the
+    // named-model passthrough `exact: false` so its chain could fail over, and
+    // `Serving.exact` was `route.exact` — so a request that named a model by its own id
+    // fell through to `admission::serves` and could be replayed from *another* model's
+    // entry, the LQ-019 shape above, while the route's own note says "<model> is the model
+    // you named; it is served by it unchanged". Cache replay identity is now its own
+    // question (`Route::serve_only_primary`), and the failover switch stays `exact`
+    // (track R review round 5).
+    let exempted = "google/gemini-2.5-pro";
+    let live = Live::new(PriceSheet::Production20261025).exempt_retirement(&[exempted]);
+    let (token, _) = live.key("pro");
+    let route = plan_for(&live, &token, exempted, STABLE);
+    assert_eq!(route.plan.primary.model_id, exempted, "{:?}", route.notes);
+    assert!(
+        !route.exact,
+        "the chain may still fail over: {:?}",
+        route.notes
+    );
+    assert!(
+        route.serve_only_primary(),
+        "but only the named model's own answers may replay for it: {:?}",
+        route.notes
+    );
+    // A planned route is the opposite case: it may be served from any model admission
+    // accepts for it, which is the whole point of cache v2 (A-009).
+    let planned = plan_for(&live, &token, "auto", STABLE);
+    assert!(!planned.serve_only_primary(), "{:?}", planned.notes);
 }
 
 #[tokio::test]
@@ -3332,5 +3360,209 @@ async fn a_near_cap_organisation_with_no_cheap_model_is_served_rather_than_refus
             "{strategy:?}: {:?}",
             outcome.explanation
         );
+    }
+}
+
+#[tokio::test]
+async fn a_near_cap_organisation_is_not_steered_onto_a_provider_whose_circuit_is_open() {
+    // Track R review round 5: the relax probe accepted a plan that only succeeded with the
+    // breakers set aside. `plan_or_last_resort(...).is_ok()` is also true for the
+    // `(plan, last_resort = true)` case, so the tightened ceiling held even when the one
+    // candidate under it was behind an open circuit — and the real call then took the
+    // last-resort path, which is rationed to one probe per 20s per credential
+    // (`claim_last_resort_probe`). Every other concurrent request got a 503 "cooling down
+    // after provider errors" while the untightened ceiling had a healthy higher-tier
+    // candidate: the wall of 402s this mechanism exists to prevent, turned into a wall of
+    // 503s.
+    let cheap = "google/gemini-3.5-flash-lite";
+    let healthy = "anthropic/claude-sonnet-4-6";
+    let live = Live::new(PriceSheet::Production20261025).strategy(RoutingStrategy::V2);
+    let (token, _) = live.key_with("pro", Some(&[cheap, healthy]), false);
+    assert_eq!(
+        live.tier(cheap),
+        ModelTier::Cheap,
+        "the fixture needs the only Cheap-tier row to be the one behind the open circuit"
+    );
+    // The Cheap-tier provider's circuit, in this credential's own scope (A-018).
+    let now = Instant::now();
+    for _ in 0..5 {
+        live.state
+            .routing_v2
+            .health
+            .record("google", "pool", CallOutcome::ProviderError, now);
+    }
+
+    let auth = live.auth(&token);
+    let mut request = NormalizedRequest::simple("auto", &format!("{S2}{QA_TAG} [open-circuit]"));
+    request.max_tokens = Some(1024);
+    let outcome = crate::routes::openai_compat::execute_with_headroom(
+        &live.state,
+        &auth,
+        request,
+        RoutingHint::Auto,
+        // One request's worth of headroom: `Critical` pressure, so the steered ceiling is
+        // Cheap — the tier the open circuit is on.
+        Some(1),
+        crate::cache::v2::CacheControl::default(),
+    )
+    .await
+    .expect("the healthy model serves it");
+    assert_eq!(
+        outcome.served_model, healthy,
+        "a budget ceiling that only plans with the breakers set aside must be relaxed: {:?}",
+        outcome.explanation
+    );
+    assert!(
+        outcome
+            .explanation
+            .iter()
+            .all(|note| !note.contains("circuit is open")),
+        "no last-resort probe was consumed: {:?}",
+        outcome.explanation
+    );
+    assert!(
+        outcome
+            .explanation
+            .iter()
+            .all(|note| !note.contains("tier models or below")),
+        "and the ceiling was never applied: {:?}",
+        outcome.explanation
+    );
+}
+
+#[tokio::test]
+async fn the_budget_ceiling_note_is_written_only_when_the_ceiling_moved_the_model() {
+    // Track R review round 5: the "limited to <tier> tier models or below" note was pushed
+    // whenever the steered ceiling planned successfully and differed from the original,
+    // whether or not it changed the model chosen. Under `Tight` pressure the ceiling is
+    // `min(Mid)`, which a Simple prompt was going to be served at anyway — so the stored
+    // explanation, which the dashboard's request log shows, told the customer their budget
+    // had limited a request it had not.
+    let live = Live::new(PriceSheet::Production20261025).strategy(RoutingStrategy::V2);
+    let (token, _) = live.key("pro");
+    let auth = live.auth(&token);
+    // The same prompt every time, with the cache off, so the only thing that varies
+    // between these requests is the headroom.
+    let serve = |headroom: Option<i64>| {
+        let mut request = NormalizedRequest::simple("auto", &format!("{S1}{QA_TAG} [ceiling]"));
+        request.max_tokens = Some(1024);
+        crate::routes::openai_compat::execute_with_headroom(
+            &live.state,
+            &auth,
+            request,
+            RoutingHint::Auto,
+            headroom,
+            crate::cache::v2::CacheControl {
+                skip_lookup: true,
+                skip_store: true,
+            },
+        )
+    };
+    let unsteered = serve(None).await.expect("a provider serves it");
+    // A spread wide enough to cover Comfortable, Tight and Critical pressure for this
+    // prompt without the test having to compute the projection itself.
+    for headroom in [10_000_000i64, 1_000_000, 100_000, 10_000, 1_000, 100, 1] {
+        let outcome = serve(Some(headroom)).await.expect("still served");
+        let noted = outcome
+            .explanation
+            .iter()
+            .any(|note| note.contains("tier models or below"));
+        if outcome.served_model == unsteered.served_model {
+            assert!(
+                !noted,
+                "headroom {headroom}: the ceiling did not change the model, so nothing \
+                 limited this request: {:?}",
+                outcome.explanation
+            );
+        } else {
+            assert!(
+                noted,
+                "headroom {headroom}: the ceiling moved the request from {} to {}, so the \
+                 explanation must say so: {:?}",
+                unsteered.served_model, outcome.served_model, outcome.explanation
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_near_cap_organisation_naming_a_premium_model_is_steered_without_a_fee() {
+    // Track R review round 5 (should_fix 5 and 12), recorded as an ASSUMPTION for the lead
+    // rather than changed: the budget ceiling is applied to the generic plan after
+    // `NamedRoute::PlanFreely`, exactly as legacy applies it after `passthrough_capped`.
+    // Because `objective_for` pins `epsilon` and `max_ability_drop` to 0.0 for a named
+    // model, nothing under the tightened ceiling clears the named model's ability floor,
+    // `acceptable` comes out empty, the planner's no-ability-test fallback selects a cheap
+    // model and `plan.degraded` makes it a `forced_substitution` — so v2 serves the request
+    // below the model the caller named, reports `x-aegis-degraded` and charges no savings
+    // share. That is the conservative direction (Aegis under-charges rather than invoicing
+    // a downgrade nobody chose), and this test pins it so the choice cannot drift silently.
+    //
+    // Legacy's own budget-steered decision is `forced_substitution: false`, so it claims
+    // the saving and invoices the share on the identical request. The divergence is
+    // asserted here rather than hidden: the two strategies bill a budget-steered named
+    // request differently, and the lead has the call.
+    let named = "openai/gpt-5";
+    for strategy in [RoutingStrategy::V2, RoutingStrategy::Legacy] {
+        let live = Live::new(PriceSheet::Production20261025).strategy(strategy);
+        let (token, _) = live.key("pro");
+        let auth = live.auth(&token);
+        assert!(
+            live.state
+                .pricing()
+                .get(named)
+                .is_some_and(|m| m.tier >= ModelTier::Premium),
+            "the fixture needs a priced Premium model"
+        );
+        let mut request = NormalizedRequest::simple(named, &format!("{S1}{QA_TAG} [named-cap]"));
+        request.max_tokens = Some(1024);
+        let outcome = crate::routes::openai_compat::execute_with_headroom(
+            &live.state,
+            &auth,
+            request,
+            RoutingHint::Auto,
+            // One request's worth of headroom: `Critical` pressure, a Cheap ceiling.
+            Some(1),
+            crate::cache::v2::CacheControl::default(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{strategy:?}: a near-cap named request must be served: {e}"));
+        assert_ne!(
+            outcome.served_model, named,
+            "{strategy:?}: budget pressure steers a named model too"
+        );
+        assert!(
+            live.tier(&outcome.served_model) < live.tier(named),
+            "{strategy:?}: served {}",
+            outcome.served_model
+        );
+        match strategy {
+            RoutingStrategy::V2 => {
+                assert!(
+                    outcome.annotations.degraded,
+                    "v2 reports the downgrade on the wire"
+                );
+                assert_eq!(
+                    outcome.savings.gross_savings,
+                    MicroCents::ZERO,
+                    "and claims no saving on a plan below the named model's own floor"
+                );
+                assert_eq!(
+                    outcome.savings.aegis_fee,
+                    MicroCents::ZERO,
+                    "so no savings share is invoiced"
+                );
+            }
+            RoutingStrategy::Legacy => {
+                // The divergence, asserted so it is a recorded decision and not a surprise
+                // on the kill switch: legacy treats its own budget steering as a routing
+                // win and invoices the share.
+                assert!(
+                    outcome.savings.aegis_fee > MicroCents::ZERO,
+                    "the legacy arm still charges the savings share on this request"
+                );
+            }
+            RoutingStrategy::Shadow | RoutingStrategy::Ab(_) => unreachable!(),
+        }
     }
 }
