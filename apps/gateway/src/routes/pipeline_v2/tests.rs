@@ -1806,6 +1806,15 @@ async fn a_question_about_today_always_reaches_the_provider() {
         metrics.contains(r#"aegis_cache_v2_lookups_total{result="skip_time_sensitive"} 2"#),
         "{metrics}"
     );
+
+    // The live log's other question about now (requests 199-200, the weather tool call).
+    for _ in 0..2 {
+        let response = live
+            .chat(&token, "auto", "What's the weather in Paris right now?")
+            .await;
+        assert_eq!(cache_header(&response), Some("skipped"));
+    }
+    assert_eq!(live.cache_calls(), 4);
 }
 
 #[tokio::test]
