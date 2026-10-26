@@ -7779,3 +7779,154 @@ async fn lq004_a_listing_longer_than_any_real_one_is_neither_recorded_nor_refres
         .unwrap();
     cleanup(&pool, &fixture).await;
 }
+
+/// A-033: turning zero retention on, and `POST /api/cache/purge`, must remove the content
+/// from every tier — not only from Redis, which is all the switch used to clear.
+#[tokio::test]
+async fn a033_purging_and_zero_retention_clear_every_cache_tier() {
+    let Some((state, pool)) = setup().await else {
+        return skip("a033_purging_and_zero_retention_clear_every_cache_tier");
+    };
+    let fixture = common::create_org_on_plan(&pool, "a033-purge", "pro").await;
+    let headers = owner_session(&pool, &fixture).await;
+
+    // One durable row and one hot entry for this organisation, as a served answer leaves.
+    let response = aegis_gateway::types::NormalizedResponse {
+        id: "r".into(),
+        model: "openai/gpt-4o-mini".into(),
+        content: "Canberra.".into(),
+        finish_reason: Some("stop".into()),
+        tool_calls: None,
+        usage: aegis_gateway::types::TokenUsage {
+            input_tokens: 5,
+            output_tokens: 5,
+            ..Default::default()
+        },
+        raw: None,
+    };
+    let seed = |state: &AppState| {
+        let state = state.clone();
+        let response = response.clone();
+        async move {
+            let fingerprint = aegis_gateway::cache::fingerprint::Fingerprint::v2("a033");
+            aegis_gateway::cache::durable::DurableCache::new(
+                state.db.as_ref().unwrap(),
+                state.config.master_keys(),
+                7,
+            )
+            .promote(
+                fingerprint.as_str(),
+                fixture.org_id,
+                false,
+                &response,
+                "openai/gpt-4o-mini",
+            )
+            .await
+            .expect("durable write");
+            aegis_gateway::cache::exact::ExactCache::new(
+                state.store.as_ref(),
+                Duration::from_secs(300),
+            )
+            .put_by_fingerprint(
+                &fingerprint,
+                fixture.org_id,
+                false,
+                &response,
+                "openai/gpt-4o-mini",
+            )
+            .await
+            .expect("redis write");
+            fingerprint
+        }
+    };
+    let durable = |state: &AppState, fingerprint: String| {
+        let state = state.clone();
+        async move {
+            aegis_gateway::cache::durable::DurableCache::new(
+                state.db.as_ref().unwrap(),
+                state.config.master_keys(),
+                7,
+            )
+            .get(&fingerprint, fixture.org_id, false)
+            .await
+            .expect("durable read")
+        }
+    };
+
+    let fingerprint = seed(&state).await;
+    assert!(
+        durable(&state, fingerprint.as_str().to_string())
+            .await
+            .is_some(),
+        "the fixture seeded a durable row"
+    );
+
+    let purge = management::purge_cache(State(state.clone()), headers.clone()).await;
+    assert_eq!(purge.status(), StatusCode::OK);
+    let purged = body_json(purge).await;
+    assert_eq!(purged["epoch"], 1, "the epoch moved");
+    assert!(purged["durable_rows"].as_u64().unwrap() >= 1);
+    assert!(
+        durable(&state, fingerprint.as_str().to_string())
+            .await
+            .is_none(),
+        "the durable row is gone, not merely unaddressable"
+    );
+    assert!(
+        aegis_gateway::cache::exact::ExactCache::new(
+            state.store.as_ref(),
+            Duration::from_secs(300)
+        )
+        .get_by_fingerprint(&fingerprint, fixture.org_id, false)
+        .await
+        .expect("redis read")
+        .is_none(),
+        "the Redis entry is gone"
+    );
+
+    // And the same when zero retention is switched on, which used to clear Redis only.
+    let fingerprint = seed(&state).await;
+    let response = management::update_org(
+        State(state.clone()),
+        headers.clone(),
+        Json(serde_json::from_value(serde_json::json!({ "zero_retention": true })).unwrap()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        durable(&state, fingerprint.as_str().to_string())
+            .await
+            .is_none(),
+        "zero retention must not leave an encrypted durable row behind (A-033)"
+    );
+
+    cleanup(&pool, &fixture).await;
+}
+
+/// LQ-022: only an owner or admin may purge an organisation's cache. A gateway API key is
+/// not a dashboard session, and no session at all is not an owner.
+#[tokio::test]
+async fn lq022_purging_a_cache_needs_an_owner_session() {
+    let Some((state, pool)) = setup().await else {
+        return skip("lq022_purging_a_cache_needs_an_owner_session");
+    };
+    let fixture = common::create_org_on_plan(&pool, "lq022-purge", "pro").await;
+
+    let response = management::purge_cache(State(state.clone()), HeaderMap::new()).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let (token, _) = create_key(&pool, &fixture, "purge-key").await;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::AUTHORIZATION,
+        axum::http::HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+    );
+    let response = management::purge_cache(State(state.clone()), headers).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::FORBIDDEN,
+        "an inference key authenticates but cannot administer an organisation"
+    );
+
+    cleanup(&pool, &fixture).await;
+}

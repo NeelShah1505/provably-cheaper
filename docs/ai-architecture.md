@@ -207,6 +207,61 @@ flowchart LR
     STORE[Answer] --> PG{admission.rs<br/>complete · checked ·<br/>not a fallback} --> SAVE[Store with<br/>served model, TTL ≤ 30 d]
 ```
 
+### In the request path
+
+On the `v2` strategy (`AEGIS_ROUTING_STRATEGY`, the default), both wire formats —
+`/v1/chat/completions` and `/v1/messages`, streaming and not — run this policy over the
+existing tiers (`cache::v2::engine`). The legacy strategy keeps the legacy cache, and the
+two key spaces never meet: a v2 key is stored under its own `v2:` stem, because the two are
+built from different fields.
+
+The order is fixed by what each question needs to know:
+
+1. **plan first.** Admission compares the stored answer's model with the model *this*
+   request would be served by, which is a question the legacy cache asked before routing
+   had run, and therefore not at all (A-009). An exact routing decision — a passthrough, a
+   policy pin (LQ-002) — is served only by its own model's answers.
+2. **PII redaction is already done** (LQ-023/LQ-024), so no key and no embedding is ever
+   computed over a secret. Two requests differing only in the email they carry redact to
+   the same text and are one entry.
+3. **`rules::decide`**, on the task from the plan's profile, the caller's identity (the
+   key's assignee, the session user, or the caller-declared `user`) and the organisation's
+   zero-retention setting.
+4. **exact tiers** L1 → Redis → durable Postgres, under `key::exact_key`. A lower tier's
+   hit refills the tiers above it *with the entry as it stands*, so a refill cannot restart
+   an answer's clock: every v2 entry carries an absolute expiry from `decide`, capped at
+   `rules::MAX_AGE`, and that wins over any tier's own TTL (A-011).
+5. **semantic tier** only if the rules allow it, restricted to the request's own
+   `key::context_key` namespace (a keyword payload filter in Qdrant, indexed), up to three
+   candidates at or above the threshold, each one put to `guard::check` and then to
+   admission. The matched vector is never re-upserted, so a hit cannot extend an entry's
+   life (A-011).
+6. **store** only what `admission::admit` passes. A streamed answer is judged on the finish
+   reason the provider actually reported, not the `stop` the stream accumulator substitutes
+   for a missing one. The durable write is spawned, never awaited (A-023).
+
+Cache-hit savings are priced on the same baseline a miss would use
+(`anchor_model_for_scoped`), so a hit on `auto`, `balanced` or `economy` reports its real
+saving instead of the `$0` a virtual name used to price at (A-038).
+
+### Per-request control and invalidation
+
+| what the caller sends | effect |
+|---|---|
+| `Cache-Control: no-cache` | the lookup is skipped; the answer may still be stored |
+| `Cache-Control: no-store` | neither read nor stored |
+| `x-aegis-cache: bypass` | the same as `no-store`, for clients whose SDK owns `Cache-Control` |
+
+The response's `x-aegis-cache` header reports `exact`, `semantic`, `miss`, `skipped` (the
+rules refused this request) or `bypass` (the caller asked for it).
+
+`POST /api/cache/purge` (owner/admin) clears everything an organisation has cached. It
+bumps an org-level **cache epoch** — a Redis counter read once per request and folded into
+every key, so one increment orphans every entry in every tier, including the in-process L1
+of replicas this process cannot reach — and then deletes the content itself: L1, Redis, the
+encrypted durable rows and the organisation's vector collections. Turning zero retention on
+runs the same purge (A-033).
+
 ### Alternatives considered
 
 | option | decision |
@@ -276,16 +331,13 @@ usually is not).
 
 ## What is next
 
-1. **Request-path integration** behind a per-org strategy switch with shadow mode (v2
-   decisions logged next to the legacy ones on live traffic) and an A/B bucket, before
-   making v2 the default.
-2. **Live evals** on the same datasets with provider keys (FA-001), replacing the simulated
+1. **Live evals** on the same datasets with provider keys (FA-001), replacing the simulated
    quality profile with measured answer quality.
-3. **Difficulty estimation** — the measured headroom (≈2 points): a small-model difficulty
+2. **Difficulty estimation** — the measured headroom (≈2 points): a small-model difficulty
    rater for requests the lexical model is unsure about.
-4. **Cache verification** for high-similarity guard rejections, to recover missed
+3. **Cache verification** for high-similarity guard rejections, to recover missed
    paraphrases without serving wrong answers.
-5. **Joint tuning** (P4): compression budgets that let routing use a cheaper,
+4. **Joint tuning** (P4): compression budgets that let routing use a cheaper,
    smaller-window model when a conversation can be safely compacted.
 
 ## Sources
