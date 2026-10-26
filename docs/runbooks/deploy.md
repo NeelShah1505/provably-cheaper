@@ -89,6 +89,27 @@ listing Cloudflare's ranges too reaches the real visitor. Find the proxy network
 with `docker network inspect coolify`. The gateway's first log line shows the setting it
 loaded (`trusted_proxies=...`).
 
+Optional, and worth knowing before this deploy: which request path serves inference.
+
+```
+# Unset means v2 (routing v2 + compression v2 + cache v2), which is the default from
+# release 2b onwards: deploying it moves every live request onto the new router and the
+# new cache.
+AEGIS_ROUTING_STRATEGY=v2      # or: legacy | shadow | ab:<0-100>
+```
+
+* `legacy` is the **kill switch**: the previous router, classifier and cache, unchanged.
+  Setting it needs only a gateway restart — no migration, no data change — so it is the
+  first thing to reach for if routing or caching misbehaves after a deploy.
+* `shadow` serves every request on legacy and records what v2 *would* have planned
+  (`aegis_routing_shadow_agreement_total`), which compares the two on real traffic at no
+  risk.
+* `ab:<0-100>` serves v2 for that percentage of conversations, split deterministically per
+  conversation, for a staged rollout or a demo on a slice of traffic.
+
+Per-request cache control (`Cache-Control: no-store`, `x-aegis-cache: bypass`) is honoured
+on `v2` only; on `legacy` the directives are ignored.
+
 ### 5. Services
 
 Add through Coolify, in this order:
@@ -200,6 +221,10 @@ curl -s https://api.aegis.dev/api/admin/metrics -H "Cookie: $ADMIN_SESSION" | jq
 # Or directly:
 docker service update --rollback aegis-gateway
 ```
+
+If the symptom is routing, caching or compression rather than the build, set
+`AEGIS_ROUTING_STRATEGY=legacy` and restart the gateway instead of rolling back the image:
+it is the one switch that reverts the whole v2 request path without touching data.
 
 **Migrations are not automatically reversed.** If the bad deploy included a migration,
 check whether it is backward-compatible before rolling back the image — an old binary

@@ -98,10 +98,29 @@ jobs:
           docker exec "$pg" psql -U aegis -d aegis_test \
             -c 'ALTER SYSTEM SET max_connections = 500;'
           docker restart "$pg"
+          ready=no
           for attempt in $(seq 1 30); do
-            docker exec "$pg" pg_isready -U aegis -d aegis_test >/dev/null 2>&1 && break
+            docker exec "$pg" pg_isready -U aegis -d aegis_test >/dev/null 2>&1 \
+              && { ready=yes; break; }
             sleep 2
           done
+          # `continue-on-error` protects this step, not the job: the setting is persisted in
+          # postgresql.auto.conf, so a Postgres that declines to start with it stays down
+          # and every later DB-backed test fails against a dead database with a
+          # connection error that looks like a test failure. Put the ceiling back and
+          # restart once more before falling through; the suite fits inside the default
+          # 100 (see above), so the default is safe (track R review round 3).
+          if [ "$ready" != yes ]; then
+            echo "postgres did not come back with max_connections=500; reverting"
+            docker exec "$pg" psql -U aegis -d aegis_test \
+              -c 'ALTER SYSTEM RESET max_connections;' || true
+            docker restart "$pg"
+            for attempt in $(seq 1 30); do
+              docker exec "$pg" pg_isready -U aegis -d aegis_test >/dev/null 2>&1 && break
+              sleep 2
+            done
+            echo "connection ceiling left at the server default"
+          fi
           docker exec "$pg" psql -U aegis -d aegis_test -c 'SHOW max_connections;'
 
       - name: Integration tests

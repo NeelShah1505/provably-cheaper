@@ -819,7 +819,14 @@ async fn write_exact_tiers(
     let config = state.config.clone();
     let fingerprint = allowed.exact.as_str().to_string();
     let org_id = auth.org_id;
-    let ttl_days = ttl_days_for(allowed.ttl);
+    // The row's lifetime is the *answer's* remaining life, not the asking request's TTL.
+    // On a semantic hit the back-fill writes the stored entry (its own, shorter absolute
+    // `expires_at`) under the asker's key, so a 1-day FactualQa answer matched by a 7-day
+    // Coding question used to sit encrypted in `cache_entries` for seven days. Reads were
+    // always correct — `is_past_absolute_expiry` refuses it — so this is retention, which
+    // is what a DSAR or a retention question is answered against (track R review
+    // round 3).
+    let ttl_days = ttl_days_of(&entry, allowed.ttl);
     tokio::spawn(async move {
         let durable = DurableCache::new(&pool, config.master_keys(), config.durable_cache_ttl_days);
         if let Err(e) = durable
@@ -829,6 +836,19 @@ async fn write_exact_tiers(
             tracing::debug!(%org_id, error = %e, "durable cache store failed");
         }
     });
+}
+
+/// The durable row's lifetime for `entry`: whatever is left of its own absolute expiry
+/// when it carries one (a back-filled semantic answer), and otherwise the decided TTL
+/// (`admit_and_write`, where `expires_at == now + ttl` anyway).
+fn ttl_days_of(entry: &CachedResponse, ttl: Duration) -> i64 {
+    match entry.expires_at {
+        Some(expires_at) => {
+            let left = expires_at.saturating_sub(chrono::Utc::now().timestamp());
+            ttl_days_for(Duration::from_secs(left.max(0) as u64))
+        }
+        None => ttl_days_for(ttl),
+    }
 }
 
 /// The decided TTL as whole days, at least one: the durable row's own lifetime, so the
@@ -990,5 +1010,43 @@ mod tests {
         assert_eq!(ttl_days_for(Duration::from_secs(86_400)), 1);
         assert_eq!(ttl_days_for(Duration::from_secs(86_401)), 2);
         assert_eq!(ttl_days_for(Duration::from_secs(7 * 86_400)), 7);
+    }
+
+    #[test]
+    fn a_back_filled_answer_keeps_its_own_remaining_life_in_the_durable_tier() {
+        // Track R review round 3: the back-fill on a semantic hit wrote the *asker's* TTL,
+        // so a 1-day answer matched by a 7-day question was retained for seven days.
+        let now = chrono::Utc::now().timestamp();
+        let seven_days = Duration::from_secs(7 * 86_400);
+        let one_day_left = CachedResponse {
+            response: crate::types::NormalizedResponse {
+                id: "r".into(),
+                model: "openai/gpt-4o-mini".into(),
+                content: "an answer".into(),
+                finish_reason: Some("stop".into()),
+                tool_calls: None,
+                usage: crate::types::TokenUsage::default(),
+                raw: None,
+            },
+            served_model: "m".into(),
+            stored_at: now,
+            expires_at: Some(now + 86_400),
+        };
+        assert_eq!(ttl_days_of(&one_day_left, seven_days), 1);
+
+        // An entry with no absolute expiry of its own still uses the decided TTL, which is
+        // what `admit_and_write` passes (there the two agree by construction).
+        let no_expiry = CachedResponse {
+            expires_at: None,
+            ..one_day_left.clone()
+        };
+        assert_eq!(ttl_days_of(&no_expiry, seven_days), 7);
+
+        // An answer already past its expiry is floored at one day, never zero or negative.
+        let expired = CachedResponse {
+            expires_at: Some(now - 10),
+            ..one_day_left
+        };
+        assert_eq!(ttl_days_of(&expired, seven_days), 1);
     }
 }

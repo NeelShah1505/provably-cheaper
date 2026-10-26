@@ -256,8 +256,17 @@ over-bill. The fee is pinned by
 | `Cache-Control: no-store` | neither read nor stored |
 | `x-aegis-cache: bypass` | the same as `no-store`, for clients whose SDK owns `Cache-Control` |
 
+These three are read on the `v2` strategy only, which is the default. On
+`AEGIS_ROUTING_STRATEGY=legacy` — and on the legacy share of `shadow` and `ab:<N>` — the
+legacy pipeline neither skips its lookup nor its store for them, and reports `exact` or
+`miss` rather than `bypass`. An operator who needs the directives honoured should not run
+the legacy arm (track R review round 3; threading them into the legacy arm is a follow-up
+for the lead).
+
 The response's `x-aegis-cache` header reports `exact`, `semantic`, `miss`, `skipped` (the
-rules refused this request) or `bypass` (the caller asked for it).
+rules refused this request, including `skip_epoch_unavailable` when the cache epoch cannot
+be read — the key would be wrong, so CLAUDE.md rule 4 says skip) or `bypass` (the caller
+asked for it).
 
 `POST /api/cache/purge` (owner/admin) clears everything an organisation has cached. It
 bumps an org-level **cache epoch** — a Redis counter read once per cacheable request (a
