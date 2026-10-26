@@ -983,6 +983,7 @@ async fn stream_messages(
 
 /// The exact tiers for an Anthropic-shaped stream, replayed as Anthropic SSE on a hit
 /// (this endpoint never had a semantic tier). Shared by both strategies.
+#[allow(clippy::too_many_arguments)]
 async fn anthropic_stream_cache_lookup(
     state: &AppState,
     auth_context: &crate::middleware::auth::AuthContext,
