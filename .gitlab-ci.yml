@@ -40,7 +40,7 @@ gateway_checks:
     - docker network create "$CI_NET"
     - docker run -d --name "$CI_NET-pg" --network "$CI_NET"
         -e POSTGRES_USER=aegis -e POSTGRES_PASSWORD=aegis_ci -e POSTGRES_DB=aegis_test
-        postgres:16-alpine
+        postgres:16-alpine -c max_connections=200
     - docker run -d --name "$CI_NET-redis" --network "$CI_NET" redis:7-alpine
     - |
       for attempt in $(seq 1 30); do
