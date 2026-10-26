@@ -249,3 +249,92 @@ pub async fn setup() -> Option<(AppState, PgPool)> {
 /// touch `repo` directly.
 #[allow(unused_imports)]
 pub use aegis_gateway::db::repo;
+
+/// A semantic store whose `drop_collection` always fails, and which otherwise behaves like
+/// the in-memory one.
+///
+/// Qdrant refusing a drop (auth, or a locked collection) is the one part of the purge
+/// contract a caller can act on: `POST /api/cache/purge` answers 207 with
+/// `failed_tiers == ["semantic"]`, so the operator knows the answers are unaddressable but
+/// still stored. The unit path was covered and the route-level shape was not, which is how
+/// a regression in it would have shipped silently (A-033, track R review round 4).
+pub struct UndroppableVectorStore {
+    inner: aegis_gateway::cache::semantic::MemoryVectorStore,
+}
+
+impl UndroppableVectorStore {
+    pub fn new() -> UndroppableVectorStore {
+        UndroppableVectorStore {
+            inner: aegis_gateway::cache::semantic::MemoryVectorStore::new(),
+        }
+    }
+}
+
+impl Default for UndroppableVectorStore {
+    fn default() -> UndroppableVectorStore {
+        UndroppableVectorStore::new()
+    }
+}
+
+#[async_trait::async_trait]
+impl aegis_gateway::cache::semantic::VectorStore for UndroppableVectorStore {
+    async fn search(
+        &self,
+        org_id: Uuid,
+        embedding_model: &str,
+        embedding: &[f32],
+        threshold: f32,
+    ) -> aegis_gateway::error::Result<Option<aegis_gateway::cache::semantic::SemanticHit>> {
+        self.inner
+            .search(org_id, embedding_model, embedding, threshold)
+            .await
+    }
+
+    async fn search_namespace(
+        &self,
+        org_id: Uuid,
+        embedding_model: &str,
+        embedding: &[f32],
+        threshold: f32,
+        namespace: &str,
+        limit: usize,
+    ) -> aegis_gateway::error::Result<Vec<aegis_gateway::cache::semantic::SemanticHit>> {
+        self.inner
+            .search_namespace(
+                org_id,
+                embedding_model,
+                embedding,
+                threshold,
+                namespace,
+                limit,
+            )
+            .await
+    }
+
+    async fn upsert(
+        &self,
+        org_id: Uuid,
+        embedding: aegis_gateway::cache::semantic::Embedding,
+        entry: aegis_gateway::cache::semantic::SemanticEntry,
+    ) -> aegis_gateway::error::Result<()> {
+        self.inner.upsert(org_id, embedding, entry).await
+    }
+
+    async fn drop_collection(&self, _org_id: Uuid) -> aegis_gateway::error::Result<()> {
+        Err(aegis_gateway::error::AegisError::Internal(
+            "qdrant refused the drop".into(),
+        ))
+    }
+
+    async fn count(&self, org_id: Uuid) -> aegis_gateway::error::Result<usize> {
+        self.inner.count(org_id).await
+    }
+
+    async fn purge_expired_sweep(
+        &self,
+        cutoff_unix: i64,
+        own_orgs: &std::collections::HashSet<Uuid>,
+    ) -> aegis_gateway::error::Result<u64> {
+        self.inner.purge_expired_sweep(cutoff_unix, own_orgs).await
+    }
+}

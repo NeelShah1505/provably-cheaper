@@ -7903,6 +7903,49 @@ async fn a033_purging_and_zero_retention_clear_every_cache_tier() {
     cleanup(&pool, &fixture).await;
 }
 
+/// A-033: a semantic store that refuses the drop is reported, through the router, as a
+/// partial purge — 207 with `failed_tiers == ["semantic"]` and the epoch moved anyway.
+///
+/// Track R review round 4: `QdrantVectorStore::drop_collection` checks the HTTP status so a
+/// refused purge reaches `failed_tiers`, and the unit path was covered, but the shape the
+/// dashboard and an operator actually read was never exercised end to end. The epoch
+/// assertion is the other half of the contract: a drop that failed must still invalidate
+/// every key, or a partial purge would leave the old answers servable as well as stored.
+#[tokio::test]
+async fn a033_a_semantic_store_that_refuses_the_drop_is_reported_as_a_partial_purge() {
+    let Some((state, pool)) = setup().await else {
+        return skip("a033_a_semantic_store_that_refuses_the_drop_is_reported_as_a_partial_purge");
+    };
+    let state = AppState {
+        semantic_store: Arc::new(common::UndroppableVectorStore::new()),
+        ..state
+    };
+    let fixture = common::create_org_on_plan(&pool, "a033-partial-purge", "pro").await;
+    let headers = owner_session(&pool, &fixture).await;
+
+    let before = aegis_gateway::cache::v2::engine::read_epoch(&state, fixture.org_id).await;
+    let purge = management::purge_cache(State(state.clone()), headers).await;
+    assert_eq!(
+        purge.status(),
+        StatusCode::MULTI_STATUS,
+        "a tier whose content survived is a partial purge, not a success"
+    );
+    let purged = body_json(purge).await;
+    assert_eq!(
+        purged["failed_tiers"],
+        serde_json::json!(["semantic"]),
+        "{purged}"
+    );
+    assert_eq!(purged["complete"], serde_json::json!(false), "{purged}");
+    let after = aegis_gateway::cache::v2::engine::read_epoch(&state, fixture.org_id).await;
+    assert_ne!(
+        after, before,
+        "the epoch still moved, so nothing stored is addressable: {purged}"
+    );
+
+    cleanup(&pool, &fixture).await;
+}
+
 /// LQ-022: only an owner or admin may purge an organisation's cache. A gateway API key is
 /// not a dashboard session, and no session at all is not an owner.
 #[tokio::test]
