@@ -1799,6 +1799,13 @@ async fn a_question_about_today_always_reaches_the_provider() {
         2,
         "a question about now is never cached"
     );
+
+    // And the refusal is visible to an operator, with its reason.
+    let metrics = live.state.metrics.render();
+    assert!(
+        metrics.contains(r#"aegis_cache_v2_lookups_total{result="skip_time_sensitive"} 2"#),
+        "{metrics}"
+    );
 }
 
 #[tokio::test]

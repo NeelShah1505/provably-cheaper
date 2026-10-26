@@ -322,17 +322,22 @@ pub async fn lookup(
     serving: Serving<'_>,
 ) -> Option<Hit> {
     if decided.control.skip_lookup {
+        // No embedding is paid for, so a `no-cache` request stores its answer in the exact
+        // tiers only: the semantic tier is populated from the vector the lookup computed,
+        // and spending an embedding call on a request that refused the lookup would be
+        // paying for a tier this caller has opted out of reading.
         record_lookup(
             state,
             if decided.control.is_bypass() {
                 "bypass"
             } else {
-                "no_cache"
+                "skip_no_cache"
             },
             "skipped",
         );
         return None;
     }
+    let pricing = state.pricing();
     let Some(allowed) = decided.allowed.clone() else {
         let reason = decided
             .skipped
@@ -344,7 +349,7 @@ pub async fn lookup(
 
     // ---- Exact tiers: L1 → Redis → durable Postgres -------------------------------
     if let Some((entry, tier)) = exact_lookup(state, auth, &allowed).await {
-        if serves(state, serving, &entry.served_model) {
+        if serves(state, &pricing, serving, &entry.served_model) {
             record_lookup(state, "exact", "exact");
             return Some(Hit {
                 response: entry.response,
@@ -399,7 +404,7 @@ pub async fn lookup(
                 .record_cache_v2_guard_rejection(mismatch_label(mismatch));
             continue;
         }
-        if !serves(state, serving, &candidate.entry.served_model) {
+        if !serves(state, &pricing, serving, &candidate.entry.served_model) {
             state.metrics.record_cache_v2_admission_rejection("ability");
             continue;
         }
@@ -439,7 +444,12 @@ pub async fn lookup(
 }
 
 /// Whether an answer from `cached_model` may serve this request.
-fn serves(state: &AppState, serving: Serving<'_>, cached_model: &str) -> bool {
+fn serves(
+    state: &AppState,
+    pricing: &crate::metering::pricing::PricingTable,
+    serving: Serving<'_>,
+    cached_model: &str,
+) -> bool {
     if serving.exact {
         // An exact routing decision is served by its own model and no other (LQ-002), so
         // only that model's answers may replay for it — ability is beside the point.
@@ -447,7 +457,7 @@ fn serves(state: &AppState, serving: Serving<'_>, cached_model: &str) -> bool {
     }
     admission::serves(
         &state.routing_v2.registry,
-        &state.pricing(),
+        pricing,
         serving.task,
         cached_model,
         serving.model,

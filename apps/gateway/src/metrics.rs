@@ -799,6 +799,26 @@ mod tests {
     }
 
     #[test]
+    fn the_cache_v2_series_render_with_their_labels() {
+        let m = Metrics::new();
+        m.record_cache_v2_lookup("exact");
+        m.record_cache_v2_lookup("skip_time_sensitive");
+        m.record_cache_v2_lookup("bypass");
+        m.record_cache_v2_guard_rejection("numbers");
+        m.record_cache_v2_admission_rejection("unfinished");
+        let out = m.render();
+        for series in [
+            r#"aegis_cache_v2_lookups_total{result="exact"} 1"#,
+            r#"aegis_cache_v2_lookups_total{result="skip_time_sensitive"} 1"#,
+            r#"aegis_cache_v2_lookups_total{result="bypass"} 1"#,
+            r#"aegis_cache_v2_guard_rejections_total{reason="numbers"} 1"#,
+            r#"aegis_cache_v2_admission_rejections_total{reason="unfinished"} 1"#,
+        ] {
+            assert!(out.contains(series), "missing {series} in\n{out}");
+        }
+    }
+
+    #[test]
     fn exposition_format_is_well_formed() {
         let m = Metrics::new();
         m.record_request("/health", 200);
