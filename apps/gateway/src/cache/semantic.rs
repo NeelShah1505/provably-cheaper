@@ -163,6 +163,20 @@ impl SemanticContext {
                 return Err(SemanticReject::SameConversation);
             }
         }
+        // The legacy tier is namespace-blind: it reads the same Qdrant collection through
+        // `VectorStore::search`, which has no namespace filter. Cache v2 is the first
+        // thing here to cache a *personal* request, and the only thing keeping one user's
+        // personal answer away from another's is the `user_scope` folded into
+        // `key::context_key` and matched by `search_namespace`. On `shadow` or `ab:N` a
+        // paraphrase can land on this arm, where every other gate passes (same embedding
+        // model, same requested model, same params digest, and `conversation` is `None` on
+        // every v2 entry) — so user A's answer was servable to user B, and the refresh
+        // below would also slide a v2 entry's `stored_at`, which A-011 exists to prevent.
+        // The legacy tier writes `namespace: String::new()` unconditionally, so this costs
+        // it nothing (track R review round 3, CLAUDE.md rule 2).
+        if !entry.namespace.is_empty() {
+            return Err(SemanticReject::NamespaceMismatch);
+        }
         Ok(())
     }
 }
@@ -177,6 +191,9 @@ pub enum SemanticReject {
     ModelMismatch,
     ParamsMismatch,
     SameConversation,
+    /// A cache v2 entry, which carries a namespace and may only be served through
+    /// `search_namespace`. The namespace-blind legacy tier must never return one.
+    NamespaceMismatch,
 }
 
 impl SemanticReject {
@@ -187,6 +204,7 @@ impl SemanticReject {
             SemanticReject::ModelMismatch => "model_mismatch",
             SemanticReject::ParamsMismatch => "params_mismatch",
             SemanticReject::SameConversation => "same_conversation",
+            SemanticReject::NamespaceMismatch => "namespace_mismatch",
         }
     }
 }
@@ -882,11 +900,27 @@ impl VectorStore for QdrantVectorStore {
 
     async fn drop_collection(&self, org_id: Uuid) -> Result<()> {
         for collection in self.org_collections(org_id).await? {
-            self.http
+            let response = self
+                .http
                 .delete(self.url(&format!("/collections/{collection}")))
                 .send()
                 .await
                 .map_err(|e| AegisError::Store(format!("qdrant drop: {e}")))?;
+            // `reqwest` answers `Ok` for a 500 too, so ignoring the status reported a
+            // vector-tier purge that did not happen: `purge_org` set `vectors_dropped`,
+            // `failed_tiers` stayed empty, the route answered 200 and the audit row said
+            // `complete: true` while the questions and answers were still in Qdrant — in
+            // the one tier that stores them as plaintext. Checked the way `purge_expired`
+            // checks it, so a failure reaches `failed_tiers` and the operator is told to
+            // retry (track R review round 3, A-033).
+            if !response.status().is_success()
+                && response.status() != reqwest::StatusCode::NOT_FOUND
+            {
+                return Err(AegisError::Store(format!(
+                    "qdrant drop returned {}",
+                    response.status()
+                )));
+            }
         }
         Ok(())
     }
@@ -1699,6 +1733,69 @@ mod tests {
         // not a similarity or store problem.
         assert!(cache
             .get(&[1.0, 0.0, 0.0], org(), false, &deterministic, TEST_TTL)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn the_namespace_blind_legacy_tier_never_returns_a_cache_v2_entry() {
+        // Track R review round 3, CLAUDE.md rule 2: cache v2 is the first thing here to
+        // cache a personal request, and a user scope folded into `key::context_key` is all
+        // that keeps one user's personal answer away from another's. The legacy tier reads
+        // the same collection through `VectorStore::search`, which has no namespace
+        // filter, so on `shadow` or `ab:N` user B's paraphrase could be served user A's
+        // answer — and the sliding refresh would reset a v2 entry's `stored_at`, which
+        // A-011 forbids.
+        let store = MemoryVectorStore::new();
+        let cache = SemanticCache::new(&store, DEFAULT_SIMILARITY_THRESHOLD);
+        let context = context_for("openai/gpt-4o", Some(0.0));
+        // A v2-shaped entry: identical on every legacy gate, and scoped to one user.
+        let stored_at = chrono::Utc::now().timestamp();
+        let v2_entry = SemanticEntry {
+            namespace: "org:1:epoch:0:user:key:A".into(),
+            question: "what does HTTP 409 mean".into(),
+            expires_at: stored_at + 86_400,
+            id: Uuid::new_v4(),
+            response: response("user A's personal answer"),
+            served_model: "openai/gpt-4o".into(),
+            stored_at,
+            requested_model: context.requested_model.clone(),
+            params_digest: context.params_digest.clone(),
+            conversation: None,
+            embedding_model: TEST_EMBEDDING_MODEL.into(),
+        };
+        store
+            .upsert(org(), vec![1.0, 0.0, 0.0], v2_entry.clone())
+            .await
+            .unwrap();
+
+        assert!(
+            cache
+                .get(&[1.0, 0.0, 0.0], org(), false, &context, TEST_TTL)
+                .await
+                .unwrap()
+                .is_none(),
+            "the legacy tier must not reach a namespaced entry"
+        );
+        // And the refresh did not slide it (A-011).
+        let found = store
+            .search(org(), TEST_EMBEDDING_MODEL, &[1.0, 0.0, 0.0], 0.0)
+            .await
+            .unwrap()
+            .expect("the entry is still stored");
+        assert_eq!(found.entry.stored_at, stored_at);
+
+        // The same entry without a namespace is a legacy entry and does hit, proving the
+        // miss above was this guard's.
+        let mut legacy = v2_entry;
+        legacy.namespace = String::new();
+        store
+            .upsert(org(), vec![1.0, 0.0, 0.0], legacy)
+            .await
+            .unwrap();
+        assert!(cache
+            .get(&[1.0, 0.0, 0.0], org(), false, &context, TEST_TTL)
             .await
             .unwrap()
             .is_some());
