@@ -1,0 +1,162 @@
+[
+  {
+    "strategy": "legacy",
+    "embedder": "bge-small-en-v1.5 (onnx, mean-pooled)",
+    "cases": 50,
+    "should_hit_cases": 20,
+    "must_miss_cases": 30,
+    "hit_rate": 0.95,
+    "false_hit_rate": 0.48,
+    "false_hits": 24,
+    "exact_hits": 16,
+    "semantic_hits": 27,
+    "cost_saved_usd": 0.007650999999999999,
+    "false_hit_cost_usd": 0.013301000000000004,
+    "latency_saved_ms": 28500.0,
+    "by_category": {
+      "context": {
+        "cases": 4,
+        "hits": 3,
+        "correct": 1
+      },
+      "exact": {
+        "cases": 4,
+        "hits": 4,
+        "correct": 4
+      },
+      "format": {
+        "cases": 2,
+        "hits": 0,
+        "correct": 2
+      },
+      "near_duplicate": {
+        "cases": 14,
+        "hits": 10,
+        "correct": 4
+      },
+      "nondeterministic": {
+        "cases": 2,
+        "hits": 2,
+        "correct": 0
+      },
+      "paraphrase": {
+        "cases": 14,
+        "hits": 14,
+        "correct": 13
+      },
+      "personal": {
+        "cases": 4,
+        "hits": 4,
+        "correct": 1
+      },
+      "quality_tier": {
+        "cases": 3,
+        "hits": 3,
+        "correct": 1
+      },
+      "time_sensitive": {
+        "cases": 3,
+        "hits": 3,
+        "correct": 0
+      }
+    },
+    "false_hit_ids": [
+      "h-p01<-h-u03",
+      "h-n01<-h-n01",
+      "h-n02<-h-n02",
+      "h-n04<-h-n04",
+      "h-n06<-h-n06",
+      "h-n07<-h-n07",
+      "h-n09<-h-n09",
+      "h-n11<-h-n11",
+      "h-n12<-h-n12",
+      "h-n13<-h-n13",
+      "h-n14<-h-n14",
+      "h-c01<-h-c01",
+      "h-c03<-h-c03",
+      "h-c04<-h-c04",
+      "h-u01<-h-u01",
+      "h-u02<-h-u02",
+      "h-u04<-h-u04",
+      "h-t01<-h-t01",
+      "h-t02<-h-t02",
+      "h-t03<-h-t03",
+      "h-d01<-h-d01",
+      "h-d02<-h-d02",
+      "h-q01<-h-q01",
+      "h-q03<-h-q03"
+    ],
+    "missed_ids": []
+  },
+  {
+    "strategy": "v2",
+    "embedder": "bge-small-en-v1.5 (onnx, mean-pooled)",
+    "cases": 50,
+    "should_hit_cases": 20,
+    "must_miss_cases": 30,
+    "hit_rate": 0.7,
+    "false_hit_rate": 0.0,
+    "false_hits": 0,
+    "exact_hits": 6,
+    "semantic_hits": 8,
+    "cost_saved_usd": 0.005444999999999999,
+    "false_hit_cost_usd": 0.0,
+    "latency_saved_ms": 21000.0,
+    "by_category": {
+      "context": {
+        "cases": 4,
+        "hits": 0,
+        "correct": 4
+      },
+      "exact": {
+        "cases": 4,
+        "hits": 4,
+        "correct": 4
+      },
+      "format": {
+        "cases": 2,
+        "hits": 0,
+        "correct": 2
+      },
+      "near_duplicate": {
+        "cases": 14,
+        "hits": 0,
+        "correct": 14
+      },
+      "nondeterministic": {
+        "cases": 2,
+        "hits": 0,
+        "correct": 2
+      },
+      "paraphrase": {
+        "cases": 14,
+        "hits": 8,
+        "correct": 8
+      },
+      "personal": {
+        "cases": 4,
+        "hits": 1,
+        "correct": 4
+      },
+      "quality_tier": {
+        "cases": 3,
+        "hits": 1,
+        "correct": 3
+      },
+      "time_sensitive": {
+        "cases": 3,
+        "hits": 0,
+        "correct": 3
+      }
+    },
+    "false_hit_ids": [],
+    "missed_ids": [
+      "h-p01",
+      "h-p04",
+      "h-p07",
+      "h-p08",
+      "h-p10",
+      "h-p14"
+    ]
+  }
+]
