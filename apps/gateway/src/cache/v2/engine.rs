@@ -230,8 +230,8 @@ pub async fn decide(
             // runs on Aegis's own pooled keys, so there is no revenue case for spending
             // embedding calls on it.
             let paid = state.config.effective_plan(&auth.plan) != "free";
-            let namespace = (semantic && paid)
-                .then(|| key::context_key(auth.org_id, epoch, &scope, request));
+            let namespace =
+                (semantic && paid).then(|| key::context_key(auth.org_id, epoch, &scope, request));
             Decided {
                 epoch,
                 control,
@@ -301,9 +301,7 @@ pub async fn lookup(
         // A stored answer from a model this request may not be served by is not a hit.
         // The legacy cache had no such rule, so an answer economy routing produced on a
         // nano model was replayed to a caller who had asked for no downgrade (A-009).
-        state
-            .metrics
-            .record_cache_v2_admission_rejection("ability");
+        state.metrics.record_cache_v2_admission_rejection("ability");
     }
 
     // ---- Semantic tier: this request's namespace only ------------------------------
@@ -347,9 +345,7 @@ pub async fn lookup(
             continue;
         }
         if !serves(state, serving, &candidate.entry.served_model) {
-            state
-                .metrics
-                .record_cache_v2_admission_rejection("ability");
+            state.metrics.record_cache_v2_admission_rejection("ability");
             continue;
         }
         record_lookup(state, "semantic", "semantic");
@@ -479,11 +475,7 @@ async fn exact_lookup(
         state.config.durable_cache_ttl_days,
     );
     let entry = durable
-        .get(
-            allowed.exact.as_str(),
-            auth.org_id,
-            auth.zero_retention,
-        )
+        .get(allowed.exact.as_str(), auth.org_id, auth.zero_retention)
         .await
         .ok()
         .flatten()?;
@@ -517,6 +509,70 @@ pub async fn store(
     served_model: &str,
     via_fallback: bool,
 ) {
+    admit_and_write(
+        state,
+        auth,
+        decided,
+        request,
+        profile,
+        response,
+        response.finish_reason.as_deref(),
+        served_model,
+        via_fallback,
+    )
+    .await
+}
+
+/// What a streamed answer needs in order to be stored once the stream finishes.
+pub struct StreamStore {
+    pub decided: Decided,
+    pub profile: TaskProfile,
+    /// Whether the model that opened the stream was a fallback or below the quality bar:
+    /// admission stores neither (audit A-011).
+    pub via_fallback: bool,
+}
+
+/// Store a streamed answer.
+///
+/// `reported_finish_reason` is what the provider actually sent, not the `stop` that
+/// [`crate::cache::streaming::StreamAccumulator::finish`] substitutes for a missing one:
+/// a stream that never reported a reason may have been cut off, and the legacy cache
+/// stored exactly those as complete answers (audit A-011).
+pub async fn store_stream(
+    state: &AppState,
+    auth: &AuthContext,
+    store: &StreamStore,
+    request: &NormalizedRequest,
+    response: &NormalizedResponse,
+    reported_finish_reason: Option<&str>,
+    served_model: &str,
+) {
+    admit_and_write(
+        state,
+        auth,
+        &store.decided,
+        request,
+        &store.profile,
+        response,
+        reported_finish_reason,
+        served_model,
+        store.via_fallback,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn admit_and_write(
+    state: &AppState,
+    auth: &AuthContext,
+    decided: &Decided,
+    request: &NormalizedRequest,
+    profile: &TaskProfile,
+    response: &NormalizedResponse,
+    finish_reason: Option<&str>,
+    served_model: &str,
+    via_fallback: bool,
+) {
     if decided.control.skip_store {
         return;
     }
@@ -525,7 +581,7 @@ pub async fn store(
     };
     let view = ResponseView {
         content: &response.content,
-        finish_reason: response.finish_reason.as_deref(),
+        finish_reason,
         tool_calls: response.tool_calls.as_ref(),
     };
     if let Err(reject) = admission::admit(request, profile, &view, via_fallback) {
@@ -658,7 +714,10 @@ mod tests {
             headers.insert(name, value.parse().unwrap());
             CacheControl::from_headers(&headers)
         };
-        assert_eq!(CacheControl::from_headers(&HeaderMap::new()).skip_lookup, false);
+        assert_eq!(
+            CacheControl::from_headers(&HeaderMap::new()).skip_lookup,
+            false
+        );
         let no_cache = control("cache-control", "no-cache");
         assert!(no_cache.skip_lookup && !no_cache.skip_store && !no_cache.is_bypass());
         let no_store = control("cache-control", "no-store");
@@ -669,7 +728,10 @@ mod tests {
         assert!(control("x-aegis-cache", "bypass").is_bypass());
         assert!(control("x-aegis-cache", " BYPASS ").is_bypass());
         // An unrecognised directive leaves the cache alone rather than guessing.
-        assert_eq!(control("cache-control", "max-age=60"), CacheControl::default());
+        assert_eq!(
+            control("cache-control", "max-age=60"),
+            CacheControl::default()
+        );
         assert_eq!(control("x-aegis-cache", "exact"), CacheControl::default());
     }
 

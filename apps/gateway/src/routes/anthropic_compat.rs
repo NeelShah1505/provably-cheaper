@@ -323,8 +323,19 @@ async fn handle_messages(
         }
     }
 
+    // Per-request cache control (LQ-022), read where the headers are.
+    let cache_control = crate::cache::v2::CacheControl::from_headers(&headers);
+
     if request.stream {
-        return stream_messages(state, &auth_context, request, hint, reservation).await;
+        return stream_messages(
+            state,
+            &auth_context,
+            request,
+            hint,
+            reservation,
+            cache_control,
+        )
+        .await;
     }
 
     // [5]-[9] The same pipeline as the OpenAI endpoint.
@@ -334,6 +345,7 @@ async fn handle_messages(
         request,
         hint,
         headroom,
+        cache_control,
     )
     .await
     {
@@ -563,6 +575,7 @@ async fn stream_messages(
     request: NormalizedRequest,
     hint: RoutingHint,
     reservation: crate::middleware::budget::Reservation,
+    cache_control: crate::cache::v2::CacheControl,
 ) -> Result<Response> {
     // A-051: the free-tier monthly allowance holds on `/v1/messages` streams too; only the
     // non-streaming OpenAI path used to check it.
@@ -573,7 +586,16 @@ async fn stream_messages(
     let choice =
         crate::routes::pipeline_v2::choose_strategy(&state.config, auth_context.org_id, &request);
     if choice.serve_v2 {
-        return stream_messages_v2(state, auth_context, request, hint, reservation, choice).await;
+        return stream_messages_v2(
+            state,
+            auth_context,
+            request,
+            hint,
+            reservation,
+            choice,
+            cache_control,
+        )
+        .await;
     }
     legacy_stream_messages(state, auth_context, request, hint, reservation, choice).await
 }
@@ -634,7 +656,10 @@ async fn anthropic_stream_cache_lookup(
         requested_model.to_string(),
         hit.response.clone(),
         hit.served_model.clone(),
-        auth_context.savings_share_bp,
+        auth_context,
+        crate::routes::openai_compat::plan_tier_ceiling(
+            state.config.effective_plan(&auth_context.plan),
+        ),
         CacheOutcome::Exact,
         tier.explanation().to_string(),
         &clock,
@@ -690,6 +715,7 @@ async fn anthropic_stream_cache_lookup(
 }
 
 /// `/v1/messages` streaming on routing v2.
+#[allow(clippy::too_many_arguments)]
 async fn stream_messages_v2(
     state: &AppState,
     auth_context: &crate::middleware::auth::AuthContext,
@@ -697,9 +723,9 @@ async fn stream_messages_v2(
     hint: RoutingHint,
     reservation: crate::middleware::budget::Reservation,
     choice: crate::routes::pipeline_v2::StrategyChoice,
+    cache_control: crate::cache::v2::CacheControl,
 ) -> Result<Response> {
-    use crate::routes::openai_compat::StreamLookup;
-    use crate::routes::pipeline_v2::{open_planned, plan_stream};
+    use crate::routes::pipeline_v2::{open_planned, plan_stream, stream_cache_v2};
 
     let planned = match plan_stream(state, auth_context, request, hint).await {
         Ok(planned) => planned,
@@ -708,23 +734,23 @@ async fn stream_messages_v2(
             return Err(e);
         }
     };
-    let (reservation, fingerprint) = match anthropic_stream_cache_lookup(
+    // Cache v2 for `/v1/messages` streams too — this endpoint's legacy lookup had no
+    // semantic tier at all, so a reworded repeat here always paid a provider.
+    let (reservation, decided) = match stream_cache_v2(
         state,
         auth_context,
-        &planned.request,
-        planned.request_id,
-        &planned.requested_model,
+        &planned,
+        cache_control,
         reservation,
-        Some(choice.header_value()),
+        &choice,
+        true,
     )
     .await
     {
-        StreamLookup::Hit(response) => return Ok(response),
-        StreamLookup::Miss {
-            reservation,
-            fingerprint,
-        } => (reservation, fingerprint),
+        Ok(pair) => pair,
+        Err(response) => return Ok(*response),
     };
+    let profile = planned.route.plan.profile.clone();
     let request_id = planned.request_id;
     let started = planned.started;
     let requested_model = planned.requested_model.clone();
@@ -747,11 +773,12 @@ async fn stream_messages_v2(
             )
             .await;
     }
+    let store = crate::routes::pipeline_v2::stream_store_target(&opened, decided, profile);
     let (setup, upstream) = opened.into_setup(
         request_id,
         started,
         requested_model,
-        fingerprint,
+        store,
         reservation,
         plan_ceiling,
     );
@@ -963,7 +990,7 @@ async fn legacy_stream_messages(
         served_model,
         provider_id: opened.provider_id.clone(),
         ttft_ms: opened.ttft_ms,
-        fingerprint: request_fingerprint,
+        store: crate::routes::openai_compat::StreamStoreTarget::Legacy(request_fingerprint),
         complexity: decision.complexity_score,
         complexity_band: decision
             .complexity_score
@@ -1006,7 +1033,7 @@ fn serve_anthropic_stream(
     upstream: crate::providers::ChunkStream,
 ) -> Response {
     use crate::metering::usage::UsageEvent;
-    use crate::routes::openai_compat::{StreamFinish, StreamSetup};
+    use crate::routes::openai_compat::{StreamFinish, StreamSetup, StreamStoreTarget};
     use crate::types::{CacheOutcome, TokenUsage};
     use futures::StreamExt;
 
@@ -1019,7 +1046,7 @@ fn serve_anthropic_stream(
         provider_id,
         ttft_ms: _,
         request: request_for_stream,
-        fingerprint: request_fingerprint_for_stream,
+        store: store_target,
         complexity,
         complexity_band,
         routing_reason,
@@ -1299,6 +1326,8 @@ fn serve_anthropic_stream(
         // left. A client that leaves from here on is not a disconnect mid-answer.
         meter.progress().finished = true;
         let stream_failed = meter.progress().stream_error.is_some();
+        // Read before `finish` substitutes `stop` for a missing reason (A-011).
+        let reported_finish_reason = accumulator.reported_finish_reason().map(str::to_string);
         let assembled = accumulator.finish(
             message_id.clone(),
             served_model.clone(),
@@ -1347,20 +1376,40 @@ fn serve_anthropic_stream(
 
         // Cache the assembled streaming response if the stream completed cleanly
         let cache_outcome = if !stream_failed {
-            if crate::cache::fingerprint::cacheability(&request_for_stream, auth_for_cache.zero_retention)
-                .is_cacheable()
-            {
-                crate::routes::openai_compat::tiered_exact_store(
-                    &state_for_cache,
-                    &auth_for_cache,
-                    &request_for_stream,
-                    &request_fingerprint_for_stream,
-                    &assembled,
-                    &served_model,
-                )
-                .await;
+            match &store_target {
+                StreamStoreTarget::Legacy(fingerprint) => {
+                    if crate::cache::fingerprint::cacheability(
+                        &request_for_stream,
+                        auth_for_cache.zero_retention,
+                    )
+                    .is_cacheable()
+                    {
+                        crate::routes::openai_compat::tiered_exact_store(
+                            &state_for_cache,
+                            &auth_for_cache,
+                            &request_for_stream,
+                            fingerprint,
+                            &assembled,
+                            &served_model,
+                        )
+                        .await;
+                    }
+                    CacheOutcome::Miss
+                }
+                StreamStoreTarget::V2(store) => {
+                    crate::cache::v2::engine::store_stream(
+                        &state_for_cache,
+                        &auth_for_cache,
+                        store,
+                        &request_for_stream,
+                        &assembled,
+                        reported_finish_reason.as_deref(),
+                        &served_model,
+                    )
+                    .await;
+                    store.decided.miss_outcome()
+                }
             }
-            CacheOutcome::Miss
         } else {
             CacheOutcome::Skipped
         };
@@ -1501,7 +1550,16 @@ mod tests {
             stream: true,
             ..NormalizedRequest::simple("mock/mock-unpriced", "hello")
         };
-        match stream_messages(&state, &auth, request, RoutingHint::Auto, reservation).await {
+        match stream_messages(
+            &state,
+            &auth,
+            request,
+            RoutingHint::Auto,
+            reservation,
+            crate::cache::v2::CacheControl::default(),
+        )
+        .await
+        {
             Err(crate::error::AegisError::ModelNotAllowed(_)) => {}
             Err(other) => panic!("refused for the wrong reason: {other:?}"),
             Ok(_) => panic!("the stream was opened"),

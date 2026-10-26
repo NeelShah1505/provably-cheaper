@@ -188,6 +188,7 @@ mod tests {
             response: response("Paris"),
             served_model: "openai/gpt-4o-mini".into(),
             stored_at: 1_700_000_000,
+            expires_at: None,
         };
         let plaintext = serde_json::to_vec(&entry).unwrap();
         let ciphertext = crypto::encrypt(&key, &plaintext).unwrap();
@@ -208,6 +209,7 @@ mod tests {
             response: response("confidential"),
             served_model: "m".into(),
             stored_at: 0,
+            expires_at: None,
         };
         let ciphertext = crypto::encrypt(&key_a, &serde_json::to_vec(&entry).unwrap()).unwrap();
 

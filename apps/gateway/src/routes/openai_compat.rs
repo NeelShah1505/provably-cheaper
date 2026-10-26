@@ -505,20 +505,32 @@ pub(crate) fn clamp_max_tokens(request: &mut NormalizedRequest, ceiling: u32) ->
 /// response that itself used the *provider's* own prompt cache reports the saving the
 /// customer actually avoided rather than an inflated full-rate figure.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn cache_hit_outcome(
     state: &AppState,
     request_id: Uuid,
     requested_model: String,
     response: NormalizedResponse,
     served_model: String,
-    savings_share_bp: u32,
+    auth: &AuthContext,
+    plan_ceiling: Option<crate::types::ModelTier>,
     outcome: CacheOutcome,
     explanation: String,
     clock: &OverheadClock,
 ) -> PipelineOutcome {
     let pricing = state.pricing();
-    let baseline = pricing.baseline_of(&requested_model, &response.usage, MicroCents::ZERO);
-    let savings = SavingsBreakdown::cache_hit(baseline, savings_share_bp);
+    // The same baseline a miss would have used, through the same helper: `baseline_of`
+    // priced the requested model directly, which is $0 for a virtual name, so every cache
+    // hit on an `auto`/`balanced`/`economy` request reported no saving at all — the bulk
+    // of the traffic the cache is sold on (audit A-038).
+    let baseline = crate::routes::pipeline_v2::baseline(
+        &pricing,
+        &requested_model,
+        plan_ceiling,
+        auth,
+        &response.usage,
+    );
+    let savings = SavingsBreakdown::cache_hit(baseline, auth.savings_share_bp);
     let savings_components =
         crate::metering::savings::SavingsComponents::cache_hit(savings.gross_savings);
 
@@ -547,6 +559,97 @@ pub(crate) fn cache_hit_outcome(
         explanation: vec![explanation],
         annotations: RoutingAnnotations::default(),
     }
+}
+
+/// Meter a cache v2 hit and replay it as SSE, in whichever wire shape the caller speaks.
+///
+/// One function for both endpoints, deliberately: the legacy streaming lookups carry a
+/// copy of this each and had already drifted apart (one forgot to refill Redis from a
+/// durable hit). A free request is still a request — it is metered before a byte is sent
+/// (Principle 2) — and it carries the same `X-Aegis-*` header set a non-streaming hit does.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn replay_cache_v2_hit(
+    state: &AppState,
+    auth: &AuthContext,
+    request_id: Uuid,
+    requested_model: &str,
+    plan_ceiling: Option<crate::types::ModelTier>,
+    hit: crate::cache::v2::engine::Hit,
+    reservation: budget::Reservation,
+    strategy: Option<String>,
+    decision: Option<serde_json::Value>,
+    anthropic_shape: bool,
+) -> Response {
+    let clock = OverheadClock::start();
+    let mut outcome = cache_hit_outcome(
+        state,
+        request_id,
+        requested_model.to_string(),
+        hit.response.clone(),
+        hit.served_model.clone(),
+        auth,
+        plan_ceiling,
+        hit.outcome,
+        hit.explanation,
+        &clock,
+    );
+    outcome.annotations.strategy = strategy;
+    outcome.annotations.decision = decision;
+
+    let endpoint = if anthropic_shape {
+        "/v1/messages"
+    } else {
+        "/v1/chat/completions"
+    };
+    let mut event = outcome.usage_event(auth, 200, &state.config.region);
+    event.reserved_tokens = reservation.reserved_tokens();
+    event.reserved_mc = reservation.commit();
+    match usage::emit(state.store.as_ref(), &event).await {
+        Ok(_) => state.metrics.record_usage_event(),
+        Err(e) => tracing::error!(
+            request_id = %request_id,
+            org_id = %auth.org_id,
+            error = %e,
+            "usage event lost: streaming cache hit served, but could not be persisted"
+        ),
+    }
+    state.metrics.record_request(endpoint, 200);
+    state
+        .metrics
+        .record_overhead_ms(outcome.gateway_overhead_ms);
+    state
+        .metrics
+        .record_latency_ms(outcome.total_latency_ms as f64);
+
+    let sse_chunks = if anthropic_shape {
+        crate::cache::streaming::StreamReplayer::to_anthropic_sse_chunks(
+            &hit.response,
+            &request_id,
+            &hit.served_model,
+        )
+    } else {
+        crate::cache::streaming::StreamReplayer::to_sse_chunks(
+            &hit.response,
+            &request_id,
+            &hit.served_model,
+        )
+    };
+    let sse_stream = async_stream::stream! {
+        for chunk in sse_chunks {
+            yield Ok::<_, std::convert::Infallible>(chunk);
+        }
+    };
+    let mut http = (StatusCode::OK, Body::from_stream(sse_stream)).into_response();
+    http.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    http.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    for (name, value) in outcome.headers() {
+        http.headers_mut().insert(name, value);
+    }
+    http
 }
 
 /// Which exact tier served a hit. Callers use it to decide follow-up actions — a durable
@@ -768,7 +871,8 @@ pub(crate) async fn cache_lookup(
             requested_model.to_string(),
             hit.response,
             hit.served_model,
-            auth.savings_share_bp,
+            auth,
+            plan_tier_ceiling(state.config.effective_plan(&auth.plan)),
             CacheOutcome::Exact,
             tier.explanation().to_string(),
             clock,
@@ -860,7 +964,8 @@ pub(crate) async fn cache_lookup(
                         requested_model.to_string(),
                         hit.entry.response,
                         hit.entry.served_model,
-                        auth.savings_share_bp,
+                        auth,
+                        plan_tier_ceiling(state.config.effective_plan(&auth.plan)),
                         CacheOutcome::Semantic,
                         format!(
                             "served from Aegis's semantic cache — a differently-worded version \
@@ -976,7 +1081,15 @@ pub async fn execute(
     request: NormalizedRequest,
     hint: RoutingHint,
 ) -> Result<PipelineOutcome> {
-    execute_with_headroom(state, auth, request, hint, None).await
+    execute_with_headroom(
+        state,
+        auth,
+        request,
+        hint,
+        None,
+        crate::cache::v2::CacheControl::default(),
+    )
+    .await
 }
 
 /// As [`execute`], told how much budget the organisation has left.
@@ -991,6 +1104,7 @@ pub async fn execute_with_headroom(
     mut request: NormalizedRequest,
     hint: RoutingHint,
     budget_headroom_mc: Option<i64>,
+    cache_control: crate::cache::v2::CacheControl,
 ) -> Result<PipelineOutcome> {
     // AEGIS_ROUTING_STRATEGY: v2 (the default), the legacy pipeline below, legacy with a v2
     // shadow plan, or a deterministic per-conversation A/B split.
@@ -1003,6 +1117,7 @@ pub async fn execute_with_headroom(
             hint,
             budget_headroom_mc,
             choice,
+            cache_control,
         )
         .await;
     }
@@ -2851,20 +2966,35 @@ async fn handle_chat(
         auth_context.default_routing_mode.as_deref(),
     );
 
+    // Per-request cache control (LQ-022): the live QA had no way to ask for a fresh
+    // answer. Read here, where the headers are, and carried through the pipeline.
+    let cache_control = crate::cache::v2::CacheControl::from_headers(&headers);
+
     if request.stream {
-        return stream_chat(state, &auth_context, request, hint, reservation).await;
+        return stream_chat(
+            state,
+            &auth_context,
+            request,
+            hint,
+            reservation,
+            cache_control,
+        )
+        .await;
     }
 
     // ---- [5]-[9] Pipeline --------------------------------------------------------
-    let outcome = match execute_with_headroom(state, &auth_context, request, hint, headroom).await {
-        Ok(outcome) => outcome,
-        Err(e) => {
-            // The request never produced a billable response, so give the projection back
-            // rather than leaving it held against the customer's ceiling until it expires.
-            reservation.release(state.store.as_ref()).await;
-            return Err(e);
-        }
-    };
+    let outcome =
+        match execute_with_headroom(state, &auth_context, request, hint, headroom, cache_control)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                // The request never produced a billable response, so give the projection back
+                // rather than leaving it held against the customer's ceiling until it expires.
+                reservation.release(state.store.as_ref()).await;
+                return Err(e);
+            }
+        };
 
     // ---- [10] Usage emission (non-blocking) --------------------------------------
     let mut event = outcome.usage_event(&auth_context, 200, &state.config.region);
@@ -2935,12 +3065,14 @@ async fn handle_chat(
 /// `record_success` or `record_failure` at all, so a provider failing every streaming
 /// request could never trip its own circuit — on the endpoint built for streaming-heavy
 /// clients. Found in the enterprise readiness audit.
+#[allow(clippy::too_many_arguments)]
 async fn stream_chat(
     state: &AppState,
     auth_context: &AuthContext,
     request: NormalizedRequest,
     hint: RoutingHint,
     reservation: budget::Reservation,
+    cache_control: crate::cache::v2::CacheControl,
 ) -> Result<Response> {
     // A-051: the free-tier monthly allowance holds on streams too. It was checked only in
     // `execute_with_headroom`, so a Free organisation past its allowance kept being served
@@ -2959,6 +3091,7 @@ async fn stream_chat(
             hint,
             reservation,
             choice,
+            cache_control,
         )
         .await;
     }
@@ -3086,7 +3219,8 @@ pub(crate) async fn stream_cache_lookup(
             requested_model.to_string(),
             hit.response.clone(),
             hit.served_model.clone(),
-            auth_context.savings_share_bp,
+            auth_context,
+            plan_tier_ceiling(state.config.effective_plan(&auth_context.plan)),
             CacheOutcome::Exact,
             tier.explanation().to_string(),
             &clock,
@@ -3149,7 +3283,8 @@ pub(crate) async fn stream_cache_lookup(
                     requested_model.to_string(),
                     hit.entry.response.clone(),
                     hit.entry.served_model.clone(),
-                    auth_context.savings_share_bp,
+                    auth_context,
+                    plan_tier_ceiling(state.config.effective_plan(&auth_context.plan)),
                     CacheOutcome::Semantic,
                     format!(
                         "served from Aegis's semantic cache — a differently-worded version \
@@ -3204,10 +3339,11 @@ pub(crate) struct StreamSetup {
     pub served_model: String,
     pub provider_id: String,
     pub ttft_ms: f64,
-    /// The request as sent upstream: stored in the cache under `fingerprint`, and the
-    /// source of the regret record.
+    /// The request as sent upstream: stored in the cache, and the source of the regret
+    /// record.
     pub request: NormalizedRequest,
-    pub fingerprint: fingerprint::Fingerprint,
+    /// Where the assembled answer goes when the stream finishes.
+    pub store: StreamStoreTarget,
     pub complexity: Option<f32>,
     pub complexity_band: Complexity,
     pub routing_reason: RoutingReason,
@@ -3230,6 +3366,16 @@ pub(crate) struct StreamSetup {
     /// Candidates opened and abandoned before this one served (release 2a), added to the
     /// usage event as estimated cost.
     pub abandoned: AbandonedAttempts,
+}
+
+/// Where a completed stream's answer is stored.
+pub(crate) enum StreamStoreTarget {
+    /// The legacy exact tiers, under this v1 fingerprint.
+    Legacy(fingerprint::Fingerprint),
+    /// Cache v2 ([`crate::cache::v2::engine::store_stream`]), which applies its own
+    /// admission rules — including refusing an answer whose stream never reported a
+    /// finish reason (A-011).
+    V2(Box<crate::cache::v2::engine::StreamStore>),
 }
 
 /// The legacy streaming pipeline, unchanged in behaviour: compression first, then regret,
@@ -3453,7 +3599,7 @@ async fn legacy_stream_chat(
         served_model,
         provider_id,
         ttft_ms,
-        fingerprint: request_fingerprint,
+        store: StreamStoreTarget::Legacy(request_fingerprint),
         complexity,
         complexity_band: decision
             .complexity_score
@@ -3500,7 +3646,7 @@ pub(crate) fn serve_openai_stream(
         provider_id,
         ttft_ms,
         request: request_for_stream,
-        fingerprint: request_fingerprint_for_stream,
+        store: store_target,
         complexity,
         complexity_band: decision_complexity_band,
         routing_reason,
@@ -3811,6 +3957,8 @@ pub(crate) fn serve_openai_stream(
         // that leaves from here on is not a disconnect mid-answer.
         meter.progress().finished = true;
         let stream_failed = meter.progress().stream_error.is_some();
+        // Read before `finish` substitutes `stop` for a missing reason (A-011).
+        let reported_finish_reason = accumulator.reported_finish_reason().map(str::to_string);
         let assembled = accumulator.finish(
             format!("chatcmpl-{request_id}"),
             served_model.clone(),
@@ -3824,20 +3972,40 @@ pub(crate) fn serve_openai_stream(
         // so that even if the client disconnects immediately on [DONE], the cache entry
         // is guaranteed to be saved.
         let cache_outcome = if !stream_failed {
-            if fingerprint::cacheability(&request_for_stream, auth_for_cache.zero_retention)
-                .is_cacheable()
-            {
-                tiered_exact_store(
-                    &state_for_cache,
-                    &auth_for_cache,
-                    &request_for_stream,
-                    &request_fingerprint_for_stream,
-                    &assembled,
-                    &served_model,
-                )
-                .await;
+            match &store_target {
+                StreamStoreTarget::Legacy(fingerprint) => {
+                    if fingerprint::cacheability(
+                        &request_for_stream,
+                        auth_for_cache.zero_retention,
+                    )
+                    .is_cacheable()
+                    {
+                        tiered_exact_store(
+                            &state_for_cache,
+                            &auth_for_cache,
+                            &request_for_stream,
+                            fingerprint,
+                            &assembled,
+                            &served_model,
+                        )
+                        .await;
+                    }
+                    CacheOutcome::Miss
+                }
+                StreamStoreTarget::V2(store) => {
+                    crate::cache::v2::engine::store_stream(
+                        &state_for_cache,
+                        &auth_for_cache,
+                        store,
+                        &request_for_stream,
+                        &assembled,
+                        reported_finish_reason.as_deref(),
+                        &served_model,
+                    )
+                    .await;
+                    store.decided.miss_outcome()
+                }
             }
-            CacheOutcome::Miss
         } else {
             CacheOutcome::Skipped
         };
@@ -5006,7 +5174,16 @@ mod tests {
             stream: true,
             ..NormalizedRequest::simple("mock/mock-unpriced", "hello")
         };
-        match stream_chat(&state, &auth, request, RoutingHint::Auto, reservation).await {
+        match stream_chat(
+            &state,
+            &auth,
+            request,
+            RoutingHint::Auto,
+            reservation,
+            crate::cache::v2::CacheControl::default(),
+        )
+        .await
+        {
             Err(AegisError::ModelNotAllowed(_)) => {}
             Err(other) => panic!("refused for the wrong reason: {other:?}"),
             Ok(_) => panic!("the stream was opened"),

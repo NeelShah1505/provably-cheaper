@@ -171,8 +171,8 @@ impl VectorStore for QdrantGrpcVectorStore {
             NAMESPACE_KEY: entry.namespace,
             STORED_AT_KEY: entry.stored_at,
         })
-            .try_into()
-            .map_err(|e| AegisError::Internal(format!("qdrant payload encode: {e}")))?;
+        .try_into()
+        .map_err(|e| AegisError::Internal(format!("qdrant payload encode: {e}")))?;
 
         let point = PointStruct::new(entry.id.to_string(), embedding, payload);
 
@@ -270,15 +270,15 @@ impl VectorStore for QdrantGrpcVectorStore {
         for collection in self.org_collections(org_id).await? {
             let _ = self
                 .client
-                .delete_points(
-                    DeletePointsBuilder::new(collection).points(Filter::must([Condition::range(
+                .delete_points(DeletePointsBuilder::new(collection).points(Filter::must([
+                    Condition::range(
                         STORED_AT_KEY,
                         Range {
                             lt: Some(cutoff_unix as f64),
                             ..Default::default()
                         },
-                    )])),
-                )
+                    ),
+                ])))
                 .await;
         }
         // Qdrant's delete does not report how many points went, as in the REST backend.

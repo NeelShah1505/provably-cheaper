@@ -27,6 +27,7 @@
 //! and no other. They are planned with no fallbacks and no escalation: the named model is
 //! retried, and if it still fails the caller gets its error, never another model's answer.
 
+use crate::cache::v2::engine as cache_v2;
 use crate::config::{Config, RoutingStrategy};
 use crate::engine::classifier::Classifier;
 use crate::engine::compression::{self, Report as CompressionReport};
@@ -49,13 +50,13 @@ use crate::middleware::budget;
 use crate::money::MicroCents;
 use crate::providers::{Credential, Provider};
 use crate::routes::openai_compat::{
-    apply_pii_policy, cache_lookup, cache_store, clamp_max_tokens, conversation_affinity_key,
-    is_reasoning_model, learn_availability, load_org_reach, resolve_credential, resolve_usage,
-    AbandonedAttempts, CacheLookup, OrgReach, OverheadClock, PipelineOutcome, RoutingAnnotations,
+    apply_pii_policy, clamp_max_tokens, conversation_affinity_key, is_reasoning_model,
+    learn_availability, load_org_reach, resolve_credential, resolve_usage, AbandonedAttempts,
+    OrgReach, OverheadClock, PipelineOutcome, RoutingAnnotations,
 };
 use crate::types::{
-    CacheOutcome, Complexity, ModelTier, NormalizedRequest, NormalizedResponse, RoutingHint,
-    RoutingReason, TokenUsage,
+    Complexity, ModelTier, NormalizedRequest, NormalizedResponse, RoutingHint, RoutingReason,
+    TokenUsage,
 };
 use crate::AppState;
 use serde::Serialize;
@@ -1752,6 +1753,7 @@ async fn affinity_for(
 }
 
 /// Run one non-streaming request through routing v2 and compression v2.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute(
     state: &AppState,
     auth: &AuthContext,
@@ -1759,6 +1761,7 @@ pub async fn execute(
     hint: RoutingHint,
     budget_headroom_mc: Option<i64>,
     choice: StrategyChoice,
+    cache_control: crate::cache::v2::CacheControl,
 ) -> Result<PipelineOutcome> {
     let mut clock = OverheadClock::start();
     let deadline = Deadline::new(&state.config);
@@ -1793,25 +1796,48 @@ pub async fn execute(
     };
     let mut route = route_request(&planner, &request, hint)?;
 
-    // ---- [5a]/[5b] Cache: after planning, before compression -------------------------
-    // The legacy tiers for now. Cache v2 replaces this lookup in this slot: its admission
-    // rule compares the cached answer's model with `route.plan.primary`.
-    let miss = match cache_lookup(state, auth, &request, request_id, &requested_model, &clock).await
-    {
-        CacheLookup::Hit(outcome) => {
-            let mut outcome = *outcome;
-            outcome.annotations.strategy = Some(choice.header_value());
-            outcome.annotations.decision = Some(json!({
-                "strategy": choice.configured.as_label(),
-                "arm": "v2",
-                "bucket": choice.bucket,
-                "cache": outcome.cache.as_str(),
-                "planned": route.plan.primary.model_id,
-            }));
-            return Ok(outcome);
-        }
-        CacheLookup::Miss(miss) => miss,
+    // ---- [5a]/[5b] Cache v2: after planning, before compression ----------------------
+    // After the plan, because admission compares a stored answer's model with the model
+    // this request would be served by — the question the legacy cache could not ask
+    // (A-009) — and before compression, so the key is over what the caller actually sent.
+    let serving = cache_v2::Serving {
+        task: route.plan.profile.task,
+        model: &route.plan.primary.model_id,
+        // An exact decision is served only by its own model (LQ-002), so only that
+        // model's own answers may replay for it.
+        exact: route.exact,
     };
+    let mut cache = cache_v2::decide(
+        state,
+        auth,
+        &request,
+        route.plan.profile.task,
+        cache_control,
+    )
+    .await;
+    if let Some(hit) = cache_v2::lookup(state, auth, &mut cache, serving).await {
+        let mut outcome = crate::routes::openai_compat::cache_hit_outcome(
+            state,
+            request_id,
+            requested_model.clone(),
+            hit.response,
+            hit.served_model,
+            auth,
+            ctx.plan_ceiling,
+            hit.outcome,
+            hit.explanation,
+            &clock,
+        );
+        outcome.annotations.strategy = Some(choice.header_value());
+        outcome.annotations.decision = Some(json!({
+            "strategy": choice.configured.as_label(),
+            "arm": "v2",
+            "bucket": choice.bucket,
+            "cache": outcome.cache.as_str(),
+            "planned": route.plan.primary.model_id,
+        }));
+        return Ok(outcome);
+    }
 
     // ---- [6c] Compression v2 for the routed model's window --------------------------
     let cache_bust_report = crate::engine::cache_bust::scan(&request.system_text());
@@ -2049,7 +2075,6 @@ pub async fn execute(
     );
 
     // ---- Cache store, affinity, regret ------------------------------------------------
-    cache_store(state, auth, &request, miss, &answer.response, &served_model).await;
     if let Some(ref key) = affinity_key {
         let should_pin = answer.tokens.cached_input_tokens > 0
             || answer.tokens.cache_write_tokens > 0
@@ -2078,6 +2103,20 @@ pub async fn execute(
         && (route.plan.degraded
             || (fallback_served && answer.planned.p_accept < route.plan.bar - 1e-9));
     let escalated = !earlier.is_empty();
+    // Stored only now, because admission refuses a fallback or degraded answer and both
+    // are only known here. `request` is the fitted, re-redacted request, so the answer is
+    // judged against what the provider was actually asked (A-011).
+    cache_v2::store(
+        state,
+        auth,
+        &cache,
+        &request,
+        &route.plan.profile,
+        &answer.response,
+        &served_model,
+        fallback_served || degraded,
+    )
+    .await;
     let routing_reason = if fallback_served {
         RoutingReason::Fallback
     } else if route.reason == RoutingReason::Complexity
@@ -2154,7 +2193,7 @@ pub async fn execute(
         savings,
         input_cost_mc: input_cost.as_i64(),
         output_cost_mc: output_cost.as_i64(),
-        cache: CacheOutcome::Miss,
+        cache: cache.miss_outcome(),
         routing_reason,
         complexity_score: Some(route.plan.profile.difficulty as f32),
         tokens,
@@ -2691,7 +2730,7 @@ impl OpenedStream {
         request_id: Uuid,
         started: Instant,
         requested_model: String,
-        fingerprint: crate::cache::fingerprint::Fingerprint,
+        store: crate::routes::openai_compat::StreamStoreTarget,
         reservation: budget::Reservation,
         plan_ceiling: Option<ModelTier>,
     ) -> (
@@ -2720,7 +2759,7 @@ impl OpenedStream {
             served_model: attempt.model_id.clone(),
             provider_id: attempt.provider_id.clone(),
             ttft_ms: attempt.ttft_ms,
-            fingerprint,
+            store,
             complexity: Some(route.plan.profile.difficulty as f32),
             complexity_band: Complexity::from_score(route.plan.profile.difficulty as f32),
             routing_reason,
@@ -3293,7 +3332,78 @@ async fn open_stream(
     }))
 }
 
+/// Cache v2's lookup for a streaming request, in the slot the non-streaming path uses.
+///
+/// On a hit the answer is metered and replayed as SSE and the whole response comes back as
+/// the `Err` arm — there is nothing left to open upstream. On a miss the reservation comes
+/// back with the decision the eventual store needs.
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
+pub(crate) async fn stream_cache_v2(
+    state: &AppState,
+    auth: &AuthContext,
+    planned: &PlannedStream,
+    cache_control: crate::cache::v2::CacheControl,
+    reservation: budget::Reservation,
+    choice: &StrategyChoice,
+    anthropic_shape: bool,
+) -> std::result::Result<(budget::Reservation, cache_v2::Decided), Box<axum::response::Response>> {
+    let mut decided = cache_v2::decide(
+        state,
+        auth,
+        &planned.request,
+        planned.route.plan.profile.task,
+        cache_control,
+    )
+    .await;
+    let serving = cache_v2::Serving {
+        task: planned.route.plan.profile.task,
+        model: &planned.route.plan.primary.model_id,
+        exact: planned.route.exact,
+    };
+    let Some(hit) = cache_v2::lookup(state, auth, &mut decided, serving).await else {
+        return Ok((reservation, decided));
+    };
+    let decision = json!({
+        "strategy": choice.configured.as_label(),
+        "arm": "v2",
+        "bucket": choice.bucket,
+        "cache": hit.outcome.as_str(),
+        "planned": planned.route.plan.primary.model_id,
+    });
+    Err(Box::new(
+        crate::routes::openai_compat::replay_cache_v2_hit(
+            state,
+            auth,
+            planned.request_id,
+            &planned.requested_model,
+            planned.ctx.plan_ceiling,
+            hit,
+            reservation,
+            Some(choice.header_value()),
+            Some(decision),
+            anthropic_shape,
+        )
+        .await,
+    ))
+}
+
+/// Where a v2-planned stream's answer goes: cache v2, told whether this answer came from a
+/// fallback or below the quality bar, both of which admission refuses (A-011).
+pub(crate) fn stream_store_target(
+    opened: &OpenedStream,
+    decided: cache_v2::Decided,
+    profile: crate::engine::routing::profile::TaskProfile,
+) -> crate::routes::openai_compat::StreamStoreTarget {
+    crate::routes::openai_compat::StreamStoreTarget::V2(Box::new(cache_v2::StreamStore {
+        decided,
+        profile,
+        via_fallback: opened.routing_reason == RoutingReason::Fallback
+            || opened.annotations.degraded,
+    }))
+}
+
 /// `/v1/chat/completions` with `stream: true`, on routing v2.
+#[allow(clippy::too_many_arguments)]
 pub async fn stream_chat(
     state: &AppState,
     auth: &AuthContext,
@@ -3301,8 +3411,9 @@ pub async fn stream_chat(
     hint: RoutingHint,
     reservation: budget::Reservation,
     choice: StrategyChoice,
+    cache_control: crate::cache::v2::CacheControl,
 ) -> Result<axum::response::Response> {
-    use crate::routes::openai_compat::{serve_openai_stream, stream_cache_lookup, StreamLookup};
+    use crate::routes::openai_compat::serve_openai_stream;
 
     let planned = match plan_stream(state, auth, request, hint).await {
         Ok(planned) => planned,
@@ -3311,24 +3422,23 @@ pub async fn stream_chat(
             return Err(e);
         }
     };
-    let (reservation, fingerprint) = match stream_cache_lookup(
+    // Cache v2, in the same slot as the non-streaming path: after the plan, on the
+    // redacted request, before anything is opened upstream.
+    let (reservation, decided) = match stream_cache_v2(
         state,
         auth,
-        &planned.request,
-        planned.request_id,
-        &planned.requested_model,
+        &planned,
+        cache_control,
         reservation,
-        planned.affinity_key.clone(),
-        Some(choice.header_value()),
+        &choice,
+        false,
     )
     .await
     {
-        StreamLookup::Hit(response) => return Ok(response),
-        StreamLookup::Miss {
-            reservation,
-            fingerprint,
-        } => (reservation, fingerprint),
+        Ok(pair) => pair,
+        Err(response) => return Ok(*response),
     };
+    let profile = planned.route.plan.profile.clone();
     let request_id = planned.request_id;
     let started = planned.started;
     let requested_model = planned.requested_model.clone();
@@ -3348,11 +3458,12 @@ pub async fn stream_chat(
             .set_ex(key, &opened.attempt.model_id, Duration::from_secs(1800))
             .await;
     }
+    let store = stream_store_target(&opened, decided, profile);
     let (setup, upstream) = opened.into_setup(
         request_id,
         started,
         requested_model,
-        fingerprint,
+        store,
         reservation,
         plan_ceiling,
     );

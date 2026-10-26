@@ -1576,6 +1576,8 @@ mod tests {
         // collection boundary.)
         let store = MemoryVectorStore::new();
         let legacy = SemanticEntry {
+            namespace: String::new(),
+            question: String::new(),
             id: Uuid::new_v4(),
             response: response("old world"),
             served_model: "m".into(),
@@ -1729,6 +1731,8 @@ mod tests {
         let context = context_embedded_by("openai/text-embedding-3-small");
         let now = chrono::Utc::now().timestamp();
         let entry = |embedding_model: &str| SemanticEntry {
+            namespace: String::new(),
+            question: String::new(),
             id: Uuid::new_v4(),
             response: response("x"),
             served_model: "m".into(),
@@ -1775,6 +1779,8 @@ mod tests {
             vec![(
                 vec![1.0, 0.0],
                 SemanticEntry {
+                    namespace: String::new(),
+                    question: String::new(),
                     id: Uuid::new_v4(),
                     response: response("old world"),
                     served_model: "m".into(),
