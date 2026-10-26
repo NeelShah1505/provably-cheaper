@@ -777,6 +777,9 @@ pub async fn execute_with_headroom(
     let mut request_embedding: Option<Vec<f32>> = None;
     let cacheable_request = fingerprint::cacheability(&request, auth.zero_retention).is_cacheable();
     let conversation_ok = request.messages.len() <= SEMANTIC_MAX_CONVERSATION_MESSAGES;
+    // Tool traffic is not semantically cacheable: the answer turns on the tool results, and
+    // an embedding of the question cannot see them (semantic::carries_tool_traffic).
+    let semantically_cacheable = !semantic::carries_tool_traffic(&request);
     let worth_it = state.config.semantic_cache_evaluate_all
         || semantic_lookup_worth_it(
             state.embedder.is_local(),
@@ -788,6 +791,7 @@ pub async fn execute_with_headroom(
         && !auth.zero_retention
         && cacheable_request
         && conversation_ok
+        && semantically_cacheable
         && worth_it
     {
         let text = semantic::embedding_text(&request);
@@ -2901,6 +2905,7 @@ async fn stream_chat(
         && !auth_context.zero_retention
         && fingerprint::cacheability(&request, auth_context.zero_retention).is_cacheable()
         && request.messages.len() <= SEMANTIC_MAX_CONVERSATION_MESSAGES
+        && !semantic::carries_tool_traffic(&request)
         && (state.config.semantic_cache_evaluate_all
             || semantic_lookup_worth_it(
                 state.embedder.is_local(),
