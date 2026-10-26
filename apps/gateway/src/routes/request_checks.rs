@@ -143,6 +143,20 @@ pub fn retirement_with_exemptions(
     {
         return None;
     }
+    // A dispatch alias exists so that a name no provider serves under its own id is served
+    // by one that does (`PricingTable::register_default_aliases`: `claude-3-5-sonnet` ->
+    // `anthropic/claude-sonnet-4-5`, `chatgpt-4o-latest` -> `openai/gpt-4o`). Those retired
+    // spellings are in RETIRED_MODEL_IDS precisely because the provider dropped them, so
+    // refusing here would 410 a request the gateway is built to answer, before routing ever
+    // applies the alias. Refuse only when the alias leads nowhere live.
+    if pricing
+        .resolve(model)
+        .filter(|canonical| !canonical.eq_ignore_ascii_case(model))
+        .and_then(|canonical| pricing.get_active(canonical))
+        .is_some_and(|target| !is_retired(&target.model_id))
+    {
+        return None;
+    }
     let ai_studio = !model.starts_with("vertex/");
     if ai_studio && EXISTING_USERS_ONLY.contains(&bare) {
         return Some(Retirement::ExistingUsersOnly);
@@ -303,8 +317,38 @@ mod tests {
             "gemini-flash-latest",
             "google/gemini-pro-latest",
             "google/gemini-3-flash-preview",
+            // Retired spellings that exist as DISPATCH aliases: the gateway answers them on
+            // a model the provider does serve, so refusing here would break a request it is
+            // built to answer (review of this track, round 3).
+            "claude-3-5-sonnet",
+            "chatgpt-4o-latest",
         ] {
             assert_eq!(retirement(&pricing, model), None, "{model}");
+        }
+    }
+
+    /// Every alias the seed registers must either be refused for a reason that still holds
+    /// or lead to a live model — otherwise a name the catalogue resolves answers 410.
+    #[test]
+    fn no_seed_alias_is_refused_while_it_still_resolves_to_a_live_model() {
+        let pricing = PricingTable::with_seed_data();
+        for alias in pricing.alias_names() {
+            let Some(target) = pricing.resolve(&alias).map(str::to_string) else {
+                continue;
+            };
+            if target.eq_ignore_ascii_case(&alias) {
+                continue;
+            }
+            let leads_somewhere_live = pricing
+                .get_active(&target)
+                .is_some_and(|row| !crate::metering::pricing::is_retired(&row.model_id));
+            if leads_somewhere_live {
+                assert_eq!(
+                    retirement(&pricing, &alias),
+                    None,
+                    "{alias} resolves to the live model {target} but is refused"
+                );
+            }
         }
     }
 

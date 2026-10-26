@@ -509,6 +509,15 @@ impl PricingTable {
         }
     }
 
+    /// Every alias name the table registered, in no particular order.
+    ///
+    /// For tests and diagnostics that must hold for the whole alias set rather than a
+    /// hand-picked few — such as "no alias that still resolves to a live model is refused as
+    /// retired" (`routes::request_checks`).
+    pub fn alias_names(&self) -> Vec<String> {
+        self.aliases.keys().cloned().collect()
+    }
+
     /// Resolve any name a caller might use to a canonical model id.
     ///
     /// Handles exact matches, bare names, and dated snapshots such as

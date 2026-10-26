@@ -589,8 +589,7 @@ fn validate_tool(tool: &serde_json::Value) -> std::result::Result<(), String> {
         Some(serde_json::Value::String(name)) if is_valid_tool_name(name) => {}
         Some(serde_json::Value::String(_)) => {
             return Err(
-                "function name must be 1-64 characters of letters, digits, '_', '-' or '.'"
-                    .to_string(),
+                "function name must be 1-64 characters of letters, digits, '_' or '-'".to_string(),
             )
         }
         Some(_) => return Err("function name must be a string".to_string()),
