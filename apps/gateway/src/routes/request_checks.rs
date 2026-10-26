@@ -6,40 +6,45 @@
 //! and no circuit breaker hears about them.
 
 use crate::error::{AegisError, Result};
-use crate::metering::pricing::{PricingTable, RETIRED_MODEL_IDS};
+use crate::metering::pricing::{is_price_alias, is_retired, PricingTable};
 use crate::middleware::auth::AuthContext;
 use crate::types::NormalizedRequest;
 use crate::AppState;
 
-/// Models their provider has stopped serving, with the replacement the provider names.
+/// The replacement a provider names for a model it stopped serving, for the refusal's
+/// message.
 ///
 /// Live QA (requests 240, 242, 243, 250) sent these upstream and got 404 `provider_error`:
 /// Google answers "no longer available … use models/gemini-3.1-pro-preview" (and
 /// 3.8 Flash, 3.5 Flash-Lite for the other two); OpenAI answers "`gpt-4-turbo` has been
-/// deprecated" without naming one, so neither does this table. The catalogue marks the
-/// Gemini ones inactive too (migration 0026, [`RETIRED_MODEL_IDS`]); this table also covers
-/// a catalogue that has not caught up.
-const RETIRED_MODELS: &[(&str, &[&str], Option<&str>)] = &[
-    (
-        "gemini-2.5-pro",
-        &["google", "vertex"],
-        Some("google/gemini-3.1-pro-preview"),
-    ),
-    (
-        "gemini-2.5-flash",
-        &["google", "vertex"],
-        Some("google/gemini-3.8-flash"),
-    ),
-    (
-        "gemini-2.5-flash-lite",
-        &["google", "vertex"],
-        Some("google/gemini-3.5-flash-lite"),
-    ),
-    ("gpt-4-turbo", &["openai"], None),
+/// deprecated" without naming one, so neither does this table.
+const REPLACEMENTS: &[(&str, &str)] = &[
+    ("gemini-2.5-pro", "google/gemini-3.1-pro-preview"),
+    ("gemini-2.5-flash", "google/gemini-3.8-flash"),
+    ("gemini-2.5-flash-lite", "google/gemini-3.5-flash-lite"),
 ];
 
+/// Names in [`crate::metering::pricing::RETIRED_MODEL_IDS`] that the provider still
+/// answers: Google routes the deprecated ones to a successor and serves the floating
+/// `-latest` names. They are listed there so Aegis never offers or chooses them, not
+/// because a request for one fails; refusing them would turn a working request into an
+/// error (fail safe: when unsure, send it).
+const STILL_SERVED: &[&str] = &[
+    "gemini-3.7-flash",
+    "gemini-3.5-flash",
+    "gemini-3-flash-preview",
+    "gemini-flash-latest",
+    "gemini-pro-latest",
+    "gemini-flash-lite-latest",
+];
+
+/// Gemini 2.5 on Google AI Studio: restricted to projects that used it before 2026-09-18
+/// (LQ-004). The platform's pooled key is a new project and gets a 404; an organisation's
+/// own Google key may belong to an existing user, whom Google still serves.
+const EXISTING_USERS_ONLY: &[&str] = &["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite"];
+
 /// Validate a parsed request and refuse a retired model. Run right after parsing, before
-/// the token clamp and the budget reservation.
+/// the token clamp, the budget reservation and routing.
 pub(crate) async fn check_request(
     state: &AppState,
     auth: &AuthContext,
@@ -47,91 +52,170 @@ pub(crate) async fn check_request(
     path: &str,
 ) -> Result<()> {
     request.validate().map_err(AegisError::BadRequest)?;
-    if let Some(error) = retired_model_error(&state.pricing(), &request.model) {
-        crate::routes::openai_compat::record_rejection_for_model(
-            state,
-            auth,
-            &request.model,
-            path,
-            410,
-            error.error_type(),
-        )
-        .await;
-        return Err(error);
+    let pricing = state.pricing();
+    let Some(retirement) = retirement(&pricing, &request.model) else {
+        return Ok(());
+    };
+    let refuse = match retirement {
+        Retirement::ShutDown => true,
+        // Only for the existing-users-only names: one database read and one store read,
+        // the same evidence routing uses (`engine::reachability`).
+        Retirement::ExistingUsersOnly => {
+            let reach =
+                crate::routes::openai_compat::load_org_reach(state, auth.org_id, &auth.plan).await;
+            !own_google_key_may_serve(&reach, &pricing, &request.model)
+        }
+    };
+    if !refuse {
+        return Ok(());
     }
-    Ok(())
+    let error = retired_error(&request.model);
+    crate::routes::openai_compat::record_rejection_for_model(
+        state,
+        auth,
+        &request.model,
+        path,
+        410,
+        error.error_type(),
+    )
+    .await;
+    Err(error)
 }
 
-/// The `410 model_retired` refusal for a model nobody serves any more, if it is one
-/// (LQ-036).
+/// How a model is retired, when it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retirement {
+    /// Its provider serves it to nobody: refused for everyone.
+    ShutDown,
+    /// Its provider serves it only to existing users (Gemini 2.5 on AI Studio): refused
+    /// unless the organisation calls the provider with a key of its own that has not
+    /// been answered "no such model" for it.
+    ExistingUsersOnly,
+}
+
+/// Whether `model`, as the caller named it, is one its provider retired (LQ-036).
 ///
-/// Sending it upstream bought a 404 `provider_error` after a full round trip; the gateway
-/// already knew. Retired means: listed above for the model's own provider (or with no
-/// provider prefix), in [`RETIRED_MODEL_IDS`], or an inactive catalogue row — the
-/// catalogue only ever deactivates retired models, which stay priced for old records.
-pub fn retired_model_error(pricing: &PricingTable, model: &str) -> Option<AegisError> {
-    let (prefix, bare) = match model.split_once('/') {
-        Some((prefix, bare)) => (Some(prefix), bare),
-        None => (None, model),
-    };
-    let listed = RETIRED_MODELS
-        .iter()
-        .find(|(id, providers, _)| *id == bare && prefix.is_none_or(|p| providers.contains(&p)));
-    let catalogued_inactive = pricing.get(model).is_some_and(|m| !m.is_active);
-    if listed.is_none() && !catalogued_inactive && !RETIRED_MODEL_IDS.contains(&model) {
+/// Sending one upstream bought a 404 `provider_error` after a full round trip; the gateway
+/// already knew. Retired means in [`crate::metering::pricing::RETIRED_MODEL_IDS`] (or a
+/// dated snapshot of one, [`is_retired`]), except the names Google still answers. An
+/// inactive catalogue row alone is not enough: an operator deactivates rows Aegis should
+/// not offer (unpriced, Enterprise-only), which their provider may still serve. A name
+/// behind an aggregator prefix (`openrouter/openai/gpt-4-turbo`) is the aggregator's
+/// catalogue, not ours to retire.
+pub fn retirement(pricing: &PricingTable, model: &str) -> Option<Retirement> {
+    let bare = model.split_once('/').map_or(model, |(_, bare)| bare);
+    if !is_retired(model) || STILL_SERVED.contains(&bare) {
         return None;
     }
-    Some(AegisError::ModelRetired {
+    if pricing.get(model).is_some_and(|m| is_price_alias(&m.model_id)) {
+        return None;
+    }
+    let ai_studio = !model.starts_with("vertex/");
+    if ai_studio && EXISTING_USERS_ONLY.contains(&bare) {
+        return Some(Retirement::ExistingUsersOnly);
+    }
+    Some(Retirement::ShutDown)
+}
+
+/// Whether the organisation calls Google with its own key and that key has not been
+/// answered "no such model" for `model` in the last day (`reachability::Unavailable`).
+fn own_google_key_may_serve(
+    reach: &crate::routes::openai_compat::OrgReach,
+    pricing: &PricingTable,
+    model: &str,
+) -> bool {
+    let byok_google = reach.scope.starts_with("byok:")
+        && reach
+            .configured_providers
+            .as_ref()
+            .is_some_and(|providers| providers.contains("google"));
+    if !byok_google {
+        return false;
+    }
+    let learned_unavailable = pricing.get(model).is_some_and(|row| {
+        reach.evidence.unavailable.contains(&row.model_id)
+            || reach
+                .evidence
+                .unavailable
+                .contains(&crate::engine::reachability::availability_id(row, pricing))
+    });
+    !learned_unavailable
+}
+
+/// The `410 model_retired` refusal, naming the replacement where one is known.
+pub fn retired_error(model: &str) -> AegisError {
+    let bare = model.split_once('/').map_or(model, |(_, bare)| bare);
+    AegisError::ModelRetired {
         model: model.to_string(),
-        replacement: listed
-            .and_then(|(_, _, replacement)| *replacement)
-            .map(str::to_string),
-    })
+        replacement: REPLACEMENTS
+            .iter()
+            .find(|(id, _)| *id == bare)
+            .map(|(_, replacement)| replacement.to_string()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::routes::openai_compat::OrgReach;
 
     #[test]
-    fn lq036_provider_retired_models_are_refused_with_their_replacement() {
+    fn lq036_shut_down_models_are_refused_with_their_replacement() {
         let pricing = PricingTable::with_seed_data();
         for (model, replacement) in [
-            (
-                "google/gemini-2.5-pro",
-                Some("google/gemini-3.1-pro-preview"),
-            ),
-            ("gemini-2.5-flash", Some("google/gemini-3.8-flash")),
-            (
-                "google/gemini-2.5-flash-lite",
-                Some("google/gemini-3.5-flash-lite"),
-            ),
             (
                 "vertex/gemini-2.5-pro",
                 Some("google/gemini-3.1-pro-preview"),
             ),
             ("openai/gpt-4-turbo", None),
             ("gpt-4-turbo", None),
+            // A dated snapshot of a retired model is retired with it.
+            ("openai/gpt-4-turbo-2024-04-09", None),
+            ("anthropic/claude-3-5-sonnet-20241022", None),
+            ("google/gemini-2.0-flash", None),
         ] {
-            let error = retired_model_error(&pricing, model).expect(model);
+            assert_eq!(
+                retirement(&pricing, model),
+                Some(Retirement::ShutDown),
+                "{model}"
+            );
+            let error = retired_error(model);
             assert_eq!(error.status(), axum::http::StatusCode::GONE, "{model}");
             assert_eq!(error.error_type(), "model_retired");
-            match (&error, replacement) {
-                (AegisError::ModelRetired { replacement: r, .. }, expected) => {
-                    assert_eq!(r.as_deref(), expected, "{model}")
+            match &error {
+                AegisError::ModelRetired { replacement: r, .. } => {
+                    assert_eq!(r.as_deref(), replacement, "{model}")
                 }
                 other => panic!("{other:?}"),
             }
             let message = error.to_string();
             assert!(message.contains(model), "{message}");
-            if let Some(replacement) = replacement {
-                assert!(message.contains(replacement), "{message}");
+            match replacement {
+                Some(replacement) => assert!(message.contains(replacement), "{message}"),
+                None => assert!(message.contains("GET /v1/models"), "{message}"),
             }
         }
     }
 
     #[test]
-    fn current_models_virtual_models_and_other_vendors_are_not_refused() {
+    fn lq036_gemini_2_5_on_ai_studio_is_existing_users_only_and_names_its_successor() {
+        let pricing = PricingTable::with_seed_data();
+        for (model, replacement) in [
+            ("google/gemini-2.5-pro", "google/gemini-3.1-pro-preview"),
+            ("gemini-2.5-flash", "google/gemini-3.8-flash"),
+            ("google/gemini-2.5-flash-lite", "google/gemini-3.5-flash-lite"),
+        ] {
+            assert_eq!(
+                retirement(&pricing, model),
+                Some(Retirement::ExistingUsersOnly),
+                "{model}"
+            );
+            assert!(retired_error(model).to_string().contains(replacement));
+        }
+    }
+
+    #[test]
+    fn current_models_virtual_models_and_still_served_names_are_not_refused() {
         let pricing = PricingTable::with_seed_data();
         for model in [
             "google/gemini-3.8-flash",
@@ -142,20 +226,66 @@ mod tests {
             // OpenRouter serves its own catalogue; another vendor's retirement is not ours
             // to decide for it.
             "openrouter/openai/gpt-4-turbo",
+            // In RETIRED_MODEL_IDS so Aegis never offers them, but Google still answers
+            // them (deprecated names routed to a successor, floating aliases).
+            "google/gemini-3.7-flash",
+            "gemini-flash-latest",
+            "google/gemini-pro-latest",
+            "google/gemini-3-flash-preview",
         ] {
-            assert!(retired_model_error(&pricing, model).is_none(), "{model}");
+            assert_eq!(retirement(&pricing, model), None, "{model}");
         }
     }
 
     #[test]
-    fn an_inactive_catalogue_row_is_refused_even_when_no_table_lists_it() {
+    fn an_inactive_catalogue_row_that_is_not_retired_is_left_to_the_router() {
+        // An operator deactivates rows Aegis should not offer; the provider may still
+        // serve them, so the refusal must not guess.
         let mut pricing = PricingTable::with_seed_data();
         let mut row = pricing.get("openai/gpt-4o-mini").unwrap().clone();
-        row.model_id = "openai/gpt-0-legacy".into();
+        row.model_id = "openai/gpt-0-internal".into();
         row.is_active = false;
         pricing.insert(row);
-        let error = retired_model_error(&pricing, "openai/gpt-0-legacy").unwrap();
-        assert_eq!(error.error_type(), "model_retired");
-        assert!(error.to_string().contains("GET /v1/models"), "{error}");
+        assert_eq!(retirement(&pricing, "openai/gpt-0-internal"), None);
+    }
+
+    fn reach(scope: &str, providers: &[&str], unavailable: &[&str]) -> OrgReach {
+        let mut reach = OrgReach {
+            scope: scope.to_string(),
+            configured_providers: Some(providers.iter().map(|p| p.to_string()).collect()),
+            ..OrgReach::default()
+        };
+        reach.evidence.unavailable = unavailable.iter().map(|m| m.to_string()).collect();
+        reach
+    }
+
+    #[test]
+    fn gemini_2_5_is_sent_only_on_an_organisations_own_google_key_not_learned_unavailable() {
+        let pricing = PricingTable::with_seed_data();
+        let model = "google/gemini-2.5-flash";
+        // The pooled key is a new Google project: always a 404 (LQ-004).
+        assert!(!own_google_key_may_serve(
+            &reach("pool", &["google", "openai"], &[]),
+            &pricing,
+            model
+        ));
+        // Own keys, but none for Google.
+        assert!(!own_google_key_may_serve(
+            &reach("byok:org", &["openai"], &[]),
+            &pricing,
+            model
+        ));
+        // Own Google key: may be an existing user.
+        assert!(own_google_key_may_serve(
+            &reach("byok:org", &["google"], &[]),
+            &pricing,
+            model
+        ));
+        // ... until Google answered "no such model" for it on that key.
+        assert!(!own_google_key_may_serve(
+            &reach("byok:org", &["google"], &["google/gemini-2.5-flash"]),
+            &pricing,
+            model
+        ));
     }
 }
