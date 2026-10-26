@@ -7950,6 +7950,64 @@ async fn a033_a_semantic_store_that_refuses_the_drop_is_reported_as_a_partial_pu
     cleanup(&pool, &fixture).await;
 }
 
+/// A-033 / track R review round 5: enabling zero retention while a cache tier refuses the
+/// purge returns 503 from inside the handler, *after* `repo::update_org_settings` has
+/// already committed the setting — and the early return used to skip the
+/// `org.settings_updated` audit row entirely. The retention change landed with no record of
+/// who turned it on or when, in the one handler whose own comment says "retention toggles
+/// are exactly the changes an auditor asks about", and precisely in the incident where the
+/// record matters most.
+#[tokio::test]
+async fn a033_zero_retention_is_audited_even_when_the_purge_could_not_finish() {
+    let Some((state, pool)) = setup().await else {
+        return skip("a033_zero_retention_is_audited_even_when_the_purge_could_not_finish");
+    };
+    let state = AppState {
+        semantic_store: Arc::new(common::UndroppableVectorStore::new()),
+        ..state
+    };
+    let fixture = common::create_org_on_plan(&pool, "a033-audit-partial", "pro").await;
+    let headers = owner_session(&pool, &fixture).await;
+
+    let response = management::update_org(
+        State(state.clone()),
+        headers,
+        Json(serde_json::from_value(serde_json::json!({ "zero_retention": true })).unwrap()),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a purge that left content behind is still not a success"
+    );
+
+    let audit = repo::list_audit_logs(&pool, fixture.org_id, 100, 0)
+        .await
+        .expect("the audit log reads back");
+    let entry = audit
+        .iter()
+        .find(|e| e.action == "org.settings_updated")
+        .expect("the committed retention change is recorded whatever the purge did");
+    assert_eq!(
+        entry.user_id,
+        Some(fixture.user_id),
+        "the actor is recorded"
+    );
+    let metadata = entry.metadata.clone().unwrap_or_default();
+    assert_eq!(
+        metadata["zero_retention"],
+        serde_json::json!(true),
+        "{metadata}"
+    );
+    assert_eq!(
+        metadata["purge_failed_tiers"],
+        serde_json::json!(["semantic"]),
+        "and the row says what the purge could not remove: {metadata}"
+    );
+
+    cleanup(&pool, &fixture).await;
+}
+
 /// LQ-022: only an owner or admin may purge an organisation's cache. A gateway API key is
 /// not a dashboard session, and no session at all is not an owner.
 #[tokio::test]
