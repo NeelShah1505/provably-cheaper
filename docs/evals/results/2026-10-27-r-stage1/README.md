@@ -43,3 +43,29 @@ The request-path work in this step (the named-model floor, the like-for-like sub
 the breaker bypass) is **eval-neutral by construction**: the harness drives
 `engine::routing` directly and never enters `routes::pipeline_v2`. Verified by running the
 routing eval before and after that commit — the two `routing.json` files are identical.
+
+### What the named-model floor costs (measured, since the eval cannot reach it)
+
+Eval-neutral is not cost-neutral: the floor lives in `Planner::objective_for`, inside the
+module the eval never enters, so it was measured directly instead
+(`the_named_model_quality_floor_is_measured_on_the_live_logs_named_requests`, which replays
+the live log's named requests through the planner with and without the
+epsilon/`max_ability_drop` override). On the production 2026-10-25 sheet:
+
+* **14 of the live log's 276 requests** name a model *and* are planned. Every other named
+  request in the log carries `hint: passthrough` — an exact directive the floor never
+  touches — so "named-model traffic is a large share" is true of the log but the floor
+  applies to 5% of it.
+* **8 of those 14** are served on a different model with the floor on.
+* Planner expected cost over the 14: **13,582 vs 10,854 micro-cents** — **+195 micro-cents
+  per named planned request**, **+9.9 per request** across the whole log (+$0.0027 for the
+  log in total).
+* The earlier assumption that "a cheap equal still wins a trivial prompt" holds only where
+  an equal exists: a named *frontier* model on a trivial prompt now stays expensive
+  (`openai/gpt-5` on "capital of Japan" plans gpt-5 at 453 micro-cents rather than
+  `google/gemini-3.8-flash` at 140). That is the floor doing what LQ-004 and CLAUDE.md
+  rule 4 ask for, and it is the trade the founder is signing off: named-model requests cost
+  a little more, and are never served by something measurably worse than the model named.
+
+Longer term the floor should be a pillar number rather than a test: the routing eval
+harness needs to drive `objective_for` (follow-up for the lead).

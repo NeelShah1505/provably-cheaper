@@ -1068,6 +1068,56 @@ async fn a_request_nothing_can_serve_is_tried_once_rather_than_refused_untried()
 }
 
 #[tokio::test]
+async fn lq004_a_downgrade_an_outage_forced_claims_no_savings_even_without_a_substitute() {
+    // Track R review round 2, LQ-004/A-020: `named_model_route` returns `None` when the
+    // named model cannot be served *and* nothing at its tier or above is reachable, and the
+    // generic plan below used to be billed as a routing decision — so Aegis invoiced its
+    // savings share on a downgrade the customer did not choose and the response itself
+    // reported as `x-aegis-degraded`. The released regression
+    // `lq004_a_substitution_forced_by_a_credential_gap_or_an_outage_claims_no_savings_or_fee`
+    // misses this: there a like-for-like substitute exists, so the substitution branch runs.
+    let named = "anthropic/claude-opus-4-5";
+    let live = Live::new(PriceSheet::Production20261025);
+    // Only the named frontier model and one cheap model on another provider: nothing at the
+    // named model's tier is reachable once its own provider's circuit opens.
+    let (token, _) = live.key_with("pro", Some(&[named, "google/gemini-3.8-flash"]), false);
+    let now = Instant::now();
+    for _ in 0..5 {
+        live.state
+            .routing_v2
+            .health
+            .record("anthropic", "pool", CallOutcome::ProviderError, now);
+    }
+    assert!(!live
+        .state
+        .routing_v2
+        .health
+        .is_available("anthropic", "pool", now));
+
+    let route = plan_for(&live, &token, named, C1);
+    assert_ne!(
+        route.plan.primary.model_id, named,
+        "the fixture must actually downgrade: {:?}",
+        route.notes
+    );
+    assert!(route.plan.degraded, "{:?}", route.plan.explanation);
+    assert!(
+        route.forced_substitution,
+        "an outage forced this downgrade, so it claims no savings: {:?}",
+        route.notes
+    );
+
+    let response = live.chat(&token, named, C1).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header_of(&response, "x-aegis-degraded"), Some("true"));
+    let savings = header_of(&response, "x-aegis-savings").expect("x-aegis-savings");
+    assert!(
+        is_zero_usd(savings),
+        "no savings are claimed on a forced downgrade, so there is no fee: {savings}"
+    );
+}
+
+#[tokio::test]
 async fn a_second_last_resort_call_is_refused_while_the_probe_lease_is_held() {
     // Track R review round 1: the bypass skipped `HealthBook::admit` altogether, so every
     // concurrent request was dispatched to the dead provider with its full retry budget.
@@ -1104,6 +1154,77 @@ async fn a_second_last_resort_call_is_refused_while_the_probe_lease_is_held() {
             live.calls()
         );
     }
+}
+
+#[tokio::test]
+async fn a_failed_last_resort_probe_does_not_re_arm_the_bypass_for_the_next_request() {
+    // Track R review round 2: `HealthBook::record` clears `admit`'s probe lease whenever the
+    // circuit reopens, which on the bypass path is every failed probe. While the bypass
+    // shared that lease, each failure re-armed it, so sustained load made one upstream call
+    // per request into a provider already known to be down — the retry storm the round-1
+    // fix set out to stop. The ration is now the bypass's own, one call per lease interval.
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, _) = live.key("pro");
+    for provider in ["openai", "anthropic", "google"] {
+        live.mock(provider).set_behavior(MockBehavior::Fail {
+            status: 503,
+            message: "overloaded".into(),
+        });
+    }
+    open_every_circuit(&live);
+
+    let first = live.chat(&token, "auto", S2).await;
+    assert!(first.status().is_server_error(), "{}", first.status());
+    let after_first = live.calls().len();
+    assert!(after_first > 0, "the first request probes once per provider");
+
+    let second = live.chat(&token, "auto", S2).await;
+    assert!(second.status().is_server_error(), "{}", second.status());
+    assert_eq!(
+        live.calls().len(),
+        after_first,
+        "the next request is refused fast, not sent to the providers that just failed: {:?}",
+        live.calls()
+    );
+}
+
+#[tokio::test]
+async fn a_named_model_an_operator_deactivated_is_substituted_rather_than_dispatched() {
+    // Brief behaviour (d) / track R review round 2: `reachability` reports one
+    // `Unreachable::Retired` for two different situations, because it comes from
+    // `!is_active`. A model the *provider* retired may still be served when the caller names
+    // it (A-029, `router::passthrough_capped`), but a catalogue row an operator switched off
+    // — a wrong price, a vendor withdrawing it — must not be dispatched at all: Aegis would
+    // pay the real price and meter the stale one.
+    let mut pricing = live_catalogue(PriceSheet::Production20261025);
+    let deactivated = "anthropic/claude-sonnet-4-6";
+    let mut row = pricing.get(deactivated).expect("priced").clone();
+    assert!(
+        !crate::metering::pricing::RETIRED_MODEL_IDS.contains(&deactivated),
+        "the fixture needs a row that is inactive without being a provider retirement"
+    );
+    row.is_active = false;
+    pricing.insert(row);
+    let live = Live::with_pricing(pricing);
+    let (token, _) = live.key("pro");
+
+    let route = plan_for(&live, &token, deactivated, S2);
+    assert_ne!(
+        route.plan.primary.model_id, deactivated,
+        "a deactivated row is never dispatched: {:?}",
+        route.notes
+    );
+
+    let response = live.chat(&token, deactivated, S2).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_ne!(served(&response), deactivated);
+    assert!(
+        live.calls()
+            .iter()
+            .all(|(_, call)| call.model != deactivated),
+        "{:?}",
+        live.calls()
+    );
 }
 
 #[tokio::test]
@@ -1401,4 +1522,145 @@ fn failure_classes_name_the_status_never_the_message() {
         "a credential's 4xx never moves the breaker (LQ-003)"
     );
     let _ = HeaderMap::new();
+}
+
+
+
+/// The planner's choice and expected cost for `request` in `mode`, with and without
+/// [`Planner::objective_for`]'s named-model quality floor. Everything else — eligibility,
+/// feedback, the registry, the difficulty model — is what `plan_with_health` uses.
+fn plan_with_and_without_the_named_floor(
+    live: &Live,
+    auth: &AuthContext,
+    request: &NormalizedRequest,
+    mode: Mode,
+    floor: bool,
+) -> Option<(String, i64)> {
+    let ctx = RouteContext {
+        policy: None,
+        reach: OrgReach {
+            configured_providers: Some(
+                ["openai", "anthropic", "google"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+            ),
+            ..OrgReach::default()
+        },
+        plan_ceiling: None,
+    };
+    let pricing = live.state.pricing();
+    let planner = Planner {
+        state: &live.state,
+        auth,
+        ctx: &ctx,
+        pricing: &pricing,
+        headroom_mc: None,
+        affinity: None,
+    };
+    let engine = &live.state.routing_v2;
+    let inputs = RoutingInputs {
+        allowed_models: auth.allowed_models.clone(),
+        ..Default::default()
+    };
+    let now = Instant::now();
+    let eligible = |m: &ModelPricing| planner.eligible(m, None, &inputs, now);
+    let scope = auth.org_id.to_string();
+    let feedback = engine.feedback.for_scope(&scope);
+    let objective = if floor {
+        planner.objective_for(request, mode)
+    } else {
+        Objective::preset(mode)
+    };
+    let plan = routing::plan(&PlanInput {
+        request,
+        objective,
+        pricing: &pricing,
+        registry: &engine.registry,
+        difficulty_model: engine.difficulty_model,
+        eligible: &eligible,
+        feedback: Some(&feedback),
+        critical_hint: false,
+        affinity: None,
+        difficulty_hint: None,
+    })
+    .ok()?;
+    Some((plan.primary.model_id.clone(), plan.primary.expected_cost_mc))
+}
+
+#[tokio::test]
+async fn the_named_model_quality_floor_is_measured_on_the_live_logs_named_requests() {
+    // Track R review round 2: the named-model quality floor lives in
+    // `Planner::objective_for`, which the routing eval cannot reach (its harness drives
+    // `engine::routing` directly and never enters this module), so the behaviour the
+    // founder is asked to sign off had no cost measurement behind it. This replays the
+    // live log's *planned* named-model requests
+    // (docs/qa/2026-10-25-live/02-request-log.jsonl) with and without the
+    // epsilon/max_ability_drop override and pins what the floor costs.
+    //
+    // Measured 2026-10-27 on the production 2026-10-25 sheet: 14 of the log's 276 requests
+    // name a model *and* are planned — every other named request carries
+    // `hint: passthrough`, an exact directive the floor never touches. 8 of those 14
+    // change model, and the planner's expected cost over them is 13,582 against 10,854
+    // micro-cents: +195 micro-cents per named request, +9.9 per request across the whole
+    // log. The README's assumption that "a cheap equal still wins a trivial prompt" does
+    // not hold for a named *frontier* model on a trivial prompt (`openai/gpt-5` on S2
+    // stays on gpt-5 at 453 rather than `google/gemini-3.8-flash` at 140); that is the
+    // floor working as specified (LQ-004, CLAUDE.md rule 4), and it is what the founder is
+    // signing off.
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, _) = live.key("pro");
+    let auth = live.auth(&token);
+    // (requests in the live log, named model, prompt, max_tokens) — the prompts are the QA
+    // batch's own (`docs/qa/2026-10-25-live/tools`): P2-named simple/complex, the named
+    // streams, and the two Anthropic-native named requests.
+    let cases: Vec<(u32, &str, &str, u32)> = vec![
+        (1, "openai/gpt-5", S2, 512),
+        (1, "anthropic/claude-opus-4-5", S2, 512),
+        (1, "google/gemini-pro-latest", S2, 512),
+        (1, "openai/gpt-5", C1, 4096),
+        (1, "anthropic/claude-opus-4-5", C1, 4096),
+        (1, "google/gemini-pro-latest", C1, 4096),
+        (
+            3,
+            "anthropic/claude-haiku-5-5",
+            "Count from 1 to 5, separated by commas.",
+            300,
+        ),
+        (
+            3,
+            "openai/gpt-4o-mini",
+            "Count from 1 to 5, separated by commas.",
+            300,
+        ),
+        (1, "anthropic/claude-haiku-5-5", S1, 512),
+        (1, "anthropic/claude-sonnet-4-6", "What's the weather in Oslo?", 1024),
+    ];
+    let mut requests = 0u32;
+    let mut changed = 0u32;
+    let mut with_floor_mc = 0i64;
+    let mut without_floor_mc = 0i64;
+    for (count, model, prompt, max_tokens) in cases {
+        let mut request = NormalizedRequest::simple(model, &format!("{prompt}{QA_TAG}"));
+        request.max_tokens = Some(max_tokens);
+        let with_floor =
+            plan_with_and_without_the_named_floor(&live, &auth, &request, Mode::Balanced, true)
+                .unwrap_or_else(|| panic!("{model} plans with the floor"));
+        let without =
+            plan_with_and_without_the_named_floor(&live, &auth, &request, Mode::Balanced, false)
+                .unwrap_or_else(|| panic!("{model} plans without the floor"));
+        assert!(
+            with_floor.1 >= without.1,
+            "the floor never makes a named request cheaper: {model} {with_floor:?} {without:?}"
+        );
+        requests += count;
+        with_floor_mc += with_floor.1 * i64::from(count);
+        without_floor_mc += without.1 * i64::from(count);
+        if with_floor.0 != without.0 {
+            changed += count;
+        }
+    }
+    assert_eq!(requests, 14, "the planned named-model slice of the live log");
+    assert_eq!(changed, 8, "named requests the floor moves to another model");
+    assert_eq!((with_floor_mc, without_floor_mc), (13_582, 10_854));
 }

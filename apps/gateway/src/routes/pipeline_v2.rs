@@ -1787,7 +1787,8 @@ pub async fn execute(
         auth,
         ctx: &ctx,
         pricing: &pricing,
-        headroom_mc: budget_headroom_mc,
+        // As in `plan_stream`: see the note there.
+        headroom_mc: None,
         affinity,
     };
     let mut route = route_request(&planner, &request, hint)?;
@@ -2614,13 +2615,6 @@ pub struct PlannedStream {
     pub affinity_key: Option<String>,
     pub affinity: Option<Affinity>,
     pub deadline: Deadline,
-    /// What is left of the organisation's budget, from the same reservation the
-    /// non-streaming path threads through `execute_with_headroom`. The planner steers to a
-    /// model whose expected cost fits it, so a stream close to a hard cap is routed
-    /// cheaper instead of being planned as if the budget were unlimited and then refused
-    /// with a 402 (stage 1: "never exceed the budget headroom"; track R review round 2 —
-    /// legacy streaming passes `None`, so this is the one place the two paths differ).
-    pub budget_headroom_mc: Option<i64>,
 }
 
 /// Regret, PII redaction, routing context and the plan for a streaming request — the same
@@ -2630,7 +2624,6 @@ pub async fn plan_stream(
     auth: &AuthContext,
     mut request: NormalizedRequest,
     hint: RoutingHint,
-    budget_headroom_mc: Option<i64>,
 ) -> Result<PlannedStream> {
     let started = Instant::now();
     let deadline = Deadline::new(&state.config);
@@ -2648,7 +2641,15 @@ pub async fn plan_stream(
             auth,
             ctx: &ctx,
             pricing: &pricing,
-            headroom_mc: budget_headroom_mc,
+            // Deliberately unset on both streaming paths, as on legacy streaming: in this
+            // planner a cost cap nothing acceptable fits is not steering but re-selection
+            // among the best-quality candidates, which measured *dearer* on the live
+            // catalogue (gpt-4o-mini -> gpt-4.1-mini, 92 -> 247 micro-cents on S4;
+            // gpt-5 -> claude-fable-5-1, 3449 -> 4555 on C2), i.e. the opposite of what a
+            // near-cap request needs. Threading the headroom in waits on `within_cap`'s
+            // fallback preferring the cheapest capable model (track R review round 2;
+            // follow-up for the lead).
+            headroom_mc: None,
             affinity: affinity.clone(),
         };
         route_request(&planner, &request, hint)?
@@ -2665,7 +2666,6 @@ pub async fn plan_stream(
         affinity_key,
         affinity,
         deadline,
-        budget_headroom_mc,
     })
 }
 
@@ -2773,7 +2773,6 @@ pub async fn open_planned(
         redact_pii,
         affinity,
         deadline,
-        budget_headroom_mc,
         ..
     } = planned;
     let planner = Planner {
@@ -2781,7 +2780,8 @@ pub async fn open_planned(
         auth,
         ctx: &ctx,
         pricing: &pricing,
-        headroom_mc: budget_headroom_mc,
+        // As in `plan_stream`: see the note there.
+        headroom_mc: None,
         affinity,
     };
     let fitted = fit(&planner, request, &mut route)?;
@@ -3301,11 +3301,10 @@ pub async fn stream_chat(
     hint: RoutingHint,
     reservation: budget::Reservation,
     choice: StrategyChoice,
-    budget_headroom_mc: Option<i64>,
 ) -> Result<axum::response::Response> {
     use crate::routes::openai_compat::{serve_openai_stream, stream_cache_lookup, StreamLookup};
 
-    let planned = match plan_stream(state, auth, request, hint, budget_headroom_mc).await {
+    let planned = match plan_stream(state, auth, request, hint).await {
         Ok(planned) => planned,
         Err(e) => {
             reservation.release(state.store.as_ref()).await;
