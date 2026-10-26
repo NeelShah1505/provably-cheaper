@@ -2443,6 +2443,44 @@ mod tests {
         assert_eq!(body["messages"][2], sent["messages"][2]);
     }
 
+    /// A request the client marked for prompt caching keeps a breakpoint even once a
+    /// change stops the originals being replayed. Judging cacheability by the originals
+    /// left the rebuilt body with none at all, so the whole prompt was billed at the full
+    /// input rate instead of the cache-read rate.
+    #[test]
+    fn a_request_with_client_breakpoints_still_gets_one_after_a_change() {
+        use crate::providers::Provider;
+        let mut sent = claude_code_turn();
+        // Over the 1024-token floor, as a real Claude Code prompt is.
+        sent["system"][0]["text"] = serde_json::json!("You are Claude Code. ".repeat(400));
+        let request = parse(sent);
+
+        // Replayed as sent: the client's own breakpoint is the only one.
+        let body = crate::providers::anthropic::AnthropicProvider
+            .build_body(&request, "anthropic/claude-sonnet-4-6");
+        assert!(body["system"][0]["cache_control"].is_object(), "{body}");
+        assert!(
+            body["tools"][0].get("cache_control").is_none(),
+            "the client placed the breakpoints: {body}"
+        );
+
+        // Redaction changes a message, so nothing is replayed verbatim any more and the
+        // client's breakpoint is gone from the body. Aegis places its own.
+        let mut redacted = request.clone();
+        redacted.messages[1].content = Some(Content::Text("Why does this fail? [EMAIL]".into()));
+        let body = crate::providers::anthropic::AnthropicProvider
+            .build_body(&redacted, "anthropic/claude-sonnet-4-6");
+        assert!(
+            body["system"][0]["cache_control"].is_object()
+                || body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t.get("cache_control").is_some()),
+            "a rebuilt body must not lose prompt caching entirely: {body}"
+        );
+    }
+
     #[test]
     fn canonical_calls_from_any_provider_render_as_tool_use_blocks() {
         // A Gemini-served answer, canonical with its thought signature.

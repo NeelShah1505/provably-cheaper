@@ -59,8 +59,7 @@ const ANTHROPIC_MODELS: &[&str] = &[
 /// wherever nothing changed them since (see [`NormalizedRequest::anthropic`]).
 pub fn build_body(request: &NormalizedRequest, model: &str) -> serde_json::Value {
     let original = request.anthropic.as_deref();
-    let is_cacheable = request.estimated_input_tokens() >= 1024
-        && !original.is_some_and(AnthropicOriginal::has_cache_control);
+    let big_enough_to_cache = request.estimated_input_tokens() >= 1024;
 
     // System and developer messages are hoisted out of the array into `system`.
     let system_text = request.system_text();
@@ -80,7 +79,7 @@ pub fn build_body(request: &NormalizedRequest, model: &str) -> serde_json::Value
         None => true,
     };
 
-    let (tools, tools_intact) = build_tools(request, original, is_cacheable);
+    let (mut tools, tools_intact) = build_tools(request, original);
 
     let conversation: Vec<&Message> = request
         .messages
@@ -88,6 +87,18 @@ pub fn build_body(request: &NormalizedRequest, model: &str) -> serde_json::Value
         .filter(|m| !matches!(m.role, Role::System | Role::Developer))
         .collect();
     let messages = build_messages(&conversation, original, system_intact && tools_intact);
+
+    // Whether the client's own breakpoints survive is a property of the body being built,
+    // not of the request as it arrived. `cache_control` rides along only where the
+    // originals are replayed verbatim; once compression or PII redaction changes a
+    // message, the canonical rebuild carries none. Judging by the originals therefore left
+    // such a request with *zero* breakpoints — the whole prompt billed at the full input
+    // rate on a request the client had explicitly marked — so Aegis places its own
+    // whenever the body it is about to send has none of the client's.
+    let client_breakpoints = messages.iter().any(contains_cache_control)
+        || system_original.is_some_and(|system| contains_cache_control(&system.value))
+        || tools.iter().any(contains_cache_control);
+    let is_cacheable = big_enough_to_cache && !client_breakpoints;
 
     let mut body = serde_json::json!({
         "model": model,
@@ -128,6 +139,14 @@ pub fn build_body(request: &NormalizedRequest, model: &str) -> serde_json::Value
         map.insert("top_p".into(), serde_json::json!(top_p));
     }
     if !tools.is_empty() {
+        if is_cacheable {
+            if let Some(last) = tools.last_mut().and_then(|t| t.as_object_mut()) {
+                last.insert(
+                    "cache_control".into(),
+                    serde_json::json!({"type": "ephemeral"}),
+                );
+            }
+        }
         map.insert("tools".into(), serde_json::Value::Array(tools));
         if let Some(choice) = build_tool_choice(request, original) {
             map.insert("tool_choice".into(), choice);
@@ -156,21 +175,28 @@ pub fn build_body(request: &NormalizedRequest, model: &str) -> serde_json::Value
     body
 }
 
+/// Whether `value` carries an Anthropic prompt-caching breakpoint anywhere inside it.
+fn contains_cache_control(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.contains_key("cache_control") || map.values().any(contains_cache_control)
+        }
+        serde_json::Value::Array(items) => items.iter().any(contains_cache_control),
+        _ => false,
+    }
+}
+
 /// The tool list, and whether it is exactly what a `/v1/messages` client sent.
+///
+/// Any gateway breakpoint is placed by the caller, once it knows whether the client's own
+/// breakpoints survived into the body.
 fn build_tools(
     request: &NormalizedRequest,
     original: Option<&AnthropicOriginal>,
-    is_cacheable: bool,
 ) -> (Vec<serde_json::Value>, bool) {
     let sent = original.and_then(|o| o.tools.as_ref());
     if let Some(sent) = sent.filter(|t| t.digest == digest_values(&request.tools)) {
-        let mut tools = sent.value.as_array().cloned().unwrap_or_default();
-        if is_cacheable {
-            if let Some(last) = tools.last_mut() {
-                last["cache_control"] = serde_json::json!({"type": "ephemeral"});
-            }
-        }
-        return (tools, true);
+        return (sent.value.as_array().cloned().unwrap_or_default(), true);
     }
     let mut tools = translate_tools(&request.tools, false);
     // Server tools (`web_search_…`, `bash_…`) have no canonical form, so compression could
@@ -185,14 +211,6 @@ fn build_tools(
                 })
                 .cloned(),
         );
-    }
-    if is_cacheable {
-        if let Some(last) = tools.last_mut().and_then(|t| t.as_object_mut()) {
-            last.insert(
-                "cache_control".into(),
-                serde_json::json!({"type": "ephemeral"}),
-            );
-        }
     }
     let intact = sent.is_none() && request.tools.is_empty();
     (tools, intact)
