@@ -505,7 +505,6 @@ pub(crate) fn clamp_max_tokens(request: &mut NormalizedRequest, ceiling: u32) ->
 /// response that itself used the *provider's* own prompt cache reports the saving the
 /// customer actually avoided rather than an inflated full-rate figure.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn cache_hit_outcome(
     state: &AppState,
     request_id: Uuid,
