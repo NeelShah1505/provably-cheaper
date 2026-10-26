@@ -3566,3 +3566,81 @@ async fn a_near_cap_organisation_naming_a_premium_model_is_steered_without_a_fee
         }
     }
 }
+
+#[tokio::test]
+async fn a_compacted_streamed_request_stores_its_savings_split() {
+    // Track R review round 5: the streaming event builder set the gross figure and the
+    // saved-token count but never `routing_savings_mc`, `compression_savings_mc` or
+    // `cache_savings_mc` — only `PipelineOutcome::usage_event` did, on the non-streaming
+    // paths. So `usage_summary`'s `SUM(compression_savings_mc)` and the dashboard's
+    // savings breakdown read $0 for every streamed request while the response's own
+    // `x-aegis-compression-*` headers reported the saving: the pillar the founder demos,
+    // invisible for streamed traffic.
+    let mut pricing = PricingTable::new();
+    let seed = PricingTable::with_seed_data();
+    // A cheap model with a window the session cannot fit (so compression v2 must compact)
+    // beside a dearer one the planner is measured against.
+    let mut small = seed.get("openai/gpt-4.1-mini").expect("seeded").clone();
+    small.context_window = 8_000;
+    pricing.insert(small);
+    // The same window on the dearer row, so the compaction is not what decides the
+    // routing: the planner picks the cheaper model and the baseline is the dearer one.
+    let mut dear = seed.get("openai/gpt-4.1").expect("seeded").clone();
+    dear.context_window = 8_000;
+    pricing.insert(dear);
+    let live = Live::with_pricing(pricing);
+    let (token, _) = live.key("pro");
+
+    let mut messages = vec![
+        serde_json::json!({"role": "system", "content": "You are a coding agent."}),
+        serde_json::json!({"role": "user", "content": "Fix the failing build."}),
+    ];
+    for i in 0..24 {
+        messages.push(serde_json::json!({"role": "assistant", "content":
+            format!("// module {i}\n{}", "fn helper() { do_the_thing(); }\n".repeat(60))}));
+        messages.push(serde_json::json!({"role": "user", "content": format!("And module {i}?")}));
+    }
+    messages.push(serde_json::json!({"role": "user", "content": "What did you find?"}));
+
+    let response = live
+        .post(
+            "/v1/chat/completions",
+            &token,
+            serde_json::json!({
+                "model": "auto",
+                "messages": messages,
+                "max_tokens": 512,
+                "stream": true,
+            }),
+            &[],
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let saved: u64 = header_of(&response, "x-aegis-compression-tokens-saved")
+        .unwrap_or_else(|| panic!("the fixture must compact: {:?}", response.headers()))
+        .parse()
+        .expect("a token count");
+    assert!(saved > 0);
+    let body = body_text(response).await;
+    assert!(!body.is_empty());
+
+    let rows = usage_rows(&live).await;
+    let row = rows.last().expect("the stream emitted its usage row");
+    assert!(
+        row.gross_savings_mc > 0,
+        "the fixture needs a measured saving for the split to divide: {row:?}"
+    );
+    assert_eq!(
+        row.routing_savings_mc + row.compression_savings_mc + row.cache_savings_mc,
+        row.gross_savings_mc,
+        "the three components always sum to the gross saving (`SavingsComponents`)"
+    );
+    assert!(
+        row.compression_savings_mc > 0,
+        "a compacted streamed request stores its compression saving: {row:?}"
+    );
+    assert_eq!(
+        row.tokens_saved_by_compression, saved,
+        "and the stored token count is the one the headers reported"
+    );
+}
