@@ -112,12 +112,6 @@ impl Live {
         all
     }
 
-    fn reset(&self) {
-        for mock in [&self.openai, &self.anthropic, &self.google] {
-            mock.reset();
-            mock.set_behavior(MockBehavior::default());
-        }
-    }
 
     /// An API key on `plan` limited to the live key's models, in the key cache (no
     /// database needed). Returns the token and its org.
@@ -199,6 +193,14 @@ impl Live {
     }
 }
 
+/// A `$0.0000`-style header value (the decimal count is the formatter's, not the test's).
+fn is_zero_usd(value: &str) -> bool {
+    value
+        .strip_prefix('$')
+        .and_then(|v| v.parse::<f64>().ok())
+        .is_some_and(|v| v == 0.0)
+}
+
 fn header_of<'a>(response: &'a Response, name: &str) -> Option<&'a str> {
     response.headers().get(name).and_then(|v| v.to_str().ok())
 }
@@ -218,6 +220,16 @@ async fn body_text(response: Response) -> String {
 
 /// The plan routing v2 makes for `model`/`prompt` for this key, without calling anything.
 fn plan_for(live: &Live, token: &str, model: &str, prompt: &str) -> Route {
+    plan_for_request(live, token, model, prompt, false)
+}
+
+/// [`plan_for`] for a streamed request: the planner prices a stream's cascade differently
+/// (only what is visible before the first byte can escalate).
+fn plan_for_stream(live: &Live, token: &str, model: &str, prompt: &str) -> Route {
+    plan_for_request(live, token, model, prompt, true)
+}
+
+fn plan_for_request(live: &Live, token: &str, model: &str, prompt: &str, stream: bool) -> Route {
     let auth = live.auth(token);
     let ctx = RouteContext {
         policy: None,
@@ -243,6 +255,7 @@ fn plan_for(live: &Live, token: &str, model: &str, prompt: &str) -> Route {
     };
     let mut request = NormalizedRequest::simple(model, &format!("{prompt}{QA_TAG}"));
     request.max_tokens = Some(4096);
+    request.stream = stream;
     route_request(&planner, &request, RoutingHint::Auto).expect("plan")
 }
 
@@ -379,9 +392,10 @@ async fn a_refusal_from_the_primary_escalates_to_a_stronger_model() {
         explanation.contains(&format!("{}'s answer failed the refusal check", primary.model_id)),
         "{explanation}"
     );
-    // Both answers were billed: the cost covers the refused attempt too.
-    let opened: Vec<String> = live.calls().into_iter().map(|(_, c)| c.model).collect();
-    assert_eq!(opened, vec![primary.model_id.clone(), next.model_id.clone()].into_iter().filter(|m| opened.contains(m)).collect::<Vec<_>>());
+    // Exactly the refused primary and its escalation were called (the mocks record per
+    // provider, so the order across providers is not the call order).
+    let opened: HashSet<String> = live.calls().into_iter().map(|(_, c)| c.model).collect();
+    assert_eq!(opened, HashSet::from([primary.model_id.clone(), next.model_id.clone()]));
     assert_eq!(live.calls().len(), 2, "{opened:?}");
 }
 
@@ -429,7 +443,7 @@ async fn exact_decisions_never_fall_back_to_another_model() {
     // google/gemini-pro-latest. The hint, a policy pin and a policy passthrough name one
     // model; it is retried and its error is returned.
     let live = Live::new(PriceSheet::Production20261025);
-    let (token, org_id) = live.key("pro");
+    let (token, _) = live.key("pro");
     live.openai.set_behavior(MockBehavior::Fail {
         status: 503,
         message: "overloaded".into(),
@@ -452,7 +466,10 @@ async fn exact_decisions_never_fall_back_to_another_model() {
         r#"[{"when": {}, "then": {"pin_model": "anthropic/claude-haiku-5-5"}}]"#,
         r#"[{"when": {}, "then": {"passthrough": true}}]"#,
     ] {
-        live.reset();
+        // A fresh gateway per rule: the previous rule's 503s opened Anthropic's breaker,
+        // and an exact model behind an open breaker is skipped, not substituted.
+        let live = Live::new(PriceSheet::Production20261025);
+        let (token, org_id) = live.key("pro");
         live.anthropic.set_behavior(MockBehavior::Fail {
             status: 503,
             message: "overloaded".into(),
@@ -533,7 +550,7 @@ async fn a_long_session_that_fits_the_window_reaches_the_provider_byte_identical
         assert_eq!(header_of(&response, name), None, "{name}");
     }
     if let Some(compression) = header_of(&response, "x-aegis-savings-compression") {
-        assert_eq!(compression, "$0.000000", "no compression savings are reported");
+        assert!(is_zero_usd(compression), "no compression savings are reported: {compression}");
     }
     let calls = live.calls();
     assert_eq!(calls.len(), 1);
@@ -570,7 +587,7 @@ async fn compression_v2_keeps_every_tool_result_with_its_call_when_it_must_compa
             "function": {"name": "read_file", "arguments": format!("{{\"path\": \"src/module_{i}.rs\"}}")}
         }]}));
         messages.push(serde_json::json!({"role": "tool", "tool_call_id": id,
-            "content": format!("// module {i}\n{}", "fn helper() { do_the_thing(); }\n".repeat(30))}));
+            "content": format!("// module {i}\n{}", "fn helper() { do_the_thing(); }\n".repeat(60))}));
         messages.push(serde_json::json!({"role": "assistant", "content": format!("Read module {i}; nothing broken there.")}));
     }
     messages.push(serde_json::json!({"role": "user", "content": "What did you find?"}));
@@ -587,14 +604,14 @@ async fn compression_v2_keeps_every_tool_result_with_its_call_when_it_must_compa
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     let saved: u64 = header_of(&response, "x-aegis-compression-tokens-saved")
-        .expect("compacted")
+        .unwrap_or_else(|| panic!("compacted: {:?}", response.headers()))
         .parse()
         .unwrap();
     assert!(saved > 0);
     // The estimate is reported on its own and never enters the fee-bearing savings (A-020).
     assert!(header_of(&response, "x-aegis-compression-savings-estimate").is_some());
     if let Some(compression) = header_of(&response, "x-aegis-savings-compression") {
-        assert_eq!(compression, "$0.000000");
+        assert!(is_zero_usd(compression), "{compression}");
     }
 
     let calls = live.calls();
@@ -772,7 +789,7 @@ async fn routing_v2_streams_with_the_plan_in_the_initial_headers() {
 async fn a_streamed_refusal_before_the_first_byte_escalates() {
     let live = Live::new(PriceSheet::Production20261025);
     let (token, _) = live.key("pro");
-    let route = plan_for(&live, &token, "balanced", C2);
+    let route = plan_for_stream(&live, &token, "balanced", C2);
     let primary = route.plan.primary.clone();
     let next = route.plan.escalation.first().expect("escalation ladder").clone();
     live.mock(&primary.provider).set_behavior(MockBehavior::Sequence(vec![
@@ -792,7 +809,7 @@ async fn a_streamed_refusal_before_the_first_byte_escalates() {
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(served(&response), next.model_id, "x-aegis-model is the model that opened");
-    assert_eq!(header_of(&response, "x-aegis-escalated"), Some("true"));
+    assert_eq!(header_of(&response, "x-aegis-escalated"), Some("true"), "{:?}", response.headers());
     let sse = body_text(response).await;
     assert!(!sse.contains("can't help"), "the refusal never reached the client: {sse}");
 }

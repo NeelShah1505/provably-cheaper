@@ -915,11 +915,28 @@ impl Router {
         let mut explanation = classification.map(|c| c.explain()).unwrap_or_default();
         if let Some(c) = classification {
             if c.domain != TaskDomain::General {
-                explanation.push(format!(
-                    "task domain: {} — routing prefers {} providers for this class of work",
-                    c.domain.as_str(),
-                    c.domain.preferred_providers().join(", ")
-                ));
+                // Only providers this organisation can reach: live QA (2026-10-25) saw
+                // "routing prefers mistral, groq, google providers" for an org with OpenAI,
+                // Anthropic and Google keys only. With none of them configured the line
+                // says nothing true, so it is left out.
+                let preferred: Vec<&str> = c
+                    .domain
+                    .preferred_providers()
+                    .iter()
+                    .copied()
+                    .filter(|p| {
+                        inputs.configured_providers.as_ref().is_none_or(|configured| {
+                            configured.contains(*p) || configured.contains("openrouter")
+                        })
+                    })
+                    .collect();
+                if !preferred.is_empty() {
+                    explanation.push(format!(
+                        "task domain: {} - routing prefers {} providers for this class of work",
+                        c.domain.as_str(),
+                        preferred.join(", ")
+                    ));
+                }
             }
         }
         if is_virtual {

@@ -24,27 +24,12 @@ use std::collections::HashMap;
 
 const EMBEDDED: &str = include_str!("model_profiles.json");
 
-/// Profiled models the code seed does not price: production learned them from provider
-/// model discovery and prices them from the database catalogue (migrations 0023 and 0027).
-/// Live keys call them (docs/qa/2026-10-25-live), so without a profile they would route on
-/// a tier default. Their prices still come only from the live `PricingTable`; a profile
-/// never carries a price.
-pub const CATALOGUE_ONLY_PROFILES: &[&str] = &[
-    "anthropic/claude-haiku-5-5",
-    "anthropic/claude-opus-5-5",
-    "anthropic/claude-sonnet-5-5",
-    "openai/gpt-6-astra",
-    "openai/gpt-6",
-    "openai/gpt-5.2",
-    "openai/gpt-5.1",
-    "openai/gpt-5.4-mini",
-    "openai/gpt-5.4-nano",
-    "google/gemini-4-argon",
-    "google/gemini-pro-latest",
-    "google/gemini-flash-latest",
-    "google/gemini-3.5-flash-lite",
-    "google/gemini-3.1-flash-lite",
-];
+/// Profiled models the code seed does not price, which only the database catalogue does.
+/// Empty since release 2a: the official-price seed (`metering::pricing`, migrations
+/// 0028-0031) now prices every model the live keys call, Claude 5.5, GPT-6 / GPT-5.x and
+/// the Gemini aliases included. A model added here must still be profiled, and its price
+/// still comes only from the live `PricingTable`; a profile never carries a price.
+pub const CATALOGUE_ONLY_PROFILES: &[&str] = &[];
 
 /// Below this many input tokens, no long-context penalty applies.
 const LONG_CONTEXT_START: f64 = 32_000.0;
