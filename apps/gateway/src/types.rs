@@ -591,18 +591,19 @@ fn validate_tool(tool: &serde_json::Value) -> std::result::Result<(), String> {
     }
 }
 
-/// `^[a-zA-Z0-9_.-]{1,64}$`: OpenAI's and Anthropic's rule plus the dot.
+/// `^[a-zA-Z0-9_-]{1,64}$`: the rule OpenAI and Anthropic both enforce (LQ-040).
 ///
-/// The dot is Gemini's own addition (letter or underscore first, then alphanumerics,
-/// underscores, dots and dashes) and MCP bridges emit dotted names routinely
-/// (`github.create_issue`). Those requests reached Google and worked, so the gateway does
-/// not refuse them; the check stays here to catch what no provider accepts — a non-string
-/// name, an empty one, one over 64 bytes, whitespace or punctuation (LQ-040).
+/// An earlier revision also allowed the dot, because Gemini's own grammar does and MCP
+/// bridges emit dotted names routinely (`github.create_issue`). Validating with the most
+/// permissive provider's rule is the wrong way round: a dotted name passes here, routing
+/// picks an OpenAI- or Anthropic-served candidate, and the request dies as a provider 400
+/// — which ends the fallback chain, the exact failure LQ-040 was filed to stop. A gateway
+/// 400 naming the problem is what the caller can act on, so the stricter rule wins.
 fn is_valid_tool_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// Token counts for one request.
@@ -1352,6 +1353,12 @@ mod tests {
             serde_json::json!({"type": "function", "function": {"name": "ok", "parameters": []}}),
             serde_json::json!({"name": 7, "input_schema": {"type": "object"}}),
             serde_json::json!({"name": "ok", "input_schema": "object"}),
+            // An MCP bridge's dotted name. Only Gemini's grammar allows it; OpenAI and
+            // Anthropic answer 400, and a provider 400 ends the fallback chain — so the
+            // caller gets a gateway 400 naming the problem instead (LQ-040, round-2
+            // review). Validating with the most permissive provider's rule let the
+            // request through to die on whichever candidate routing happened to pick.
+            serde_json::json!({"type": "function", "function": {"name": "github.create_issue"}}),
         ] {
             assert!(with_tool(bad.clone()).validate().is_err(), "{bad}");
         }
@@ -1359,9 +1366,6 @@ mod tests {
             serde_json::json!({"type": "function", "function": {"name": "get_weather-v2", "parameters": {"type": "object"}}}),
             serde_json::json!({"type": "function", "function": {"name": "a".repeat(64)}}),
             serde_json::json!({"name": "Read", "input_schema": {"type": "object"}}),
-            // An MCP bridge's dotted name: Gemini accepts it and these requests were
-            // served before the check existed, so the gateway does not refuse them.
-            serde_json::json!({"type": "function", "function": {"name": "github.create_issue"}}),
             // An Anthropic server tool, named by Anthropic.
             serde_json::json!({"type": "web_search_20250305", "name": "web_search"}),
         ] {
