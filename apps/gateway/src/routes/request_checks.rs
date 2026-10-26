@@ -41,7 +41,11 @@ const STILL_SERVED: &[&str] = &[
 /// Gemini 2.5 on Google AI Studio: restricted to projects that used it before 2026-09-18
 /// (LQ-004). The platform's pooled key is a new project and gets a 404; an organisation's
 /// own Google key may belong to an existing user, whom Google still serves.
-const EXISTING_USERS_ONLY: &[&str] = &["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite"];
+const EXISTING_USERS_ONLY: &[&str] = &[
+    "gemini-2.5-pro",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+];
 
 /// Validate a parsed request and refuse a retired model. Run right after parsing, before
 /// the token clamp, the budget reservation and routing.
@@ -107,7 +111,10 @@ pub fn retirement(pricing: &PricingTable, model: &str) -> Option<Retirement> {
     if !is_retired(model) || STILL_SERVED.contains(&bare) {
         return None;
     }
-    if pricing.get(model).is_some_and(|m| is_price_alias(&m.model_id)) {
+    if pricing
+        .get(model)
+        .is_some_and(|m| is_price_alias(&m.model_id))
+    {
         return None;
     }
     let ai_studio = !model.starts_with("vertex/");
@@ -203,7 +210,10 @@ mod tests {
         for (model, replacement) in [
             ("google/gemini-2.5-pro", "google/gemini-3.1-pro-preview"),
             ("gemini-2.5-flash", "google/gemini-3.8-flash"),
-            ("google/gemini-2.5-flash-lite", "google/gemini-3.5-flash-lite"),
+            (
+                "google/gemini-2.5-flash-lite",
+                "google/gemini-3.5-flash-lite",
+            ),
         ] {
             assert_eq!(
                 retirement(&pricing, model),
