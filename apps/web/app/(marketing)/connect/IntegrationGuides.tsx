@@ -347,6 +347,35 @@ function RoutingModes({ baseUrl }: { baseUrl: string }) {
         code={`X-Aegis-Routing-Hint: passthrough`}
         language="text"
       />
+
+      <GuideItem
+        title="Ask for a fresh answer, for one request"
+        instruction={
+          <>
+            Aegis only reuses a stored answer when it is the same question in the same
+            context for a caller entitled to it, and never for a question about now
+            (today&apos;s date, prices, news). When you want to be sure anyway, send one of
+            these. The response&apos;s{" "}
+            <code className="font-mono">X-Aegis-Cache</code> header always says what
+            happened: <code className="font-mono">exact</code>,{" "}
+            <code className="font-mono">semantic</code>,{" "}
+            <code className="font-mono">miss</code>,{" "}
+            <code className="font-mono">skipped</code> (not a cacheable request) or{" "}
+            <code className="font-mono">bypass</code>.
+          </>
+        }
+        code={`Cache-Control: no-cache     # do not read the cache; the answer may still be stored
+Cache-Control: no-store     # do not read it and do not store this answer
+X-Aegis-Cache: bypass       # the same as no-store, if your SDK owns Cache-Control`}
+        language="text"
+      />
+
+      <GuideItem
+        title="Clear everything your organisation has cached"
+        instruction="Owner or admin, from the dashboard session. Use it after correcting a document or a policy an answer was based on: it invalidates every tier at once, including other gateway instances."
+        code={`POST /api/cache/purge`}
+        language="text"
+      />
     </div>
   );
 }
