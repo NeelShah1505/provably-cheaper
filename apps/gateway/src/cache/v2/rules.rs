@@ -174,11 +174,15 @@ pub fn decide(
     let semantic = !carries_pii(request)
         && text.chars().count() <= SEMANTIC_MAX_CHARS
         && !text.contains("```")
-        && request.tools.is_empty()
-        && !request
-            .messages
-            .iter()
-            .any(|m| m.tool_calls.is_some() || m.role == crate::types::Role::Tool);
+        // One predicate for both tiers (LQ-047, A-005). This used to be two inline checks
+        // — `request.tools` and a message with `tool_calls` or `Role::Tool` — which is
+        // narrower than the released legacy gate: `carries_tool_traffic` also covers
+        // `tool_choice` and a message's `tool_call_id`, the shape /v1/messages produces
+        // when a tool result is normalised onto a user-role turn. Leaving the two apart
+        // would have the default v2 arm enforce the weaker version of a rule the path it
+        // replaces enforces fully, on exactly the live requests (303/306/311) the rule was
+        // written for (track R review round 4).
+        && !crate::cache::semantic::carries_tool_traffic(request);
     Decision::Cache {
         scope,
         semantic,

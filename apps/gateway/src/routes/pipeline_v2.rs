@@ -968,7 +968,18 @@ impl Planner<'_> {
             // while legacy gives it two same-tier-or-better alternates on another provider
             // (`router::passthrough_capped`: "requests the router merely keeps on their
             // requested model still get same-tier redundancy"). Track R review round 3.
-            plan.fallbacks = planned_of(&same_tier_or_better(None));
+            // Cross-provider, like the legacy set whose contract the note above cites
+            // (`openai_compat::alternates_for` filters `m.provider != selected.provider`):
+            // the case this redundancy exists for is the named model's own provider
+            // failing, and at plan time it has not failed yet, so the process-wide health
+            // filter in `permitted` cannot do this job (track R review round 4). The
+            // substitution branch below keeps its own set unfiltered, because there the
+            // chain is about price order on a provider already chosen.
+            let redundancy: Vec<ModelPricing> = same_tier_or_better(None)
+                .into_iter()
+                .filter(|m| m.provider != named.provider)
+                .collect();
+            plan.fallbacks = planned_of(&redundancy);
             let mut notes = notes.to_vec();
             notes.push(format!(
                 "{} is the model you named; it is served by it unchanged",
@@ -1169,17 +1180,40 @@ pub fn route_request(
             // applies it after `passthrough_capped` (track R review round 3).
             let tier_ceiling = {
                 let steered = planner.budget_tier_ceiling(request, mode, tier_ceiling);
-                if steered != tier_ceiling {
-                    if let Some(ceiling) = steered {
-                        notes.push(format!(
-                            "this organisation is close to its budget, so this request \
-                             is limited to {} tier models or below rather than being \
-                             refused later in the month",
-                            ceiling.as_str()
-                        ));
+                // A budget ceiling is a *preference*, never a refusal. Legacy's
+                // `select_at_tier` falls back to `passthrough_capped` and serves the
+                // request when nothing sits at the tightened tier (engine/router.rs), and
+                // v2 must do the same: tightening it unconditionally meant an org whose
+                // key or configured providers leave no Cheap-tier row got
+                // `ModelNotAllowed` ("no active models ... are currently available" — they
+                // were available; a budget ceiling had excluded them) on the strategy that
+                // is the default, from the mechanism whose whole point is "a far better
+                // outcome than a wall of 402s" (track R review round 4).
+                //
+                // The probe is the same planning call the match below makes, so what is
+                // tested is exactly what would fail; it is pure and reached only in the
+                // rare steered case, and any planning error — not only `NoCapableModel` —
+                // relaxes the ceiling, so the error the caller finally sees is always the
+                // one the widest permitted set produces.
+                let holds = steered == tier_ceiling
+                    || planner
+                        .plan_or_last_resort(request, mode, steered, &|_| true)
+                        .is_ok();
+                if !holds {
+                    tier_ceiling
+                } else {
+                    if steered != tier_ceiling {
+                        if let Some(ceiling) = steered {
+                            notes.push(format!(
+                                "this organisation is close to its budget, so this request \
+                                 is limited to {} tier models or below rather than being \
+                                 refused later in the month",
+                                ceiling.as_str()
+                            ));
+                        }
                     }
+                    steered
                 }
-                steered
             };
             let named_floor =
                 !is_virtual_model(&request.model) && planner.pricing.get(&request.model).is_some();
@@ -1849,21 +1883,33 @@ fn fails_everywhere(error: &AegisError) -> bool {
 
 /// Whether `error` on this candidate ends the chain rather than advancing it.
 ///
-/// A 400 fails on every model: it is the caller's own request. A *client* error on the
-/// named model of a passthrough is terminal too, deliberately: a request naming a model
-/// whose provider answers "no such model" gets that answer, and the 404 is recorded as
+/// A 400 fails on every model: it is the caller's own request. The one other terminal case
+/// is a **404 on the named model of a passthrough**: a request naming a model whose
+/// provider answers "no such model" gets that answer, and the 404 is recorded as
 /// reachability evidence so the next request naming it is substituted like for like
 /// instead (A-029, track Q review round 3,
-/// `lq004_a_named_model_the_listing_lacks_is_tried_and_its_404_substitutes_it`). Anything
-/// else — a 5xx, a timeout, a rate limit — advances to the fallbacks that branch now
-/// carries, which is what it carries them for (track R review round 3).
+/// `lq004_a_named_model_the_listing_lacks_is_tried_and_its_404_substitutes_it`).
+///
+/// Everything else — a 5xx, a timeout, a rate limit, a 408, a credential rejection —
+/// advances to the fallbacks that branch now carries, which is what it carries them for.
+///
+/// Round 4 narrowed this from "every 4xx on a passthrough primary", which made 429 and
+/// 408 terminal and so left the fallbacks the round-3 fix added reachable only for a 5xx:
+/// a rate limit on a pooled key, the likeliest upstream failure of all, was returned to
+/// the caller on the default strategy while legacy served it from an alternate. One
+/// reviewer proposed `!engine::fallback::counts_toward_circuit(error)` as the terminal
+/// test, which would keep 401/403 terminal; the narrower rule is used instead, because
+/// legacy's `execute_with_fallback` advances on *every* error and a credential rejected by
+/// one provider says nothing about another provider's credential — serving the request
+/// from an alternate is the fail-safe outcome (CLAUDE.md rule 4). The chain is two
+/// fallbacks long, so the cost of trying them on a hopeless 401 is bounded.
 fn ends_the_chain(route: &Route, role: &str, error: &AegisError) -> bool {
     if fails_everywhere(error) {
         return true;
     }
     role == "primary"
         && route.reason == RoutingReason::Passthrough
-        && matches!(error, AegisError::Provider { status, .. } if (400..500).contains(status))
+        && matches!(error, AegisError::Provider { status: 404, .. })
 }
 
 fn view(response: &NormalizedResponse) -> ResponseView<'_> {
