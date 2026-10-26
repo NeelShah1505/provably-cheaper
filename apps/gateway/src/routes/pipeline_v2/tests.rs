@@ -236,6 +236,20 @@ fn served(response: &Response) -> String {
         .to_string()
 }
 
+/// The usage rows the metering closures emitted, in order. The streaming paths bill from
+/// inside the body, so this is the only place a streamed request's savings split can be
+/// read back without a database.
+async fn usage_rows(live: &Live) -> Vec<crate::metering::usage::UsageEvent> {
+    live.state
+        .store
+        .stream_read(crate::metering::usage::USAGE_STREAM, "0", 1_000)
+        .await
+        .expect("the in-memory store always answers")
+        .iter()
+        .filter_map(|entry| serde_json::from_str(&entry.payload).ok())
+        .collect()
+}
+
 async fn body_text(response: Response) -> String {
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
@@ -1389,6 +1403,23 @@ async fn a_named_model_whose_provider_is_failing_is_failed_over_rather_than_refu
         "the named model was never tried: {calls:?}"
     );
 
+    // The money. The alternates are `same_tier_or_better` sorted ascending by blended
+    // price, so the first one tried is the *cheapest* model at the named model's tier or
+    // above — tier >= named.tier does not imply price >= named price. The route keeps
+    // `forced_substitution: false` (the caller's own model was dispatched first), so the
+    // savings share was invoiced on a downgrade an upstream outage forced, on the same
+    // response that reports `x-aegis-degraded` (track R review round 5, LQ-004, A-020).
+    let savings = header_of(&response, "x-aegis-savings").expect("x-aegis-savings");
+    assert!(
+        is_zero_usd(savings),
+        "an outage-forced alternate claims no saving: {savings}"
+    );
+    assert_eq!(
+        header_of(&response, "x-aegis-degraded"),
+        Some("true"),
+        "and the response says the answer was degraded"
+    );
+
     // Every fallback is on another provider, like the legacy set this mirrors
     // (`openai_compat::alternates_for`). Redundancy against the named model's own provider
     // failing is the case this branch carries fallbacks for, and at plan time that
@@ -1428,6 +1459,31 @@ async fn a_named_model_whose_provider_is_failing_is_failed_over_rather_than_refu
             live.tier(&answered_by) >= live.tier(retired),
             "{status}: {answered_by} is weaker than the model named"
         );
+
+        // Round 5: and no fee on any of them. Asserted on the outcome itself, so the
+        // arithmetic is pinned and not just the header's rounding.
+        let auth = live.auth(&token);
+        let mut request = NormalizedRequest::simple(retired, &format!("{S2}{QA_TAG}"));
+        request.max_tokens = Some(1024);
+        let outcome =
+            crate::routes::openai_compat::execute(&live.state, &auth, request, RoutingHint::Auto)
+                .await
+                .expect("an alternate serves the request");
+        assert_ne!(outcome.served_model, retired, "{status}");
+        assert_eq!(
+            outcome.savings.gross_savings,
+            MicroCents::ZERO,
+            "{status}: an outage-forced alternate claims no savings"
+        );
+        assert_eq!(
+            outcome.savings.aegis_fee,
+            MicroCents::ZERO,
+            "{status}: and therefore carries no savings-share fee"
+        );
+        assert!(
+            outcome.annotations.degraded,
+            "{status}: the response reports the degradation"
+        );
     }
 
     // The same fixture with a 404: the caller gets the provider's own answer, and nothing
@@ -1443,6 +1499,86 @@ async fn a_named_model_whose_provider_is_failing_is_failed_over_rather_than_refu
     let calls = live.calls();
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert_eq!(calls[0].1.model, retired);
+}
+
+#[tokio::test]
+async fn a_named_models_streamed_request_fails_over_and_claims_no_savings() {
+    // Track R review round 5: every failover test the round-3/round-4 change brought went
+    // through `live.chat`. `ends_the_chain` has a second call site on the streaming path
+    // and the streaming degraded / forced-substitution reporting is a separate copy of the
+    // logic — and the two copies have diverged before: that is exactly what the round-3
+    // `x-aegis-degraded` finding was. Both wire formats, because `/v1/messages` streaming
+    // is its own entry point with its own metering closure.
+    let retired = "google/gemini-2.5-pro";
+    for anthropic in [false, true] {
+        let live = Live::new(PriceSheet::Production20261025).exempt_retirement(&[retired]);
+        let (token, _) = live.key("pro");
+        let provider = live
+            .state
+            .pricing()
+            .get(retired)
+            .expect("priced")
+            .provider
+            .clone();
+        live.mock(&provider).set_behavior(MockBehavior::Fail {
+            status: 503,
+            message: "overloaded".into(),
+        });
+
+        let response = live.stream(&token, retired, S2, anthropic).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "anthropic={anthropic}: an alternate answers instead of the outage"
+        );
+        // LQ-018: the header is the model the stream was opened on, not the plan's pick.
+        let answered_by = served(&response);
+        assert_ne!(answered_by, retired, "anthropic={anthropic}");
+        assert!(
+            live.tier(&answered_by) >= live.tier(retired),
+            "anthropic={anthropic}: {answered_by} is weaker than the model named"
+        );
+        assert_eq!(
+            header_of(&response, "x-aegis-degraded"),
+            Some("true"),
+            "anthropic={anthropic}: an outage substitution is degraded on the wire too"
+        );
+        let body = body_text(response).await;
+        assert!(!body.is_empty(), "anthropic={anthropic}");
+
+        // The money, read from the row the stream billed: a fallback that answered for a
+        // model the caller named claims no saving and carries no fee, as on the
+        // non-streaming path (`Route::claims_no_savings`).
+        let rows = usage_rows(&live).await;
+        let row = rows.last().expect("the stream emitted its usage row");
+        assert_eq!(row.served_model, answered_by, "anthropic={anthropic}");
+        assert_eq!(
+            row.gross_savings_mc, 0,
+            "anthropic={anthropic}: an outage-forced alternate claims no savings"
+        );
+        assert_eq!(
+            row.aegis_fee_mc, 0,
+            "anthropic={anthropic}: and therefore carries no savings-share fee"
+        );
+
+        // And a 404 is still the caller's own answer on the streaming path: one upstream
+        // call, no alternate (`ends_the_chain`, A-029).
+        let live = Live::new(PriceSheet::Production20261025).exempt_retirement(&[retired]);
+        let (token, _) = live.key("pro");
+        live.mock(&provider).set_behavior(MockBehavior::Fail {
+            status: 404,
+            message: format!("model {retired} does not exist"),
+        });
+        let response = live.stream(&token, retired, S2, anthropic).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "anthropic={anthropic}"
+        );
+        let calls = live.calls();
+        assert_eq!(calls.len(), 1, "anthropic={anthropic}: {calls:?}");
+        assert_eq!(calls[0].1.model, retired, "anthropic={anthropic}");
+    }
 }
 
 #[tokio::test]

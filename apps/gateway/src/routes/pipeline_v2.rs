@@ -2418,7 +2418,13 @@ pub async fn execute(
     // model A and was served model B by an outage used to get an HTTP 200 that said
     // nothing — and `aegis_routing_degraded_total` under-counted every outage
     // substitution (track R review round 3, LQ-004).
-    let degraded = route.forced_substitution
+    // `claims_no_savings`, not `forced_substitution`: a cross-provider alternate that
+    // answered for a model the caller named is a substitution nobody chose, and the wire
+    // says exactly what the bill says. The planner scores a redundancy fallback at
+    // `p_accept = 0.0` and an exact plan's `bar` is 0.0 too, so the predicted-acceptance
+    // test below did not catch it and such a request was a silent downgrade with an HTTP
+    // 200 (CLAUDE.md rule 4, LQ-004; track R review round 5).
+    let degraded = route.claims_no_savings(answer.role)
         || (!route.exact
             && (route.plan.degraded
                 || (fallback_served && answer.planned.p_accept < route.plan.bar - 1e-9)));
@@ -3168,8 +3174,9 @@ pub async fn open_planned(
         engine.registry.task_prior(task).detectable_failure_share * STREAMING_DETECTABLE_SCALE;
     let escalated = role == "escalation";
     let fallback_served = role == "fallback";
-    // As on the non-streaming path: a forced substitution is degraded on the wire.
-    let degraded = route.forced_substitution
+    // As on the non-streaming path: a substitution nobody chose — including an alternate
+    // that answered for a named model — is degraded on the wire ([`Route::claims_no_savings`]).
+    let degraded = route.claims_no_savings(role)
         || (!route.exact
             && (route.plan.degraded
                 || (fallback_served && served.p_accept < route.plan.bar - 1e-9)));
