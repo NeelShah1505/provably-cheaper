@@ -256,12 +256,12 @@ over-bill. The fee is pinned by
 | `Cache-Control: no-store` | neither read nor stored |
 | `x-aegis-cache: bypass` | the same as `no-store`, for clients whose SDK owns `Cache-Control` |
 
-These three are read on the `v2` strategy only, which is the default. On
-`AEGIS_ROUTING_STRATEGY=legacy` — and on the legacy share of `shadow` and `ab:<N>` — the
-legacy pipeline neither skips its lookup nor its store for them, and reports `exact` or
-`miss` rather than `bypass`. An operator who needs the directives honoured should not run
-the legacy arm (track R review round 3; threading them into the legacy arm is a follow-up
-for the lead).
+All three are honoured on **every** strategy and both wire formats, streaming and not:
+the header is the caller's instruction about their own data, so it cannot depend on which
+pipeline an operator has selected. They were `v2`-only for one review round — a caller who
+sent `no-store` while the deployment was on the `legacy` kill switch was served from cache
+and stored anyway — which is pinned now by
+`cache_control_is_honoured_on_the_kill_switch_too` (track R review round 4).
 
 The response's `x-aegis-cache` header reports `exact`, `semantic`, `miss`, `skipped` (the
 rules refused this request, including `skip_epoch_unavailable` when the cache epoch cannot

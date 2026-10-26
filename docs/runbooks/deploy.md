@@ -226,6 +226,17 @@ If the symptom is routing, caching or compression rather than the build, set
 `AEGIS_ROUTING_STRATEGY=legacy` and restart the gateway instead of rolling back the image:
 it is the one switch that reverts the whole v2 request path without touching data.
 
+**Known limitation of the `legacy` arm — budget pressure and a high-stakes prompt.** Under
+`Critical` budget pressure (an organisation within about one request of its monthly cap)
+legacy's gate is its own classifier's band, which calls some production-incident prompts
+`Medium` rather than `Complex`, so such a request can be steered to a cheap model — the
+downgrade CLAUDE.md rule 4 says never to make. v2 reads the critical profile and leaves
+those requests alone. Pre-existing behaviour of the legacy pipeline, not introduced by the
+kill switch, and pinned (for v2) by
+`a_near_cap_organisation_is_steered_on_both_strategies_and_v2_alone_spares_a_high_stakes_one`.
+If the switch has to be thrown while an organisation is near its cap, raise that
+organisation's budget for the duration (track R review round 4).
+
 **Migrations are not automatically reversed.** If the bad deploy included a migration,
 check whether it is backward-compatible before rolling back the image — an old binary
 against a new schema usually works if the migration only added columns, and usually does
