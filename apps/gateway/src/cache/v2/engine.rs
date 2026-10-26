@@ -92,6 +92,12 @@ impl CacheControl {
 /// The epoch key for one organisation. Bumped by `POST /api/cache/purge` and by turning
 /// zero retention on, which invalidates every tier at once because the epoch is part of
 /// every key (audit A-033).
+///
+/// It is written with no TTL deliberately: an epoch that expired back to 0 would make
+/// keys computed before a purge addressable again. It is still only half of a purge —
+/// `purge_org` deletes the content as well, so even a Redis that lost the counter to
+/// eviction cannot resurrect anything beyond another replica's in-process L1, which ages
+/// out on its own minutes-long TTL.
 fn epoch_key(org_id: Uuid) -> String {
     format!("aegis:cache-v2-epoch:{org_id}")
 }
@@ -264,6 +270,18 @@ pub async fn decide(
     task: TaskType,
     control: CacheControl,
 ) -> Decided {
+    // A full bypass needs neither keys nor an epoch: nothing will be read and nothing
+    // stored, so this saves the Redis round trip and two SHA-256 passes. `miss_outcome`
+    // still reports `bypass`, because the control is what it reads first.
+    if control.is_bypass() {
+        return Decided {
+            epoch: 0,
+            control,
+            allowed: None,
+            skipped: None,
+            embedding: None,
+        };
+    }
     let epoch = read_epoch(state, auth.org_id).await;
     let user = user_scope(auth, request);
     match rules::decide(request, task, user.as_deref(), auth.zero_retention) {

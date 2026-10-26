@@ -2250,6 +2250,54 @@ async fn a_streamed_repeat_is_replayed_from_the_cache() {
 }
 
 #[tokio::test]
+async fn a_streamed_answer_is_stored_and_serves_the_next_asker() {
+    // The other direction of the streaming lookup: a stream's own answer has to reach the
+    // cache, or over 80% of agent and IDE traffic fills nothing.
+    let live = Live::new(PriceSheet::Production20261025);
+    let (token, _) = live.key("pro");
+    let body = |stream: bool| {
+        serde_json::json!({
+            "model": "auto",
+            "messages": [{"role": "user", "content": format!("{STABLE}{QA_TAG}")}],
+            "max_tokens": 4096,
+            "stream": stream,
+        })
+    };
+
+    let streamed = live
+        .post("/v1/chat/completions", &token, body(true), &[])
+        .await;
+    assert_eq!(streamed.status(), StatusCode::OK);
+    // The body has to be drained: the answer is assembled and stored as the stream ends.
+    let sse = body_text(streamed).await;
+    assert!(sse.contains("[DONE]"), "{sse}");
+    assert_eq!(live.cache_calls(), 1);
+
+    let repeat = live
+        .post("/v1/chat/completions", &token, body(false), &[])
+        .await;
+    assert_eq!(cache_header(&repeat), Some("exact"));
+    assert_eq!(live.cache_calls(), 1, "the streamed answer was stored");
+
+    // ... and on `/v1/messages` too, which is the same store under the same key.
+    let anthropic = live
+        .post(
+            "/v1/messages",
+            &token,
+            serde_json::json!({
+                "model": "auto",
+                "messages": [{"role": "user", "content": format!("{STABLE}{QA_TAG}")}],
+                "max_tokens": 4096,
+            }),
+            &[],
+        )
+        .await;
+    assert_eq!(anthropic.status(), StatusCode::OK);
+    assert_eq!(cache_header(&anthropic), Some("exact"));
+    assert_eq!(live.cache_calls(), 1);
+}
+
+#[tokio::test]
 async fn an_answer_whose_stream_never_reported_a_finish_reason_is_not_stored() {
     // A-011, and brief item 5: `StreamAccumulator::finish` substitutes `stop` for a
     // missing reason so clients always see one. A cut-off stream must not be stored as a
