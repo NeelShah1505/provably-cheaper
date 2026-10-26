@@ -826,6 +826,11 @@ pub(crate) struct CacheMiss {
     /// Paid for during the semantic lookup and reused to populate the semantic store, so a
     /// novel question costs one embedding call, not two.
     pub embedding: Option<Vec<f32>>,
+    /// What the caller asked of the cache (LQ-022). Carried from the lookup to
+    /// [`cache_store`] so `no-store` suppresses the write as well as the read: the two
+    /// decisions are one request's, and splitting them is how `no-store` came to be
+    /// honoured on the read and ignored on the write.
+    pub control: crate::cache::v2::CacheControl,
 }
 
 /// The exact tiers (L1 → Redis → durable) and the semantic tier, on a request already
@@ -839,7 +844,25 @@ pub(crate) async fn cache_lookup(
     request_id: Uuid,
     requested_model: &str,
     clock: &OverheadClock,
+    cache_control: crate::cache::v2::CacheControl,
 ) -> CacheLookup {
+    // ---- [5] Per-request cache control (LQ-022, brief stage-2 item 4) ---------------
+    // `Cache-Control: no-store` / `no-cache` and `x-aegis-cache: bypass` were parsed by
+    // both handlers and then honoured on the v2 arm only, so a caller who asked not to be
+    // served from cache still was whenever the deployment was on `legacy` — the kill
+    // switch — or on the legacy share of `shadow`/`ab:N`. The header is the caller's
+    // instruction about their own data, so it cannot depend on which strategy an operator
+    // has selected (track R review round 4).
+    if cache_control.skip_lookup {
+        state.metrics.record_cache("bypass");
+        return CacheLookup::Miss(CacheMiss {
+            fingerprint: fingerprint::compute(request, auth.org_id),
+            affinity_key: conversation_affinity_key(auth.org_id, request),
+            embedding: None,
+            control: cache_control,
+        });
+    }
+
     // ---- [5a] Exact cache: tiered lookup (L1 in-process → L2 Redis → L3 durable) ----
     // Semantic caching (and the durable tier's promotion) is a Pro/Enterprise feature —
     // MASTER_BUILD.md lists it under the Pro plan, and free-tier traffic already runs on
@@ -1034,6 +1057,7 @@ pub(crate) async fn cache_lookup(
         fingerprint: request_fingerprint,
         affinity_key,
         embedding: request_embedding,
+        control: cache_control,
     })
 }
 
@@ -1047,6 +1071,12 @@ pub(crate) async fn cache_store(
     response: &NormalizedResponse,
     served_model: &str,
 ) {
+    // `Cache-Control: no-store` / `x-aegis-cache: bypass`: the caller asked for this
+    // answer not to be retained, and that holds on either strategy (LQ-022, track R
+    // review round 4).
+    if miss.control.skip_store {
+        return;
+    }
     // Both tiers gated on the same cacheability rules the Redis tier enforces
     // internally: L1 has no request context to check itself, and the first cut of this
     // populate called it unconditionally — storing (and later replaying)
@@ -1197,7 +1227,18 @@ pub async fn execute_with_headroom(
         fingerprint: request_fingerprint,
         affinity_key,
         embedding: request_embedding,
-    } = match cache_lookup(state, auth, &request, request_id, &requested_model, &clock).await {
+        control: _,
+    } = match cache_lookup(
+        state,
+        auth,
+        &request,
+        request_id,
+        &requested_model,
+        &clock,
+        cache_control,
+    )
+    .await
+    {
         CacheLookup::Hit(outcome) => {
             let mut outcome = *outcome;
             outcome.annotations.strategy = Some(choice.header_value());
@@ -1395,6 +1436,7 @@ pub async fn execute_with_headroom(
             fingerprint: request_fingerprint,
             affinity_key: affinity_key.clone(),
             embedding: request_embedding,
+            control: cache_control,
         },
         &response,
         &served_model,
@@ -1531,7 +1573,13 @@ pub async fn execute_with_headroom(
         savings,
         input_cost_mc: input_cost.as_i64(),
         output_cost_mc: output_cost.as_i64(),
-        cache: CacheOutcome::Miss,
+        // `bypass` rather than `miss` when the caller switched the cache off, so a client
+        // that depends on the header can tell the two apart on either strategy (LQ-022).
+        cache: if cache_control.is_bypass() {
+            CacheOutcome::Bypass
+        } else {
+            CacheOutcome::Miss
+        },
         routing_reason,
         complexity_score: decision.complexity_score.or(Some(classification.score)),
         tokens,
@@ -3142,7 +3190,16 @@ async fn stream_chat(
         )
         .await;
     }
-    legacy_stream_chat(state, auth_context, request, hint, reservation, choice).await
+    legacy_stream_chat(
+        state,
+        auth_context,
+        request,
+        hint,
+        reservation,
+        choice,
+        cache_control,
+    )
+    .await
 }
 
 /// What a streaming cache lookup found.
@@ -3177,8 +3234,17 @@ pub(crate) async fn stream_cache_lookup(
     reservation: budget::Reservation,
     affinity_key: Option<String>,
     strategy: Option<String>,
+    cache_control: crate::cache::v2::CacheControl,
 ) -> StreamLookup {
     let request_fingerprint = fingerprint::compute(request, auth_context.org_id);
+    // LQ-022 on the legacy streaming arm, as on the non-streaming one.
+    if cache_control.skip_lookup {
+        state.metrics.record_cache("bypass");
+        return StreamLookup::Miss {
+            reservation,
+            fingerprint: request_fingerprint,
+        };
+    }
     let smart_caching_enabled = state.config.effective_plan(&auth_context.plan) != "free";
     // LQ-034: a replayed stream carries usage in the live path's shape (commit 4e04e4e).
     let client_wants_usage = request.wants_stream_usage();
@@ -3424,8 +3490,9 @@ pub(crate) struct StreamSetup {
 
 /// Where a completed stream's answer is stored.
 pub(crate) enum StreamStoreTarget {
-    /// The legacy exact tiers, under this v1 fingerprint.
-    Legacy(fingerprint::Fingerprint),
+    /// The legacy exact tiers, under this v1 fingerprint, unless the caller asked for no
+    /// store (LQ-022).
+    Legacy(fingerprint::Fingerprint, crate::cache::v2::CacheControl),
     /// Cache v2 ([`crate::cache::v2::engine::store_stream`]), which applies its own
     /// admission rules — including refusing an answer whose stream never reported a
     /// finish reason (A-011).
@@ -3434,6 +3501,7 @@ pub(crate) enum StreamStoreTarget {
 
 /// The legacy streaming pipeline, unchanged in behaviour: compression first, then regret,
 /// PII, the cache tiers, the legacy router and its fallback chain.
+#[allow(clippy::too_many_arguments)]
 async fn legacy_stream_chat(
     state: &AppState,
     auth_context: &AuthContext,
@@ -3441,6 +3509,7 @@ async fn legacy_stream_chat(
     hint: RoutingHint,
     reservation: budget::Reservation,
     choice: crate::routes::pipeline_v2::StrategyChoice,
+    cache_control: crate::cache::v2::CacheControl,
 ) -> Result<Response> {
     let started = Instant::now();
     let request_id = Uuid::new_v4();
@@ -3501,6 +3570,7 @@ async fn legacy_stream_chat(
         reservation,
         affinity_key.clone(),
         Some(choice.header_value()),
+        cache_control,
     )
     .await
     {
@@ -3653,7 +3723,7 @@ async fn legacy_stream_chat(
         served_model,
         provider_id,
         ttft_ms,
-        store: StreamStoreTarget::Legacy(request_fingerprint),
+        store: StreamStoreTarget::Legacy(request_fingerprint, cache_control),
         complexity,
         complexity_band: decision
             .complexity_score
@@ -4033,12 +4103,13 @@ pub(crate) fn serve_openai_stream(
         // is guaranteed to be saved.
         let cache_outcome = if !stream_failed {
             match &store_target {
-                StreamStoreTarget::Legacy(fingerprint) => {
-                    if fingerprint::cacheability(
-                        &request_for_stream,
-                        auth_for_cache.zero_retention,
-                    )
-                    .is_cacheable()
+                StreamStoreTarget::Legacy(fingerprint, control) => {
+                    if !control.skip_store
+                        && fingerprint::cacheability(
+                            &request_for_stream,
+                            auth_for_cache.zero_retention,
+                        )
+                        .is_cacheable()
                     {
                         tiered_exact_store(
                             &state_for_cache,
@@ -4050,7 +4121,11 @@ pub(crate) fn serve_openai_stream(
                         )
                         .await;
                     }
-                    CacheOutcome::Miss
+                    if control.is_bypass() {
+                        CacheOutcome::Bypass
+                    } else {
+                        CacheOutcome::Miss
+                    }
                 }
                 StreamStoreTarget::V2(store) => {
                     crate::cache::v2::engine::store_stream(

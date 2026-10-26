@@ -151,6 +151,14 @@ impl FeedbackBook {
 
     /// An answer that passed its checks was served; `regret` says whether the user re-asked.
     /// Only undetectable failures can remain, and the regret signal catches a share of them.
+    ///
+    /// A re-ask is written to the asking organisation's own scope only. It is the one
+    /// observation here a caller can produce at will — send a prompt, re-ask the answer,
+    /// repeat — so on the deployment-wide scope a single API key could script the
+    /// candidate ordering of every other tenant for a (model, task) pair, which is what
+    /// CLAUDE.md's org-scoping rule exists to stop (track R review round 4). The positive
+    /// case still feeds both: an answer that passed its automated checks is evidence about
+    /// the model, and it is the signal the deployment-wide prior is built from.
     pub fn record_served(
         &self,
         scope: &str,
@@ -160,8 +168,9 @@ impl FeedbackBook {
         detectable: f64,
         regret: bool,
     ) {
+        let scopes: &[&str] = if regret { &[scope] } else { &[scope, GLOBAL] };
         self.observe(
-            &[scope, GLOBAL],
+            scopes,
             model,
             task,
             p,
@@ -258,6 +267,38 @@ mod tests {
             let p = 1.0 / (1.0 + (-(logit + offset / TAU)).exp());
             book.record_check(scope, "m", TaskType::Coding, p, sensitivity, negative);
         }
+    }
+
+    #[test]
+    fn one_tenants_re_asks_do_not_move_another_tenants_prior() {
+        // Track R review round 4: `record_served` wrote the regret observation to the
+        // deployment-wide scope, so one organisation re-asking the same prompt moved every
+        // other tenant's ordering for that (model, task) — scriptable from a single API
+        // key. The re-ask now lands on the asking org alone; the served-and-accepted case
+        // still feeds the shared prior.
+        let book = FeedbackBook::new(TAU);
+        for _ in 0..200 {
+            book.record_served("noisy-org", "m", TaskType::Coding, 0.9, 0.5, true);
+        }
+        assert!(
+            book.offset("noisy-org", "m", TaskType::Coding) < 0.0,
+            "the org's own prior still learns from its re-asks"
+        );
+        assert_eq!(
+            book.offset("another-org", "m", TaskType::Coding),
+            0.0,
+            "no other tenant's routing moved"
+        );
+
+        let accepted = FeedbackBook::new(TAU);
+        for _ in 0..200 {
+            accepted.record_served("org", "m", TaskType::Coding, 0.9, 0.5, false);
+        }
+        assert_ne!(
+            accepted.offset("another-org", "m", TaskType::Coding),
+            0.0,
+            "an answer that passed its checks is still deployment-wide evidence"
+        );
     }
 
     #[test]

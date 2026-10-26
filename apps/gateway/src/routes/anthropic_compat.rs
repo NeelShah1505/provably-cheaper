@@ -969,7 +969,16 @@ async fn stream_messages(
         )
         .await;
     }
-    legacy_stream_messages(state, auth_context, request, hint, reservation, choice).await
+    legacy_stream_messages(
+        state,
+        auth_context,
+        request,
+        hint,
+        reservation,
+        choice,
+        cache_control,
+    )
+    .await
 }
 
 /// The exact tiers for an Anthropic-shaped stream, replayed as Anthropic SSE on a hit
@@ -982,12 +991,22 @@ async fn anthropic_stream_cache_lookup(
     requested_model: &str,
     reservation: crate::middleware::budget::Reservation,
     strategy: Option<String>,
+    cache_control: crate::cache::v2::CacheControl,
 ) -> crate::routes::openai_compat::StreamLookup {
     use crate::routes::openai_compat::StreamLookup;
     use crate::types::CacheOutcome;
 
     // Exact cache: tiered lookup (L1 in-process → L2 Redis → L3 durable) for streaming
     let request_fingerprint = crate::cache::fingerprint::compute(request, auth_context.org_id);
+    // LQ-022: `no-cache` / `no-store` / `x-aegis-cache: bypass` is honoured on this arm
+    // too, not only when the deployment happens to be serving v2 (track R review round 4).
+    if cache_control.skip_lookup {
+        state.metrics.record_cache("bypass");
+        return StreamLookup::Miss {
+            reservation,
+            fingerprint: request_fingerprint,
+        };
+    }
     let smart_caching_enabled = state.config.effective_plan(&auth_context.plan) != "free";
 
     let Some((hit, tier)) = crate::routes::openai_compat::tiered_exact_lookup(
@@ -1158,6 +1177,7 @@ async fn stream_messages_v2(
 }
 
 /// The legacy `/v1/messages` streaming pipeline, unchanged in behaviour.
+#[allow(clippy::too_many_arguments)]
 async fn legacy_stream_messages(
     state: &AppState,
     auth_context: &crate::middleware::auth::AuthContext,
@@ -1165,6 +1185,7 @@ async fn legacy_stream_messages(
     hint: RoutingHint,
     reservation: crate::middleware::budget::Reservation,
     choice: crate::routes::pipeline_v2::StrategyChoice,
+    cache_control: crate::cache::v2::CacheControl,
 ) -> Result<Response> {
     use crate::engine::classifier::Classifier;
     use crate::engine::router::{Router, RoutingInputs};
@@ -1232,6 +1253,7 @@ async fn legacy_stream_messages(
         &requested_model,
         reservation,
         Some(choice.header_value()),
+        cache_control,
     )
     .await
     {
@@ -1362,7 +1384,10 @@ async fn legacy_stream_messages(
         served_model,
         provider_id: opened.provider_id.clone(),
         ttft_ms: opened.ttft_ms,
-        store: crate::routes::openai_compat::StreamStoreTarget::Legacy(request_fingerprint),
+        store: crate::routes::openai_compat::StreamStoreTarget::Legacy(
+            request_fingerprint,
+            cache_control,
+        ),
         complexity: decision.complexity_score,
         complexity_band: decision
             .complexity_score
@@ -1758,12 +1783,13 @@ fn serve_anthropic_stream(
         // Cache the assembled streaming response if the stream completed cleanly
         let cache_outcome = if !stream_failed {
             match &store_target {
-                StreamStoreTarget::Legacy(fingerprint) => {
-                    if crate::cache::fingerprint::cacheability(
-                        &request_for_stream,
-                        auth_for_cache.zero_retention,
-                    )
-                    .is_cacheable()
+                StreamStoreTarget::Legacy(fingerprint, control) => {
+                    if !control.skip_store
+                        && crate::cache::fingerprint::cacheability(
+                            &request_for_stream,
+                            auth_for_cache.zero_retention,
+                        )
+                        .is_cacheable()
                     {
                         crate::routes::openai_compat::tiered_exact_store(
                             &state_for_cache,
@@ -1775,7 +1801,11 @@ fn serve_anthropic_stream(
                         )
                         .await;
                     }
-                    CacheOutcome::Miss
+                    if control.is_bypass() {
+                        CacheOutcome::Bypass
+                    } else {
+                        CacheOutcome::Miss
+                    }
                 }
                 StreamStoreTarget::V2(store) => {
                     crate::cache::v2::engine::store_stream(

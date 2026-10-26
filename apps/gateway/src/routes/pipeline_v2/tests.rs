@@ -2357,6 +2357,52 @@ async fn no_cache_skips_the_lookup_but_still_stores_while_no_store_does_neither(
 }
 
 #[tokio::test]
+async fn cache_control_is_honoured_on_the_kill_switch_too() {
+    // Track R review round 4: `CacheControl` was parsed by both handlers and then honoured
+    // on the v2 arm only, so on `AEGIS_ROUTING_STRATEGY=legacy` — the kill switch an
+    // operator reaches for during an incident — a caller who sent `no-store` was still
+    // served from cache and still had their answer stored, with `x-aegis-cache` reporting
+    // `exact`. The header is the caller's instruction about their own data; which pipeline
+    // an operator has selected is none of their business.
+    for strategy in [RoutingStrategy::Legacy, RoutingStrategy::V2] {
+        let live = Live::new(PriceSheet::Production20261025).strategy(strategy);
+        let (token, _) = live.key("pro");
+
+        live.chat(&token, "auto", STABLE).await;
+        assert_eq!(live.cache_calls(), 1, "{strategy:?}");
+        let hit = live.chat(&token, "auto", STABLE).await;
+        assert_eq!(cache_header(&hit), Some("exact"), "{strategy:?}");
+        assert_eq!(live.cache_calls(), 1, "{strategy:?}");
+
+        // `no-store` on a question already in the cache: not served from it.
+        let bypassed = live
+            .chat_with(&token, "auto", STABLE, &[("cache-control", "no-store")])
+            .await;
+        assert_eq!(cache_header(&bypassed), Some("bypass"), "{strategy:?}");
+        assert_eq!(live.cache_calls(), 2, "{strategy:?}: the cache was read");
+
+        // ... and not written to it: a question whose only answer so far was bypassed is
+        // still a miss when it is asked ordinarily.
+        let other = "What does HTTP status 412 mean? Answer in one sentence.";
+        let stored_nowhere = live
+            .chat_with(&token, "auto", other, &[("x-aegis-cache", "bypass")])
+            .await;
+        assert_eq!(
+            cache_header(&stored_nowhere),
+            Some("bypass"),
+            "{strategy:?}"
+        );
+        let again = live.chat(&token, "auto", other).await;
+        assert_eq!(
+            cache_header(&again),
+            Some("miss"),
+            "{strategy:?}: a bypassed answer must not have been stored"
+        );
+        assert_eq!(live.cache_calls(), 4, "{strategy:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_bypassed_answer_is_not_stored_either() {
     let live = Live::new(PriceSheet::Production20261025);
     let (token, _) = live.key("pro");
