@@ -54,6 +54,36 @@ const REQUEST_LOG_CONTENT_NOTE =
  * The request log. Saying on the page that there is no content column is better than
  * leaving people to wonder whether we simply have not built it yet.
  */
+/**
+ * What the Compressed cell says on hover, including what the removed tokens were worth.
+ *
+ * The money matters here because the Saved column deliberately reads `-` on a row like
+ * this: compression's figure is an estimate (the tokens removed are counted by us, not
+ * reported by the provider), so it is kept out of the billable saving and out of the
+ * savings-share fee entirely (audit A-020). Without this line the row shows 87,388 tokens
+ * removed next to a dash, which reads as a bug rather than as deliberate conservatism.
+ *
+ * The rate is derived from this row's own input cost, which is what the gateway priced it
+ * at — so the two cannot drift. Skipped when there is no input cost to derive it from,
+ * such as a cache hit.
+ */
+function compressionTitle(row: RequestLogRow): string {
+  const saved = row.tokens_saved_by_compression ?? 0;
+  const before = row.input_tokens + saved;
+  const base =
+    `Context compression removed ${saved.toLocaleString()} prompt tokens: ` +
+    `${before.toLocaleString()} compacted to ${row.input_tokens.toLocaleString()}.`;
+  const inputCost = row.input_cost_mc ?? 0;
+  if (inputCost <= 0 || row.input_tokens <= 0) return base;
+  const worth = Math.round((inputCost / row.input_tokens) * saved);
+  return (
+    `${base} Worth about ${formatUsd(worth)} at this model's input rate — reported ` +
+    `separately, and never charged a savings share, because it is our estimate rather ` +
+    `than a provider-reported figure.`
+  );
+}
+
+
 export default function RequestsPage() {
   const [rows, setRows] = useState<RequestLogRow[]>([]);
   const [teams, setTeams] = useState<Team[]>([]);
@@ -477,7 +507,7 @@ export default function RequestsPage() {
                     <div className="flex flex-col items-end leading-none">
                       <span
                         className="text-[11px] font-bold text-[var(--color-amber)] whitespace-nowrap"
-                        title={`Context compression removed ${row.tokens_saved_by_compression.toLocaleString()} prompt tokens: ${(row.input_tokens + row.tokens_saved_by_compression).toLocaleString()} compacted to ${row.input_tokens.toLocaleString()}.`}
+                        title={compressionTitle(row)}
                       >
                         -{formatTokens(row.tokens_saved_by_compression)}
                       </span>

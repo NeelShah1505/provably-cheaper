@@ -1,5 +1,10 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import {
+  CompetitorComparison,
+  COMPARISON_VERIFIED,
+  comparisonProductCount,
+} from "@/components/competitor-comparison";
 
 export const metadata: Metadata = {
   title: "FAQ & Comparison - Aegis Gateway",
@@ -7,93 +12,30 @@ export const metadata: Metadata = {
     "How Aegis compares to gateways, routers, and observability tools. Transparent answers on pricing, zero-retention privacy, and verified savings.",
 };
 
-const COMPARISON_DATA = [
-  {
-    layer: "Aegis AI Gateway",
-    subtext: "Intelligent control plane under your fleet",
-    isAegis: true,
-    lowersCost: "●",
-    noRepeatPay: "●",
-    safetyBudgets: "●",
-    visibility: "●",
-    attribution: "●",
-    qualityTesting: "●",
-    cutsSpend: "●",
-    controlsTools: "●",
-    showsSavings: "●",
-    protectsQuality: "●",
-  },
-  {
-    layer: "AI Gateways",
-    subtext: "Portkey · Helicone · LiteLLM · Cloudflare",
-    isAegis: false,
-    lowersCost: "◐",
-    noRepeatPay: "●",
-    safetyBudgets: "●",
-    visibility: "●",
-    attribution: "◐",
-    qualityTesting: "◐",
-    cutsSpend: "●",
-    controlsTools: "◐",
-    showsSavings: "○",
-    protectsQuality: "○",
-  },
-  {
-    layer: "Intelligent Routers",
-    subtext: "OpenRouter · Not Diamond",
-    isAegis: false,
-    lowersCost: "●",
-    noRepeatPay: "◐",
-    safetyBudgets: "◐",
-    visibility: "◐",
-    attribution: "◐",
-    qualityTesting: "◐",
-    cutsSpend: "○",
-    controlsTools: "○",
-    showsSavings: "○",
-    protectsQuality: "○",
-  },
-  {
-    layer: "Observability + Caching",
-    subtext: "Langfuse · Datadog · Arize",
-    isAegis: false,
-    lowersCost: "○",
-    noRepeatPay: "◐",
-    safetyBudgets: "◐",
-    visibility: "●",
-    attribution: "●",
-    qualityTesting: "●",
-    cutsSpend: "○",
-    controlsTools: "○",
-    showsSavings: "○",
-    protectsQuality: "○",
-  },
-];
-
 const FAQS = [
   {
     q: "How is Aegis different from gateways, routers, and observability tools?",
-    a: "Point tools give you one slice - a way to call many models, or a passive spend report. Aegis sits under your entire AI stack: it actively lowers the bill through microsecond deterministic downscaling, exact-match caching, and lossless context compression, enforces hard budgets, protects quality, and provides an audited breakdown of savings for finance.",
+    a: "Point tools give you one slice - a way to call many models, or a passive spend report. Aegis sits under your entire AI stack: it lowers the bill through quality-aware routing, exact and semantic caching, and context compression; it enforces budgets before a provider is ever called; and every request carries a receipt saying what it cost, what the model you asked for would have cost, and why that model was chosen.",
   },
   {
     q: "I already use Cursor / Claude Code / OpenAI SDK - where does Aegis fit?",
-    a: "You don't change your code or workflow. You simply set your tool's API base URL to Aegis (http://localhost:8080/v1 or https://api.aegis.dev/v1). Aegis handles prompt classification, cache lookups, and failovers transparently behind the scenes.",
+    a: "You don't change your code or workflow. You point your tool's API base URL at your Aegis gateway (the exact URL is on the API Keys page in your dashboard) and keep using your existing SDK. Aegis handles classification, cache lookups, compression and failover behind the scenes, in the same request and response shapes.",
   },
   {
     q: "Can Aegis automatically use a more cost-effective model when a task is simple?",
-    a: "Yes. Our sub-millisecond classifier evaluates prompt structure, ambiguity, and reasoning depth. Simple queries, categorizations, and extractions route to ultra-fast models (like GPT-4o mini or Haiku), saving up to 94% on those calls without sacrificing user experience.",
+    a: "Yes. A heuristic classifier - no extra model call, so no added cost or round trip - estimates the task type and how hard the request is. Aegis then predicts how each reachable model would do on it and picks the cheapest one that clears the quality bar your routing mode sets. The explanation on every response names the bar, the candidates considered and the model chosen.",
   },
   {
     q: "Will my conversation stay consistent - or could the model change mid-thread?",
-    a: "You retain total control. You can lock specific models permanently, use routing hints, or let Aegis optimize only when confidence is 100% assured. High-reasoning and coding tasks are never downgraded.",
+    a: "You retain control. Send X-Aegis-Routing-Hint: passthrough and you get the model you named or an error, never a substitute; a policy can pin a model for a whole team. Left to route, Aegis will move a request to a cheaper model when it predicts that model clears the quality bar your mode sets - including some coding and reasoning work. Two limits bound that: a substitute can never fall more than a set margin below the named model's ability on the task, and requests carrying medical, legal, financial, security or incident language are planned as hard and never get a cheap first attempt.",
   },
   {
     q: "Do I pay twice for the same question?",
-    a: "Not for an exact repeat - a byte-identical prompt returns instantly from cache at $0.00 cost. Fuzzy matching on differently-worded but semantically identical questions is built and tested, and is rolling out as we finish provisioning the on-box model it depends on.",
+    a: "No. A byte-identical prompt returns from cache at $0.00. A differently-worded version of a question already answered is matched on meaning and also returns at $0.00 - the similarity bar is tighter for code than for prose, because one changed variable changes a program. A time-sensitive question is never answered from cache at all, and cache-control: no-store always forces a fresh call.",
   },
   {
     q: "Are my prompts and data private?",
-    a: "Yes. Aegis supports per-tenant zero-retention: prompt and response payloads are evaluated in volatile memory and never stored to disk. We also provide VPC and on-premises deployment options.",
+    a: "Prompt and response text is never written to your request log - that holds metadata only: model, tokens, cost, latency, cache status. Cached answers are the exception, because a cache has to store what it replays: they are encrypted with AES-256-GCM under a key derived for your organisation alone, and every cache key is scoped by organisation, so one tenant cannot read another's. Turn on zero-retention and nothing is cached or stored at all; savings then come from routing alone. VPC and on-premises deployment are available.",
   },
   {
     q: "How does the savings share pricing work?",
@@ -120,62 +62,12 @@ export default function FaqPage() {
           <p className="mt-3 text-xs sm:text-sm leading-relaxed text-[var(--color-muted)] font-medium">
             You don&apos;t run Aegis <i>instead</i> of your favorite tools - you run it <i>underneath</i> them. Aegis manages the whole bill - <b className="text-[var(--color-ink)]">cutting cost, protecting quality, and showing you the savings.</b>
           </p>
+          <p className="mt-3 font-mono text-[11px] font-bold uppercase tracking-[0.14em] text-[var(--color-muted-light)]">
+            {comparisonProductCount()} products · read from their own docs · {COMPARISON_VERIFIED}
+          </p>
         </header>
 
-        {/* Comparison Matrix Table */}
-        <div className="overflow-x-auto scrollbar-none rounded-2xl border border-[var(--color-ink)] bg-[var(--color-surface)] shadow-[3px_3px_0_var(--shadow-color)]">
-          <table className="w-full border-collapse text-left text-xs">
-            <thead>
-              <tr className="border-b border-[var(--color-ink)] bg-[var(--color-surface2)]">
-                <th className="px-3 sm:px-4 py-2.5 sm:py-3 font-bold text-[var(--color-ink)]">Layer</th>
-                <th className="px-1.5 sm:px-2.5 py-2.5 sm:py-3 text-center font-bold text-[var(--color-muted)] text-[11px] sm:text-xs">Lowers Cost</th>
-                <th className="px-1.5 sm:px-2.5 py-2.5 sm:py-3 text-center font-bold text-[var(--color-muted)] text-[11px] sm:text-xs">No Pay Twice</th>
-                <th className="px-1.5 sm:px-2.5 py-2.5 sm:py-3 text-center font-bold text-[var(--color-muted)] text-[11px] sm:text-xs">Budgets</th>
-                <th className="px-1.5 sm:px-2.5 py-2.5 sm:py-3 text-center font-bold text-[var(--color-muted)] text-[11px] sm:text-xs">Visibility</th>
-                <th className="px-1.5 sm:px-2.5 py-2.5 sm:py-3 text-center font-bold text-[var(--color-muted)] text-[11px] sm:text-xs">Attribution</th>
-                <th className="px-1.5 sm:px-2.5 py-2.5 sm:py-3 text-center font-bold text-[var(--color-muted)] text-[11px] sm:text-xs">Cuts Spend</th>
-                <th className="px-1.5 sm:px-2.5 py-2.5 sm:py-3 text-center font-bold text-[var(--color-muted)] text-[11px] sm:text-xs">Shows Savings</th>
-                <th className="px-1.5 sm:px-2.5 py-2.5 sm:py-3 text-center font-bold text-[var(--color-muted)] text-[11px] sm:text-xs">Protects Quality</th>
-              </tr>
-            </thead>
-            <tbody>
-              {COMPARISON_DATA.map((row, idx) => (
-                <tr
-                  key={idx}
-                  className={`border-b border-[var(--color-ink)] last:border-0 ${
-                    row.isAegis ? "bg-[var(--color-surface2)] font-bold" : "hover:bg-[var(--color-surface2)]"
-                  }`}
-                >
-                  <th className="px-3 sm:px-4 py-2.5 sm:py-3.5">
-                    <span className={row.isAegis ? "text-[var(--color-ink)] font-bold text-sm" : "text-[var(--color-ink)] font-bold"}>
-                      {row.layer}
-                    </span>
-                    <span className="block text-[10px] text-[var(--color-muted-light)] font-normal mt-0.5">
-                      {row.subtext}
-                    </span>
-                  </th>
-                  <td className="px-1.5 sm:px-2.5 py-2.5 sm:py-3.5 text-center text-sm font-bold text-[var(--color-ink)]">{row.lowersCost}</td>
-                  <td className="px-1.5 sm:px-2.5 py-2.5 sm:py-3.5 text-center text-sm font-bold text-[var(--color-ink)]">{row.noRepeatPay}</td>
-                  <td className="px-1.5 sm:px-2.5 py-2.5 sm:py-3.5 text-center text-sm font-bold text-[var(--color-ink)]">{row.safetyBudgets}</td>
-                  <td className="px-1.5 sm:px-2.5 py-2.5 sm:py-3.5 text-center text-sm font-bold text-[var(--color-ink)]">{row.visibility}</td>
-                  <td className="px-1.5 sm:px-2.5 py-2.5 sm:py-3.5 text-center text-sm font-bold text-[var(--color-ink)]">{row.attribution}</td>
-                  <td className="px-1.5 sm:px-2.5 py-2.5 sm:py-3.5 text-center text-sm font-bold text-[var(--color-ink)]">{row.cutsSpend}</td>
-                  <td className="px-1.5 sm:px-2.5 py-2.5 sm:py-3.5 text-center text-sm font-bold text-[var(--color-ink)]">{row.showsSavings}</td>
-                  <td className="px-1.5 sm:px-2.5 py-2.5 sm:py-3.5 text-center text-sm font-bold text-[var(--color-ink)]">{row.protectsQuality}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--color-muted-light)]">
-          <div className="flex items-center gap-4">
-            <span><strong className="text-[var(--color-ink)]">●</strong> Core capability</span>
-            <span><strong className="text-[var(--color-amber)]">◐</strong> Partial / Some</span>
-            <span><strong className="text-[var(--color-line)]">○</strong> None</span>
-          </div>
-          <p className="italic text-[11px]">Only Aegis both actively cuts spend and provides verified savings audit receipts.</p>
-        </div>
+        <CompetitorComparison />
       </section>
 
       {/* FAQ Grid */}
