@@ -4,7 +4,8 @@ Written for the founder presenting to the company. Everything below was run agai
 deployment and the request ids in brackets are in `02-request-log.jsonl`, so each claim can be
 shown twice: once on screen, once in the record.
 
-Build in production: `78539c3` and earlier (releases 2a and 2b). Last verified 2026-10-27 03:00 IST.
+Build in production: `6b9ffaa` (releases 2a, 2b and 2c). Last verified 2026-10-27 05:46 IST,
+9 of 9 live checks passing.
 
 ---
 
@@ -76,11 +77,6 @@ or a missing key claims no savings at all.
 
 This is the part that was broken a day ago and is now live.
 
-> **Use a city nobody demoed with.** Replace Paris and Oslo below with, say, Lisbon or Chennai.
-> A question asked earlier can be answered from the semantic cache, and on a tool request that
-> can hand back a stale tool call instead of an answer (LQ-047). The fix is written and waiting
-> on the deploy pipeline; a city that has not been asked before cannot hit it.
-
 ```bash
 # A tool call comes back in standard OpenAI shape even though Claude served it.
 curl -s $AEGIS/chat/completions -H "authorization: Bearer $KEY" -H 'content-type: application/json' \
@@ -100,7 +96,31 @@ curl -s $AEGIS/chat/completions -H "authorization: Bearer $KEY" -H 'content-type
 - A retired model gives a clear `410 model_retired` naming its replacement, with no provider
   call and no spend [335, 336].
 
-## 5. Reliability, in one line each (2 minutes)
+## 5. The three pillars, now serving live traffic (3 minutes)
+
+Every response says which router served it and why:
+
+```bash
+curl -s -D - -o /dev/null $AEGIS/chat/completions -H "authorization: Bearer $KEY" \
+  -H 'content-type: application/json' \
+  -d '{"model":"auto","max_tokens":32,"messages":[{"role":"user","content":"Capital of Japan? One word."}]}' \
+  | grep -iE 'x-aegis-(routing-strategy|routing-explanation)'
+```
+
+Live: `strategy=v2`, with an explanation such as *"balanced objective: task factual_qa,
+difficulty 0.06 ± 0.15; chose anthropic/claude-haiku-5-5"* [444].
+
+- **Cache**: ask something twice → `x-aegis-cache: exact` at `$0` [448]. Ask for today's date →
+  `cache=skipped`, never a stale answer [446]. Need a fresh answer on purpose? Send
+  `cache-control: no-store` → `cache=bypass` [449].
+- **Compression**: a long conversation keeps its facts (93.8% measured, against 34.7% before).
+- **Routing**: a named model is a quality floor, not a suggestion — a hard prompt is never
+  quietly dropped to a cheap model, and a substitution forced by an outage claims no savings
+  and charges no fee.
+- **Undo**: if anything misbehaves, set the GitLab variable `PROD_AEGIS_ROUTING_STRATEGY=legacy`
+  and re-run the deploy — the previous router returns with no code change (D-021).
+
+## 6. Reliability, in one line each (2 minutes)
 
 - A provider's failure moves the request to another provider at the same quality bar; only
   provider-side failures count toward a circuit breaker, so a customer's own bad request cannot
@@ -113,15 +133,15 @@ curl -s $AEGIS/chat/completions -H "authorization: Bearer $KEY" -H 'content-type
 
 ## Do not show these
 
-1. **A long agent conversation (30+ turns, tens of thousands of tokens).** The compressor
-   still truncates and can lose facts planted early in the conversation [LQ-033]. The rebuilt
-   compressor is written and reviewed but not yet live.
-2. **A question that has been asked before, expecting a fresh answer.** A repeat can be
-   served from cache, including a time-sensitive question such as "what is today's date"
-   [LQ-032], and on a tool request a near-repeat can return a stale tool call rather than an
-   answer [LQ-047, fix awaiting deploy]. Demoing the cache as a *feature* is fine: ask the same
-   thing twice on purpose and show `x-aegis-cache: exact` with `$0`. Just use wording nobody
-   used earlier when you want a real answer.
+1. ~~Long agent conversations~~ — **safe to demo now.** Compression v2 is live: on the
+   measured set it keeps 93.8% of planted facts and every critical one, against legacy's 34.7%
+   (`docs/evals/HISTORY.md`, 2026-10-27). A conversation that fits the window reaches the
+   provider unchanged, and no compression saving is claimed when nothing was compressed.
+2. ~~Repeated questions~~ — **safe to demo now.** Release 2c (live 05:45) made the cache
+   verified: ask the same thing twice and show `x-aegis-cache: exact` with `$0` [448]; a
+   time-sensitive question is not cached at all (`cache=skipped`) [446]; and
+   `-H 'cache-control: no-store'` or `-H 'x-aegis-cache: bypass'` forces a fresh answer
+   [449, 450]. Tool conversations never use the semantic tier.
 3. **Gemini 2.5 or GPT-4 Turbo.** Their providers retired them. Ask the key's owner to remove
    them from the key's allowed list (FA-019).
 

@@ -5,29 +5,25 @@ Resume protocol: read `CLAUDE.md`, this file, and `docs/roadmap.md`, then contin
 
 ## Current state
 
-- **Branch:** `claude-overhaul`. **Live in production:** release 2a (`5044a03`, 2026-10-26 23:54)
-  and release 2b (`46348a2`, 2026-10-27 02:45).
-- **Ready to deploy (release 2c):** all three pillars in the request path behind
-  `AEGIS_ROUTING_STRATEGY` (default `v2`, `legacy` the kill switch, which the deploy now passes
-  through from `PROD_AEGIS_ROUTING_STRATEGY` — D-021), plus the semantic-cache fix for tool
-  traffic (LQ-047). Merged, 1488 lib + 1687 integration tests green, evals re-measured on the
-  merged tree (`docs/evals/HISTORY.md`, 2026-10-27): cache 0 false hits against legacy's 57,
-  compression 93.8% facts against 34.7%, routing 94.6% pass with 0 critical downgrades.
-- **Deploy pipeline is the open problem.** Three failures were found and fixed this cycle (a
-  test pool shared across runtimes deadlocking `gateway_checks`; the runner's clippy being newer
-  than this machine's; an unset build ARG arriving as `""` and breaking the dashboard image).
-  `scratchpad/ci_gate.sh` now runs both GitLab jobs in GitLab's own images before any push and
-  passes on every pushed commit, yet `78539c3` (pushed 03:03) had not reached the host by 04:30.
-  The pipeline's own status is the missing piece and only the founder can read it.
-- **Live QA:** `docs/qa/2026-10-25-live/` — 443 requests, $0.28. `10-final-report.md` carries the
-  verdict and the before/after; `10-demo-script.md` is the walkthrough with what not to show.
-- **Not in this release:** track H (PII and secret detection hardening, LQ-025) is at round 5 on
-  `track-h`, unreviewed — an enhancement over redaction that already works live, so it waits.
-- **Next:** deploy 2c, run `tools/batch_03_release2.py` (catalogue, reach, cost, cache2,
-  strategy, feedback, compression, routing, claude), record the results, then wave 4 (D1-D3
-  dependability, E1-E3 enterprise, PP3 journeys, L1 README) and F1 final verification.
-- **Founder actions:** FA-019 (key model list), FA-020 (rotate the QA credentials), FA-021
-  (published keys follow-up), FA-022 (git remote tokens), D-020 (named-model behaviour).
+- **Branch:** `claude-overhaul` = `origin/main` = **live in production** (`6b9ffaa`, 2026-10-27
+  05:45). Releases 2a, 2b and 2c are all deployed and verified against the live site.
+- **All three pillars serve live traffic** behind `AEGIS_ROUTING_STRATEGY` (default `v2`;
+  `legacy` is the kill switch and the deploy sets it from `PROD_AEGIS_ROUTING_STRATEGY` —
+  D-021). Live: strategy header and explanation, time-sensitive questions not cached, an
+  ordinary repeat served at $0, `no-store`/`x-aegis-cache: bypass` honoured, catalogue 59/59
+  against the official sheets, only serveable models offered — 9 of 9 checks [444-454].
+- **Live QA:** `docs/qa/2026-10-25-live/` — 454 requests, $0.28. `10-final-report.md` carries
+  the verdict (**ready for the company demo**) and the before/after; `10-demo-script.md` is the
+  walkthrough; `03-defect-register.md` has LQ-001..LQ-050.
+- **Still open:** failed requests missing from the request log (LQ-020, wave 4 D1); the PII
+  detector hardening on `track-h` (LQ-025, round 5, unmerged — structured PII is already
+  redacted everywhere and verified live); Gemini 2.5's 404-versus-410 decision (D-023); the
+  cost header's four decimals above $0.01 (LQ-044); live-provider quality evals (FA-001).
+- **Founder actions:** FA-019 (trim retired models from the key), FA-020 (rotate the QA
+  credentials), FA-021 (published keys follow-up), FA-022 (git remote tokens), D-020 (confirm
+  named-model behaviour).
+- **Next:** wave 4 — D1-D3 dependability, E1-E3 enterprise, PP3 journeys, L1 README and data
+  room — then F1 final verification.
 
 ## How to run things (verified 2026-10-24)
 
@@ -42,6 +38,23 @@ cd apps/web && npm run typecheck && npm run lint && npm run build
 ```
 
 ## Log
+
+### 2026-10-27 — session 2 (cont., release 2c)
+
+- **Release 2c live 05:45** (`6b9ffaa`): routing v2, compression v2 and cache v2 on the request
+  path, plus tool traffic out of the semantic tier. Verified live, 9 of 9 checks.
+- Evals re-run on the merged tree: cache 0 false hits against legacy's 57, compression 93.8%
+  facts against 34.7%, routing 94.6% pass with 0 critical downgrades against 4
+  (`docs/evals/HISTORY.md`).
+- Track R's last three findings were real and fixed before merge: a forced substitution billed
+  as a saving, budget headroom dropped by v2, a named model left without failover. Also A-049:
+  a PDF was estimated as text and could refuse a request on a budget projection.
+- The kill switch is real end to end: compose forwards `AEGIS_ROUTING_STRATEGY` and CI writes it
+  from `PROD_AEGIS_ROUTING_STRATEGY`, so `legacy` needs no code change.
+- `scratchpad/ci_gate.sh` runs both GitLab jobs in GitLab's own images before every push; it
+  encodes the three deploy failures found this cycle. Every gated push has landed.
+- The release watchdog cron was cancelled: nothing left to resume.
+
 
 ### 2026-10-27 — session 2 (cont., night)
 

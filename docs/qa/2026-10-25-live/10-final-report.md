@@ -12,11 +12,11 @@ sheets, and a verdict.
 
 ## Verdict
 
-**READY FOR THE COMPANY DEMO, with the script in `10-demo-script.md` and three things not to
-show.** The claims the product is sold on — correct prices, measured savings, governance that
-holds, and agents that work on any provider — are true on the live site and backed by request
-ids. Two rebuilt internals (compression and the cache policy) are written and reviewed but not
-live, which is why the script avoids very long conversations and repeated questions.
+**READY FOR THE COMPANY DEMO.** Everything the product is sold on is live on
+https://aegis.aitglobalindia.com and backed by request ids: correct prices, measured savings,
+governance that holds, agents that work on any provider, and — since release 2c at 05:45 — all
+three rebuilt internals serving real traffic. The only caveat left for the demo is to avoid the
+four models their own providers retired (FA-019). `10-demo-script.md` is the walkthrough.
 
 ---
 
@@ -44,11 +44,12 @@ live, which is why the script avoids very long conversations and repeated questi
   across every provider and both API surfaces, usage on every stream, room for Claude's
   thinking, a clear `410 model_retired`, gateway-side validation, a cache fingerprint that
   covers images and tool blocks.
-- **Pending deploy** (`78539c3`, pushed 03:03): tool traffic skips the semantic cache
-  (LQ-047). Both GitLab jobs pass on this commit in GitLab's own images (`ci_gate.sh`), and
-  production still answered tool requests from the semantic tier at 04:30, so the commit has
-  not reached the host. The pipeline's own status is the missing piece and only the founder can
-  read it.
+- **Release 2c** (`6b9ffaa`, live 2026-10-27 05:45): routing v2, compression v2 and cache v2 on
+  the live request path behind `AEGIS_ROUTING_STRATEGY` (default `v2`, `legacy` the kill switch
+  the deploy can set from `PROD_AEGIS_ROUTING_STRATEGY` — D-021), and tool traffic out of the
+  semantic tier (LQ-047). Verified live, 9 of 9 checks [444–454]. Two earlier deploys took far
+  longer than the usual 10-15 minutes, which cost the night a few hours of waiting; every push
+  since has been gated with `ci_gate.sh` and landed.
 
 ## Three deploy failures found and fixed
 
@@ -65,16 +66,15 @@ The pipeline had been failing before this work and would have kept failing.
 Each is now pinned by a test or a gate: `scratchpad/ci_gate.sh` runs both GitLab jobs in
 GitLab's own images, with a real Postgres and Redis and a timeout, before any push.
 
-## What is not live, and what it costs you
+## What is still open
 
-| Gap | Effect in a demo | Where it is |
+| Gap | Effect | Status |
 |---|---|---|
-| Compression v2 (LQ-033) | A 30-turn, ~40k-token conversation is truncated and can lose facts planted early, while reporting compression savings | Written and reviewed on `worktree-wf_5f297119-5b2-1`; three open findings being fixed |
-| Cache v2 (LQ-032, LQ-019, LQ-022) | A repeated question can be answered from cache, including a time-sensitive one; no per-request way to bypass | Same branch, stage 2 approved by both reviewers |
-| Routing v2 (LQ-043, complex-prompt downgrades) | The old router can send a hard prompt to a cheap model in `auto`, `balanced` and `speed`, and quality mode can pick a frontier model for a one-liner | Same branch; **not** deployed deliberately: three findings including one where a forced downgrade was still billed as a saving |
-| Failed requests in the log (LQ-020) | A 4xx or 5xx does not appear in the request log or analytics | Open, wave 4 |
-| Gemini 2.5 (LQ-036) | An org with its own Google key still gets Google's 404 rather than our 410 | Decision D-023, founder to confirm |
+| Failed requests in the log (LQ-020) | A 4xx or 5xx does not appear in the request log or analytics, so errors and denials are invisible to a manager | Open, wave 4 (D1) |
+| PII detector hardening (LQ-025) | Free-form passwords, internal URLs, spaced or non-ASCII digits and base64-encoded values are not detected. Structured PII — emails, cards, Aadhaar, PAN, SSN, keys, JWTs — is redacted everywhere and verified live | Written and at review round 5 on `track-h`, not merged |
+| Gemini 2.5 (LQ-036) | An org with its own Google key gets Google's 404 rather than our 410 | Decision D-023, founder to confirm |
 | Cost header precision (LQ-044) | Above $0.01 the header shows four decimals; the stored cost is exact | Open, cosmetic |
+| Live-provider quality evals (FA-001) | Routing quality is measured against a simulated world, not live providers | Needs provider keys for the eval harness |
 
 ## What only you can do
 
