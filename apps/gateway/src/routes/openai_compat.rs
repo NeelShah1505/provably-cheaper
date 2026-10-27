@@ -463,6 +463,29 @@ pub(crate) fn fallback_answered_for_a_named_model(
     used_fallback && decision.reason == RoutingReason::Passthrough
 }
 
+/// The tokens the requested model would have been sent: what actually went out, plus what
+/// compression removed before it did.
+///
+/// Pricing the baseline on these is what makes compression a saving rather than an invisible
+/// one. Audit A-020 used to price the baseline on the delivered tokens, so a request that
+/// compacted 161,705 prompt tokens to 74,317 reported a saving of zero: the customer paid
+/// less, and the record said nothing had been saved. The reasoning was that the removed
+/// tokens are counted by us rather than reported by a provider — but the baseline is a
+/// counterfactual either way. It prices the *served* model's tokens at the *requested*
+/// model's rate, and that model never ran, has its own tokeniser and would have written an
+/// answer of its own length. "Routing is measured, compression is estimated" is a difference
+/// of degree, and routing's figure was always both shown and invoiced (D-024, founder's
+/// call, 2026-10-27).
+///
+/// Used by every path that computes a baseline — legacy, v2 and both streams — so the fee
+/// cannot depend on which pipeline served the request, which it previously did.
+pub(crate) fn baseline_tokens(tokens: &TokenUsage, tokens_saved: u64) -> TokenUsage {
+    TokenUsage {
+        input_tokens: tokens.input_tokens.saturating_add(tokens_saved),
+        ..*tokens
+    }
+}
+
 /// [`savings_for_decision`] for a caller that kept only the decision's flag (a stream's
 /// metering closure).
 pub(crate) fn savings_for(
@@ -1398,18 +1421,9 @@ pub async fn execute_with_headroom(
     // Zero for a model the table cannot price, but logged rather than silent (PQ-006).
     let actual_cost = pricing.metered_cost(&served_model, &tokens);
 
-    // If compression reduced input tokens, baseline what the customer would have paid
-    // without Aegis includes the tokens that were saved by compression.
-    let uncompressed_tokens = if compression.tokens_saved() > 0 {
-        crate::types::TokenUsage {
-            input_tokens: tokens
-                .input_tokens
-                .saturating_add(compression.tokens_saved()),
-            ..tokens
-        }
-    } else {
-        tokens
-    };
+    // The baseline is what the customer would have paid without Aegis, so it includes the
+    // tokens compression removed (`baseline_tokens`, D-024).
+    let uncompressed_tokens = baseline_tokens(&tokens, compression.tokens_saved());
 
     let baseline_cost = pricing
         .anchor_model_for_scoped(
@@ -3880,6 +3894,10 @@ pub(crate) fn serve_openai_stream(
         let actual_cost = state_for_stream
             .pricing()
             .metered_cost(&served_model, &tokens);
+        // Priced on the tokens the requested model would have been sent, compression
+        // included, exactly as the non-streaming paths do (D-024). Pricing it on the
+        // delivered tokens made a compacted stream report no saving at all.
+        let uncompressed = baseline_tokens(&tokens, tokens_saved_by_compression);
         let baseline_cost = state_for_stream
             .pricing()
             .anchor_model_for_scoped(
@@ -3887,11 +3905,15 @@ pub(crate) fn serve_openai_stream(
                 baseline_ceiling,
                 auth_for_stream.allowed_models.as_deref(),
             )
-            .and_then(|m| state_for_stream.pricing().cost_of(&m.model_id, &tokens))
+            .and_then(|m| {
+                state_for_stream
+                    .pricing()
+                    .cost_of(&m.model_id, &uncompressed)
+            })
             .or_else(|| {
                 state_for_stream
                     .pricing()
-                    .cost_of(&requested_model, &tokens)
+                    .cost_of(&requested_model, &uncompressed)
             })
             .unwrap_or_else(|| {
                 tracing::warn!(
@@ -5167,6 +5189,50 @@ fn embedding_input_chars(input: &serde_json::Value) -> u64 {
 
 #[cfg(test)]
 mod tests {
+
+    /// Compression's removed tokens reach the billable saving, not just a header.
+    ///
+    /// Until D-024 the baseline was priced on the tokens the provider actually received, so
+    /// a request compacted from 161,705 prompt tokens to 74,317 recorded `gross_savings` of
+    /// zero: the customer paid less and the record said nothing was saved, which also meant
+    /// no savings share was ever invoiced on compression. The numbers below are that live
+    /// request (`e3272383`, 2026-10-27, gpt-4o-mini at $0.15/Mtok input).
+    #[test]
+    fn d024_compression_tokens_are_priced_into_the_baseline() {
+        let delivered = crate::types::TokenUsage {
+            input_tokens: 74_317,
+            output_tokens: 36,
+            ..Default::default()
+        };
+        let removed = 87_388u64;
+
+        let baseline = baseline_tokens(&delivered, removed);
+        assert_eq!(
+            baseline.input_tokens, 161_705,
+            "the requested model would have been sent the uncompressed prompt"
+        );
+        assert_eq!(
+            baseline.output_tokens, delivered.output_tokens,
+            "compression never touches the answer, only the prompt"
+        );
+
+        // Nothing removed: the baseline is the delivered usage, untouched.
+        let unchanged = baseline_tokens(&delivered, 0);
+        assert_eq!(unchanged.input_tokens, delivered.input_tokens);
+
+        // And the saving that falls out of it is non-zero even when the requested model is
+        // the served one — a passthrough request, where routing explains nothing at all.
+        let rate_per_mtok = MicroCents::new(150_000); // $0.15 per million tokens
+        let cost = |t: &crate::types::TokenUsage| {
+            MicroCents::cost_for_tokens(rate_per_mtok, t.input_tokens)
+        };
+        let savings = savings_for(false, cost(&baseline), cost(&delivered), 0);
+        assert!(
+            savings.gross_savings.as_i64() > 0,
+            "a compacted passthrough request must record a saving; got {}",
+            savings.gross_savings.as_i64()
+        );
+    }
     use super::*;
     use crate::db::repo::KeyContext;
     use crate::providers::mock::{MockBehavior, MockProvider};

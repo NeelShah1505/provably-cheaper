@@ -2327,15 +2327,18 @@ pub async fn execute(
         .iter()
         .fold(answer.output_cost, |sum, a| sum + a.output_cost);
     // The baseline is what one call to the requested model would have cost for the answer
-    // served, priced on the provider-reported tokens. Compression's estimated saving is not
-    // added back (audit A-020): it is reported on its own, as an estimate, and the
-    // savings-share fee is charged on measured savings only.
+    // served — including the prompt tokens compression removed, which the requested model
+    // would have been sent (`baseline_tokens`, D-024). Audit A-020 used to leave them out,
+    // so a request compacted from 161,705 tokens to 74,317 recorded a saving of zero; the
+    // reasoning was that compression is estimated while routing is measured, but this
+    // baseline is counterfactual either way — it prices the served model's tokens at the
+    // requested model's rate, and that model never ran.
     let baseline_cost = baseline(
         &pricing,
         &requested_model,
         ctx.plan_ceiling,
         auth,
-        &answer.tokens,
+        &crate::routes::openai_compat::baseline_tokens(&answer.tokens, fitted.tokens_saved()),
     );
     // A substitution nobody chose claims no savings and carries no fee (LQ-004); the
     // same rule the legacy pipeline applies, through the same helper. A fallback that
@@ -3221,8 +3224,8 @@ pub async fn open_planned(
     // What the compaction saved at the served model's input rate, priced exactly as the
     // non-streaming path does (`execute`). It was hardcoded to 0, so a compacted stream
     // reported no estimate at all and streamed traffic was invisible in the compression
-    // evidence (track R review round 1). An estimate only: it never enters the fee
-    // (A-020).
+    // evidence (track R review round 1). Since D-024 this also reaches the fee, because the
+    // baseline is priced on the tokens the requested model would have been sent.
     let compression_estimate = pricing
         .billing_row(&served.model_id)
         .map(|m| {

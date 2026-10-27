@@ -61,13 +61,10 @@ const REQUEST_LOG_CONTENT_NOTE =
  * tokens that were sent: rate = input_cost / input_tokens, applied to the tokens removed.
  * Zero when there is no input cost to derive a rate from, such as a cache hit.
  *
- * Why the dashboard derives this instead of reading it from the API: the gateway keeps
- * compression out of `gross_savings_mc` on purpose (audit A-020), because the savings-share
- * fee must be invoiced on provider-reported figures and the tokens removed are counted by
- * us. That is the right rule for an invoice and the wrong rule for a dashboard — a customer
- * reading their own log wants to know the money, and a request that turned 161,705 prompt
- * tokens into 74,317 plainly saved some. So the column shows the full economic saving and
- * marks the estimated part; the billable figure underneath is untouched (D-024).
+ * Used only to say how much of the Saved figure compression explains. Since D-024 the
+ * gateway's own `gross_savings_mc` already contains it — the baseline prices the tokens the
+ * requested model would have been sent — so this is a breakdown, never an addition. The API
+ * returns `tokens_saved_by_compression` but not its value in money, hence deriving it.
  */
 function compressionWorth(row: RequestLogRow): number {
   const saved = row.tokens_saved_by_compression ?? 0;
@@ -76,17 +73,14 @@ function compressionWorth(row: RequestLogRow): number {
   return Math.round((inputCost / row.input_tokens) * saved);
 }
 
-/** The Saved cell's hover text, splitting measured from estimated. */
-function savedTitle(row: RequestLogRow, est: number): string {
-  if (est <= 0) {
-    return `${formatUsd(row.gross_savings_mc)} saved against what ${row.requested_model} would have cost for this answer.`;
-  }
-  const measured = row.gross_savings_mc;
+/** The Saved cell's hover text, naming the compression share of it where there is one. */
+function savedTitle(row: RequestLogRow): string {
+  const total = `${formatUsd(row.gross_savings_mc)} saved against what ${row.requested_model} would have cost for this answer`;
+  const est = compressionWorth(row);
+  if (est <= 0) return `${total}.`;
   return (
-    `${formatUsd(measured + est)} saved in total: ${formatUsd(measured)} measured against ` +
-    `what ${row.requested_model} would have cost, plus ${formatUsd(est)} of prompt tokens ` +
-    `removed by compression. The compression part is our own estimate of tokens the ` +
-    `provider never saw, so it is shown here but never invoiced a savings share.`
+    `${total}. About ${formatUsd(est)} of that is prompt tokens removed by compression, ` +
+    `which the requested model would have been sent and charged for.`
   );
 }
 
@@ -112,9 +106,9 @@ function compressionTitle(row: RequestLogRow): string {
   const worth = compressionWorth(row);
   if (worth <= 0) return base;
   return (
-    `${base} Worth about ${formatUsd(worth)} at this model's input rate, included in the ` +
-    `Saved column and marked with an asterisk — shown, but never charged a savings share, ` +
-    `because it is our estimate rather than a provider-reported figure.`
+    `${base} Worth about ${formatUsd(worth)} at this model's input rate, and included in ` +
+    `the Saved column: the model you asked for would have been sent those tokens and ` +
+    `charged for them.`
   );
 }
 
@@ -566,33 +560,27 @@ export default function RequestsPage() {
                   </div>
                 </Td>
                 <Td compact align="right" mono>
-                  {(() => {
-                    // What compression removed is money the customer did not spend, so it
-                    // belongs here beside routing and caching. It is shown, and flagged,
-                    // but it is NOT what the savings share is invoiced on — see
-                    // `compressionWorth` and decision D-024.
-                    const est = compressionWorth(row);
-                    const total = row.gross_savings_mc + est;
-                    if (total <= 0) {
-                      return <span className="text-[var(--color-muted-light)] text-[11px]">-</span>;
-                    }
-                    return (
-                      <div className="flex flex-col items-end leading-none">
-                        <span
-                          className="text-[var(--color-positive)] font-bold text-[11px] whitespace-nowrap"
-                          title={savedTitle(row, est)}
-                        >
-                          {formatUsd(total)}
-                          {est > 0 ? "*" : ""}
+                  {row.gross_savings_mc > 0 ? (
+                    <div className="flex flex-col items-end leading-none">
+                      {/* Since D-024 this figure already includes what compression removed,
+                          because the baseline prices the tokens the requested model would
+                          have been sent. Nothing is added here — doing so would count the
+                          compression saving twice. */}
+                      <span
+                        className="text-[var(--color-positive)] font-bold text-[11px] whitespace-nowrap"
+                        title={savedTitle(row)}
+                      >
+                        {formatUsd(row.gross_savings_mc)}
+                      </span>
+                      {compressionWorth(row) > 0 && (
+                        <span className="text-[9px] text-[var(--color-muted-light)] font-sans whitespace-nowrap mt-0.5">
+                          incl. {formatUsd(compressionWorth(row))} compression
                         </span>
-                        {est > 0 && (
-                          <span className="text-[9px] text-[var(--color-muted-light)] font-sans whitespace-nowrap mt-0.5">
-                            incl. {formatUsd(est)} est.
-                          </span>
-                        )}
-                      </div>
-                    );
-                  })()}
+                      )}
+                    </div>
+                  ) : (
+                    <span className="text-[var(--color-muted-light)] text-[11px]">-</span>
+                  )}
                 </Td>
                 <Td compact align="right" mono muted className="whitespace-nowrap text-[10px]">
                   {formatLatency(row.latency_ms)}

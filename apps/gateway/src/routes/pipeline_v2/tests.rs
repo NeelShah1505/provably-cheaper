@@ -684,11 +684,16 @@ async fn compression_v2_keeps_every_tool_result_with_its_call_when_it_must_compa
         .parse()
         .unwrap();
     assert!(saved > 0);
-    // The estimate is reported on its own and never enters the fee-bearing savings (A-020).
+    // D-024 reversed A-020: a real compaction now enters the fee-bearing savings, priced on
+    // the tokens the requested model would have been sent (the delivered prompt plus what
+    // compression removed). The chars/4 estimate is still reported on its own header.
     assert!(header_of(&response, "x-aegis-compression-savings-estimate").is_some());
-    if let Some(compression) = header_of(&response, "x-aegis-savings-compression") {
-        assert!(is_zero_usd(compression), "{compression}");
-    }
+    let compression =
+        header_of(&response, "x-aegis-savings-compression").expect("x-aegis-savings-compression");
+    assert!(
+        !is_zero_usd(compression),
+        "a real compaction must be invoiced (D-024): {compression}"
+    );
 
     let calls = live.calls();
     let sent = &calls.last().expect("called").1.messages;
@@ -2126,13 +2131,12 @@ async fn a_cache_hit_charges_the_savings_share_fee_on_its_measured_saving() {
     // The billing policy A-038 implies, pinned as a decision rather than left as a
     // consequence of reusing `SavingsBreakdown::compute` (track R review round 3).
     //
-    // WHY the fee applies here while A-020 keeps compression savings out of it: A-020
-    // excludes *estimates*. A compression saving is a chars/4 guess, so a share of it is
-    // a share of an approximation. A cache hit's actual cost is a measured $0 — no
-    // provider call happened — against the same priced baseline a miss would have
-    // carried, so there is nothing approximate to over-bill. See the ASSUMPTION in
-    // docs/evals/results/2026-10-27-r-stage2/README.md; the lead copies it into
-    // docs/decisions.md.
+    // WHY a cache hit is invoiced: its actual cost is a measured $0 — no provider call
+    // happened — against the same priced baseline a miss would have carried, so there is
+    // nothing approximate to over-bill. (D-024 later brought compression into the fee as
+    // well, pricing it on the tokens the requested model would have been sent; A-020's old
+    // estimate-exclusion no longer holds.) See the ASSUMPTION in
+    // docs/evals/results/2026-10-27-r-stage2/README.md and docs/decisions.md D-024.
     let live = Live::new(PriceSheet::Production20261025);
     let (token, _) = live.key("pro"); // savings_share_bp = 2_000 (20%)
     let auth = live.auth(&token);
