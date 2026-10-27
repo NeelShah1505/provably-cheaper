@@ -26,26 +26,40 @@ import { getApiUrl, type ApiErrorBody } from "@/lib/api";
  * page, or the deserialiser's own text).
  */
 
+/**
+ * The conversation the box starts with.
+ *
+ * Chosen to exercise the stages that can run on a short paste: the system prompt carries a
+ * timestamp (the cache-busting scan finds it), and the tool result carries terminal colour
+ * codes, a redrawn progress bar and a pretty-printed JSON payload — the three things the
+ * lossless pass removes. A four-line chat, which is what used to be here, now honestly
+ * reports almost nothing, because compaction only runs on a conversation that will not fit.
+ */
 const EXAMPLE_MESSAGES = [
   {
     role: "system",
     content:
-      "You are a helpful assistant. You help users with coding questions. You are a helpful assistant. You help users with coding questions.",
+      "You are a deployment assistant for Northwind Logistics. Current time: 2026-10-27T04:12:09Z. Request id: 7f3c1a90-2b4e-4d81-9c55-ab1e3f77c201. Always cite the service name.",
   },
-  {
-    role: "user",
-    content: "Can you help me optimize this Python function?",
-  },
+  { role: "user", content: "The checkout service looks unhealthy. Pull the deploy status." },
   {
     role: "assistant",
-    content:
-      "Of course! Please share the function and I'll help you optimize it.",
+    content: null,
+    tool_calls: [
+      {
+        id: "call_1",
+        type: "function",
+        function: { name: "get_deploy_status", arguments: '{"service":"checkout"}' },
+      },
+    ],
   },
   {
-    role: "user",
+    role: "tool",
+    tool_call_id: "call_1",
     content:
-      "def process_data(data):\n    result = []\n    for item in data:\n        if item > 0:\n            result.append(item * 2)\n    return result",
+      "\u001b[1;32m==>\u001b[0m fetching rollout for \u001b[36mcheckout\u001b[0m\n[#     ] 10%\r[##    ] 25%\r[####  ] 60%\r[######] 100%\n{\n    \"service\": \"checkout\",\n    \"revision\": \"checkout-7f9c2d1\",\n    \"replicas\": {\n        \"desired\": 6,\n        \"ready\": 4,\n        \"crashlooping\": 2\n    },\n    \"last_event\": \"readiness probe failed: HTTP 503 on /healthz\",\n    \"since\": \"2026-10-27T03:58:11Z\"\n}",
   },
+  { role: "user", content: "Why are two replicas crashlooping?" },
 ];
 
 /**
@@ -63,7 +77,14 @@ const MODELS = [
   ["google/gemini-3.1-pro-preview", "Gemini 3.1 Pro Preview"],
 ] as const;
 
-/** What the gateway's `POST /api/compression/preview` answers. */
+/**
+ * What the gateway's `POST /api/compression/preview` answers.
+ *
+ * The two stages arrive apart on purpose. Lossless runs on every request Aegis serves;
+ * compaction runs only when the conversation does not fit the model's window. A page that
+ * reported one number could not say which happened, and the honest answer for a conversation
+ * that fits is "nothing was compacted" — see `compression_preview_body` in the gateway.
+ */
 interface CompressionPreview {
   tokens_before: number;
   tokens_after: number;
@@ -74,9 +95,25 @@ interface CompressionPreview {
   cost_saved_mc: number;
   cost_saved_usd: string;
   model: string;
+  /** The model's context window; null when the pricing table has no row for it. */
+  context_window?: number | null;
+  /** Input tokens this model can take once the output allowance and margin are set aside. */
+  input_budget_tokens?: number | null;
+  /** True when the conversation fitted without compaction, so only lossless ran. */
+  fits_window: boolean;
+  stages: {
+    lossless: { applied: boolean; tokens_saved: number; tool_outputs_cleaned: number };
+    compaction: {
+      applied: boolean;
+      tokens_saved: number;
+      turns_compacted: number;
+      state_lines: number;
+      /** Even the minimal request does not fit: compaction refused rather than mangle it. */
+      does_not_fit: boolean;
+    };
+  };
   prompt_before: string;
   prompt_after: string;
-  techniques: Record<string, number>;
   /** `kinds` has one entry per hit: `timestamp` or `uuid` (engine/cache_bust.rs). */
   cache_bust: { detected: boolean; occurrences: number; kinds?: string[] };
 }
@@ -132,12 +169,106 @@ function isPreview(body: unknown): body is CompressionPreview {
     typeof preview.savings_percent === "number" &&
     typeof preview.cost_saved_usd === "string" &&
     typeof preview.model === "string" &&
-    typeof preview.techniques === "object" &&
-    preview.techniques !== null &&
+    typeof preview.fits_window === "boolean" &&
+    typeof preview.stages?.lossless?.tokens_saved === "number" &&
+    typeof preview.stages?.compaction?.tokens_saved === "number" &&
+    typeof preview.stages.compaction.applied === "boolean" &&
     typeof preview.cache_bust?.detected === "boolean" &&
     typeof preview.cache_bust.occurrences === "number"
   );
 }
+
+/**
+ * What Aegis actually does to a prompt, in the order it does it.
+ *
+ * These are the engine's own stages (`engine::compression` and its `lossless` and `state`
+ * modules), not a marketing list: each row names the pass, says what it removes and what it
+ * is forbidden from touching. `stage` ties a row to the live result, so the same list doubles
+ * as the report — a technique that did nothing on your conversation says so.
+ */
+const TECHNIQUES: {
+  id: string;
+  stage: "lossless" | "compaction" | "detect";
+  title: string;
+  what: string;
+  safety: string;
+}[] = [
+  {
+    id: "ansi",
+    stage: "lossless",
+    title: "Terminal escape codes",
+    what:
+      "Colour, bold and cursor-movement sequences in tool output. They cost tokens and carry nothing a model can read.",
+    safety: "Byte-for-byte reversible in meaning; prose, code and indentation are untouched.",
+  },
+  {
+    id: "progress",
+    stage: "lossless",
+    title: "Carriage-return progress bars",
+    what:
+      "A build or download that redraws one line keeps only the segment a terminal would actually show, instead of every frame of it.",
+    safety: "Only the frames a terminal already discarded are dropped.",
+  },
+  {
+    id: "json",
+    stage: "lossless",
+    title: "Insignificant JSON whitespace",
+    what:
+      "Pretty-printed API responses and config files in tool results are minified — whitespace between tokens only.",
+    safety:
+      "Works on bytes, so keys keep their order and numbers their exact spelling. Strings are copied as they are.",
+  },
+  {
+    id: "turns",
+    stage: "compaction",
+    title: "The oldest middle turns",
+    what:
+      "When the conversation will not fit, the oldest turns in the middle are the first to go — never the task, never the recent past.",
+    safety:
+      "System prompts, the first user turn and the latest turn are pinned. A tool call and its results move together, so the request stays one a provider accepts.",
+  },
+  {
+    id: "state",
+    stage: "compaction",
+    title: "A verbatim state block",
+    what:
+      "What the removed turns contained does not vanish: their constraints, decisions, identifiers and figures are quoted into a block that takes their place.",
+    safety:
+      "Extractive, never generated. Every line can be found in your original, so nothing can be invented and no constraint softened. It is added as a user message, never a system one.",
+  },
+  {
+    id: "stride",
+    stage: "compaction",
+    title: "Cache-aligned cuts",
+    what:
+      "How much is removed moves in strides, so the compacted prefix is identical from one turn to the next until the next stride.",
+    safety:
+      "Keeps the provider's own prompt cache matching on compacted conversations, instead of forfeiting the discount every turn.",
+  },
+  {
+    id: "refuse",
+    stage: "compaction",
+    title: "Refuse rather than mangle",
+    what:
+      "If even the task, the state block and the latest turn will not fit, compaction stops and reports it.",
+    safety:
+      "Aegis routes to a model with a larger window instead of silently dropping what matters.",
+  },
+  {
+    id: "cache-bust",
+    stage: "detect",
+    title: "Cache-busting patterns",
+    what:
+      "A timestamp, UUID or nonce in your system prompt is found and reported — it changes every request, so the provider's prefix cache never matches it.",
+    safety: "Detect only. Aegis never edits your system prompt to fix this; it tells you.",
+  },
+];
+
+const STAGE_LABEL: Record<string, string> = {
+  lossless: "Always runs",
+  compaction: "Only to fit the window",
+  detect: "Detect only",
+};
 
 const CACHE_BUST_KINDS: Record<string, [one: string, many: string]> = {
   timestamp: ["a timestamp", "timestamps"],
@@ -216,12 +347,17 @@ export default function CompressPage() {
     }
   }
 
-  const techniquesApplied = result
-    ? Object.values(result.techniques).filter((count) => count > 0).length
-    : 0;
   // The gateway prices an unknown model at 0, which would read as "$0.000000 saved" next
   // to a real token saving. Absent (an older gateway) counts as priced.
   const priced = result?.input_rate_per_mtok_mc !== 0;
+  // Which stages actually did something here. Named, not counted: "2 techniques applied"
+  // told a visitor nothing, while "lossless only, your conversation fits" is the answer.
+  const stagesRun = result
+    ? [
+        result.stages.lossless.applied ? "lossless" : null,
+        result.stages.compaction.applied ? "compaction" : null,
+      ].filter((s): s is string => s !== null)
+    : [];
 
   return (
     <div className="space-y-10 pb-10 text-[var(--color-paper-on-desk)]">
@@ -328,6 +464,68 @@ export default function CompressPage() {
                     <Figure label="After" value={result.tokens_after.toLocaleString()} sub="tokens" />
                   </div>
 
+                  {/* Which stage did the work. This is the part the old page could not say:
+                      it ran a compressor that rewrote everything unconditionally, so a
+                      conversation that already fitted still reported a large saving. */}
+                  <div className="rounded-xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface2)] p-4">
+                    <p className="font-mono text-[11px] font-bold uppercase tracking-[0.2em] text-[var(--color-muted)]">
+                      Where it came from
+                    </p>
+                    <dl className="mt-3 space-y-2.5">
+                      <Stage
+                        label="Lossless"
+                        note="runs on every request"
+                        tokens={result.stages.lossless.tokens_saved}
+                        detail={
+                          result.stages.lossless.tool_outputs_cleaned > 0
+                            ? `${result.stages.lossless.tool_outputs_cleaned} tool output${
+                                result.stages.lossless.tool_outputs_cleaned === 1 ? "" : "s"
+                              } cleaned`
+                            : "nothing to clean in this conversation"
+                        }
+                      />
+                      <Stage
+                        label="Compaction"
+                        note="only when it will not fit"
+                        tokens={result.stages.compaction.tokens_saved}
+                        detail={
+                          result.stages.compaction.does_not_fit
+                            ? "could not be made to fit — Aegis would route to a larger window instead"
+                            : result.stages.compaction.applied
+                              ? `${result.stages.compaction.turns_compacted} turn${
+                                  result.stages.compaction.turns_compacted === 1 ? "" : "s"
+                                } replaced by ${result.stages.compaction.state_lines} quoted line${
+                                  result.stages.compaction.state_lines === 1 ? "" : "s"
+                                }`
+                            : "not needed: this conversation fits"
+                        }
+                      />
+                    </dl>
+                    {/* The honest case, and the common one. Said plainly, because a visitor
+                        who pastes a short conversation and sees a small number deserves to
+                        know that is the right answer rather than a broken one. */}
+                    {result.fits_window && (
+                      <p className="mt-3 border-t border-[var(--color-line)] pt-3 text-xs font-medium leading-relaxed text-[var(--color-muted)]">
+                        This conversation fits {result.model}
+                        {/* Only with a window on file: an unpriced model has none, and the
+                            stand-in the gateway uses would print a 20-digit number. */}
+                        {typeof result.context_window === "number" &&
+                        typeof result.input_budget_tokens === "number"
+                          ? `: ${result.tokens_after.toLocaleString()} of ${result.input_budget_tokens.toLocaleString()} usable input tokens`
+                          : ""}
+                        , so Aegis compacted nothing. For traffic that fits, the cheapest thing
+                        available is the provider&apos;s own prompt cache, and the best thing a
+                        compressor can do is stay out of its way. Paste a longer conversation —
+                        past{" "}
+                        {typeof result.context_window === "number" &&
+                        typeof result.input_budget_tokens === "number"
+                          ? result.input_budget_tokens.toLocaleString()
+                          : "the window"}{" "}
+                        tokens — to see compaction run.
+                      </p>
+                    )}
+                  </div>
+
                   {/* Cost saved: a settled outcome, hence the positive token. With no price on
                       file there is no outcome to state, so the box stays plain paper. */}
                   <div
@@ -359,8 +557,9 @@ export default function CompressPage() {
                       </span>
                       <span>
                         {priced ? "rates · " : ""}
-                        {techniquesApplied} compression technique
-                        {techniquesApplied !== 1 ? "s" : ""} applied
+                        {stagesRun.length === 0
+                          ? "nothing to compress"
+                          : `${stagesRun.join(" + ")} applied`}
                       </span>
                     </p>
                   </div>
@@ -417,6 +616,84 @@ export default function CompressPage() {
         </div>
       </section>
 
+      {/* What we compress: the engine's own stages, in the order it runs them. Its own
+          sheet of paper, so it reads as reference rather than as marketing copy beside
+          the tool. */}
+      <section className="mx-auto max-w-5xl">
+        <div className="rounded-3xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface)] p-5 text-[var(--color-ink)] shadow-[4px_4px_0_var(--shadow-color)] sm:p-8">
+          <h2 className="font-serif text-2xl font-bold tracking-tight text-[var(--color-ink)]">
+            What Aegis compresses
+          </h2>
+          <p className="mt-2 max-w-3xl text-sm font-medium leading-relaxed text-[var(--color-muted)]">
+            Two stages, in this order. The first is lossless and runs on every request. The
+            second runs <em>only</em> when the conversation will not fit the model&apos;s
+            context window — most traffic fits, and for that traffic the best thing a
+            compressor can do is nothing at all, because rewriting a prompt forfeits the
+            provider&apos;s own prefix-cache discount.
+          </p>
+
+          <dl className="mt-6 space-y-3">
+            {TECHNIQUES.map((technique) => {
+              const applied = result
+                ? technique.stage === "detect"
+                  ? result.cache_bust.detected
+                  : technique.stage === "lossless"
+                    ? result.stages.lossless.applied
+                    : result.stages.compaction.applied
+                : null;
+              return (
+                <div
+                  key={technique.id}
+                  className="rounded-xl border-[1.5px] border-[var(--color-ink)] bg-[var(--color-surface2)] p-4"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <dt className="font-bold text-[var(--color-ink)]">{technique.title}</dt>
+                    <span className="rounded-sm border border-[var(--color-line-dark)] bg-[var(--color-surface)] px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider text-[var(--color-muted)]">
+                      {STAGE_LABEL[technique.stage]}
+                    </span>
+                    {/* Once a preview has run, each row says whether it fired on *your*
+                        conversation — the list and the report are the same list. */}
+                    {applied !== null && (
+                      <span
+                        className={`rounded-sm px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider ${
+                          applied
+                            ? "border border-[var(--color-positive)] bg-[var(--color-positive-bg)] text-[var(--color-ink)]"
+                            : "border border-[var(--color-line-dark)] text-[var(--color-muted-light)]"
+                        }`}
+                      >
+                        {applied ? "applied here" : "not needed here"}
+                      </span>
+                    )}
+                  </div>
+                  <dd className="mt-1.5 text-xs font-medium leading-relaxed text-[var(--color-muted)]">
+                    {technique.what}
+                  </dd>
+                  <dd className="mt-1.5 text-xs font-medium leading-relaxed text-[var(--color-ink)]">
+                    <span className="font-bold">Guarantee: </span>
+                    {technique.safety}
+                  </dd>
+                </div>
+              );
+            })}
+          </dl>
+
+          {/* The measured result, with the number that matters to a buyer: not how much was
+              removed, but how much was kept. */}
+          <div className="mt-6 rounded-xl border-[1.5px] border-[var(--color-positive)] bg-[var(--color-positive-bg)] p-4">
+            <p className="text-sm font-bold text-[var(--color-ink)]">
+              Measured: 93.8% of facts kept
+            </p>
+            <p className="mt-1.5 text-xs font-medium leading-relaxed text-[var(--color-muted)]">
+              On our offline eval set, compaction keeps 93.8% of planted facts and every one
+              marked critical. The compressor this replaced kept 34.7%. On a live 161,705-token
+              support conversation compacted to 74,317 tokens — a 54% reduction — every planted
+              ticket number survived into the answer. We publish the method and the history,
+              not just the headline.
+            </p>
+          </div>
+        </div>
+      </section>
+
       {/* Call to action, bare on the desk */}
       <section className="text-center">
         <p className="text-sm font-semibold text-[var(--color-muted-on-desk)]">
@@ -429,6 +706,50 @@ export default function CompressPage() {
           Get started free →
         </Link>
       </section>
+    </div>
+  );
+}
+
+/**
+ * One stage's contribution: what it saved, and what it did to earn it.
+ *
+ * A stage that saved nothing is still shown, greyed, because its absence is information —
+ * "compaction: not needed, this conversation fits" is the answer for most traffic.
+ */
+function Stage({
+  label,
+  note,
+  tokens,
+  detail,
+}: {
+  label: string;
+  note: string;
+  tokens: number;
+  detail: string;
+}) {
+  const ran = tokens > 0;
+  return (
+    <div className="flex items-baseline justify-between gap-3">
+      <dt className="min-w-0">
+        <span
+          className={`text-xs font-bold ${
+            ran ? "text-[var(--color-ink)]" : "text-[var(--color-muted)]"
+          }`}
+        >
+          {label}
+        </span>
+        <span className="ml-1.5 text-[11px] font-medium text-[var(--color-muted)]">{note}</span>
+        <p className="mt-0.5 text-[11px] font-medium leading-relaxed text-[var(--color-muted)]">
+          {detail}
+        </p>
+      </dt>
+      <dd
+        className={`tabular shrink-0 font-mono text-sm font-bold ${
+          ran ? "text-[var(--color-positive)]" : "text-[var(--color-muted-light)]"
+        }`}
+      >
+        {ran ? `-${tokens.toLocaleString()}` : "—"}
+      </dd>
     </div>
   );
 }

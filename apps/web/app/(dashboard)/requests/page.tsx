@@ -383,6 +383,7 @@ export default function RequestsPage() {
               <Th compact className="w-[85px]">Served</Th>
               <Th compact className="w-[75px]">Routing</Th>
               <Th compact align="right" className="w-[75px]">Tokens</Th>
+              <Th compact align="right" className="w-[82px]"><span title="Prompt tokens context compression removed before the request was sent, and what that left. Blank when the conversation already fitted the model's context window: compression only compacts to fit.">Compressed</span></Th>
               <Th compact align="right" className="w-[68px]">Cost</Th>
               <Th compact align="right" className="w-[60px]">Saved</Th>
               <Th compact align="right" className="w-[50px]"><span title="Time to first token (TTFT) for streaming; total latency for non-streaming">Latency</span></Th>
@@ -465,12 +466,29 @@ export default function RequestsPage() {
                         {formatTokens(row.cached_input_tokens)} cached
                       </span>
                     ) : null}
-                    {row.tokens_saved_by_compression && row.tokens_saved_by_compression > 0 ? (
-                      <span className="text-[9px] text-[var(--color-amber)] font-sans font-medium whitespace-nowrap mt-0.5" title={`Compressed from ${(row.input_tokens + row.tokens_saved_by_compression).toLocaleString()} tok`}>
-                        -{formatTokens(row.tokens_saved_by_compression)} saved
-                      </span>
-                    ) : null}
                   </div>
+                </Td>
+                {/* Compression gets its own column rather than a third line under Tokens:
+                    the saving is the pillar's whole claim, and buried as a footnote it read
+                    as a rounding note on the token count. Amber, because it is the one
+                    figure here that says something was changed on the way out. */}
+                <Td compact align="right" mono>
+                  {row.tokens_saved_by_compression && row.tokens_saved_by_compression > 0 ? (
+                    <div className="flex flex-col items-end leading-none">
+                      <span
+                        className="text-[11px] font-bold text-[var(--color-amber)] whitespace-nowrap"
+                        title={`Context compression removed ${row.tokens_saved_by_compression.toLocaleString()} prompt tokens: ${(row.input_tokens + row.tokens_saved_by_compression).toLocaleString()} compacted to ${row.input_tokens.toLocaleString()}.`}
+                      >
+                        -{formatTokens(row.tokens_saved_by_compression)}
+                      </span>
+                      <span className="text-[9px] text-[var(--color-muted-light)] font-sans whitespace-nowrap mt-0.5">
+                        {formatTokens(row.input_tokens + row.tokens_saved_by_compression)} →{" "}
+                        {formatTokens(row.input_tokens)}
+                      </span>
+                    </div>
+                  ) : (
+                    <span className="text-[var(--color-muted-light)] text-[11px]">-</span>
+                  )}
                 </Td>
                 <Td compact align="right" mono>
                   <div className="flex flex-col items-end leading-none">
@@ -501,10 +519,11 @@ export default function RequestsPage() {
               {expandedId === row.request_id && (
                 <tr>
                   {/* Time + optional Project + Member + Requested + Served + Routing +
-                      Tokens + Cost + Saved + Latency + Status. Counted from the header
-                      above so a column added there can't silently desync this row. */}
+                      Tokens + Compressed + Cost + Saved + Latency + Status. Counted from
+                      the header above so a column added there can't silently desync this
+                      row. */}
                   <td
-                    colSpan={teams.length > 0 ? 11 : 10}
+                    colSpan={teams.length > 0 ? 12 : 11}
                     className="border-b border-[var(--color-line)] bg-[var(--color-surface2)] px-4 py-4"
                   >
                     <DecisionTrace

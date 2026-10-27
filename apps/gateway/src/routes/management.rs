@@ -6008,6 +6008,8 @@ mod tests {
 
 #[cfg(test)]
 mod analytics_pool_tests {
+    use super::{compression_preview_body, CompressionPreviewRequest};
+
     /// Handler source, with the test modules cut off.
     ///
     /// Without this, the last handler in the file "extends" into these tests and picks
@@ -6097,6 +6099,170 @@ pub async fn ",
         }
     }
 
+    /// The compression preview must run the engine that serves live traffic.
+    ///
+    /// # Why this reads its own source
+    ///
+    /// Both compressors expose a `compress` function and both return a report with a token
+    /// count, so calling the wrong one produces a preview that looks entirely healthy — a
+    /// plausible before, a plausible after, a large percentage. That is exactly how LQ-051
+    /// shipped: the preview kept calling `engine::compressor` after routing v2 moved every
+    /// served request to `engine::compression`, and the page then advertised 74.98% while
+    /// dropping four of six facts the conversation depended on. There is no response field
+    /// that distinguishes them, so the assertion has to be on the call itself.
+    #[test]
+    fn the_compression_preview_runs_the_v2_engine_not_the_legacy_one() {
+        // The whole file, not `handlers()`: that helper stops at the first `#[cfg(test)]`,
+        // and the preview is defined after this module.
+        let source = include_str!("management.rs");
+        // Anchored on the definition at column zero: searching for the bare name finds this
+        // test's own string literal first, since this module is earlier in the file.
+        let start = source
+            .find("\nfn compression_preview_body(")
+            .expect("compression_preview_body no longer exists — update this test");
+        let body = &source[start..];
+        let end = body
+            .find("\npub async fn ")
+            .map(|offset| &body[..offset])
+            .unwrap_or(body);
+
+        assert!(
+            end.contains("compression::compress("),
+            "the preview must call engine::compression (v2), the engine the request path uses"
+        );
+        assert!(
+            !end.contains("engine::compressor"),
+            "the preview must not call engine::compressor (legacy): it rewrites every prompt \
+             unconditionally and drops facts, so the page would overstate the saving (LQ-051)"
+        );
+        // Both stages are reported apart, because a conversation that fits is compacted by
+        // nothing and a preview that blurs the two cannot say so.
+        for field in ["\"lossless\"", "\"compaction\"", "\"fits_window\""] {
+            assert!(
+                end.contains(field),
+                "the preview must report {field}: a saving the customer cannot attribute to a \
+                 stage is a number they have to take on trust"
+            );
+        }
+    }
+
+    /// A conversation that fits its model's window is compacted by nothing.
+    ///
+    /// This is the property the legacy compressor did not have, and the reason the page it
+    /// fed overstated itself: it rewrote every prompt, so a short chat still reported a
+    /// large saving. The preview must now report `fits_window`, leave `compaction.applied`
+    /// false, and attribute whatever it did save to the lossless pass alone.
+    #[test]
+    fn a_conversation_that_fits_reports_no_compaction() {
+        let state = crate::AppState::for_tests();
+        let request = CompressionPreviewRequest {
+            messages: vec![
+                crate::types::Message::text(crate::types::Role::User, "What is 2 + 2?"),
+                crate::types::Message::text(crate::types::Role::Assistant, "Four."),
+            ],
+            model: Some("openai/gpt-4o-mini".to_string()),
+            max_tokens: Some(256),
+        };
+
+        let body = compression_preview_body(&state, &request);
+
+        assert_eq!(
+            body["fits_window"], true,
+            "a two-message chat fits every model's window: {body}"
+        );
+        assert_eq!(
+            body["stages"]["compaction"]["applied"], false,
+            "nothing may be compacted when the conversation fits: {body}"
+        );
+        assert_eq!(body["stages"]["compaction"]["turns_compacted"], 0);
+        assert_eq!(
+            body["stages"]["compaction"]["tokens_saved"], 0,
+            "a saving attributed to compaction that did not run is the LQ-051 bug: {body}"
+        );
+        assert_eq!(
+            body["tokens_saved"], body["stages"]["lossless"]["tokens_saved"],
+            "with no compaction the whole saving is the lossless one: {body}"
+        );
+    }
+
+    /// A conversation past the window is compacted, and says by how much and into what.
+    #[test]
+    fn a_conversation_past_the_window_is_compacted_and_says_so() {
+        let state = crate::AppState::for_tests();
+        // gpt-4o-mini's window is 128k. Each message below is ~1k tokens, so 90 turns
+        // (180 messages) clears it with room to spare — 60 turns came to 120,165, under
+        // the budget, and the engine correctly did nothing. Each turn carries an identifier
+        // the state block should quote.
+        let filler =
+            "Diagnostics for the overnight run, with timings and queue depths. ".repeat(60);
+        let mut messages = vec![crate::types::Message::text(
+            crate::types::Role::System,
+            "You are a support engineer. Always cite ticket numbers.",
+        )];
+        for turn in 0..90 {
+            messages.push(crate::types::Message::text(
+                crate::types::Role::User,
+                format!(
+                    "Round {turn} on TKT-{} must not regress. {filler}",
+                    4400 + turn
+                ),
+            ));
+            messages.push(crate::types::Message::text(
+                crate::types::Role::Assistant,
+                format!("Noted on TKT-{}. {filler}", 4400 + turn),
+            ));
+        }
+        let request = CompressionPreviewRequest {
+            messages,
+            model: Some("openai/gpt-4o-mini".to_string()),
+            max_tokens: Some(1_024),
+        };
+
+        let body = compression_preview_body(&state, &request);
+
+        assert_eq!(
+            body["fits_window"], false,
+            "this conversation is well past 128k tokens: {}",
+            body["tokens_before"]
+        );
+        assert_eq!(
+            body["stages"]["compaction"]["applied"], true,
+            "compaction must run when the conversation does not fit"
+        );
+        assert!(
+            body["stages"]["compaction"]["turns_compacted"]
+                .as_u64()
+                .is_some_and(|turns| turns > 0),
+            "compaction that applied must say how many turns it replaced"
+        );
+        assert!(
+            body["stages"]["compaction"]["state_lines"]
+                .as_u64()
+                .is_some_and(|lines| lines > 0),
+            "removed turns must leave a state block behind, or facts are simply gone"
+        );
+        let before = body["tokens_before"].as_u64().expect("tokens_before");
+        let after = body["tokens_after"].as_u64().expect("tokens_after");
+        assert!(after < before, "compaction must reduce the prompt");
+        assert_eq!(
+            body["tokens_saved"].as_u64(),
+            Some(before - after),
+            "the saving must be the difference it reports, not a separate number"
+        );
+        // The stages must add up to the total, or the attribution is decorative.
+        let lossless = body["stages"]["lossless"]["tokens_saved"]
+            .as_u64()
+            .expect("lossless saving");
+        let compaction = body["stages"]["compaction"]["tokens_saved"]
+            .as_u64()
+            .expect("compaction saving");
+        assert_eq!(
+            lossless + compaction,
+            before - after,
+            "lossless + compaction must equal the total saving: {body}"
+        );
+    }
+
     /// The scan must actually find handlers, or both tests above pass vacuously.
     #[test]
     fn the_source_scan_finds_real_handler_bodies() {
@@ -6106,103 +6272,172 @@ pub async fn ",
     }
 }
 
+/// Everything the compression preview reports, shared by the authenticated and the public
+/// handler so the two can never drift apart.
+///
+/// Runs the **same** compressor the live request path runs: `engine::compression`, the v2
+/// engine. It used to run `engine::compressor`, the legacy one, which no served request has
+/// touched since routing v2 shipped. Legacy rewrote every prompt unconditionally, so this
+/// page advertised a large saving and then dropped the facts the conversation depended on —
+/// measured on 2026-10-27: 74.98% "saved" and four of six planted ticket numbers gone
+/// (LQ-051). A preview that does not run the shipping engine is worse than no preview.
+///
+/// Two passes run, because the stages answer different questions and a customer is entitled
+/// to see them apart:
+///
+/// * **Lossless** (`Mode::Lossless`) runs on every request Aegis serves, fit or not. It is
+///   byte-stable per message, so the provider's own prefix cache still matches.
+/// * **Compaction** (`Mode::Fit`) runs *only* when the conversation does not fit the window.
+///   Its saving is the difference between the two passes.
+///
+/// When the conversation fits, `compaction.applied` is false and the lossless saving is the
+/// whole saving. That is the honest answer and the page says so rather than inventing a
+/// number: staying out of the way of traffic that fits is the engine's second principle, and
+/// for that traffic the cheapest thing available is the provider's prompt cache.
+fn compression_preview_body(
+    state: &AppState,
+    request: &CompressionPreviewRequest,
+) -> serde_json::Value {
+    use crate::engine::compression;
+
+    let model = request
+        .model
+        .clone()
+        .unwrap_or_else(|| "openai/gpt-4o".to_string());
+
+    let normalized = crate::types::NormalizedRequest {
+        messages: request.messages.clone(),
+        max_tokens: request.max_tokens,
+        ..crate::types::NormalizedRequest::simple(&model, "")
+    };
+
+    // Scanned before compression, on the prompt as the caller actually sent it —
+    // detect-only, see `crate::engine::cache_bust`.
+    let cache_bust_report = crate::engine::cache_bust::scan(&normalized.system_text());
+
+    let pricing = state.pricing();
+    let priced = pricing.get(&model);
+    // The window the saving is computed against is the real one for this model, exactly as
+    // the request path would use it. Without a pricing row there is no window on file, and
+    // `u64::MAX` is the honest stand-in: everything fits, so only the lossless pass runs.
+    let context_window = priced.map(|m| u64::from(m.context_window));
+    let window = context_window.unwrap_or(u64::MAX);
+    let input_budget = compression::input_budget(window, normalized.max_tokens);
+
+    let before_text = normalized.all_text();
+
+    // Pass 1: lossless only — what every request gets.
+    let lossless_config = compression::Config {
+        mode: compression::Mode::Lossless,
+        ..compression::Config::default()
+    };
+    let (_, lossless_report) = compression::compress(&normalized, window, &lossless_config);
+
+    // Pass 2: the default — lossless, plus compaction if and only if it does not fit.
+    let (compacted, report) =
+        compression::compress(&normalized, window, &compression::Config::default());
+    let after_text = compacted.all_text();
+
+    let tokens_before = report.tokens_before;
+    let tokens_after = report.tokens_after;
+    let tokens_saved = tokens_before.saturating_sub(tokens_after);
+    let lossless_saved = lossless_report
+        .tokens_before
+        .saturating_sub(lossless_report.tokens_after);
+    // Compaction's own contribution: what the full pass saved beyond the lossless pass.
+    let compaction_saved = tokens_saved.saturating_sub(lossless_saved);
+    let compaction_applied = report.turns_compacted > 0;
+    let fits_window = input_budget.is_some_and(|budget| lossless_report.tokens_after <= budget);
+
+    let savings_percent = if tokens_before == 0 {
+        0.0
+    } else {
+        (tokens_saved as f64 / tokens_before as f64) * 100.0
+    };
+
+    // Priced at the input rate: compression only ever removes prompt tokens, never output
+    // ones, so charging the saving at the output rate would overstate it.
+    let (input_rate_mc, cost_saved_mc) = match priced {
+        Some(m) => (
+            m.input_per_mtok.as_i64(),
+            (m.input_per_mtok
+                .as_i64()
+                .saturating_mul(tokens_saved as i64))
+                / 1_000_000,
+        ),
+        None => (0, 0),
+    };
+
+    serde_json::json!({
+        "model": model,
+        "context_window": context_window,
+        // The input tokens this model can actually take once the output allowance and the
+        // engine's safety margin are set aside: the number compaction is decided against.
+        "input_budget_tokens": input_budget,
+        "tokens_before": tokens_before,
+        "tokens_after": tokens_after,
+        "tokens_saved": tokens_saved,
+        "savings_percent": (savings_percent * 100.0).round() / 100.0,
+        // Did the conversation fit before compaction? When true, nothing was compacted and
+        // the whole saving is lossless — the page must not imply otherwise.
+        "fits_window": fits_window,
+        "stages": {
+            "lossless": {
+                "applied": lossless_saved > 0,
+                "tokens_saved": lossless_saved,
+                "tool_outputs_cleaned": lossless_report.lossless_rewrites,
+            },
+            "compaction": {
+                "applied": compaction_applied,
+                "tokens_saved": compaction_saved,
+                "turns_compacted": report.turns_compacted,
+                "state_lines": report.state_lines,
+                // Even the minimal request (system, first turn, state block, latest turn)
+                // does not fit: compaction refused rather than mangle it, and the request
+                // path would route to a larger window instead.
+                "does_not_fit": report.does_not_fit,
+            },
+        },
+        // Micro-cents, and the dollar figure alongside it so a demo does not have to do
+        // arithmetic on a projector.
+        "input_rate_per_mtok_mc": input_rate_mc,
+        "cost_saved_mc": cost_saved_mc,
+        "cost_saved_usd": format!("{:.6}", cost_saved_mc as f64 / 1_000_000.0),
+        // The prompt as the provider would have received it, before and after. Returned so a
+        // demo can show the actual diff rather than asking the audience to trust a number.
+        "prompt_before": before_text,
+        "prompt_after": after_text,
+        "messages_after": compacted.messages,
+        // Detect-only: does this system prompt carry a timestamp, UUID, request id or nonce
+        // that would bust the provider's own prefix cache on every single turn?
+        "cache_bust": {
+            "detected": cache_bust_report.detected(),
+            "occurrences": cache_bust_report.count(),
+            "kinds": cache_bust_report.hits.iter().map(|h| h.kind).collect::<Vec<_>>(),
+        },
+    })
+}
+
 /// `POST /api/compression/preview`
 ///
-/// Run the compressor over a prompt and report exactly what it would save — without
-/// calling a provider, spending anything, or recording usage.
+/// Run the compressor over a prompt and report exactly what it would save — without calling
+/// a provider, spending anything, or recording usage.
 ///
-/// This exists for demonstration and for tuning. "We compress your context" is an
-/// assertion; a before/after token count with the money attached is evidence, and the
-/// only honest way to show it is to run the real compressor, not a mock of it. The same
-/// `compressor::compress` the live pipeline calls at stage [6c] runs here, on the caller's
-/// own prompt, so the number shown is the number they would actually get.
-///
-/// Costs are priced at the named model's real input rate from the live pricing table, so
-/// the saving is denominated in the currency the customer is billed in rather than in
-/// tokens they then have to convert themselves.
+/// This exists for demonstration and for tuning. "We compress your context" is an assertion;
+/// a before/after token count with the money attached is evidence, and the only honest way to
+/// show it is to run the real compressor on the caller's own prompt. See
+/// [`compression_preview_body`] for what that means in practice.
 pub async fn compression_preview(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(request): Json<CompressionPreviewRequest>,
 ) -> Response {
-    match async {
-        require_reader(&state, &headers).await?;
-
-        let model = request
-            .model
-            .clone()
-            .unwrap_or_else(|| "openai/gpt-4o".to_string());
-
-        let mut normalized = crate::types::NormalizedRequest {
-            messages: request.messages.clone(),
-            ..crate::types::NormalizedRequest::simple(&model, "")
-        };
-
-        let before_text = normalized.all_text();
-        // Scanned before compression, on the prompt as the caller actually sent it —
-        // technique #7 (detect-only): see `crate::engine::cache_bust`.
-        let cache_bust_report = crate::engine::cache_bust::scan(&normalized.system_text());
-        let result = crate::engine::compressor::compress(
-            &mut normalized,
-            &crate::engine::compressor::CompressorConfig::default(),
-        );
-        let after_text = normalized.all_text();
-
-        // Priced at the input rate: compression only ever removes prompt tokens, never
-        // output ones, so charging the saving at the output rate would overstate it.
-        let pricing = state.pricing();
-        let (input_rate_mc, cost_saved_mc) = match pricing.get(&model) {
-            Some(m) => (
-                m.input_per_mtok.as_i64(),
-                (m.input_per_mtok.as_i64().saturating_mul(result.tokens_saved() as i64)) / 1_000_000,
-            ),
-            None => (0, 0),
-        };
-
-        Ok::<Response, AegisError>(
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "model": model,
-                    "tokens_before": result.tokens_before,
-                    "tokens_after": result.tokens_after,
-                    "tokens_saved": result.tokens_saved(),
-                    "savings_percent": (result.savings_percent() * 100.0).round() / 100.0,
-                    // Micro-cents, and the dollar figure alongside it so a demo does not
-                    // have to do arithmetic on a projector.
-                    "input_rate_per_mtok_mc": input_rate_mc,
-                    "cost_saved_mc": cost_saved_mc,
-                    "cost_saved_usd": format!("{:.6}", cost_saved_mc as f64 / 1_000_000.0),
-                    "techniques": {
-                        "duplicate_system_messages_removed": result.duplicate_system_messages_removed,
-                        "json_blocks_minified": result.json_blocks_minified,
-                        "duplicate_blocks_referenced": result.duplicate_blocks_referenced,
-                        "stale_tool_results_trimmed": result.stale_tool_results_trimmed,
-                        "whitespace_chars_removed": result.whitespace_chars_removed,
-                        "messages_truncated": result.messages_truncated,
-                    },
-                    // The prompt as the provider would have received it, before and after.
-                    // Returned so a demo can show the actual diff rather than asking the
-                    // audience to trust a number.
-                    "prompt_before": before_text,
-                    "prompt_after": after_text,
-                    "messages_after": normalized.messages,
-                    // Detect-only (technique #7): does this system prompt contain a
-                    // timestamp, UUID, request id, or nonce that would bust the provider's
-                    // own prefix cache on every single turn? See `engine::cache_bust`.
-                    "cache_bust": {
-                        "detected": cache_bust_report.detected(),
-                        "occurrences": cache_bust_report.count(),
-                        "kinds": cache_bust_report.hits.iter().map(|h| h.kind).collect::<Vec<_>>(),
-                    },
-                })),
-            )
-                .into_response(),
+    match require_reader(&state, &headers).await {
+        Ok(_) => (
+            StatusCode::OK,
+            Json(compression_preview_body(&state, &request)),
         )
-    }
-    .await
-    {
-        Ok(response) => response,
+            .into_response(),
         Err(e) => e.into_response(),
     }
 }
@@ -6211,9 +6446,15 @@ pub async fn compression_preview(
 #[derive(Debug, Deserialize)]
 pub struct CompressionPreviewRequest {
     pub messages: Vec<crate::types::Message>,
-    /// Model whose input rate prices the saving. Defaults to `openai/gpt-4o`.
+    /// Model whose window decides compaction and whose input rate prices the saving.
+    /// Defaults to `openai/gpt-4o`.
     #[serde(default)]
     pub model: Option<String>,
+    /// Output allowance to reserve, as a request would send it. It is subtracted from the
+    /// window before compaction is decided, so passing it makes the preview match what that
+    /// request would actually get.
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
 }
 
 /// `POST /api/compression/preview` — **public, no authentication required.**
@@ -6226,64 +6467,9 @@ pub async fn compression_preview_public(
     State(state): State<AppState>,
     Json(request): Json<CompressionPreviewRequest>,
 ) -> Response {
-    let model = request
-        .model
-        .clone()
-        .unwrap_or_else(|| "openai/gpt-4o".to_string());
-
-    let mut normalized = crate::types::NormalizedRequest {
-        messages: request.messages.clone(),
-        ..crate::types::NormalizedRequest::simple(&model, "")
-    };
-
-    let before_text = normalized.all_text();
-    let cache_bust_report = crate::engine::cache_bust::scan(&normalized.system_text());
-    let result = crate::engine::compressor::compress(
-        &mut normalized,
-        &crate::engine::compressor::CompressorConfig::default(),
-    );
-    let after_text = normalized.all_text();
-
-    let pricing = state.pricing();
-    let (input_rate_mc, cost_saved_mc) = match pricing.get(&model) {
-        Some(m) => (
-            m.input_per_mtok.as_i64(),
-            (m.input_per_mtok
-                .as_i64()
-                .saturating_mul(result.tokens_saved() as i64))
-                / 1_000_000,
-        ),
-        None => (0, 0),
-    };
-
     (
         StatusCode::OK,
-        Json(serde_json::json!({
-            "model": model,
-            "tokens_before": result.tokens_before,
-            "tokens_after": result.tokens_after,
-            "tokens_saved": result.tokens_saved(),
-            "savings_percent": (result.savings_percent() * 100.0).round() / 100.0,
-            "input_rate_per_mtok_mc": input_rate_mc,
-            "cost_saved_mc": cost_saved_mc,
-            "cost_saved_usd": format!("{:.6}", cost_saved_mc as f64 / 1_000_000.0),
-            "techniques": {
-                "duplicate_system_messages_removed": result.duplicate_system_messages_removed,
-                "json_blocks_minified": result.json_blocks_minified,
-                "duplicate_blocks_referenced": result.duplicate_blocks_referenced,
-                "stale_tool_results_trimmed": result.stale_tool_results_trimmed,
-                "whitespace_chars_removed": result.whitespace_chars_removed,
-                "messages_truncated": result.messages_truncated,
-            },
-            "prompt_before": before_text,
-            "prompt_after": after_text,
-            "messages_after": normalized.messages,
-            "cache_bust": {
-                "detected": cache_bust_report.detected(),
-                "occurrences": cache_bust_report.count(),
-                "kinds": cache_bust_report.hits.iter().map(|h| h.kind).collect::<Vec<_>>(),
-            },
-        })),
+        Json(compression_preview_body(&state, &request)),
     )
         .into_response()
 }

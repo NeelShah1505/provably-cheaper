@@ -41,37 +41,56 @@ const TABS: { id: Tab; label: string }[] = [
   { id: "setup", label: "Connect a client" },
 ];
 
-/** Wire values from `RoutingHint::parse` (types.rs); `cheap` is accepted for economy. */
-const MODES: { id: string; summary: string; detail: string }[] = [
+/**
+ * Wire values from `RoutingHint::parse` (types.rs); `cheap` is accepted for economy.
+ *
+ * `margin` is the mode's own tolerance from `Objective::preset` (engine/routing/planner.rs):
+ * the predicted-acceptance drop it will accept against the reference model. It is quoted
+ * because it is the only number that explains why two modes choose differently on the same
+ * prompt, and it is the one the request's own trace prints as its bar.
+ */
+const MODES: { id: string; summary: string; margin: string | null; detail: string }[] = [
   {
     id: "auto",
     summary: "Default",
+    margin: "same as balanced",
     detail:
       "Used when nothing else is set. Behaves like balanced. When the model field itself is \"auto\", the comparison is against the strongest capable model instead of a named one.",
   },
   {
     id: "passthrough",
     summary: "Exactly the model you asked for",
+    margin: "none",
     detail:
       "No substitution at all, even over an organisation policy. Metering, budgets and the request log still apply.",
   },
   {
     id: "quality",
     summary: "Substitutes the least",
+    margin: "0.5%",
     detail:
       "Moves to a cheaper model only where its predicted quality is essentially the same as the requested model's. For customer-facing output.",
   },
   {
     id: "balanced",
     summary: "The default trade-off",
+    margin: "2%",
     detail:
       "Accepts a small predicted quality margin in exchange for a cheaper model.",
   },
   {
     id: "economy",
     summary: "Saves the most",
+    margin: "8%",
     detail:
       "Accepts a wider margin. For internal tools, batch jobs and other low-stakes traffic. \"cheap\" is accepted as the same mode.",
+  },
+  {
+    id: "speed",
+    summary: "Fastest acceptable model",
+    margin: "3%",
+    detail:
+      "Takes the lowest-latency model among those that clear the bar, rather than the cheapest. Available as a model value only — as a routing-hint header it is not recognised and falls back to auto.",
   },
 ];
 
@@ -256,6 +275,11 @@ export function SmartRoutingGuideModal({
                       <span className="font-mono text-sm font-bold text-[var(--color-ink)]">{mode.id}</span>
                       <span className="text-[11px] font-bold text-[var(--color-muted)]">{mode.summary}</span>
                     </div>
+                    {mode.margin && (
+                      <div className="mt-1 font-mono text-[10px] text-[var(--color-muted-light)]">
+                        quality margin accepted: {mode.margin}
+                      </div>
+                    )}
                     <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--color-muted)]">
                       {mode.detail}
                     </p>
@@ -273,12 +297,16 @@ export function SmartRoutingGuideModal({
                   body: "The task type, an estimate of how hard it is (with that estimate's own error), what it needs (tools, images, context length) and whether it looks critical.",
                 },
                 {
-                  title: "Predict each capable model",
-                  body: "For every model the organisation's keys can reach, the chance it answers acceptably. Then the cheapest one within the mode's margin of the requested model is chosen. A named model is never replaced by one far below it, whatever the estimate says.",
+                  title: "Predict each capable model, then clear the bar",
+                  body: "For every model the organisation's keys can reach, the chance it answers acceptably. The mode's margin sets a bar; the cheapest model whose prediction clears it is chosen. So the mode does not pick a model — it picks a bar. A named model is never replaced by one far below it, whatever the estimate says.",
                 },
                 {
                   title: "Treat critical requests as hard",
                   body: "Requests with medical, legal, financial, security or incident language, or that a policy marks critical, are planned as hard and are not sent to a cheaper first attempt.",
+                },
+                {
+                  title: "Fit it to the context window",
+                  body: "Lossless cleanup of tool output runs on every request. If the conversation still will not fit the chosen model's window, Aegis prefers a model with a larger window over compacting it; only when none is available are the oldest middle turns replaced by a block of lines quoted verbatim from them. The task, the first turn and the latest turn are never removed.",
                 },
                 {
                   title: "Check the answer",
