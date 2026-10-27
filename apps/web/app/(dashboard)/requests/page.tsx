@@ -55,6 +55,42 @@ const REQUEST_LOG_CONTENT_NOTE =
  * leaving people to wonder whether we simply have not built it yet.
  */
 /**
+ * What the tokens compression removed were worth, in micro-cents.
+ *
+ * Derived from this row's own input cost, so it is priced exactly as the gateway priced the
+ * tokens that were sent: rate = input_cost / input_tokens, applied to the tokens removed.
+ * Zero when there is no input cost to derive a rate from, such as a cache hit.
+ *
+ * Why the dashboard derives this instead of reading it from the API: the gateway keeps
+ * compression out of `gross_savings_mc` on purpose (audit A-020), because the savings-share
+ * fee must be invoiced on provider-reported figures and the tokens removed are counted by
+ * us. That is the right rule for an invoice and the wrong rule for a dashboard — a customer
+ * reading their own log wants to know the money, and a request that turned 161,705 prompt
+ * tokens into 74,317 plainly saved some. So the column shows the full economic saving and
+ * marks the estimated part; the billable figure underneath is untouched (D-024).
+ */
+function compressionWorth(row: RequestLogRow): number {
+  const saved = row.tokens_saved_by_compression ?? 0;
+  const inputCost = row.input_cost_mc ?? 0;
+  if (saved <= 0 || inputCost <= 0 || row.input_tokens <= 0) return 0;
+  return Math.round((inputCost / row.input_tokens) * saved);
+}
+
+/** The Saved cell's hover text, splitting measured from estimated. */
+function savedTitle(row: RequestLogRow, est: number): string {
+  if (est <= 0) {
+    return `${formatUsd(row.gross_savings_mc)} saved against what ${row.requested_model} would have cost for this answer.`;
+  }
+  const measured = row.gross_savings_mc;
+  return (
+    `${formatUsd(measured + est)} saved in total: ${formatUsd(measured)} measured against ` +
+    `what ${row.requested_model} would have cost, plus ${formatUsd(est)} of prompt tokens ` +
+    `removed by compression. The compression part is our own estimate of tokens the ` +
+    `provider never saw, so it is shown here but never invoiced a savings share.`
+  );
+}
+
+/**
  * What the Compressed cell says on hover, including what the removed tokens were worth.
  *
  * The money matters here because the Saved column deliberately reads `-` on a row like
@@ -73,13 +109,12 @@ function compressionTitle(row: RequestLogRow): string {
   const base =
     `Context compression removed ${saved.toLocaleString()} prompt tokens: ` +
     `${before.toLocaleString()} compacted to ${row.input_tokens.toLocaleString()}.`;
-  const inputCost = row.input_cost_mc ?? 0;
-  if (inputCost <= 0 || row.input_tokens <= 0) return base;
-  const worth = Math.round((inputCost / row.input_tokens) * saved);
+  const worth = compressionWorth(row);
+  if (worth <= 0) return base;
   return (
-    `${base} Worth about ${formatUsd(worth)} at this model's input rate — reported ` +
-    `separately, and never charged a savings share, because it is our estimate rather ` +
-    `than a provider-reported figure.`
+    `${base} Worth about ${formatUsd(worth)} at this model's input rate, included in the ` +
+    `Saved column and marked with an asterisk — shown, but never charged a savings share, ` +
+    `because it is our estimate rather than a provider-reported figure.`
   );
 }
 
@@ -531,13 +566,33 @@ export default function RequestsPage() {
                   </div>
                 </Td>
                 <Td compact align="right" mono>
-                  {row.gross_savings_mc > 0 ? (
-                    <span className="text-[var(--color-positive)] font-bold text-[11px] whitespace-nowrap">
-                      {formatUsd(row.gross_savings_mc)}
-                    </span>
-                  ) : (
-                    <span className="text-[var(--color-muted-light)] text-[11px]">-</span>
-                  )}
+                  {(() => {
+                    // What compression removed is money the customer did not spend, so it
+                    // belongs here beside routing and caching. It is shown, and flagged,
+                    // but it is NOT what the savings share is invoiced on — see
+                    // `compressionWorth` and decision D-024.
+                    const est = compressionWorth(row);
+                    const total = row.gross_savings_mc + est;
+                    if (total <= 0) {
+                      return <span className="text-[var(--color-muted-light)] text-[11px]">-</span>;
+                    }
+                    return (
+                      <div className="flex flex-col items-end leading-none">
+                        <span
+                          className="text-[var(--color-positive)] font-bold text-[11px] whitespace-nowrap"
+                          title={savedTitle(row, est)}
+                        >
+                          {formatUsd(total)}
+                          {est > 0 ? "*" : ""}
+                        </span>
+                        {est > 0 && (
+                          <span className="text-[9px] text-[var(--color-muted-light)] font-sans whitespace-nowrap mt-0.5">
+                            incl. {formatUsd(est)} est.
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </Td>
                 <Td compact align="right" mono muted className="whitespace-nowrap text-[10px]">
                   {formatLatency(row.latency_ms)}

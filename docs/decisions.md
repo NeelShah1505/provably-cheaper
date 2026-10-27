@@ -231,3 +231,43 @@ explanation says so. Plan-ceiling and allow-list substitutions are the organisat
 configuration and keep the usual attribution, as do runtime fallbacks after a provider error.
 **Founder to confirm**, or to choose the alternative: keep the requested model's baseline and
 charge the share as before.
+
+## D-024 — Compression savings are shown in full, invoiced in part (ASSUMPTION)
+
+**Context.** Audit A-020 keeps compression out of `gross_savings_mc`, on the grounds that the
+tokens it removes are counted by Aegis rather than reported by a provider, and the
+savings-share fee must rest on measured figures. The consequence on screen: a request that
+compacted 161,705 prompt tokens to 74,317 showed `-87.4k` under Compressed and `-` under
+Saved, which reads as a bug.
+
+**The rationale is weaker than it looks.** Routing's baseline is counterfactual too: v2's
+`baseline()` prices the *served* model's provider-reported tokens at the *requested* model's
+rate (`pipeline_v2::baseline`). The requested model never ran, has a different tokeniser and
+would have produced a different answer length. So "routing is measured, compression is
+estimated" is a difference of degree, not of kind — and routing's figure is both displayed
+and invoiced.
+
+**Decision.** Separate the two questions the number answers.
+
+- **Displayed saving** (Request Logs' Saved column) = measured savings + the tokens
+  compression removed, priced at the row's own input rate. Marked with an asterisk and a
+  sub-line naming the estimated part, with the split on hover. A customer reading their own
+  log is asking what they did not spend, and compression plainly belongs in that answer.
+- **Invoiced saving** (`gross_savings_mc`, and therefore the savings share) is **unchanged**:
+  measured only. Nobody is billed a percentage of our own estimate.
+
+Implemented in the dashboard (`compressionWorth`, `savedTitle`), not in the gateway, so no
+stored figure and no invoice changes. The gateway keeps reporting the estimate separately in
+`x-aegis-compression-savings-estimate` and `compression_savings_mc`.
+
+**ASSUMPTION, for the founder.** The alternative is to fold compression into
+`gross_savings_mc` and invoice on it, which is defensible given routing is already
+counterfactual, and would raise revenue on compression-heavy traffic. That is a pricing
+decision with money attached, so it is not taken here. If you want it, it is a change to
+`SavingsComponents::compute` and `pipeline_v2`'s baseline, plus a line in the contract about
+how the compression baseline is estimated.
+
+**Open inconsistency to resolve either way.** The legacy pipeline *does* add compression
+tokens back into the baseline (`openai_compat.rs`, "baseline ... includes the tokens that
+were saved by compression") while v2 does not. v2 is live, so the conservative behaviour
+ships, but the two paths disagree and should not.

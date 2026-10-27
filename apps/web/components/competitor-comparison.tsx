@@ -589,6 +589,58 @@ export const PRODUCTS: Product[] = [
   },
 ];
 
+/**
+ * The claims that survived checking every other product in the table.
+ *
+ * Each names how far the nearest competitor got, because "only we do this" is worth
+ * nothing to a buyer who already suspects it is marketing — and because naming the
+ * runner-up is what proves the list came from reading their docs rather than ours.
+ */
+const ONLY_AEGIS: { title: string; body: string; closest: string }[] = [
+  {
+    title: "A per-request receipt against the model you asked for",
+    body:
+      "Every response carries what it cost and what the model you requested would have cost for the same answer. That difference is the number the savings share is invoiced on, so the bill can be audited one request at a time.",
+    closest:
+      "TrueFoundry measures a per-request saving, but against its own configured complex-tier model rather than the one the caller asked for, and only as a telemetry attribute rather than something returned to the caller. Vercel returns a market rate for the same inference, not a different model. Everyone else reports only what you spent.",
+  },
+  {
+    title: "Savings split across routing, caching and compression",
+    body:
+      "Three headers on every request, summing exactly to the total. A finance team can see which of the three lowered a given bill instead of taking one blended figure on trust.",
+    closest:
+      "TrueFoundry separates caching from routing but not compression; OmniRoute separates caching from compression but not routing, and in mismatched units. OpenRouter and Requesty isolate caching alone. Nobody splits all three.",
+  },
+  {
+    title: "A quality bar you set, not a cheaper model chosen for you",
+    body:
+      "Aegis predicts how well each reachable model would answer this request, and takes the cheapest one clearing the margin your mode allows - with a separate ability floor so a misjudged estimate cannot drop a hard request onto a weak model.",
+    closest:
+      "Not Diamond has the strongest quality prediction of anyone here, but it is an advisor that returns a model name rather than a gateway. Cloudflare's Auto Router weighs expected quality against cost but publishes no metric and offers no bar to set. Everything else is load balancing, static fallback order, or request-difficulty tiering.",
+  },
+  {
+    title: "An explanation in words, on live traffic",
+    body:
+      "Every response says which router served it, the task and difficulty it judged, the bar, the candidates considered and why the chosen model cleared it.",
+    closest:
+      "Cloudflare returns an eight-value enum. OpenRouter's summary field reads, literally, “available=1, selected=OpenAI”. TrueFoundry names the tier and the fallback chain. OmniRoute has a full rationale, but only on a preview endpoint that does not execute the request.",
+  },
+  {
+    title: "Indian identifiers redacted out of the box",
+    body:
+      "Aadhaar, PAN, Voter ID, IFSC, driving licence and passport as typed tokens, before the prompt leaves for the provider and again after compression.",
+    closest:
+      "LiteLLM reaches Aadhaar and PAN, but only by deploying Presidio yourself and enabling each entity. Kong names Aadhaar and not PAN. Datadog has an Aadhaar scanner, for telemetry. No other product covers PAN at all.",
+  },
+  {
+    title: "Compression that is measured for what it kept, not just what it removed",
+    body:
+      "93.8% of planted facts retained on a published eval set, against 34.7% for the compressor it replaced, and it only compacts when the conversation will not otherwise fit.",
+    closest:
+      "Kong and OmniRoute compress and publish no retention figure. LiteLLM's own benchmark reports accuracy degrading. Nobody else compresses at all.",
+  },
+];
+
 const MARK_GLYPH: Record<Mark, string> = {
   yes: "●",
   partial: "◐",
@@ -721,6 +773,31 @@ export function CompetitorComparison() {
           <strong className="text-[var(--color-muted-light)]">?</strong> Not documented
         </span>
         <span className="font-medium">Hover any mark for the detail.</span>
+      </div>
+
+      {/* The argument the four tables add up to. Each line is a claim about every product
+          above, so each one has to survive someone checking it — which is why the list is
+          short and each entry says how far the nearest competitor got. */}
+      <div className="rounded-2xl border-[1.5px] border-[var(--color-positive)] bg-[var(--color-positive-bg)] p-5">
+        <h3 className="font-serif text-lg font-bold text-[var(--color-ink)]">
+          What no other product in this table does
+        </h3>
+        <p className="mt-1 text-xs font-medium text-[var(--color-muted)]">
+          Checked against all {PRODUCTS.length - 1} of them, in their own documentation.
+        </p>
+        <dl className="mt-4 space-y-3">
+          {ONLY_AEGIS.map((item) => (
+            <div key={item.title}>
+              <dt className="text-xs font-bold text-[var(--color-ink)]">{item.title}</dt>
+              <dd className="mt-0.5 text-xs font-medium leading-relaxed text-[var(--color-muted)]">
+                {item.body}{" "}
+                <span className="text-[var(--color-ink)]">
+                  <strong>Closest:</strong> {item.closest}
+                </span>
+              </dd>
+            </div>
+          ))}
+        </dl>
       </div>
 
       <div className="rounded-2xl border border-[var(--color-ink)] bg-[var(--color-surface2)] p-5 text-xs leading-relaxed text-[var(--color-muted)]">
