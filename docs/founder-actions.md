@@ -374,3 +374,32 @@ What to do, in the aaPanel WAF settings for `aegis.aitglobalindia.com`:
 Until then the page mitigates it: it detects the HTML and reports "too large" instead of
 "could not read", and offers a 32k-window model so compaction can be demonstrated from a
 ~160 KB paste.
+
+## FA-024 — Reply to the infrastructure team about CI Docker networks
+
+Rohit Darekar flagged on 2026-10-27 that `.gitlab-ci.yml` created a custom Docker network
+per CI job (`aegis-ci-$CI_JOB_ID`), which interferes with the host's aapanel network
+configuration. He deleted the network and stopped the associated containers.
+
+**Fixed in this commit, and the fix needs no exception from them.** `gateway_checks` now
+creates **no** network at all: Postgres runs on the pre-existing default bridge, and Redis
+and the test container join its network namespace with `--network container:`, so all three
+share one localhost and talk over `127.0.0.1`. Verified locally — `docker network ls` is
+byte-identical before and after a run, and both services answer from a third container.
+Nothing is published to the host either, so the test database is reachable only from inside
+that namespace: tighter than the private network it replaces, not looser.
+
+What to tell him:
+
+1. The custom network is gone as of this commit; no aapanel network is needed either.
+2. Any `aegis-ci-*` containers or the `aegis-ci-<job id>` network still lying around are
+   from runs before the fix and are safe to delete.
+3. The job still needs the Docker socket and two named volumes (`aegis-ci-cargo-registry`,
+   `aegis-ci-target`, plus `aegis-ci-npm-cache` for the web job). Those are build caches,
+   not networks — worth confirming they are acceptable so this does not come up again.
+4. Ask whether there are other host conventions we should be following (naming prefixes,
+   volume policy, acceptable base images), so the next change does not surprise anyone.
+
+One thing to check with him: he said he stopped "the associated Docker containers". If a
+pipeline was mid-run, its `gateway_checks` job will have failed and the deploy behind it
+will not have landed. Confirm the production containers were untouched.

@@ -33,30 +33,39 @@ gateway_checks:
     - AIT-aapnel-51
   interruptible: true
   variables:
-    CI_NET: "aegis-ci-$CI_JOB_ID"
+    # One name per job, so concurrent pipelines cannot collide.
+    CI_PG: "aegis-ci-pg-$CI_JOB_ID"
+    CI_REDIS: "aegis-ci-redis-$CI_JOB_ID"
   script:
-    # Disposable Postgres and Redis on a private network, so the database-backed
-    # integration tests run for real instead of skipping themselves.
-    - docker network create "$CI_NET"
-    - docker run -d --name "$CI_NET-pg" --network "$CI_NET"
+    # Disposable Postgres and Redis, so the database-backed integration tests run for
+    # real instead of skipping themselves.
+    #
+    # No Docker network is created here, by request of the infrastructure team
+    # (2026-10-27): custom networks on this host interfere with the aapanel configuration.
+    # Instead Postgres runs on the pre-existing default bridge and the other two
+    # containers join *its network namespace* with `--network container:`, so all three
+    # share one localhost and talk over 127.0.0.1. Nothing is created, nothing is
+    # published to the host, and the test database is reachable only from inside that
+    # namespace — which is tighter than the private network this replaced.
+    - docker run -d --name "$CI_PG"
         -e POSTGRES_USER=aegis -e POSTGRES_PASSWORD=aegis_ci -e POSTGRES_DB=aegis_test
         postgres:16-alpine -c max_connections=500 -c shared_buffers=256MB
-    - docker run -d --name "$CI_NET-redis" --network "$CI_NET" redis:7-alpine
+    - docker run -d --name "$CI_REDIS" --network "container:$CI_PG" redis:7-alpine
     - |
       for attempt in $(seq 1 30); do
-        docker exec "$CI_NET-pg" pg_isready -U aegis -d aegis_test >/dev/null 2>&1 && break
+        docker exec "$CI_PG" pg_isready -U aegis -d aegis_test >/dev/null 2>&1 && break
         sleep 2
       done
-      docker exec "$CI_NET-pg" pg_isready -U aegis -d aegis_test
+      docker exec "$CI_PG" pg_isready -U aegis -d aegis_test
     - |
-      docker run --rm --network "$CI_NET" \
+      docker run --rm --network "container:$CI_PG" \
         -v "$CI_PROJECT_DIR":/src:ro \
         -v aegis-ci-cargo-registry:/usr/local/cargo/registry \
         -v aegis-ci-target:/work/target \
         -e CARGO_TERM_COLOR=always \
         -e CARGO_PROFILE_DEV_DEBUG=0 \
-        -e AEGIS_TEST_DATABASE_URL="postgres://aegis:aegis_ci@$CI_NET-pg:5432/aegis_test" \
-        -e AEGIS_TEST_REDIS_URL="redis://$CI_NET-redis:6379" \
+        -e AEGIS_TEST_DATABASE_URL="postgres://aegis:aegis_ci@127.0.0.1:5432/aegis_test" \
+        -e AEGIS_TEST_REDIS_URL="redis://127.0.0.1:6379" \
         rust:1-bookworm bash -euo pipefail -c '
           tar -C /src --exclude=./target --exclude=./apps/web -cf - . | tar -C /work -xf -
           cd /work
@@ -66,8 +75,9 @@ gateway_checks:
           cargo test --workspace --locked --no-fail-fast
         '
   after_script:
-    - docker rm -f "$CI_NET-pg" "$CI_NET-redis" >/dev/null 2>&1 || true
-    - docker network rm "$CI_NET" >/dev/null 2>&1 || true
+    # Redis first: it borrows Postgres's namespace, so Postgres cannot go until it has.
+    - docker rm -f "$CI_REDIS" >/dev/null 2>&1 || true
+    - docker rm -f "$CI_PG" >/dev/null 2>&1 || true
 
 web_checks:
   stage: check
