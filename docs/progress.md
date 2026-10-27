@@ -5,7 +5,7 @@ Resume protocol: read `CLAUDE.md`, this file, and `docs/roadmap.md`, then contin
 
 ## Current state
 
-- **Branch:** `claude-overhaul` = `origin/main` = **live in production** (`0ed55ae`, 2026-10-27).
+- **Branch:** `claude-overhaul` = `origin/main` = **live in production** (`cfa9d7e`, 2026-10-27).
   Releases 2a, 2b, 2c and the compression-preview fix are deployed and verified against the
   live site.
 - **All three pillars serve live traffic** behind `AEGIS_ROUTING_STRATEGY` (default `v2`;
@@ -65,6 +65,21 @@ redacted — they are, on both surfaces, with tests. Replaced with the real LQ-0
 detectors are pattern-based and find structured identifiers, not free-form secrets.
 
 Verified live on both a fitting and an overflowing conversation. Gate: 1690 tests, 0 failed.
+
+Verifying it turned up LQ-052: the aaPanel WAF in front of the gateway refuses a POST body
+over roughly 512 KB and answers with its own HTML page under HTTP 200, so nothing in the
+status says what happened. It matters past the demo — a customer sending the long
+conversation compression exists for is refused before the gateway sees it, and gets an HTML
+page claiming success. The page now recognises the HTML and reports "too large", and
+`qwen/qwen-max` (32k window) joined its model list so compaction is demonstrable from a
+~160 KB paste rather than a ~519 KB one, five kilobytes inside the ceiling. Raising the limit
+is FA-023.
+
+Live on `cfa9d7e`: the page serves the new option; a ~164 KB paste against qwen-max goes
+40,310 -> 22,734 tokens (43.6%), 32 turns replaced by 20 quoted lines, $0.0281 saved, all six
+planted ticket numbers kept, stage savings summing to the total; an oversized paste is
+detected as blocked. A fresh compressed request (`e3272383`, 161,705 -> 74,317, 54.0%) is in
+the request log so the new Compressed column has a row to show.
 
 
 ### 2026-10-27 — session 2 (cont., release 2c)
