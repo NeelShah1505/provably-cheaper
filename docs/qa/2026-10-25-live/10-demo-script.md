@@ -210,6 +210,46 @@ openai/gpt-4o-mini's 128000-token window"*.
 
 Keep the payload under ~1 MB; the gateway answers `413` above its body limit.
 
+### 5d. The `/compress` page — the version anyone can try (2 minutes)
+
+`https://aegis.aitglobalindia.com/compress`, no account needed. It runs the **same** v2 engine
+as live traffic, so what it reports is what a customer would get.
+
+Two things to show, in this order:
+
+1. **Run the example it ships with.** It carries terminal colour codes, a redrawn progress bar
+   and a pretty-printed JSON tool result, so the **lossless** stage has real work to do — and
+   its system prompt carries a timestamp and a request id, so the **cache-busting** warning
+   fires. That warning is a good moment: it is the one thing on the page Aegis only *reports*
+   and never silently fixes.
+2. **Paste something long and pick "Qwen Max (smallest window)"**, then the **compaction**
+   stage appears beneath it: how many turns were replaced, and how many verbatim quoted lines
+   took their place.
+
+   ```bash
+   python3 docs/qa/2026-10-25-live/tools/demo_compression.py --page | pbcopy
+   ```
+
+   Verified live 2026-10-27: **35,603 → 23,962 tokens (32.7%), $0.0186 saved, 24 turns
+   replaced by 15 quoted lines** — and all six ticket numbers still in the compacted prompt.
+
+   **Pick that model deliberately.** The other options have 128k windows, which a conversation
+   must exceed to be compacted at all — roughly half a megabyte of text. A firewall in front
+   of the gateway refuses a body over about that same size, and it does so with an HTML page
+   under HTTP 200, so the page can only report that something upstream ate the request. At 32k
+   the paste is ~160 KB and nothing is near a limit. On a 128k model it works, but only just:
+   a 519 KB paste gave 129,137 → 114,964 tokens, five kilobytes short of being refused.
+
+Then scroll to **"What Aegis compresses"** — the eight techniques in the order the engine runs
+them, each with the guarantee that bounds it. Once a preview has run, every row marks itself
+`applied here` or `not needed here`, so the list and the report are the same list.
+
+**The point to make out loud:** on a conversation that already fits, the page says *"not
+needed: this conversation fits"* and explains why that is the right answer — for traffic that
+fits, the cheapest thing available is the provider's own prompt cache, and rewriting the
+prompt would forfeit that discount. A tool that reports a saving on every input is a tool that
+is guessing. This one tells you when it did nothing.
+
 ## 6. Reliability, in one line each (2 minutes)
 
 - A provider's failure moves the request to another provider at the same quality bar; only
@@ -313,11 +353,9 @@ that streams still produces a complete, costed request-log row.
    [449, 450]. Tool conversations never use the semantic tier.
 3. **Gemini 2.5 or GPT-4 Turbo.** Their providers retired them. Ask the key's owner to remove
    them from the key's allowed list (FA-019).
-4. **The public `/compress` page.** It is wired to the *legacy* compressor, not the v2 engine
-   that serves live traffic: it truncates unconditionally, so it prints a flattering 75%
-   saving and then loses four of six planted ticket numbers. If anyone asks "did it keep the
-   facts?", the page says no while the product says yes. Demo compression with §5c instead.
-   Logged as LQ-051.
+4. ~~The public `/compress` page~~ — **safe to demo now.** It ran the legacy compressor and
+   lost four of six planted facts; since `0ed55ae` it runs the same v2 engine as live traffic
+   and names each stage (LQ-051). See §5d — it is now one of the better things to show.
 5. **A hard prompt with a small `max_tokens`.** A reasoning model gets
    `REASONING_ALLOWANCE_TOKENS` (4096) on top of the `max_tokens` you send, and a genuinely
    hard question can spend all of it thinking and return empty content. The cascade then

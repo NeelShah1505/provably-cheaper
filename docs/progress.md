@@ -5,8 +5,9 @@ Resume protocol: read `CLAUDE.md`, this file, and `docs/roadmap.md`, then contin
 
 ## Current state
 
-- **Branch:** `claude-overhaul` = `origin/main` = **live in production** (`6b9ffaa`, 2026-10-27
-  05:45). Releases 2a, 2b and 2c are all deployed and verified against the live site.
+- **Branch:** `claude-overhaul` = `origin/main` = **live in production** (`0ed55ae`, 2026-10-27).
+  Releases 2a, 2b, 2c and the compression-preview fix are deployed and verified against the
+  live site.
 - **All three pillars serve live traffic** behind `AEGIS_ROUTING_STRATEGY` (default `v2`;
   `legacy` is the kill switch and the deploy sets it from `PROD_AEGIS_ROUTING_STRATEGY` —
   D-021). Live: strategy header and explanation, time-sensitive questions not cached, an
@@ -14,7 +15,8 @@ Resume protocol: read `CLAUDE.md`, this file, and `docs/roadmap.md`, then contin
   against the official sheets, only serveable models offered — 9 of 9 checks [444-454].
 - **Live QA:** `docs/qa/2026-10-25-live/` — 454 requests, $0.28. `10-final-report.md` carries
   the verdict (**ready for the company demo**) and the before/after; `10-demo-script.md` is the
-  walkthrough; `03-defect-register.md` has LQ-001..LQ-050.
+  walkthrough; `11-demo-briefing.md` is the full in-and-out reference behind it;
+  `03-defect-register.md` has LQ-001..LQ-051.
 - **Still open:** failed requests missing from the request log (LQ-020, wave 4 D1); the PII
   detector hardening on `track-h` (LQ-025, round 5, unmerged — structured PII is already
   redacted everywhere and verified live); Gemini 2.5's 404-versus-410 decision (D-023); the
@@ -38,6 +40,32 @@ cd apps/web && npm run typecheck && npm run lint && npm run build
 ```
 
 ## Log
+
+### 2026-10-27 — the compression preview runs the shipping engine [LQ-051]
+
+Found while writing the demo briefing: the public `/compress` page called
+`engine::compressor`, the legacy compressor, which no served request has touched since
+routing v2 shipped. Legacy rewrites every prompt unconditionally, so the page advertised a
+saving it would not deliver and dropped the facts the conversation depended on — measured
+live, 74.98% "saved" and four of six planted ticket numbers gone. The preview now runs
+`engine::compression` against the model's real context window, shared by the authenticated
+and public handlers, and reports the lossless and compaction stages apart with
+`fits_window`, `turns_compacted`, `state_lines` and `does_not_fit`. A conversation that fits
+now says so instead of printing a number it cannot justify.
+
+The page gained a "What Aegis compresses" section — every technique the engine runs, in
+order, each with the guarantee that bounds it — and each row marks itself applied or not
+needed on the conversation pasted. Request Logs gained a `Compressed` column, since the
+pillar's whole claim had been a third line under Tokens. The routing guide was missing
+`speed` (selectable as a model value, not as a routing hint) and said nothing about the
+context-window step; both fixed, with each mode's accepted quality margin.
+
+Also corrected a stale claim in the security whitepaper that tool-call arguments are not
+redacted — they are, on both surfaces, with tests. Replaced with the real LQ-025 limit: the
+detectors are pattern-based and find structured identifiers, not free-form secrets.
+
+Verified live on both a fitting and an overflowing conversation. Gate: 1690 tests, 0 failed.
+
 
 ### 2026-10-27 — session 2 (cont., release 2c)
 

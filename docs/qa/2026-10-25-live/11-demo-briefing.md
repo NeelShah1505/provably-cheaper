@@ -20,7 +20,7 @@ Yes, with four things you should know before you walk in.
 |---|---|
 | **Live and verified** | All three pillars serve real traffic. Prices match the providers' own sheets on 59 of 59 catalogue rows. Agents work on all three providers, both API shapes, streamed and not. |
 | **Caveat 1** | **PII redaction is off until you turn it on.** It is a policy, not a default. Apply the preset before the demo or the redaction step will look broken. |
-| **Caveat 2** | **Do not demo the public `/compress` page.** It runs the old compressor and visibly loses facts (LQ-051). Use the live request path instead — §5c of the demo script. |
+| ~~Caveat 2~~ | **Resolved.** The public `/compress` page ran the old compressor and lost facts; since `0ed55ae` it runs the same v2 engine as live traffic and names each stage (LQ-051). It is now worth demoing — §4a. |
 | **Caveat 3** | **Failed requests are mostly absent from the request log** (LQ-020). Say "every served request is here"; do not promise error visibility. |
 | **Caveat 4** | **Send `max_tokens` ≥ 2000 for hard prompts.** Reasoning models get 4096 tokens of thinking room on top of your `max_tokens`; a hard question on a small budget can spend it all thinking, return empty, and trigger a paid escalation. |
 
@@ -235,20 +235,38 @@ critical one, against legacy's **34.7%** (`docs/evals/HISTORY.md`).
 
 This is a question you asked, and the answer has three parts:
 
-1. **Response headers** — the four shown above, plus
+1. **The request log's `Compressed` column** (added `0ed55ae`) — an amber `-87.4k` with
+   `161.7k → 74.3k` beneath it, and the exact figures on hover. A `-` when nothing was
+   compressed, which is most rows. This is the one to point at on stage.
+2. **Response headers** — the four shown above, plus
    `x-aegis-compression-savings-estimate`. Set only when tokens were actually saved. These are
    the complete, exact numbers. Same four on the Anthropic surface.
-2. **The request log, Tokens column** — an amber `-87,388 saved` line, and a `compressed`
-   stamp in the Routing column. **Hover the amber line** for *"Compressed from 161,705 tok"* —
-   the before-figure is a tooltip, not a visible label.
-3. **The expanded row, Decision steps** — the compaction sentence quoted above.
+3. **The expanded row, Decision steps** — the compaction sentence quoted above, plus a
+   `compressed` stamp in the Routing column.
+4. **The `/compress` page** — before, after, and each stage's own contribution, for any
+   conversation you paste. See §4a.
 
-There is **no ratio field and no before/after pair in the dashboard UI or in the
-`/api/requests` response** — the API returns only `tokens_saved_by_compression`, and the
-dashboard derives "before" as `input_tokens + tokens_saved_by_compression`. The Savings page
-shows compression as **money only** ("From compression — tokens removed before the request was
-sent"), never as tokens or a ratio. If the quorum wants to see token-level compression
-numbers, show the headers.
+The `/api/requests` response still carries only `tokens_saved_by_compression`; the column
+derives "before" as `input_tokens + tokens_saved_by_compression`. The Savings page shows
+compression as **money only** ("From compression — tokens removed before the request was
+sent"), never as tokens or a ratio.
+
+### 4a. The `/compress` page
+
+Public, no account needed, and since `0ed55ae` it runs the **same v2 engine as live traffic**
+(it previously ran the legacy compressor and lost facts — LQ-051). It reports the two stages
+apart, which is the part worth explaining:
+
+- **Lossless** — what every request gets, whether it fits or not.
+- **Compaction** — only when it will not fit, with the turns replaced and the number of
+  verbatim quoted lines that took their place.
+
+On a conversation that fits it says *"not needed: this conversation fits"* and explains why
+that is correct rather than disappointing. The **"What Aegis compresses"** section below lists
+every technique in the order the engine runs them, each with the guarantee that bounds it, and
+after a run each row marks itself `applied here` or `not needed here`.
+
+Use it for the argument that a tool reporting a saving on every input is guessing.
 
 ---
 
@@ -560,7 +578,6 @@ One GitLab variable and a re-deploy puts the previous router back, with no code 
 |---|---|
 | LQ-020 | 4xx/5xx mostly absent from the request log and analytics |
 | LQ-025 | PII detectors find structured identifiers only; free-form secrets are not detected |
-| LQ-051 | the public `/compress` page runs the legacy compressor and loses facts |
 | LQ-044 | cost header shows 4 decimals above $0.01 (cosmetic; stored cost is exact) |
 | FA-001 | routing quality is measured against a simulated world, not live providers |
 | D-023 | Gemini 2.5 404-vs-410 scope — founder decision |

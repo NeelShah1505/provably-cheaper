@@ -75,6 +75,12 @@ const MODELS = [
   ["openai/gpt-4o-mini", "GPT-4o mini"],
   ["anthropic/claude-sonnet-4-5", "Claude Sonnet 4.5"],
   ["google/gemini-3.1-pro-preview", "Gemini 3.1 Pro Preview"],
+  // The smallest window in the list, and the only one a pasteable conversation can overflow.
+  // Compaction runs only when the conversation does not fit, and the others start at 128k
+  // tokens — roughly half a megabyte of text, more than this form will carry. Described
+  // relatively rather than by its token count, so the label cannot go stale the way this
+  // page's hard-coded model lists did before.
+  ["qwen/qwen-max", "Qwen Max (smallest window)"],
 ] as const;
 
 /**
@@ -123,6 +129,24 @@ const UNREACHABLE = "Could not reach the Aegis gateway. Try again in a moment.";
 /** Shown when the gateway answered 2xx with something that is not a preview. */
 const UNREADABLE =
   "The gateway answered with something this page could not read. Try again in a moment.";
+/**
+ * Shown when a web application firewall ate the request.
+ *
+ * The WAF in front of the gateway refuses a body over roughly half a megabyte, and it does
+ * so with an HTML page under HTTP **200** — so neither `res.ok` nor the status tells us
+ * anything, and the generic "could not read" message sent a visitor looking for a fault that
+ * is not theirs. Detected by the HTML, since that is the only signal it gives us.
+ */
+const BLOCKED_TOO_LARGE =
+  "That conversation is too large to send to the preview — a firewall in front of the " +
+  "gateway caps the request at about half a megabyte. Paste a shorter conversation, or pick " +
+  "the smallest-window model so a smaller paste still overflows it.";
+
+/** True when a 2xx body is an HTML error page from something in front of the gateway. */
+function looksLikeHtml(body: string): boolean {
+  const head = body.slice(0, 200).toLowerCase();
+  return head.includes("<html") || head.includes("<!doctype html");
+}
 /** Longest gateway message shown as is; the envelope's messages are one sentence. */
 const MAX_MESSAGE_LENGTH = 200;
 
@@ -336,9 +360,18 @@ export default function CompressPage() {
         setError(failureMessage(res.status, await res.text().catch(() => "")));
         return;
       }
-      const body: unknown = await res.json().catch(() => null);
+      // Read as text first: a 2xx that is not a preview may be a proxy's or a firewall's
+      // own HTML page, and that distinction is the difference between a useful message and
+      // a shrug.
+      const text = await res.text().catch(() => "");
+      let body: unknown = null;
+      try {
+        body = JSON.parse(text) as unknown;
+      } catch {
+        // Not JSON: handled below.
+      }
       if (!isPreview(body)) {
-        setError(UNREADABLE);
+        setError(looksLikeHtml(text) ? BLOCKED_TOO_LARGE : UNREADABLE);
         return;
       }
       setResult(body);
@@ -391,8 +424,14 @@ export default function CompressPage() {
                 >
                   Messages (JSON array)
                 </label>
-                <label className="flex items-center gap-2 text-[11px] font-bold text-[var(--color-muted)]">
-                  <span>Priced as</span>
+                {/* "Priced as" undersold it: since the preview runs the real engine, the
+                    model decides the context window too, and the window is what decides
+                    whether compaction runs at all. */}
+                <label
+                  className="flex items-center gap-2 text-[11px] font-bold text-[var(--color-muted)]"
+                  title="The model sets both the context window compaction is measured against and the input rate the saving is priced at."
+                >
+                  <span>Model</span>
                   <select
                     value={model}
                     onChange={(event) => setModel(event.target.value)}

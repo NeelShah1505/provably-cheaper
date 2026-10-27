@@ -347,3 +347,30 @@ the password), then set the remotes back to plain URLs (`git remote set-url orig
 https://git.aitglobalindia.com/neel.shah/Aegis.git`, the same for `github`) and use a credential
 helper (`git config --global credential.helper osxkeychain`) so tokens are never stored in the
 URL again.
+
+## FA-023 — Raise (or path-exempt) the WAF body limit in front of the gateway
+
+The reverse proxy on the office host runs an aaPanel web application firewall that refuses a
+POST body over roughly **512 KB**. It does not refuse it cleanly: it returns its own HTML page
+under **HTTP 200**, so a client cannot tell a blocked request from a malformed answer. Measured
+2026-10-27 against `/api/compression/preview`: 511,999 bytes answered normally, 565,828 bytes
+came back as `<html>…aaPanel WAF…Nginx buffer overflow…`.
+
+Why it matters beyond the demo: a customer sending a genuinely long conversation — the exact
+traffic context compression exists for — is refused by the firewall before the gateway sees it,
+and the error they get back is an HTML page claiming success. The gateway's own limit is higher
+and answers a proper `413`.
+
+What to do, in the aaPanel WAF settings for `aegis.aitglobalindia.com`:
+
+1. Raise the maximum request body size to at least **8 MB**, or exempt the API paths
+   (`/api/v1/*` and `/api/compression/preview`) from the body-size rule so the gateway's own
+   limit governs.
+2. If the limit must stay, make the WAF answer **413** rather than 200, so clients can
+   distinguish it.
+3. Tell me once it is changed and I will re-run the oversized-body checks and drop the
+   workaround (LQ-052) from the compress page.
+
+Until then the page mitigates it: it detects the HTML and reports "too large" instead of
+"could not read", and offers a 32k-window model so compaction can be demonstrated from a
+~160 KB paste.
