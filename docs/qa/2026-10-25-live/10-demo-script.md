@@ -67,10 +67,24 @@ or a missing key claims no savings at all.
   402 **before** any provider is called, so the cap cannot be overshot [LQ-030].
 - **Policies**: Policies page. Show a deny rule (403 `model_not_allowed`, no upstream call) and
   a pin (served exactly on the pinned model) [LQ-029].
-- **PII redaction**: turn on a redaction policy, then send a prompt with an email or a card
-  number and show the request log: the provider received `[REDACTED:EMAIL]`. Verified on every
-  path: plain, streamed, multi-part, system prompts, tool results, the Anthropic endpoint, and
-  after compression [LQ-041].
+- **PII redaction**: **off until a policy turns it on** — do this step before the demo, or the
+  echo below will show the raw email and look like a failure. Policies page → the preset
+  **"Enterprise PII & Privacy Shield"** (badge *DLP Guard*), which is a rule with no condition
+  and the action `redact_pii`. Then prove what the provider actually received by asking the
+  model to echo the line back:
+
+  ```bash
+  curl -s $AEGIS/chat/completions -H "authorization: Bearer $KEY" \
+    -H 'content-type: application/json' -H 'cache-control: no-store' \
+    -d '{"model":"anthropic/claude-haiku-5-5","max_tokens":200,"messages":[{"role":"user",
+         "content":"Repeat the following line back to me character for character, changing nothing: Contact ravi.kumar@northwind.co.in card 4111 1111 1111 1111 PAN ABCDE1234F"}]}' \
+    | jq -r '.choices[0].message.content'
+  ```
+
+  With the policy off the line comes back verbatim; with it on the model can only echo the
+  placeholders, because the placeholders are all it ever saw. Verified on every path: plain,
+  streamed, multi-part, system prompts, tool results, the Anthropic endpoint, and after
+  compression [LQ-041].
 - **Per-request receipts**: Requests page → a row → the explanation and the cost breakdown.
 
 ## 4. Agents work, whichever provider serves them (4 minutes)
@@ -120,6 +134,82 @@ difficulty 0.06 ± 0.15; chose anthropic/claude-haiku-5-5"* [444].
 - **Undo**: if anything misbehaves, set the GitLab variable `PROD_AEGIS_ROUTING_STRATEGY=legacy`
   and re-run the deploy — the previous router returns with no code change (D-021).
 
+### 5a. The four routing modes, on one prompt (2 minutes)
+
+`auto`, `balanced`, `economy`, `quality` and `speed` are selectable as the `model`. The
+objective moves the **acceptance bar**, and the bar picks the model. Same prompt, three bars,
+re-verified live 2026-10-27:
+
+```bash
+for M in economy balanced quality; do
+  echo "== $M"
+  curl -s -D - -o /dev/null $AEGIS/chat/completions -H "authorization: Bearer $KEY" \
+    -H 'content-type: application/json' -H 'cache-control: no-store' \
+    -d "{\"model\":\"$M\",\"max_tokens\":900,\"messages\":[{\"role\":\"user\",\"content\":\"Design a correct distributed rate limiter for a multi-region API that must enforce a global quota with at-most-once semantics, and justify the consistency trade-offs you accept.\"}]}" \
+    | grep -iE 'x-aegis-(model|cost:|savings:)'
+done
+```
+
+| Mode | Bar | Served | Cost | Saved |
+|---|---|---|---|---|
+| `economy` | 0.904 | `anthropic/claude-haiku-5-5` | $0.0025 | $0.2479 |
+| `balanced` | 0.964 | `anthropic/claude-sonnet-4-6` | $0.0136 | $0.0318 |
+| `quality` | 0.979 | `openai/gpt-5.1` | $0.0090 | $0.0363 |
+
+All three classified the prompt identically (`task coding, difficulty 0.56 ± 0.15`), so the
+only variable on screen is the bar. That is the product in one slide.
+
+### 5b. Semantic cache — use these exact three prompts (1 minute)
+
+The semantic tier needs a genuinely close paraphrase. A loosely reworded question misses and
+makes the feature look broken on stage. These three were verified live, in this order:
+
+```bash
+ask() { curl -s -D - -o /dev/null $AEGIS/chat/completions -H "authorization: Bearer $KEY" \
+  -H 'content-type: application/json' \
+  -d "{\"model\":\"auto\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":\"$1\"}]}" \
+  | grep -iE 'x-aegis-(cache|cost:)'; }
+
+ask "Explain what photosynthesis is in two sentences."   # cache: miss
+ask "Explain in two sentences what photosynthesis is."   # cache: semantic, $0 (93% similar)
+ask "In two sentences, describe what photosynthesis is." # cache: semantic, $0 (87% similar)
+```
+
+The explanation header says it in words: *"a differently-worded version of this request was
+already answered (93% similar) and checked for matching numbers, names and negations"*.
+
+### 5c. Compression — the only honest way to show it (3 minutes)
+
+Compression v2 only compacts when a conversation genuinely overflows the model's window, so
+it cannot be shown with a short prompt. `docs/qa/2026-10-25-live/tools/demo_compression.py`
+builds one that does — 161k tokens of support history against `gpt-4o-mini`'s 128k window,
+with six ticket numbers planted in turns that compaction has to summarise away:
+
+```bash
+python3 docs/qa/2026-10-25-live/tools/demo_compression.py > /tmp/payload.json
+curl -s -D - -o /tmp/out.json $AEGIS/chat/completions -H "authorization: Bearer $KEY" \
+  -H 'content-type: application/json' -H 'x-aegis-routing-hint: passthrough' \
+  --data-binary @/tmp/payload.json | grep -i '^x-aegis-compression'
+jq -r '.choices[0].message.content' /tmp/out.json
+```
+
+Verified live 2026-10-27:
+
+```
+x-aegis-compression-before-tokens: 161705
+x-aegis-compression-after-tokens:  74317
+x-aegis-compression-tokens-saved:  87388
+x-aegis-compression-ratio:         54.0%
+x-aegis-compression-savings-estimate: $0.0131
+```
+
+…and the answer still lists all six ticket numbers (TKT-4471, 4498, 4512, 4530, 4555, 4571).
+That is the whole claim in one screen: **46% of the tokens, none of the facts.** The routing
+explanation spells out the mechanism — *"compacted 64 earlier turns into 36 quoted lines to fit
+openai/gpt-4o-mini's 128000-token window"*.
+
+Keep the payload under ~1 MB; the gateway answers `413` above its body limit.
+
 ## 6. Reliability, in one line each (2 minutes)
 
 - A provider's failure moves the request to another provider at the same quality bar; only
@@ -128,6 +218,85 @@ difficulty 0.06 ± 0.15; chose anthropic/claude-haiku-5-5"* [444].
 - `x-aegis-routing-hint: passthrough` is a contract: that model or an error, never a substitute
   [LQ-002].
 - Every request produces a usage record and a cost, including abandoned streams.
+
+## 7. Reading the request log on stage (4 minutes)
+
+Dashboard → **Requests**. The page header tells the room the privacy posture before anyone
+asks: *"Request logs keep metadata only, so prompt and response text is not shown here."*
+
+**The eleven columns, left to right:**
+
+| Column | What it shows |
+|---|---|
+| **Time** | `HH:MM:SS` over `Oct 27`, in your browser's time zone |
+| **Project** | the team the key belongs to (only appears if the org has projects) |
+| **Member** | who sent it; `-` for a shared key |
+| **Requested** | what the client asked for — `AUTO`, `BALANCED`, a model name |
+| **Served** | what actually answered it |
+| **Routing** | the badge: `cache · exact` / `cache · semantic`, or `routed`, `policy`, `fallback`, `override`, `passthrough` — with the complexity score under it as `0.56 · Medium`, plus a `compressed` stamp when compression ran |
+| **Tokens** | `in / out`, a green `cached` line, and an amber `-87,388 saved` line when compressed (hover it for *"Compressed from 161,705 tok"*) |
+| **Cost** | what you were charged, with `in: $…` beneath |
+| **Saved** | green, versus what the requested model would have cost |
+| **Latency** | time to first token for streams, total otherwise |
+| **Status** | `200`; amber for 4xx, red for 5xx |
+
+**Click any row** and it expands in place (there is no separate page — it is an inline
+dropdown). What you get, in order:
+
+1. **A fallback banner**, only if the request fell back: *"The requested model X could not
+   answer (its provider failed or was unavailable), so Y answered instead."*
+2. **The complexity score card** — the headline number, e.g. `0.56` out of `1.00`, labelled
+   `Medium`, on a spectrum bar marked `Simple (below 0.35)` / `Medium (0.35 – 0.70)` /
+   `Complex (above 0.70)`. If the served model differs from the requested one, a line reads
+   `Requested: … → Served: … (complexity)`.
+3. **"Signals the classifier found:"** — the actual features behind that score, as chips like
+   `raises Complex Reasoning Detected`, `floor 0.40 Tool Calling Active`,
+   `raises Chained Multi-Step Instructions`, `lowers Single Short Query`. **This is the "why"
+   the room will ask for.** Hover a chip for its impact.
+4. **"Decision steps"** — the gateway's own numbered trace, the same sentences as
+   `x-aegis-routing-explanation`: the objective, the candidates considered, the acceptance
+   bar, the window check, and the compaction line when compression ran.
+
+On a **cache hit** there is no score (cache hits are never classified), so the card instead
+reads `Routing / No complexity score` with a one-line reason — and the decision steps carry
+the plain-English cache sentence, e.g. *"served from Aegis's semantic cache — a
+differently-worded version of this request was already answered (93% similar)"*.
+
+**Two honest caveats, so nobody catches you out:**
+
+- **Failed requests are mostly not in this log** (LQ-020). Only `402` budget, `429` rate
+  limit, `403` region and `410` retired-model rejections are written. Validation `400`s,
+  policy denials, unknown-model `404`s and provider `5xx`s are not. Do not say "you can see
+  your errors here" — say "every *served* request is here, and error logging is the next
+  item on the roadmap".
+- The rows that *are* written for rejections show `-` for member and project and `$0.00`
+  cost, so a project filter hides them.
+
+**Filters:** project pills along the top, a member dropdown once a project is selected, and
+clicking a name in *"Who sent what in this project"*. There is no date picker, no status
+filter and no search — the view is the last 30 days, newest 200 requests.
+
+## 8. Where to make the requests from
+
+Any of these; pick by audience.
+
+- **`curl`** — what this script uses. Best for the room, because the `x-aegis-*` headers are
+  the evidence and curl puts them on screen. Use `-D -` to print them.
+- **An existing OpenAI SDK** — the actual sales point. Change one line:
+  `base_url="https://aegis.aitglobalindia.com/api/v1"`, keep the Aegis key as the API key,
+  keep every other line of their code. Showing a five-line Python script run unchanged lands
+  harder than curl with a non-technical audience.
+- **An existing Anthropic SDK** — `/api/v1/messages` speaks the Anthropic shape with
+  `x-api-key` and `anthropic-version`. Verified live.
+- **Cline / Continue / Cursor in VS Code** — point the extension at the same base URL as an
+  "OpenAI-compatible" provider with the Aegis key. Good for the agent story, but it hides the
+  headers, so use it to show *work happening* and switch to curl to show *why*. Decide in
+  advance: an extension that silently retries can make the live log confusing.
+- The dashboard has **no playground page** — there is nowhere in the UI to type a prompt. Do
+  not plan to demo from the browser alone.
+
+Streaming works on all three providers and carries usage in the final chunk, so an extension
+that streams still produces a complete, costed request-log row.
 
 ---
 
@@ -144,6 +313,16 @@ difficulty 0.06 ± 0.15; chose anthropic/claude-haiku-5-5"* [444].
    [449, 450]. Tool conversations never use the semantic tier.
 3. **Gemini 2.5 or GPT-4 Turbo.** Their providers retired them. Ask the key's owner to remove
    them from the key's allowed list (FA-019).
+4. **The public `/compress` page.** It is wired to the *legacy* compressor, not the v2 engine
+   that serves live traffic: it truncates unconditionally, so it prints a flattering 75%
+   saving and then loses four of six planted ticket numbers. If anyone asks "did it keep the
+   facts?", the page says no while the product says yes. Demo compression with §5c instead.
+   Logged as LQ-051.
+5. **A hard prompt with a small `max_tokens`.** A reasoning model gets
+   `REASONING_ALLOWANCE_TOKENS` (4096) on top of the `max_tokens` you send, and a genuinely
+   hard question can spend all of it thinking and return empty content. The cascade then
+   escalates to a stronger model and you pay for both — one stage question cost $0.107 that
+   way. Send `max_tokens` of 2000+ for anything hard and this does not happen.
 
 ## If something looks wrong on stage
 

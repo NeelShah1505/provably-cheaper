@@ -157,10 +157,22 @@ Redaction runs before every cache tier and again after compression, applies only
 policy rules whose conditions match, and covers text and multi-part content, tool results, and
 `/v1/embeddings` input (audit A-031, fixed).
 
-**Known limit (LQ-025, open):** tool-call arguments are not yet redacted — an assistant
-message's `tool_calls[].function.arguments` (OpenAI shape), and values inside an Anthropic
-`tool_use.input` other than its text fields, reach the provider unchanged. The fix is on a
-separate track not in this release.
+Sixteen compiled rules cover twelve typed classes — `AADHAAR`, `PAN`, `PASSPORT`, `SSN`,
+`PHONE`, `EMAIL`, `CARD`, `CVV`, `DL`, `VOTER_ID`, `IFSC` — plus a bare `[REDACTED]` for
+credential shapes: JWTs, AWS access key ids, GitHub personal access tokens and Slack tokens.
+
+**Tool-call arguments are redacted** (this document previously said they were not; that was
+corrected on 2026-10-27). An assistant turn's `tool_calls[].function.arguments` is redacted on
+the OpenAI surface, and an Anthropic `tool_use.input` is redacted after normalisation into the
+same field — both pinned by tests in `engine::pii`
+(`an_anthropic_tool_use_input_is_redacted_after_normalize` and its OpenAI-surface sibling).
+
+**Known limit (LQ-025, open):** the detectors are pattern-based, so they find *structured*
+identifiers. They do not find free-form secrets with no fixed shape — a password written in
+prose, an internal hostname or URL, digits spaced or written in non-ASCII numerals, or a value
+that has been base64-encoded first. Hardening is written and under review on a separate track
+and is not in this release. State this plainly in a security review: Aegis removes identifiers
+it can recognise, and is not a substitute for not pasting secrets into a prompt.
 
 ## 7. Transport and network
 
