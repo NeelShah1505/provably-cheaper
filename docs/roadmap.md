@@ -49,9 +49,9 @@ running log; this file is the checklist. Status: `todo` · `doing` · `done` · 
 
 | ID | Task | Status |
 |----|------|--------|
-| P1 | Routing: registry, classifier, policy objectives, cascade/escalation, health, budgets, observability, shadow/A-B, feedback | doing — engine + eval done (`210fc7c`); request-path integration next |
-| P2 | Caching: layered exact→semantic, full namespace keys, per-task thresholds, verification, invalidation, never-cache rules, poisoning protection, metrics | doing — policy + eval done (0 false hits; held-out frozen 4%); request-path integration pending |
-| P3 | Compression: structured state, layered summarisation, retrieval, importance scoring, budget-aware to routed model, safe fallback | doing — engine + eval done; request-path integration pending |
+| P1 | Routing: registry, classifier, policy objectives, cascade/escalation, health, budgets, observability, shadow/A-B, feedback | done — in the request path behind `AEGIS_ROUTING_STRATEGY` (D-021); 94.6% pass, 0 critical downgrades |
+| P2 | Caching: layered exact→semantic, full namespace keys, per-task thresholds, verification, invalidation, never-cache rules, poisoning protection, metrics | done — in the request path; 0 false hits against legacy's 57 |
+| P3 | Compression: structured state, layered summarisation, retrieval, importance scoring, budget-aware to routed model, safe fallback | done — in the request path; 93.8% facts kept against legacy's 34.7% |
 | P4 | Joint tuning: router accounts for cache + compressed size; iterate to plateau | todo |
 | P5 | `docs/ai-architecture.md` with old/new diagrams + before/after results; investor explainer | doing — first full draft (engines measured; integration results pending) |
 

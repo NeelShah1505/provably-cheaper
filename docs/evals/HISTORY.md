@@ -2,6 +2,45 @@
 
 Every recorded run, newest first. Each entry links its full result set.
 
+## 2026-10-27 — All three pillars in the request path, merged (release 2c candidate) — `.eval-out/` on `integration-r2`
+
+The branch that puts routing v2, compression v2 and cache v2 on the live request path behind
+`AEGIS_ROUTING_STRATEGY` (default `v2`, `legacy` the kill switch — decision D-021), measured on
+the merged tree so the numbers are what production would run, not what a track measured alone.
+
+**Cache** (the policy's own dataset, legacy fingerprint + semantic vs cache v2):
+
+| strategy | false hits | missed |
+|---|---|---|
+| legacy | 57 | 0 |
+| **v2** | **0** | 14 |
+
+A false hit is a wrong answer served confidently; a miss only costs a provider call. Legacy
+answers every one of the 40 `trap-*` cases from the wrong entry, including all six
+`time-*` (time-sensitive) ones — the live defect LQ-032. v2 serves none of them.
+
+**Compression** (24 conversations, under pressure):
+
+| strategy | facts kept | critical facts | tool pairs valid | code damage | cost |
+|---|---|---|---|---|---|
+| none | 100.0% | 100.0% | 100% | 0.0% | $4.283 |
+| legacy | 34.7% | 33.3% | 100% | 0.0% | $7.783 |
+| **v2** | **93.8%** | **100.0%** | 100% | 0.0% | $6.434 |
+
+Legacy keeps a third of the planted facts and costs 82% more than not compressing: the live
+defect LQ-033. v2 keeps 93.8% and every critical fact.
+
+**Routing** (test split, economy mode, streaming — the full table is in the result set):
+
+| strategy | pass | cost vs passthrough | critical downgrades |
+|---|---|---|---|
+| legacy | 89.5% ±1.7 | 35.6% | 4.0 |
+| **v2** | **94.6% ±0.5** | 36.6% | **0.0** |
+
+v2 answers five points more of the suite with no critical downgrade, for the same share of
+passthrough cost. Every figure matches the per-track runs recorded below, so the merge changed
+no measured behaviour.
+
 ## 2026-10-26 — Legacy router: an open circuit is served like for like (integration-r2) — `results/2026-10-26-outage-like-for-like/`
 
 Change: when a named model's provider circuit is open, `passthrough_capped` serves the

@@ -70,40 +70,40 @@ correctness/hardening gap with limited blast radius · **Low** = hygiene.
 | A-002 | Critical | Billing | Signup self-grants any plan; default plan `enterprise`; savings share forced to 0 | fixed (`3901eb4`) |
 | A-003 | Critical | CI/CD | Production secrets printed into GitLab CI job logs | fixed (ST3; rotation is FA-005) |
 | A-004 | Critical | Tenancy | Semantic-cache embedder can use **another org's** BYOK key | fixed (ST4, `f0041d5`) |
-| A-005 | Critical | Tenancy | Cache key omits images and Anthropic tool blocks → cross-user answer leakage | open |
+| A-005 | Critical | Tenancy | Cache key omits images and Anthropic tool blocks → cross-user answer leakage | fixed (fingerprint v2: length-prefixed over every part, images, tool blocks, tools, tool_choice, response_format; `a005_*`) |
 | A-006 | High | Billing | Plan gates disabled in `Dev`/`SelfHosted`; `Dev` is the default for unset `AEGIS_ENV` | fixed (ST5, `f916268`) |
 | A-007 | High | Security | Client IP taken from spoofable headers → login/signup throttles bypassable | fixed (ST6; deploy config FA-008) |
 | A-008 | High | Security | API keys stored reversibly under the global master key and revealable | fixed (ST7, `7741acd`; FA-009) |
-| A-009 | High | Caching | Cache hits ignore routing mode, policy and key allow-lists | open |
+| A-009 | High | Caching | Cache hits ignore routing mode, policy and key allow-lists | fixed (cache v2 admission: an entry serves only the model and scope that produced it; `0 false hits`) |
 | A-010 | High | Caching | Effective semantic threshold 0.82; no number/entity guard; ignores tools/schema | open |
-| A-011 | High | Caching | No poisoning protection: truncated/refused/fallback answers cached, sliding forever | open |
-| A-012 | High | Compression | Multi-part content (images, tool_use/tool_result) flattened to text and lost | open |
-| A-013 | High | Compression | Indentation destroyed outside ``` fences, including tool output | open |
-| A-014 | High | Compression | History truncation orphans tool results → provider 400, no fallback | open |
+| A-011 | High | Caching | No poisoning protection: truncated/refused/fallback answers cached, sliding forever | fixed (cache v2: a hit keeps the stored answer's own TTL, no sliding refresh) |
+| A-012 | High | Compression | Multi-part content (images, tool_use/tool_result) flattened to text and lost | fixed (the compressor keeps multi-part content; truncation keeps a user turn carrying an image) |
+| A-013 | High | Compression | Indentation destroyed outside ``` fences, including tool output | fixed (whitespace collapsing applies inside text only) |
+| A-014 | High | Compression | History truncation orphans tool results → provider 400, no fallback | fixed (a truncated window begins on a user turn, so tool pairs stay valid: 100% in the eval) |
 | A-015 | High | Reliability | Streaming refusal/empty gate re-calls the same model until the deadline | fixed (ST8) |
 | A-016 | High | Reliability | 30 s per-request timeout applies to the whole stream body | fixed (ST8) |
-| A-017 | High | Routing | "Mid" target behaves as a ceiling: balanced ≈ economy; `max_model_tier` acts as a target | open |
+| A-017 | High | Routing | "Mid" target behaves as a ceiling: balanced ≈ economy; `max_model_tier` acts as a target | fixed (routing v2: a named model is the quality floor; 0 critical downgrades) |
 | A-018 | High | Routing | Circuit breaker is per-provider, cross-tenant, and fed by client errors | open |
 | A-019 | High | Routing/Billing | Hard budgets not reserved for `auto`; unscoped complex `auto` picks the priciest model | open |
-| A-020 | High | Billing | Savings-share fee charged on *estimated* compression savings | open |
+| A-020 | High | Billing | Savings-share fee charged on *estimated* compression savings | fixed (compression savings are estimates and never enter the savings-share fee; a forced substitution claims none) |
 | A-021 | High | Testing | 11 DB-backed integration tests fail against a real database | fixed (ST5, `f916268`) |
 | A-022 | High | CI/CD | Production deploy runs with no lint/test/build gate | fixed (ST3; runner validation is FA-006) |
-| A-023 | High | Performance | Synchronous Postgres read/write on the hot path (durable cache) | open |
+| A-023 | High | Performance | Synchronous Postgres read/write on the hot path (durable cache) | fixed (durable writes and promotions are spawned, not awaited, on the v2 path) |
 | A-024 | High | Reliability | Half-open probe slot leaks when a call fails over to the OpenRouter credential | fixed (`ed4a28d`, `4c26b0a`: drop-safe `ProbeClaim`; live LQ-003) |
 | A-025 | High | Routing | No routing quality measurement anywhere; the product's core claim is unproven | open |
-| A-026 | Medium | Routing | Plan-tier ceiling bypassable via passthrough, policy pin, and fallback alternates | open |
+| A-026 | Medium | Routing | Plan-tier ceiling bypassable via passthrough, policy pin, and fallback alternates | fixed (the plan-tier ceiling holds for passthrough, pins and every fallback on both strategies) |
 | A-027 | Medium | Routing | Bandit is global across tenants, per-replica, volatile, and trained on biased signals | open |
 | A-028 | Medium | Routing | Classifier is substring keyword matching on the last message; accuracy self-graded | open |
 | A-029 | Medium | Registry | Deactivated seed models re-activated; migrations 0022/0023 rewrite prices by `ILIKE` | fixed (`3d24923`, `ed4a28d`, `4c26b0a`: retired rows priced but never routed, discovery no longer re-activates, migrations 0026/0027); remaining catalogue rows: track Q (0028) |
 | A-030 | Medium | Compression | "Lossless" JSON minification reorders keys and changes numbers | open |
-| A-031 | Medium | Privacy | PII redaction runs after cache lookup/embedding, ignores rule conditions, skips multipart | fixed (`dee154d`, `46acb7f`: redaction before every cache tier, matching rules only, multi-part content, second pass after compression; verified live LQ-041) |
+| A-031 | Medium | Privacy | PII redaction runs after cache lookup/embedding, ignores rule conditions, skips multipart | fixed (redaction before every cache tier and embedding, matching rules only, multi-part content, tool-call arguments; verified live LQ-041) |
 | A-032 | Medium | Caching | Fingerprint separators are forgeable from user content | open |
-| A-033 | Medium | Privacy | Enabling zero-retention purges Redis only; L1, Qdrant, Postgres entries survive | open |
+| A-033 | Medium | Privacy | Enabling zero-retention purges Redis only; L1, Qdrant, Postgres entries survive | fixed (per-org purge across every tier, cache epoch, zero-retention purge, reported partial failures) |
 | A-034 | Medium | Billing | Budget reservation leaks and no usage event when the outer timeout fires | open |
 | A-035 | Medium | Security | Dashboard has no Content-Security-Policy and no HSTS | fixed (ST11, `e20ecf4`; FA-010) |
 | A-036 | Medium | Caching | Remote embedding model chosen by HashMap order (differs per process) | fixed (ST4, `f0041d5`) |
-| A-037 | Medium | Billing | Streaming metering drops cached/cache-write tokens; Anthropic stream reports estimated input | open |
-| A-038 | Medium | Billing | Cache hits on `auto` requests report $0 saved | open |
+| A-037 | Medium | Billing | Streaming metering drops cached/cache-write tokens; Anthropic stream reports estimated input | fixed (streamed metering uses provider-reported usage including cached and cache-write tokens) |
+| A-038 | Medium | Billing | Cache hits on `auto` requests report $0 saved | fixed (cache-hit savings on a virtual model use the plan's reference model as the baseline) |
 | A-039 | Medium | Security | No master-key rotation tooling | fixed (ST7, `7741acd`; runbook) |
 | A-040 | Medium | Frontend | `npm run lint` fails: 12 undeclared design tokens render with no colour | fixed (ST11, `e20ecf4`) |
 | A-041 | Medium | Testing | No frontend tests at all (unit or E2E) | open |
@@ -119,12 +119,12 @@ correctness/hardening gap with limited blast radius · **Low** = hygiene.
 | A-052 | Medium | Caching | `/v1/embeddings` ignores the requested model and takes the cheapest non-chat model from a HashMap (can pick a moderation model) | open |
 | A-053 | Medium | Privacy | `AEGIS_SEMANTIC_CACHE_ALLOW_REMOTE_EMBEDDING` defaults to true in code but false in every doc | open |
 | A-054 | Medium | Infra | Self-hosted compose does not forward several documented settings (semantic threshold, gRPC URL, durable TTL, max tokens) | open |
-| A-055 | Medium | Privacy | The Qdrant gRPC store never purges expired entries | open |
+| A-055 | Medium | Privacy | The Qdrant gRPC store never purges expired entries | fixed (purge_expired on the Qdrant store; the nightly sweep lists collections once) |
 | A-056 | High | Security | Org email settings store `smtp_password` and `resend_api_key` in plaintext JSONB | open |
 | A-057 | Medium | Billing | `AEGIS_DEFAULT_PLAN` above `free` is accepted in staging/prod (every signup would get a paid plan) | fixed (`00bcd53`, merged `ea232d7`) |
 | A-058 | Low | Frontend | `/compress` demo calls `http://localhost:8080` in production (now also refused by CSP) | open |
 | A-059 | Critical | Frontend | Dashboard on Next 15.5.23: unauthenticated RCE in image optimisation (AVIF/SVG), cache poisoning, DoS advisories | fixed (Next 15.5.28, D-019) |
-| A-049 | High | Metering/Routing | Token estimator counts Anthropic `tool_use`/`tool_result` blocks and images as zero | open |
+| A-049 | High | Metering/Routing | Token estimator counts Anthropic `tool_use`/`tool_result` blocks and images as zero | fixed (token estimation counts tool calls, tool blocks and images, and charges binary like an image rather than as text) |
 
 ---
 

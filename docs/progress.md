@@ -5,31 +5,29 @@ Resume protocol: read `CLAUDE.md`, this file, and `docs/roadmap.md`, then contin
 
 ## Current state
 
-- **Branch:** `claude-overhaul`. **Live in production:** `46acb7f` (deployed 2026-10-25 13:52 IST):
-  the LQ hotfixes plus Claude 4.7+ sampling fix, OpenAI cache writes, privacy fixes.
-- **Live QA** (`docs/qa/2026-10-25-live/`, 276 logged requests, $0.19 spent): verified fixed live —
-  LQ-001/002/003/005/017/018/023/024/026 and the Gemini half of LQ-031; privacy re-check passes on
-  every path (LQ-041). Open: billing of Anthropic/OpenAI and many discovered rows (LQ-037, 31 of 55
-  official rows wrong on `/v1/models`), cross-provider tools (P0 for agents), legacy compression
-  fact loss (LQ-033), time-sensitive cache (LQ-032), Claude thinking truncation (LQ-035), retired
-  models (LQ-036), streamed usage (LQ-034), stale nginx cache (FA-017, founder).
-- **Release 2a pushed to `origin/main` 2026-10-26 07:52 IST (`5044a03`)**: tracks C, D, G, P, Q, S plus
-  integration fixes (like-for-like substitution on outages, abandoned streams metered, /v1/embeddings
-  budgets/rate limit/PII, migration 0031 seed-only prices). Three-lens integration review approved
-  round 2; full suite 1497 passed, 0 failed; E2E 104 passed; evals recorded by the integration agent.
-  Deploy watch: scratchpad `deploy_watch3.log`. After it is live: `tools/batch_03_release2.py`.
-- **Running:** **H** PII hardening final fix (run `wf_ccac255d-ec0`, script `scratchpad/wave7h.js`) →
-  merge into the next deploy. **Release 2b** (run `wf_c0e7bb90-686`, script `scratchpad/wave8.js`):
-  **X** tools + provider fixes and **R** pillars v2 (stage 1 then cache v2), both merging `5044a03` first.
-- A recurring watchdog (every 30 min) resumes workflows the session limit stops.
-- **Next:** merge Q → C → X → R → P → D → G in an integration worktree with the full real-DB
-  suite after each, evals, E2E; deploy (push `origin/main`); run `tools/batch_03_release2.py`
-  (catalogue, cost vs the official record, Claude, retired, stream, validation, tools,
-  anthropic_tools, cache2, strategy, feedback) plus batch-2 routing/named/compression/multiturn;
-  then E (embeddings, self-hosted env) and ST9 (budget reservations) on the merged head; final QA
-  report `docs/qa/2026-10-25-live/10-final-report.md`.
-- **Founder actions before the demo:** FA-017 (purge nginx cache), FA-019 (key model list),
-  FA-020 (rotate QA credentials after testing).
+- **Branch:** `claude-overhaul`. **Live in production:** release 2a (`5044a03`, 2026-10-26 23:54)
+  and release 2b (`46348a2`, 2026-10-27 02:45).
+- **Ready to deploy (release 2c):** all three pillars in the request path behind
+  `AEGIS_ROUTING_STRATEGY` (default `v2`, `legacy` the kill switch, which the deploy now passes
+  through from `PROD_AEGIS_ROUTING_STRATEGY` — D-021), plus the semantic-cache fix for tool
+  traffic (LQ-047). Merged, 1488 lib + 1687 integration tests green, evals re-measured on the
+  merged tree (`docs/evals/HISTORY.md`, 2026-10-27): cache 0 false hits against legacy's 57,
+  compression 93.8% facts against 34.7%, routing 94.6% pass with 0 critical downgrades.
+- **Deploy pipeline is the open problem.** Three failures were found and fixed this cycle (a
+  test pool shared across runtimes deadlocking `gateway_checks`; the runner's clippy being newer
+  than this machine's; an unset build ARG arriving as `""` and breaking the dashboard image).
+  `scratchpad/ci_gate.sh` now runs both GitLab jobs in GitLab's own images before any push and
+  passes on every pushed commit, yet `78539c3` (pushed 03:03) had not reached the host by 04:30.
+  The pipeline's own status is the missing piece and only the founder can read it.
+- **Live QA:** `docs/qa/2026-10-25-live/` — 443 requests, $0.28. `10-final-report.md` carries the
+  verdict and the before/after; `10-demo-script.md` is the walkthrough with what not to show.
+- **Not in this release:** track H (PII and secret detection hardening, LQ-025) is at round 5 on
+  `track-h`, unreviewed — an enhancement over redaction that already works live, so it waits.
+- **Next:** deploy 2c, run `tools/batch_03_release2.py` (catalogue, reach, cost, cache2,
+  strategy, feedback, compression, routing, claude), record the results, then wave 4 (D1-D3
+  dependability, E1-E3 enterprise, PP3 journeys, L1 README) and F1 final verification.
+- **Founder actions:** FA-019 (key model list), FA-020 (rotate the QA credentials), FA-021
+  (published keys follow-up), FA-022 (git remote tokens), D-020 (named-model behaviour).
 
 ## How to run things (verified 2026-10-24)
 
@@ -44,6 +42,25 @@ cd apps/web && npm run typecheck && npm run lint && npm run build
 ```
 
 ## Log
+
+### 2026-10-27 — session 2 (cont., night)
+
+- **Release 2a live 23:54, release 2b live 02:45.** Verified live: prices on every row and every
+  call (59/59 rows, 18/18 calls), only serveable models offered, tool calls and tool results on
+  all three providers and both surfaces, stream usage everywhere, 410 for retired models,
+  gateway-side validation, PII redaction on every path.
+- **Three deploy failures found and fixed**, each pinned by a test or the new gate: the shared
+  test pool deadlock (`1357e26`, `da7dc80`), the runner's newer clippy (`fdcf7ff`), and the empty
+  build ARG that had been failing the dashboard image on every deploy (`46348a2`).
+- **LQ-047** found by the live run and fixed (`8963b85`): the semantic tier answered tool traffic
+  from entries stored for the bare question. Two reported failures were the harness, not the
+  product (a QA tag giving a whitespace message content; a truncated log line read as "no tool
+  calls"); LQ-048 withdrawn.
+- **Release 2c merged:** tracks X and R, each through a two-lens adversarial review. R's last
+  three findings were real and are fixed: a forced substitution billed as a saving, budget
+  headroom dropped by v2, and a named model left without failover. A PDF is no longer estimated
+  as text (A-049).
+
 
 ### 2026-10-25 — session 2 (cont., afternoon)
 
