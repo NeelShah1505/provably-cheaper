@@ -525,6 +525,17 @@ export default function RequestsPage() {
                         {formatTokens(row.cached_input_tokens)} cached
                       </span>
                     ) : null}
+                    {/* Written into the provider's prompt cache, and billed. Without this
+                        line an agent's first turn showed "83 / 16" next to a cost only a
+                        4,000-token request could produce, which read as a billing fault. */}
+                    {row.cache_write_tokens && row.cache_write_tokens > 0 ? (
+                      <span
+                        className="text-[9px] text-[var(--color-muted)] font-sans whitespace-nowrap mt-0.5"
+                        title={`${row.cache_write_tokens.toLocaleString()} tokens written into the provider's prompt cache on this request. They are charged now, at a small premium, and make the next turn's reread cheap — which is why the cost here is larger than the ${row.input_tokens.toLocaleString()} fresh input tokens alone would suggest.`}
+                      >
+                        {formatTokens(row.cache_write_tokens)} written
+                      </span>
+                    ) : null}
                   </div>
                 </Td>
                 {/* Compression gets its own column rather than a third line under Tokens:

@@ -504,6 +504,8 @@ export interface RequestLogRow {
   input_tokens: number;
   output_tokens: number;
   cached_input_tokens?: number;
+  /** Input tokens written into the provider's prompt cache on this request. Billed. */
+  cache_write_tokens?: number;
   tokens_saved_by_compression?: number;
   baseline_cost_mc: number;
   actual_cost_mc: number;

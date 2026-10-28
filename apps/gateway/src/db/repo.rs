@@ -309,6 +309,14 @@ pub struct RequestLogRow {
     pub output_tokens: i32,
     #[sqlx(default)]
     pub cached_input_tokens: i64,
+    /// Input tokens written *into* the provider's prompt cache on this request.
+    ///
+    /// Billed, and until now invisible: the Tokens column showed `input_tokens` alone, so a
+    /// request that wrote 4,370 tokens to cache against 83 fresh ones displayed "83 / 16"
+    /// beside a cost and a saving that no 99-token request could possibly produce. The
+    /// figures were right; the row simply did not show what they were charged for.
+    #[sqlx(default)]
+    pub cache_write_tokens: i64,
     pub baseline_cost_mc: i64,
     pub actual_cost_mc: i64,
     #[sqlx(default)]
@@ -3244,6 +3252,7 @@ pub async fn list_requests(
     sqlx::query_as::<_, RequestLogRow>(
         "SELECT r.request_id, r.requested_model, r.served_model, r.provider, r.input_tokens,
                 r.output_tokens, COALESCE(r.cached_input_tokens, 0) AS cached_input_tokens,
+                COALESCE(r.cache_write_tokens, 0) AS cache_write_tokens,
                 r.baseline_cost_mc, r.actual_cost_mc, COALESCE(r.input_cost_mc, 0) AS input_cost_mc,
                 COALESCE(r.output_cost_mc, 0) AS output_cost_mc, r.gross_savings_mc,
                 r.latency_ms, r.cache_hit, r.cache_type, r.routing_reason,
@@ -3289,6 +3298,7 @@ pub async fn find_request(
     sqlx::query_as::<_, RequestLogRow>(
         "SELECT r.request_id, r.requested_model, r.served_model, r.provider, r.input_tokens,
                 r.output_tokens, COALESCE(r.cached_input_tokens, 0) AS cached_input_tokens,
+                COALESCE(r.cache_write_tokens, 0) AS cache_write_tokens,
                 r.baseline_cost_mc, r.actual_cost_mc, COALESCE(r.input_cost_mc, 0) AS input_cost_mc,
                 COALESCE(r.output_cost_mc, 0) AS output_cost_mc, r.gross_savings_mc,
                 r.latency_ms, r.cache_hit, r.cache_type, r.routing_reason,
