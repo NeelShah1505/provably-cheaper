@@ -63,7 +63,7 @@ export default function FaqPage() {
             You don&apos;t run Aegis <i>instead</i> of your favorite tools - you run it <i>underneath</i> them. Aegis manages the whole bill - <b className="text-[var(--color-ink)]">cutting cost, protecting quality, and showing you the savings.</b>
           </p>
           <p className="mt-3 font-mono text-[11px] font-bold uppercase tracking-[0.14em] text-[var(--color-muted-light)]">
-            {comparisonProductCount()} products · read from their own docs · {COMPARISON_VERIFIED}
+            Six you&apos;ve shortlisted here · {comparisonProductCount()} in full below · read from their own docs · {COMPARISON_VERIFIED}
           </p>
         </header>
 

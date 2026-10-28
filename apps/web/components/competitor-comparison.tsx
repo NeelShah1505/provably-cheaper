@@ -752,83 +752,227 @@ function Matrix({ group }: { group: (typeof GROUPS)[number] }) {
   );
 }
 
+/**
+ * The one-screen version. The four themed matrices and the twenty-product grid still live
+ * below, in a disclosure — but the demo, and most buyers, want a single table where Aegis
+ * is one column and the names they have already shortlisted are the others. Capabilities
+ * run down the side so the Aegis column reads as a clean stripe of filled dots against the
+ * competitors' patchwork, and the two rows that decide it sit highlighted at the bottom.
+ *
+ * Columns are a curated six, not all twenty: the self-hosted gateway a buyer asks Aegis
+ * about by name (OmniRoute), the two best-known proxies (Portkey, LiteLLM), the largest
+ * marketplace (OpenRouter) and the hyperscaler option (Cloudflare). Every mark is the same
+ * cell, read from the same docs, as the full grid — nothing is softened for the summary.
+ */
+const HEADLINE_COLS = [
+  "Aegis",
+  "OmniRoute",
+  "Portkey",
+  "LiteLLM",
+  "OpenRouter",
+  "Cloudflare AI Gateway",
+] as const;
+
+const HEADLINE_ROWS: { k: string; label: string; highlight?: boolean }[] = [
+  { k: "quality", label: "Picks the model by predicted quality — per request" },
+  { k: "bar", label: "A quality bar you set, not a cheaper model chosen for you" },
+  { k: "why", label: "Plain-English routing reason on every live response" },
+  { k: "semantic", label: "Semantic cache, threshold adapting to the task" },
+  { k: "compress", label: "Context compression — fewer prompt tokens actually sent" },
+  { k: "compact", label: "Compaction to fit the context window" },
+  { k: "pii", label: "PII redacted before the provider sees it" },
+  { k: "india", label: "Indian IDs — Aadhaar & PAN — out of the box" },
+  { k: "budget", label: "Budget enforced before the call, not after" },
+  { k: "sso", label: "SSO · SCIM · audit log" },
+  { k: "selfhost", label: "Self-hostable" },
+  { k: "receipt", label: "Per-request saving vs the exact model you asked for", highlight: true },
+  { k: "split", label: "…split across routing · cache · compression", highlight: true },
+];
+
+const BY_NAME: Record<string, Product> = Object.fromEntries(PRODUCTS.map((p) => [p.name, p]));
+
+/** Short column headers — the full names are long and the table has to fit a laptop. */
+const COL_LABEL: Record<string, string> = {
+  "Cloudflare AI Gateway": "Cloudflare",
+};
+
+function HeadlineTable() {
+  return (
+    <div className="overflow-x-auto rounded-2xl border border-[var(--color-ink)] bg-[var(--color-surface)] shadow-[3px_3px_0_var(--shadow-color)]">
+      <table className="w-full border-collapse text-left text-xs">
+        <thead>
+          <tr className="border-b border-[var(--color-ink)] bg-[var(--color-surface2)]">
+            <th scope="col" className="sticky left-0 z-10 bg-[var(--color-surface2)] px-3 py-3 font-bold text-[var(--color-ink)]">
+              Capability
+            </th>
+            {HEADLINE_COLS.map((name) => {
+              const aegis = name === "Aegis";
+              return (
+                <th
+                  key={name}
+                  scope="col"
+                  className={`min-w-[84px] px-2 py-3 text-center align-bottom text-[11px] font-bold ${
+                    aegis
+                      ? "bg-[var(--color-positive-bg)] text-[var(--color-ink)]"
+                      : "text-[var(--color-muted)]"
+                  }`}
+                >
+                  {COL_LABEL[name] ?? name}
+                </th>
+              );
+            })}
+          </tr>
+        </thead>
+        <tbody>
+          {HEADLINE_ROWS.map((row) => (
+            <tr
+              key={row.k}
+              className={`border-b border-[var(--color-line)] last:border-0 ${
+                row.highlight ? "bg-[var(--color-positive-bg)]" : ""
+              }`}
+            >
+              <th
+                scope="row"
+                className={`sticky left-0 z-10 max-w-[260px] px-3 py-2.5 align-middle text-[11px] font-semibold leading-snug text-[var(--color-ink)] ${
+                  row.highlight ? "bg-[var(--color-positive-bg)]" : "bg-[var(--color-surface)]"
+                }`}
+              >
+                {row.label}
+              </th>
+              {HEADLINE_COLS.map((name) => {
+                const cell = BY_NAME[name]?.cells[row.k] ?? { v: "unknown" as Mark };
+                const aegis = name === "Aegis";
+                return (
+                  <td
+                    key={name}
+                    className={`px-2 py-2.5 text-center align-middle ${
+                      aegis && !row.highlight ? "bg-[var(--color-surface2)]" : ""
+                    }`}
+                  >
+                    <abbr
+                      title={`${name} — ${MARK_LABEL[cell.v]}${cell.n ? `: ${cell.n}` : ""}`}
+                      className={`cursor-help text-base font-bold no-underline ${markClass(cell.v)}`}
+                    >
+                      {MARK_GLYPH[cell.v]}
+                    </abbr>
+                  </td>
+                );
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 export function CompetitorComparison() {
   return (
-    <div className="space-y-10">
-      {GROUPS.map((g) => (
-        <Matrix key={g.id} group={g} />
-      ))}
+    <div className="space-y-6">
+      <HeadlineTable />
 
       <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-[var(--color-muted-light)]">
-        <span>
-          <strong className="text-[var(--color-ink)]">●</strong> Yes
-        </span>
-        <span>
-          <strong className="text-[var(--color-amber)]">◐</strong> Partial
-        </span>
-        <span>
-          <strong className="text-[var(--color-line-dark)]">○</strong> No
-        </span>
-        <span>
-          <strong className="text-[var(--color-muted-light)]">?</strong> Not documented
-        </span>
+        <span><strong className="text-[var(--color-ink)]">●</strong> Yes</span>
+        <span><strong className="text-[var(--color-amber)]">◐</strong> Partial</span>
+        <span><strong className="text-[var(--color-line-dark)]">○</strong> No</span>
+        <span><strong className="text-[var(--color-muted-light)]">?</strong> Not documented</span>
         <span className="font-medium">Hover any mark for the detail.</span>
       </div>
 
-      {/* The argument the four tables add up to. Each line is a claim about every product
-          above, so each one has to survive someone checking it — which is why the list is
-          short and each entry says how far the nearest competitor got. */}
+      {/* The sentence a buyer should leave with. The two highlighted rows above are the
+          whole argument: everyone tells you what you spent; only Aegis tells you what you
+          would have spent on the model you actually asked for, and splits the difference
+          three ways. The band names how far the nearest competitor got, so it survives
+          someone checking it. */}
       <div className="rounded-2xl border-[1.5px] border-[var(--color-positive)] bg-[var(--color-positive-bg)] p-5">
         <h3 className="font-serif text-lg font-bold text-[var(--color-ink)]">
-          What no other product in this table does
+          Why Aegis, in one line
         </h3>
-        <p className="mt-1 text-xs font-medium text-[var(--color-muted)]">
-          Checked against all {PRODUCTS.length - 1} of them, in their own documentation.
+        <p className="mt-1 text-xs font-medium leading-relaxed text-[var(--color-muted)]">
+          Every other product here is observability, a proxy, or a marketplace bolted onto one
+          of those. Aegis is the only one that <strong className="text-[var(--color-ink)]">chooses
+          the model by predicted quality against a bar you set</strong>, then{" "}
+          <strong className="text-[var(--color-ink)]">proves the saving per request against the
+          exact model you asked for</strong> — split across routing, cache and compression.
         </p>
         <dl className="mt-4 space-y-3">
-          {ONLY_AEGIS.map((item) => (
+          {ONLY_AEGIS.slice(0, 3).map((item) => (
             <div key={item.title}>
               <dt className="text-xs font-bold text-[var(--color-ink)]">{item.title}</dt>
               <dd className="mt-0.5 text-xs font-medium leading-relaxed text-[var(--color-muted)]">
                 {item.body}{" "}
-                <span className="text-[var(--color-ink)]">
-                  <strong>Closest:</strong> {item.closest}
-                </span>
+                <span className="text-[var(--color-ink)]"><strong>Closest:</strong> {item.closest}</span>
               </dd>
             </div>
           ))}
         </dl>
       </div>
 
-      <div className="rounded-2xl border border-[var(--color-ink)] bg-[var(--color-surface2)] p-5 text-xs leading-relaxed text-[var(--color-muted)]">
-        <p className="font-bold text-[var(--color-ink)]">How this was checked</p>
-        <p className="mt-2">
-          Every mark was read from the vendor&apos;s own documentation on {COMPARISON_VERIFIED},
-          never from a marketing page or a third-party comparison, and the columns that decide
-          the argument were verified twice. Where a vendor&apos;s marketing and its docs
-          disagree, the docs win and the note says so — several products advertise
-          &ldquo;intelligent routing&rdquo; that their documentation describes as load
-          balancing. Products are marked <strong className="text-[var(--color-ink)]">?</strong>{" "}
-          rather than <strong className="text-[var(--color-ink)]">○</strong> where we could
-          find no documentation either way.
-        </p>
-        <p className="mt-2">
-          Capability definitions are strict on purpose.{" "}
-          <em>Quality-aware selection</em> means predicting how well each model would answer{" "}
-          <em>this</em> request and taking the cheapest one that clears a bar — not routing to
-          the cheapest model, nor balancing load, nor sorting a static benchmark table.{" "}
-          <em>Context compression</em> means fewer prompt tokens reaching the provider, which
-          is not the same as truncating an overflowing conversation.{" "}
-          <em>Budget enforced before the call</em> means the cap cannot be overshot; several
-          products block only after the crossing request has been dispatched and billed, and
-          say so in their own docs.
-        </p>
-        <p className="mt-2">
-          This is a snapshot of a market that moves monthly. Two products here were acquired
-          this year, one pivoted away from routing entirely and one has been switched off. If
-          you are evaluating any of them, check the date above and re-read their docs.
-        </p>
-      </div>
+      {/* Nothing researched is thrown away: the full twenty-product grid, every capability,
+          the rest of the only-Aegis claims and the methodology live here, collapsed by
+          default so the page reads as one table. */}
+      <details className="group rounded-2xl border border-[var(--color-ink)] bg-[var(--color-surface2)]">
+        <summary className="cursor-pointer list-none px-5 py-4 text-sm font-bold text-[var(--color-ink)] [&::-webkit-details-marker]:hidden">
+          <span className="group-open:hidden">▸ </span>
+          <span className="hidden group-open:inline">▾ </span>
+          See all {PRODUCTS.length} products, every capability, and how this was checked
+        </summary>
+
+        <div className="space-y-10 px-5 pb-6">
+          {GROUPS.map((g) => (
+            <Matrix key={g.id} group={g} />
+          ))}
+
+          <div className="rounded-2xl border-[1.5px] border-[var(--color-positive)] bg-[var(--color-positive-bg)] p-5">
+            <h3 className="font-serif text-lg font-bold text-[var(--color-ink)]">
+              What no other product in this table does
+            </h3>
+            <p className="mt-1 text-xs font-medium text-[var(--color-muted)]">
+              Checked against all {PRODUCTS.length - 1} of them, in their own documentation.
+            </p>
+            <dl className="mt-4 space-y-3">
+              {ONLY_AEGIS.map((item) => (
+                <div key={item.title}>
+                  <dt className="text-xs font-bold text-[var(--color-ink)]">{item.title}</dt>
+                  <dd className="mt-0.5 text-xs font-medium leading-relaxed text-[var(--color-muted)]">
+                    {item.body}{" "}
+                    <span className="text-[var(--color-ink)]"><strong>Closest:</strong> {item.closest}</span>
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </div>
+
+          <div className="rounded-2xl border border-[var(--color-ink)] bg-[var(--color-surface)] p-5 text-xs leading-relaxed text-[var(--color-muted)]">
+            <p className="font-bold text-[var(--color-ink)]">How this was checked</p>
+            <p className="mt-2">
+              Every mark was read from the vendor&apos;s own documentation on {COMPARISON_VERIFIED},
+              never from a marketing page or a third-party comparison, and the columns that decide
+              the argument were verified twice. Where a vendor&apos;s marketing and its docs
+              disagree, the docs win and the note says so — several products advertise
+              &ldquo;intelligent routing&rdquo; that their documentation describes as load
+              balancing. Products are marked <strong className="text-[var(--color-ink)]">?</strong>{" "}
+              rather than <strong className="text-[var(--color-ink)]">○</strong> where we could
+              find no documentation either way.
+            </p>
+            <p className="mt-2">
+              Capability definitions are strict on purpose. <em>Quality-aware selection</em> means
+              predicting how well each model would answer <em>this</em> request and taking the
+              cheapest one that clears a bar — not routing to the cheapest model, nor balancing
+              load, nor sorting a static benchmark table. <em>Context compression</em> means fewer
+              prompt tokens reaching the provider, which is not the same as truncating an
+              overflowing conversation. <em>Budget enforced before the call</em> means the cap
+              cannot be overshot; several products block only after the crossing request has been
+              dispatched and billed, and say so in their own docs.
+            </p>
+            <p className="mt-2">
+              This is a snapshot of a market that moves monthly. Two products here were acquired
+              this year, one pivoted away from routing entirely and one has been switched off. If
+              you are evaluating any of them, check the date above and re-read their docs.
+            </p>
+          </div>
+        </div>
+      </details>
     </div>
   );
 }
