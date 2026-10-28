@@ -277,3 +277,35 @@ how both counterfactuals are computed rather than implying either is provider-re
 tokens back into the baseline (`openai_compat.rs`, "baseline ... includes the tokens that
 were saved by compression") while v2 does not. v2 is live, so the conservative behaviour
 ships, but the two paths disagree and should not.
+
+## D-025 — A named model is served as named; routing savings come from `auto`
+
+**Context.** During the live demo a request that named a pricey model
+(`anthropic/claude-fable-5-1`) on a simple prompt (difficulty 0.34) was served by that model
+rather than routed to a cheaper one, and the founder asked why. The cause is deliberate:
+`Planner::objective_for` sets `epsilon = 0.0` and `max_ability_drop = 0.0` when the caller
+names a model the deployment can price, so a substitute must be at least as good as the named
+model on both predicted acceptance and raw ability — and nothing cheaper clears that, so a
+named model passes through. This is the A-020 / CLAUDE.md-rule-4 guarantee: a model the caller
+chose by name is never silently replaced by something measurably worse, even on an easy
+prompt. The side effect is that Cline/Cursor/Continue traffic — which always names a model —
+never routes unless the caller asks for `auto`.
+
+**Options weighed.** (A) keep passthrough for named models; (B) let named models route only in
+the cost-first modes (Economy/Speed), passthrough in Quality/Balanced; (C) treat a named model
+exactly like `auto` in all modes. (B) and (C) reintroduce, in bounded or unbounded form, the
+silent ~0.07-ability downgrade that A-020 fixed (the `opus-4-5` 0.91 vs `gemini-3.8-flash`
+0.84 case pinned by `lq004_*`), and both change what customers are billed.
+
+**Decision (founder, 2026-10-28): keep passthrough (option A).** No change to routing. The
+guarantee stands: name a model and you get it. Routing — and its savings share — comes from
+requesting `auto` (or a virtual alias). For agent tools, set the Model ID to `auto`.
+
+**What shipped with this decision.** The behaviour was already correct; what was missing was
+that the request log did not explain it. The passthrough row's tooltip and the expanded
+decision trace now say, in words, that a named model is served as-is and that `auto` enables
+routing — so the demo's most-asked question is answered where the trace is read.
+
+**Evidence.** The offline routing eval confirms the value is in `auto`: v2 holds 97.9-99.6%
+of best-model quality at 6-9% of always-best cost with zero critical downgrades
+(`docs/evals/results/latest/routing.json`, 2026-10-28). Passthrough saves nothing by design.

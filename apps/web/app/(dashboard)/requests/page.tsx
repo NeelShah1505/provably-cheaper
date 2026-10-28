@@ -650,6 +650,12 @@ function getRoutingTooltip(row: RequestLogRow): string {
   if (row.routing_reason === "user_override") {
     return `Override: the caller's X-Aegis-Routing-Hint header set the routing.`;
   }
+  // A concrete model id (provider/model) was named, so routing was deliberately skipped:
+  // naming a model opts out of substitution (A-020 — a named model is never silently served
+  // by something measurably worse). A virtual name like "auto" is what lets Aegis route.
+  if (row.requested_model.includes("/")) {
+    return `Passthrough: you asked for ${row.requested_model} by name, so Aegis served exactly that and did not substitute a cheaper model. To let Aegis route to the cheapest model that still clears the quality bar, request "auto" (or set your tool's model to "auto").`;
+  }
   return `Passthrough: served by the requested model, ${row.requested_model}, on ${row.provider}.`;
 }
 

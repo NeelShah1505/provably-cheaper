@@ -16,16 +16,20 @@ Resume protocol: read `CLAUDE.md`, this file, and `docs/roadmap.md`, then contin
 - **Live QA:** `docs/qa/2026-10-25-live/` — 454 requests, $0.28. `10-final-report.md` carries
   the verdict (**ready for the company demo**) and the before/after; `10-demo-script.md` is the
   walkthrough; `11-demo-briefing.md` is the full in-and-out reference behind it;
-  `03-defect-register.md` has LQ-001..LQ-051.
+  `03-defect-register.md` has LQ-001..LQ-055.
 - **Still open:** failed requests missing from the request log (LQ-020, wave 4 D1); the PII
   detector hardening on `track-h` (LQ-025, round 5, unmerged — structured PII is already
   redacted everywhere and verified live); Gemini 2.5's 404-versus-410 decision (D-023); the
   cost header's four decimals above $0.01 (LQ-044); live-provider quality evals (FA-001).
 - **Founder actions:** FA-019 (trim retired models from the key), FA-020 (rotate the QA
-  credentials), FA-021 (published keys follow-up), FA-022 (git remote tokens), D-020 (confirm
-  named-model behaviour).
+  credentials), FA-021 (published keys follow-up), FA-022 (git remote tokens). D-020's open question — named-model behaviour — is
+  settled by D-025 (keep passthrough; `auto` routes).
 - **Next:** wave 4 — D1-D3 dependability, E1-E3 enterprise, PP3 journeys, L1 README and data
   room — then F1 final verification.
+- **Demo hardening (2026-10-28):** three demo anomalies resolved — compression is now
+  invoiced (D-024), prompt-cache writes are shown in the request log (LQ-054), and the
+  named-model passthrough is kept but explained in the UI (LQ-055, D-025). Comparison table
+  on the FAQ collapsed to one crisp table. Gate green on all four commits; pushed for deploy.
 
 ## How to run things (verified 2026-10-24)
 
@@ -40,6 +44,40 @@ cd apps/web && npm run typecheck && npm run lint && npm run build
 ```
 
 ## Log
+
+### 2026-10-28 — demo anomalies: compression invoiced, cache-writes visible, passthrough explained
+
+Three things the founder hit mid-demo, run to ground against real request records and the
+offline evals, then fixed or decided.
+
+- **"Weird tokens saved"** (LQ-054). A row read `in 83 / out 16` next to a cost and a saving
+  no 99-token request could produce. The request had written ~4,370 tokens into the
+  provider's prompt cache; `cache_write_tokens` is billed and feeds the baseline but was never
+  returned by the request API or shown. Exposed it (`list_requests`/`find_request`) and added
+  a "N written" line under Tokens with the cost on hover. The column already existed
+  (migration 0003) and feeds budget accounting — it was just unsurfaced.
+
+- **Named pricey model went passthrough** (LQ-055, D-025). Deliberate: `objective_for` pins
+  `epsilon` and `max_ability_drop` to zero for a named priceable model, so a named model is
+  never silently downgraded (A-020, rule 4). The founder chose to keep it; what was missing
+  was the explanation, so the passthrough tooltip and the expanded decision trace now say in
+  words that a named model is served as-is and that `auto` enables routing. The routing eval
+  confirms the value is in `auto`: 97.9-99.6% of best quality at 6-9% of always-best cost,
+  zero critical downgrades. The "no cache hit on the repeat" was also correct — Cline resends
+  the growing conversation, so turn 2 is a different prompt.
+
+- **Compression now invoiced** (D-024), with its gate test inverted to match: a real
+  compaction enters the fee-bearing savings, priced on the tokens the requested model would
+  have been sent. The byte-identical-when-it-fits test still asserts $0, because nothing was
+  compacted.
+
+- **Comparison table** collapsed from four matrices + a twenty-row grid to one transposed
+  table (capabilities down the side, six headline columns across, Aegis a clean stripe), with
+  the full grid and methodology preserved behind a disclosure.
+
+Offline evals re-run clean (2026-10-28): routing 0 critical downgrades; cache 0% false-hit
+rate on v2 (legacy 48%); compression 100% critical-fact retention, 93.8% overall under
+pressure, 0% code corruption, 100% fits. Full CI gate green on all four commits (1691 tests).
 
 ### 2026-10-27 — the compression preview runs the shipping engine [LQ-051]
 

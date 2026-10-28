@@ -107,6 +107,16 @@ export function DecisionTrace({
 
   const isFallback = routingReason === "fallback" || routingReason === "provider_unavailable";
 
+  // A concrete model id was named (provider/model) and served unchanged: routing was
+  // deliberately skipped. Naming a model opts out of substitution (A-020 — a named model is
+  // never silently served by something measurably worse), which is why a pricey named model
+  // is not routed to a cheaper one even on an easy prompt. `auto` is what enables routing.
+  const isNamedPassthrough =
+    (routingReason === "passthrough" || routingReason == null) &&
+    !!requestedModel &&
+    requestedModel.includes("/") &&
+    (!servedModel || servedModel === requestedModel);
+
   return (
     <div className="space-y-4">
       {/* Failover / Fallback Alert Banner */}
@@ -118,6 +128,20 @@ export function DecisionTrace({
           </div>
           <p className="mt-1.5 text-xs leading-relaxed text-[var(--color-ink)]">
             The requested model <strong className="font-mono text-[var(--color-ink)]">{requestedModel}</strong> could not answer (its provider failed or was unavailable), so <strong className="font-mono text-[var(--color-accent)]">{servedModel}</strong> answered instead.
+          </p>
+        </div>
+      )}
+
+      {/* Passthrough: a named model was honoured as-is. The demo's most-asked question —
+          "why wasn't my pricey model routed?" — answered where the trace is read. */}
+      {isNamedPassthrough && (
+        <div className="rounded-xl border border-[var(--color-line)] bg-[var(--color-surface2)] p-3.5 text-xs text-[var(--color-ink)] shadow-[2px_2px_0_0_var(--color-ink)]">
+          <div className="flex items-center gap-2 font-bold font-mono uppercase tracking-wider text-[11px] text-[var(--color-muted)]">
+            <span className="inline-block h-2 w-2 rounded-full bg-[var(--color-muted-light)]" />
+            Passthrough
+          </div>
+          <p className="mt-1.5 text-xs leading-relaxed text-[var(--color-ink)]">
+            You asked for <strong className="font-mono text-[var(--color-ink)]">{requestedModel}</strong> by name, so Aegis served exactly that and did not substitute. Naming a specific model opts out of routing — a named model is never silently replaced by a cheaper one. To let Aegis pick the cheapest model that still clears the quality bar, request <strong className="font-mono text-[var(--color-accent)]">auto</strong> (or set your tool&apos;s Model ID to <strong className="font-mono text-[var(--color-accent)]">auto</strong>).
           </p>
         </div>
       )}
