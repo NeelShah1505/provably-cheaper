@@ -47,16 +47,31 @@ gateway_checks:
     # share one localhost and talk over 127.0.0.1. Nothing is created, nothing is
     # published to the host, and the test database is reachable only from inside that
     # namespace — which is tighter than the private network this replaced.
-    - docker run -d --name "$CI_PG"
+    - docker run -d --name "$CI_PG" --shm-size=256m
         -e POSTGRES_USER=aegis -e POSTGRES_PASSWORD=aegis_ci -e POSTGRES_DB=aegis_test
         postgres:16-alpine -c max_connections=500 -c shared_buffers=256MB
     - docker run -d --name "$CI_REDIS" --network "container:$CI_PG" redis:7-alpine
+    # Wait up to 120s for Postgres to accept connections. On this shared office host a busy
+    # moment once left it still initialising past the old 60s window, which failed the whole
+    # deploy before the tests ran (pipeline #28100). A longer budget absorbs that; if it is
+    # genuinely stuck, the container's own logs are printed so the cause is visible, instead
+    # of a bare "rejecting connections" line.
     - |
-      for attempt in $(seq 1 30); do
-        docker exec "$CI_PG" pg_isready -U aegis -d aegis_test >/dev/null 2>&1 && break
+      ready=0
+      for attempt in $(seq 1 60); do
+        if docker exec "$CI_PG" pg_isready -U aegis -d aegis_test >/dev/null 2>&1; then
+          ready=1
+          echo "Postgres ready after ~$((attempt * 2))s."
+          break
+        fi
         sleep 2
       done
-      docker exec "$CI_PG" pg_isready -U aegis -d aegis_test
+      if [ "$ready" -ne 1 ]; then
+        echo "Postgres did not accept connections within 120s. Container state and logs:"
+        docker ps -a --filter "name=$CI_PG" --format '{{.Names}} {{.Status}}' || true
+        docker logs --tail 80 "$CI_PG" 2>&1 || true
+        exit 1
+      fi
     - |
       docker run --rm --network "container:$CI_PG" \
         -v "$CI_PROJECT_DIR":/src:ro \
