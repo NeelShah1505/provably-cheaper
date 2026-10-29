@@ -5,9 +5,10 @@ Resume protocol: read `CLAUDE.md`, this file, and `docs/roadmap.md`, then contin
 
 ## Current state
 
-- **Branch:** `claude-overhaul` = `origin/main` = **live in production** (`cfa9d7e`, 2026-10-27).
-  Releases 2a, 2b, 2c and the compression-preview fix are deployed and verified against the
-  live site.
+- **Branch:** `claude-overhaul` = `origin/main` = **live in production** (`30e09f5`, 2026-10-29).
+  Releases 2a, 2b, 2c, the compression-preview fix, the four demo-hardening fixes
+  (D-024/LQ-054/LQ-055 + one-table FAQ) and the CI readiness fix are deployed and verified
+  against the live site.
 - **All three pillars serve live traffic** behind `AEGIS_ROUTING_STRATEGY` (default `v2`;
   `legacy` is the kill switch and the deploy sets it from `PROD_AEGIS_ROUTING_STRATEGY` —
   D-021). Live: strategy header and explanation, time-sensitive questions not cached, an
@@ -30,6 +31,26 @@ Resume protocol: read `CLAUDE.md`, this file, and `docs/roadmap.md`, then contin
   invoiced (D-024), prompt-cache writes are shown in the request log (LQ-054), and the
   named-model passthrough is kept but explained in the UI (LQ-055, D-025). Comparison table
   on the FAQ collapsed to one crisp table. Gate green on all four commits; pushed for deploy.
+
+### 2026-10-29 — load test + deploy unblock
+
+- **Deploy was stuck at CI, not code.** Pipeline #28100 failed at `check/gateway_checks`
+  before any test ran: Postgres was still "rejecting connections" past the old 60 s readiness
+  window on the shared office runner. Fixed in `.gitlab-ci.yml` — 120 s wait, `--shm-size=256m`,
+  logs-on-timeout (`30e09f5`). Pushed; pipeline passed; **deploy landed** and the four pending
+  demo fixes are live (one-table FAQ, `cache_write_tokens` in `/api/requests`, compression
+  invoicing, passthrough UI) — verified against the live site.
+- **Load/concurrency/correctness test** (`docs/qa/2026-10-29-load/report.md`, ~US$1–2):
+  single-process Node generator, 12 temp keys (deleted after). **Server could not be broken**
+  — 1500 concurrent cache-hits and 300 concurrent cache-misses, 0 errors, gateway overhead
+  flat ~8 ms. Accounting exact under load (100 sent = 100 logged); cache org-shared; routing
+  deterministic across tiers×modes; named-model guarantee holds task-aware (pass-through on
+  hard prompts, equal-or-better on trivial). Initial "defects" (max_tokens, premium downgrade,
+  server-breaks) **reassessed against the code as non-bugs / a flawed test rig**; only the CI
+  blocker was real. `fee_mc=0` confirmed correct (enterprise flat-subscription plan).
+- **Open for the founder:** revoke 3 old `QA-TEMP … revoke after` keys (classifier blocked the
+  automated delete). Optional enhancements offered: hard output-cap flag, higher org rate-limit
+  default, strict-passthrough option.
 
 ## How to run things (verified 2026-10-24)
 
