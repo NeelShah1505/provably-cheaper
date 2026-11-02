@@ -360,9 +360,17 @@ fn tighter(existing: Option<Limit>, candidate: Limit) -> Limit {
 /// Spend held against every applicable counter for the lifetime of one request.
 ///
 /// Created by [`check_and_reserve`], consumed by [`Reservation::settle`] (the request ran)
-/// or [`Reservation::release`] (it did not). Dropping one without doing either logs, and
-/// leaves the reconciliation worker to correct the counter from `usage_records` — the same
-/// mechanism that recovers a reservation orphaned by a process that died mid-request.
+/// or [`Reservation::release`] (it did not).
+///
+/// Dropping one without doing either **leaks the hold** (audit A-034). [`Drop`] can do no
+/// async work and this struct carries no store handle, so it logs and nothing is returned.
+/// Do not rely on reconciliation to clean up after it: that job's own rule is that counters
+/// are "never fixed to match" (`workers::reconciliation`), and the one repair it does make
+/// is narrow — the **organisation money counter only**, not the team/key/user money keys
+/// nor any of `token_keys` that the same reservation holds, and only once the same drift
+/// has been seen on two consecutive runs 24 h apart. So a leaked hold over-blocks the
+/// customer's non-organisation scopes indefinitely, and its organisation scope for 24-48 h.
+/// Settle or release on every path, including the error ones.
 #[derive(Debug)]
 #[must_use = "a reservation must be settled or released, or it holds budget until reconciliation"]
 pub struct Reservation {
@@ -439,8 +447,11 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         if !self.resolved && (self.amount_mc != 0 || self.reserved_tokens != 0) {
-            // Cannot do async work here, so this is a report rather than a repair. The
-            // counter self-corrects when the reconciliation worker next runs.
+            // Cannot do async work here, and this struct holds no store handle, so this
+            // is a report and nothing more. It does NOT self-correct: see the struct's own
+            // documentation for what reconciliation actually repairs (the organisation
+            // money counter, confirmed twice, 24 h apart) and what it leaves held (audit
+            // A-034, still open).
             tracing::warn!(
                 amount_mc = self.amount_mc,
                 reserved_tokens = self.reserved_tokens,
