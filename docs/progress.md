@@ -18,7 +18,15 @@ Resume protocol: read `CLAUDE.md`, this file, and `docs/roadmap.md`, then contin
   the verdict (**ready for the company demo**) and the before/after; `10-demo-script.md` is the
   walkthrough; `11-demo-briefing.md` is the full in-and-out reference behind it;
   `03-defect-register.md` has LQ-001..LQ-055.
-- **Still open:** failed requests missing from the request log (LQ-020, wave 4 D1); the PII
+- **Still open, highest first** (re-verified against the code 2026-11-02, see the log entry):
+  **A-019/ST9** — `project_cost` resolves no virtual model name, so a hard *money* budget
+  projects $0 for `auto` and concurrent requests are admitted past the limit (default path;
+  token budgets unaffected). **A-053** — `AEGIS_SEMANTIC_CACHE_ALLOW_REMOTE_EMBEDDING`
+  defaults to `true` in code while every doc says `false`, and only `false`/`0` disable it,
+  so `no`/`off`/a typo reads as enabled. **A-052** — `/v1/embeddings` ignores the requested
+  model. **A-054** — four documented settings are not forwarded by the self-hosted compose.
+  **A-034** — a timed-out request leaks its reservation and is never metered. **A-046**,
+  **A-047**. Then: failed requests missing from the request log (LQ-020, wave 4 D1); the PII
   detector hardening on `track-h` (LQ-025, round 5, unmerged — structured PII is already
   redacted everywhere and verified live); Gemini 2.5's 404-versus-410 decision (D-023); the
   cost header's four decimals above $0.01 (LQ-044); live-provider quality evals (FA-001).
@@ -65,6 +73,45 @@ cd apps/web && npm run typecheck && npm run lint && npm run build
 ```
 
 ## Log
+
+### 2026-11-02 — independent status re-verification; one live defect found and fixed
+
+Asked to confirm everything was actually in order, I re-verified every doc claim against the
+code rather than against the other docs. Five read-only passes: the open High findings, the
+open Medium/Low findings, roadmap sections 5-6 and 7-10, and `docs/founder-actions.md`.
+
+- **New defect, found live and fixed.** The gateway had no reachable health or readiness
+  endpoint on the deployed site. nginx forwards only `/api/*`, and while the inference
+  surface carries `/api/`-prefixed aliases for exactly that reason, the operational
+  endpoints did not — so `/api/health`, `/api/ready` and `/api/status` were 404s *from the
+  gateway itself* (it stamped `x-aegis-request-id` on them, which is how this was confirmed
+  rather than guessed). `docs/runbooks/deploy.md`'s own post-deploy checks could not pass,
+  and no external monitor could see the gateway. Added the six aliases;
+  `route_surface.rs::defensive_prefixed_aliases_are_reachable` now covers the `/api/` door
+  and fails without the fix. `/api/metrics` is deliberately left unwired — `health::metrics`
+  is an ungated Prometheus render — and the test pins that exclusion too. The existing test
+  passed throughout because it only ever modelled the `/v1` prefixes: the same blind spot as
+  the SSO case already noted in that file.
+- **`docs/ai-architecture.md` carried a false status banner** dated 2026-10-25 saying the v2
+  engines were not in the request path and "production still runs the legacy pillars". That
+  file is a data-room document. Replaced with the shipped state and the merged-tree numbers.
+- **Audit index corrected: 11 rows were stale.** A-010, A-018, A-025, A-032, A-041, A-042,
+  A-048, A-051, A-056, A-058 are fixed (now cited with their evidence and tests); A-030 is
+  fixed on the v2 path with the legacy pass retained under D-021; A-027 and A-028 are
+  partial. Six remain genuinely open and are now listed in Current state, led by A-019.
+- **Roadmap corrected: E2 is done**, and PP1 is done bar two self-clearing lint exemptions.
+  P4, D2, D3, E1, E3 and L1 were understating shipped work and now say what is actually
+  left. D2 is 5 of 6 — only evals-in-CI is missing. L1's one gap is `README.md`, which still
+  describes the legacy engines and carries four dead links under the project's old name.
+- **`docs/founder-actions.md` is stale in the dangerous direction:** 8 of its items are
+  already satisfied while 16 are genuinely owed, and only 16 of 24 items have a table row at
+  all. The credential rotations (FA-005, FA-022) are the ones that still hold a live hole
+  open. FA-012 describes copy that was never changed: the pricing page ships "99.99% uptime
+  SLA & dedicated architect" on one office host.
+
+No regression test is named after any of A-027/028/030/032/034/041/042/046/047/048/052/053/054/058
+(engineering rule 5); the fixes that exist are pinned by in-module unit tests instead.
+
 
 ### 2026-10-28 — demo anomalies: compression invoiced, cache-writes visible, passthrough explained
 

@@ -75,7 +75,7 @@ correctness/hardening gap with limited blast radius · **Low** = hygiene.
 | A-007 | High | Security | Client IP taken from spoofable headers → login/signup throttles bypassable | fixed (ST6; deploy config FA-008) |
 | A-008 | High | Security | API keys stored reversibly under the global master key and revealable | fixed (ST7, `7741acd`; FA-009) |
 | A-009 | High | Caching | Cache hits ignore routing mode, policy and key allow-lists | fixed (cache v2 admission: an entry serves only the model and scope that produced it; `0 false hits`) |
-| A-010 | High | Caching | Effective semantic threshold 0.82; no number/entity guard; ignores tools/schema | open |
+| A-010 | High | Caching | Effective semantic threshold 0.82; no number/entity guard; ignores tools/schema | fixed (P2, cache v2: salient-token guard gates every hit, key covers tools/schema/params; 0 false hits on the merged path. `legacy` still carries it, D-021) |
 | A-011 | High | Caching | No poisoning protection: truncated/refused/fallback answers cached, sliding forever | fixed (cache v2: a hit keeps the stored answer's own TTL, no sliding refresh) |
 | A-012 | High | Compression | Multi-part content (images, tool_use/tool_result) flattened to text and lost | fixed (the compressor keeps multi-part content; truncation keeps a user turn carrying an image) |
 | A-013 | High | Compression | Indentation destroyed outside ``` fences, including tool output | fixed (whitespace collapsing applies inside text only) |
@@ -83,21 +83,21 @@ correctness/hardening gap with limited blast radius · **Low** = hygiene.
 | A-015 | High | Reliability | Streaming refusal/empty gate re-calls the same model until the deadline | fixed (ST8) |
 | A-016 | High | Reliability | 30 s per-request timeout applies to the whole stream body | fixed (ST8) |
 | A-017 | High | Routing | "Mid" target behaves as a ceiling: balanced ≈ economy; `max_model_tier` acts as a target | fixed (routing v2: a named model is the quality floor; 0 critical downgrades) |
-| A-018 | High | Routing | Circuit breaker is per-provider, cross-tenant, and fed by client errors | open |
-| A-019 | High | Routing/Billing | Hard budgets not reserved for `auto`; unscoped complex `auto` picks the priciest model | open |
+| A-018 | High | Routing | Circuit breaker is per-provider, cross-tenant, and fed by client errors | fixed (P1, routing v2 `HealthBook` keyed by provider + credential scope; client errors never open a circuit. `legacy` still carries it, D-021) |
+| A-019 | High | Routing/Billing | Hard budgets not reserved for `auto`; unscoped complex `auto` picks the priciest model | **open — the budget half is live on the default path.** `project_cost` resolves no virtual name, so a hard money budget projects $0 for `auto` and admits concurrent requests past the limit. Tracked as ST9 |
 | A-020 | High | Billing | Savings-share fee charged on *estimated* compression savings | fixed (compression savings are estimates and never enter the savings-share fee; a forced substitution claims none) |
 | A-021 | High | Testing | 11 DB-backed integration tests fail against a real database | fixed (ST5, `f916268`) |
 | A-022 | High | CI/CD | Production deploy runs with no lint/test/build gate | fixed (ST3; runner validation is FA-006) |
 | A-023 | High | Performance | Synchronous Postgres read/write on the hot path (durable cache) | fixed (durable writes and promotions are spawned, not awaited, on the v2 path) |
 | A-024 | High | Reliability | Half-open probe slot leaks when a call fails over to the OpenRouter credential | fixed (`ed4a28d`, `4c26b0a`: drop-safe `ProbeClaim`; live LQ-003) |
-| A-025 | High | Routing | No routing quality measurement anywhere; the product's core claim is unproven | open |
+| A-025 | High | Routing | No routing quality measurement anywhere; the product's core claim is unproven | fixed (P1 + the `apps/eval` harness: train/held-out split, 94.6% ±0.5 with 0 critical downgrades vs legacy 89.5% ±1.7/4.0; graded against the simulated world model, not production traffic) |
 | A-026 | Medium | Routing | Plan-tier ceiling bypassable via passthrough, policy pin, and fallback alternates | fixed (the plan-tier ceiling holds for passthrough, pins and every fallback on both strategies) |
-| A-027 | Medium | Routing | Bandit is global across tenants, per-replica, volatile, and trained on biased signals | open |
-| A-028 | Medium | Routing | Classifier is substring keyword matching on the last message; accuracy self-graded | open |
+| A-027 | Medium | Routing | Bandit is global across tenants, per-replica, volatile, and trained on biased signals | partial (v2 `FeedbackBook` is per-org and learns only from quality signals; still in-memory per-replica and lost on restart) |
+| A-028 | Medium | Routing | Classifier is substring keyword matching on the last message; accuracy self-graded | partial (routing decisions use `TaskProfile`, whole-word, weights fitted on a train split and measured on a held-out one; org *policy* complexity bands still use the legacy substring classifier) |
 | A-029 | Medium | Registry | Deactivated seed models re-activated; migrations 0022/0023 rewrite prices by `ILIKE` | fixed (`3d24923`, `ed4a28d`, `4c26b0a`: retired rows priced but never routed, discovery no longer re-activates, migrations 0026/0027); remaining catalogue rows: track Q (0028) |
-| A-030 | Medium | Compression | "Lossless" JSON minification reorders keys and changes numbers | open |
+| A-030 | Medium | Compression | "Lossless" JSON minification reorders keys and changes numbers | fixed (v2 `compression::lossless::minify_json` is byte-stable: order, numbers and strings copied verbatim. The legacy pass still re-serialises and keeps the defect under `legacy`, D-021) |
 | A-031 | Medium | Privacy | PII redaction runs after cache lookup/embedding, ignores rule conditions, skips multipart | fixed (redaction before every cache tier and embedding, matching rules only, multi-part content, tool-call arguments; verified live LQ-041) |
-| A-032 | Medium | Caching | Fingerprint separators are forgeable from user content | open |
+| A-032 | Medium | Caching | Fingerprint separators are forgeable from user content | fixed (length-prefixed encoding in both key builders: `cache::fingerprint` and `cache::v2::key`, injective by construction) |
 | A-033 | Medium | Privacy | Enabling zero-retention purges Redis only; L1, Qdrant, Postgres entries survive | fixed (per-org purge across every tier, cache epoch, zero-retention purge, reported partial failures) |
 | A-034 | Medium | Billing | Budget reservation leaks and no usage event when the outer timeout fires | open |
 | A-035 | Medium | Security | Dashboard has no Content-Security-Policy and no HSTS | fixed (ST11, `e20ecf4`; FA-010) |
@@ -106,23 +106,23 @@ correctness/hardening gap with limited blast radius · **Low** = hygiene.
 | A-038 | Medium | Billing | Cache hits on `auto` requests report $0 saved | fixed (cache-hit savings on a virtual model use the plan's reference model as the baseline) |
 | A-039 | Medium | Security | No master-key rotation tooling | fixed (ST7, `7741acd`; runbook) |
 | A-040 | Medium | Frontend | `npm run lint` fails: 12 undeclared design tokens render with no colour | fixed (ST11, `e20ecf4`) |
-| A-041 | Medium | Testing | No frontend tests at all (unit or E2E) | open |
-| A-042 | Medium | Testing | Python "test" scripts always pass / re-implement the engine with different weights | open |
+| A-041 | Medium | Testing | No frontend tests at all (unit or E2E) | fixed (10 `node:test` unit suites + 3 Playwright suites driven by `scripts/e2e.sh` against a real gateway; unit suites are CI-gated, Playwright is not yet) |
+| A-042 | Medium | Testing | Python "test" scripts always pass / re-implement the engine with different weights | fixed (both scripts removed in `ecaf6f3`; replaced by `apps/eval`, which links the gateway as a library rather than re-implementing it — D-007) |
 | A-043 | Medium | Product | Member key visibility: code and test disagree (own-only vs own+shared) | fixed (ST5: own keys only, D-013) |
 | A-044 | Medium | Testing | Test fixture creates every org on `enterprise`, so plan gating is never exercised | fixed (ST5, `f916268`) |
 | A-045 | Low | Security | Revocation reaches other replicas' in-process key cache only after 60 s | accepted (bounded, documented) |
-| A-046 | Low | Infra | Qdrant runs without an API key (internal network only) | open |
-| A-047 | Low | Code quality | Virtual model names duplicated in 5 places; `model_aliases` table unused | open |
-| A-048 | Low | Docs | `MEMORY.md` is 300 KB; several ADRs contradict the code | open |
+| A-046 | Low | Infra | Qdrant runs without an API key (internal network only) | open (no `QDRANT__SERVICE__API_KEY` anywhere, and the client cannot send one; bounded only by the port being unpublished. Needs either the key or a decision record) |
+| A-047 | Low | Code quality | Virtual model names duplicated in 5 places; `model_aliases` table unused | open (five independent definitions, and they already disagree — `types.rs::from_model_str` omits `speed`, which `pipeline_v2::is_virtual_model` patches around; `model_aliases` still unread) |
+| A-048 | Low | Docs | `MEMORY.md` is 300 KB; several ADRs contradict the code | fixed (ADRs carry `Status: superseded in part` lines per `docs/adr/README.md`; `MEMORY.md` retired as the handoff in favour of `docs/progress.md`, D-005) |
 | A-050 | High | Billing | SCIM token endpoints are not plan-gated (SCIM is Enterprise) | fixed (`72259be`, merged `ea232d7`) |
-| A-051 | High | Billing | Free-tier monthly allowance is checked on non-streaming chat only; streaming and `/v1/messages` bypass it | open |
-| A-052 | Medium | Caching | `/v1/embeddings` ignores the requested model and takes the cheapest non-chat model from a HashMap (can pick a moderation model) | open |
-| A-053 | Medium | Privacy | `AEGIS_SEMANTIC_CACHE_ALLOW_REMOTE_EMBEDDING` defaults to true in code but false in every doc | open |
-| A-054 | Medium | Infra | Self-hosted compose does not forward several documented settings (semantic threshold, gRPC URL, durable TTL, max tokens) | open |
+| A-051 | High | Billing | Free-tier monthly allowance is checked on non-streaming chat only; streaming and `/v1/messages` bypass it | fixed (enforced on all four inference entry points; pinned by `a051_the_free_tier_allowance_holds_on_every_inference_path`, which asserts 402 and no provider call across both strategies × stream/non-stream) |
+| A-052 | Medium | Caching | `/v1/embeddings` ignores the requested model and takes the cheapest non-chat model from a HashMap (can pick a moderation model) | open (the handler never reads the requested model and overwrites it with `cheapest_embedding_model()`, which filters only `!supports_chat` — a moderation or TTS row still qualifies, and ties resolve per-process) |
+| A-053 | Medium | Privacy | `AEGIS_SEMANTIC_CACHE_ALLOW_REMOTE_EMBEDDING` defaults to true in code but false in every doc | **open — the code default is `true`.** `.unwrap_or(true)`, and only the literals `false`/`0` disable it, so `no`/`off`/a typo reads as enabled. Every doc and the field's own comment say `false`. Forwarded by neither the self-hosted compose nor its env example, so it cannot be turned off there at all |
+| A-054 | Medium | Infra | Self-hosted compose does not forward several documented settings (semantic threshold, gRPC URL, durable TTL, max tokens) | open (all four still unforwarded by the compose `environment:` block, plus `AEGIS_SEMANTIC_CACHE_ALLOW_REMOTE_EMBEDDING` and `AEGIS_SEMANTIC_CACHE_TTL_SECS`; A-055's fix is unreachable self-hosted because `QDRANT_GRPC_URL` never arrives) |
 | A-055 | Medium | Privacy | The Qdrant gRPC store never purges expired entries | fixed (purge_expired on the Qdrant store; the nightly sweep lists collections once) |
 | A-056 | High | Security | Org email settings store `smtp_password` and `resend_api_key` in plaintext JSONB | open |
 | A-057 | Medium | Billing | `AEGIS_DEFAULT_PLAN` above `free` is accepted in staging/prod (every signup would get a paid plan) | fixed (`00bcd53`, merged `ea232d7`) |
-| A-058 | Low | Frontend | `/compress` demo calls `http://localhost:8080` in production (now also refused by CSP) | open |
+| A-058 | Low | Frontend | `/compress` demo calls `http://localhost:8080` in production (now also refused by CSP) | fixed (the page uses the shared `getApiUrl()`, and `NEXT_PUBLIC_AEGIS_API_URL` is a required build arg in the self-hosted compose; pinned by `lib/api.test.mjs` and `lib/security-headers.test.mjs`) |
 | A-059 | Critical | Frontend | Dashboard on Next 15.5.23: unauthenticated RCE in image optimisation (AVIF/SVG), cache poisoning, DoS advisories | fixed (Next 15.5.28, D-019) |
 | A-049 | High | Metering/Routing | Token estimator counts Anthropic `tool_use`/`tool_result` blocks and images as zero | fixed (token estimation counts tool calls, tool blocks and images, and charges binary like an image rather than as text) |
 

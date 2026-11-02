@@ -52,7 +52,7 @@ running log; this file is the checklist. Status: `todo` · `doing` · `done` · 
 | P1 | Routing: registry, classifier, policy objectives, cascade/escalation, health, budgets, observability, shadow/A-B, feedback | done — in the request path behind `AEGIS_ROUTING_STRATEGY` (D-021); 94.6% pass, 0 critical downgrades |
 | P2 | Caching: layered exact→semantic, full namespace keys, per-task thresholds, verification, invalidation, never-cache rules, poisoning protection, metrics | done — in the request path; 0 false hits against legacy's 57 |
 | P3 | Compression: structured state, layered summarisation, retrieval, importance scoring, budget-aware to routed model, safe fallback | done — in the request path; 93.8% facts kept against legacy's 34.7% |
-| P4 | Joint tuning: router accounts for cache + compressed size; iterate to plateau | todo |
+| P4 | Joint tuning: router accounts for cache + compressed size; iterate to plateau | partial — prompt-cache affinity is in the routing objective and tested (`routing/planner.rs`); compressed size still only decides *fit*, never cost/quality, and no joint sweep has been run |
 | P5 | `docs/ai-architecture.md` with old/new diagrams + before/after results; investor explainer | doing — first full draft (engines measured; integration results pending) |
 
 ## 6. Dependability
@@ -60,14 +60,14 @@ running log; this file is the checklist. Status: `todo` · `doing` · `done` · 
 | ID | Task | Status |
 |----|------|--------|
 | D1 | Validation, error handling, timeouts, structured logging review | todo |
-| D2 | CI: lint, typecheck, test (with DB), build, evals; retire the GitHub `memory` job (MEMORY.md is frozen on this branch) | todo |
-| D3 | `.env.example` complete; deploy + rollback docs | todo |
+| D2 | CI: lint, typecheck, test (with DB), build, evals; retire the GitHub `memory` job (MEMORY.md is frozen on this branch) | partial — lint, typecheck, real-DB tests, build and the `memory` retirement are all done in both pipelines; **evals are not in CI** (`scripts/eval.sh` is never invoked). A nightly job, not per-MR: the runner is the production host |
+| D3 | `.env.example` complete; deploy + rollback docs | partial — deploy + rollback runbooks are complete (`docs/runbooks/deploy.md`, `deploy-claude-overhaul.md`, `restore.md`); 13 variables the gateway reads are named in no example file, incl. `AEGIS_ENFORCE_RESIDENCY` and `AEGIS_DEFAULT_ORG_PLAN`. No test asserts the examples cover `Config`, so it will drift again |
 
 ## 7. Product polish
 
 | ID | Task | Status |
 |----|------|--------|
-| PP1 | Loading/empty/error/success/permission states on core flows; design-token migration + raw-colour lint | doing — wave 3a track P |
+| PP1 | Loading/empty/error/success/permission states on core flows; design-token migration + raw-colour lint | done (track P, `6287bdc`) — states on all 20 dashboard pages, raw-colour lint CI-gated. Residual: two allowlist exemptions in `check-design-tokens.mjs` whose own reason says they are temporary |
 | PP2 | Design-token lint failures (12 undeclared tokens) | done (ST11) |
 | PP3 | Browser E2E of every journey incl. edge cases | doing — harness + smoke + 4 core journeys green (`scripts/e2e.sh`); more journeys after integration |
 
@@ -75,18 +75,18 @@ running log; this file is the checklist. Status: `todo` · `doing` · `done` · 
 
 | ID | Task | Status |
 |----|------|--------|
-| E1 | Org/role/tenant isolation re-verification incl. cache + memory | todo |
-| E2 | Admin controls for routing policies and per-org budgets/objectives | todo |
-| E3 | Billing hooks, SSO-ready design review | todo |
+| E1 | Org/role/tenant isolation re-verification incl. cache + memory | partial — the verification exists and gates every deploy (16 cross-org tests in `tenant_isolation.rs`, `durable_cache.rs` org-scoping, one Qdrant collection per org, confirmed live under load 2026-10-29); what is missing is the one-page *record* a diligence reader asks for. "memory" has no referent — there is no memory subsystem |
+| E2 | Admin controls for routing policies and per-org budgets/objectives | done — policy CRUD + visual rule builder, budget CRUD across five scopes with money and token ceilings, org-wide `default_routing_mode` inherited by team and key, and a staff `/admin/orgs` surface |
+| E3 | Billing hooks, SSO-ready design review | partial — both shipped well past "ready": Stripe webhook that fails closed without its secret, plus SSO/SCIM/TOTP/residency, plan-gated, with `docs/runbooks/enterprise-administration.md`. The *review record* is missing: an enterprise-readiness audit fixed three shipping blockers and left no paper trail |
 
 ## 9. Launch and fundraising package
 
 | ID | Task | Status |
 |----|------|--------|
-| L1 | README, architecture overview, security overview, demo script, QA checklist | todo |
+| L1 | README, architecture overview, security overview, demo script, QA checklist | partial — 4 of 5 done (`docs/architecture.md`, `docs/compliance/security-whitepaper.md`, the demo script, `docs/qa-checklist.md`). **`README.md` is the gap and the front door**: it still describes the legacy compressor and router, says 6 providers not 16, never mentions the v2 engines, and carries four dead `file:///d:/Projects/tokenator/...` links under the old project name |
 
 ## 10. Final verification
 
 | ID | Task | Status |
 |----|------|--------|
-| F1 | Full test suite, build, lint, typecheck, eval harness, journey walkthrough | todo |
+| F1 | Full test suite, build, lint, typecheck, eval harness, journey walkthrough | todo — the CI legs are green over 100% of the product code at HEAD (1691 tests, 2026-10-28; `git diff 3dc01a9..HEAD -- apps/` is empty). The two legs outside CI, evals and the journey walkthrough, are what F1 still has to run and record |

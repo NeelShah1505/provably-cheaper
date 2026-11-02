@@ -5,11 +5,26 @@ long conversation is fitted to a model, before and after the October 2026 rebuil
 number here comes from the offline eval harness (`apps/eval`, `scripts/eval.sh`) and is
 recorded with its method and caveats in [`docs/evals/HISTORY.md`](evals/HISTORY.md).
 
-> **Status (2026-10-25).** The three new engines are built, unit-tested and measured in
-> the eval harness against the legacy code paths: `engine::routing`, `cache::v2`,
-> `engine::compression`. Wiring them into the request path (`routes/openai_compat.rs`,
-> `routes/anthropic_compat.rs`) behind a strategy switch is the next step; until then
-> production still runs the legacy pillars.
+> **Status (2026-11-02).** All three engines — `engine::routing`, `cache::v2`,
+> `engine::compression` — are **in the production request path** on both wire formats
+> (`/v1/chat/completions` and `/v1/messages`, streaming and not), behind
+> `AEGIS_ROUTING_STRATEGY`, whose default is `v2`; `legacy` is the kill switch that
+> restores the previous pillars without a rollback (decision D-021). Live on the office
+> deployment since 2026-10-29.
+>
+> Measured on the merged tree, so these are the numbers production runs rather than what
+> each track measured alone ([`docs/evals/HISTORY.md`](evals/HISTORY.md), 2026-10-27):
+>
+> | pillar | legacy | v2 |
+> |---|---|---|
+> | routing — suite passed | 89.5% ±1.7, 4.0 critical downgrades | **94.6% ±0.5, 0.0 critical downgrades** |
+> | caching — false hits | 57 | **0** |
+> | compression — facts kept | 34.7% (33.3% of critical facts) | **93.8% (100% of critical facts)** |
+>
+> Routing holds that quality at the same share of passthrough cost (36.6% vs 35.6%).
+> Each figure's method and caveats are recorded with the run; the grading is against the
+> simulated world model in `apps/eval`, not an LLM judge on production traffic, and
+> production-sampled verification is still outstanding.
 
 ## In one page
 

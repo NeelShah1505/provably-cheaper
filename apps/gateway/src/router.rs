@@ -37,6 +37,27 @@ pub fn build_router(state: AppState) -> Router {
         .route("/ready", get(health::ready))
         .route("/metrics", get(health::metrics))
         .route("/status", get(health::public_status))
+        // The same `/api/` door the provider-compatible surface below already carries
+        // aliases for. The office deployment puts nginx in front of the gateway and
+        // forwards only `/api/*`, so without these the operational endpoints are
+        // unreachable from outside the host: `docs/runbooks/deploy.md`'s own post-deploy
+        // checks (`$API/health`, `$API/ready`) answered 404, and no external monitor
+        // could see the gateway at all. Found live on 2026-11-02 — the gateway stamped
+        // its own request id on those 404s, so the requests reached it and it had no
+        // route.
+        //
+        // `/metrics` is deliberately not on this door. `health::metrics` renders the
+        // Prometheus registry with no authentication, and the only reason that is not
+        // already public is that the container binds the port to localhost
+        // (`infra/docker-compose.self-hosted.yml`). Putting it behind the public proxy
+        // would publish request volumes and per-provider latencies; `route_surface.rs`
+        // pins the exclusion.
+        .route("/api/health", get(health::health))
+        .route("/api/v1/health", get(health::health))
+        .route("/api/ready", get(health::ready))
+        .route("/api/v1/ready", get(health::ready))
+        .route("/api/status", get(health::public_status))
+        .route("/api/v1/status", get(health::public_status))
         // No-account compression demo: paste a prompt, see real token savings without signing
         // up. Growth loop — the saving is credible because it runs the real compressor.
         .route(

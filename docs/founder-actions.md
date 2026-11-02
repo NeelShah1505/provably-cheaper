@@ -277,10 +277,16 @@ or `docs/runbooks/pricing-update.md`). Put both dates in the team calendar.
 
 ## FA-012 — Decide whether the "99% uptime SLA" is a real commitment
 
-The pricing page's Enterprise tier promises "99% uptime SLA & dedicated architect". Nothing in
-the product or the operations setup (one office host, no redundancy) backs an SLA yet. Decide
-whether you will contract for it. Until then the final copy pass words it as "SLA available on
-Enterprise — terms on request".
+The pricing page's Enterprise tier promises **"99.99% uptime SLA & dedicated architect"**
+(`apps/web/app/(marketing)/pricing/page.tsx`, verified live 2026-11-02). Nothing in the
+product or the operations setup (one office host, no redundancy) backs an SLA yet, and 99.99%
+is 52 minutes of downtime a year.
+
+This item previously said the copy pass had reworded it to "SLA available on Enterprise —
+terms on request". **It did not** — the stronger promise is what ships today. So this is a
+live claim on the marketing site, not a pending edit: either commit to it contractually or
+have the copy changed. Claude has not changed it, because which way it goes is a business
+decision, not a defect.
 
 ## FA-003 — Confirm the self-hosted default plan
 

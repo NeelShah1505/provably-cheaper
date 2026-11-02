@@ -271,4 +271,36 @@ async fn defensive_prefixed_aliases_are_reachable() {
         probe("POST", "/v1/v1/chat/completions").await,
         StatusCode::NOT_FOUND
     );
+
+    // The `/api/` door, which is the only one production actually opens: nginx forwards
+    // `/api/*` to the gateway and nothing else. The inference surface has carried `/api/`
+    // aliases for exactly that reason from the start, but the operational endpoints did
+    // not — so on the deployed site `/api/health` and `/api/ready` answered 404 while
+    // this test stayed green, because it only ever modelled the `/v1` prefixes. That is
+    // the same mistake as the SSO case noted above: the test asserted the surface it
+    // expected instead of the surface a client reaches.
+    for path in [
+        "/api/health",
+        "/api/v1/health",
+        "/api/ready",
+        "/api/v1/ready",
+        "/api/status",
+        "/api/v1/status",
+    ] {
+        assert_ne!(
+            probe("GET", path).await,
+            StatusCode::NOT_FOUND,
+            "{path} is not wired: an nginx that forwards only /api/* cannot probe the gateway"
+        );
+    }
+
+    // `/metrics` stays off that door on purpose. `health::metrics` renders the Prometheus
+    // registry unauthenticated, so exposing it through the public proxy would publish
+    // request volumes and per-provider latencies to anyone. This pins the exclusion so it
+    // is not "completed" by someone adding the missing alias for symmetry.
+    assert_eq!(
+        probe("GET", "/api/metrics").await,
+        StatusCode::NOT_FOUND,
+        "/api/metrics must stay unwired: /metrics is an ungated Prometheus render"
+    );
 }
