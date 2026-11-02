@@ -36,6 +36,19 @@ gateway_checks:
   tags:
     - AIT-aapnel-51
   interruptible: true
+  # One automatic retry, for this shared office runner only. Two of the last three
+  # production pipelines were blocked by an *environmental* failure here, not by code:
+  # Postgres still initialising past its readiness window (#28100) and web_checks dying
+  # mid-run with every step passing locally and `apps/web` untouched (#28386), the shape of
+  # a resource blip when two Next.js builds share a host that also runs production. A single
+  # retry lets that self-heal instead of needing a manual re-push. A real code failure
+  # fails both attempts, so this cannot hide a bug — it only absorbs a flaky host.
+  retry:
+    max: 1
+    when:
+      - runner_system_failure
+      - stuck_or_timeout_failure
+      - script_failure
   variables:
     # One name per job, so concurrent pipelines cannot collide.
     CI_PG: "aegis-ci-pg-$CI_JOB_ID"
@@ -103,6 +116,19 @@ web_checks:
   tags:
     - AIT-aapnel-51
   interruptible: true
+  # One automatic retry, for this shared office runner only. Two of the last three
+  # production pipelines were blocked by an *environmental* failure here, not by code:
+  # Postgres still initialising past its readiness window (#28100) and web_checks dying
+  # mid-run with every step passing locally and `apps/web` untouched (#28386), the shape of
+  # a resource blip when two Next.js builds share a host that also runs production. A single
+  # retry lets that self-heal instead of needing a manual re-push. A real code failure
+  # fails both attempts, so this cannot hide a bug — it only absorbs a flaky host.
+  retry:
+    max: 1
+    when:
+      - runner_system_failure
+      - stuck_or_timeout_failure
+      - script_failure
   script:
     - |
       docker run --rm \

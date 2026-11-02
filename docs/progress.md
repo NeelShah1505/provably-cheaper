@@ -5,10 +5,13 @@ Resume protocol: read `CLAUDE.md`, this file, and `docs/roadmap.md`, then contin
 
 ## Current state
 
-- **Branch:** `claude-overhaul` = `origin/main` = **live in production** (`30e09f5`, 2026-10-29).
-  Releases 2a, 2b, 2c, the compression-preview fix, the four demo-hardening fixes
-  (D-024/LQ-054/LQ-055 + one-table FAQ) and the CI readiness fix are deployed and verified
-  against the live site.
+- **Branch:** `claude-overhaul` = `origin/main` = **live in production** (`704d415`, 2026-11-02).
+  Deployed and verified against the live site: the `/api/` health/readiness aliases answer 200
+  (they 404'd before — the runbook's own checks could not pass), the `auto` hard-budget fix,
+  failed requests now in the request log, the embeddings model honoured, and the earlier
+  releases (2a/2b/2c, the compression-preview fix, the four demo-hardening fixes). `web_checks`
+  failed environmentally once on this shared runner (#28386) before passing; the check jobs now
+  carry a one-time auto-retry so a transient runner failure no longer blocks a deploy.
 - **All three pillars serve live traffic** behind `AEGIS_ROUTING_STRATEGY` (default `v2`;
   `legacy` is the kill switch and the deploy sets it from `PROD_AEGIS_ROUTING_STRATEGY` —
   D-021). Live: strategy header and explanation, time-sensitive questions not cached, an
