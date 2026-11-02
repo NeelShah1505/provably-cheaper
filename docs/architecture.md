@@ -141,8 +141,13 @@ flowchart TB
   and `infra/self-hosted.env.example`. Startup validates them and refuses to run on an
   invalid or unsafe value (unset `AEGIS_ENV`, a plan floor in the cloud, a malformed trusted
   proxy range, an embedding model that is not one).
-* **Rollback**: `docs/runbooks/deploy.md`. Migrations are additive and non-destructive, so
-  rolling the gateway image back keeps working against a newer schema.
+* **Rollback**: for the office server, [`docs/runbooks/office-server-deploy.md`](runbooks/office-server-deploy.md)
+  and, for this release, [`deploy-claude-overhaul.md`](runbooks/deploy-claude-overhaul.md);
+  [`deploy.md`](runbooks/deploy.md) describes the planned Coolify cloud topology instead.
+  Migrations are additive and non-destructive, so rolling the gateway image back keeps
+  working against a newer schema. The fastest partial rollback is the
+  `AEGIS_ROUTING_STRATEGY=legacy` kill switch, which reverts the whole v2 request path
+  without touching data or redeploying an image (decision D-021).
 
 ## Code map
 

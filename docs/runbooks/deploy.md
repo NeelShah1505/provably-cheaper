@@ -1,7 +1,24 @@
 # Runbook: deploy
 
-Target topology is `MASTER_BUILD.md` Part 10 and `docs/adr/0003-deployment-topology.md`:
-one Hetzner CPX31 running Coolify, Cloudflare in front, roughly $40/month.
+> **Which deployment this describes.** The *planned cloud* topology:
+> `MASTER_BUILD.md` Part 10 and [`docs/adr/0003-deployment-topology.md`](../adr/0003-deployment-topology.md)
+> — one Hetzner CPX31 running Coolify, Cloudflare in front, roughly $40/month.
+>
+> **It is not how production runs today.** The live deployment is the office server, built
+> and started by GitLab CI from `.gitlab-ci.yml` on every push to `main`, with
+> `infra/docker-compose.self-hosted.yml`. For that one use
+> [`office-server-deploy.md`](office-server-deploy.md) and, for this release,
+> [`deploy-claude-overhaul.md`](deploy-claude-overhaul.md). The rollback that applies to it
+> is the `AEGIS_ROUTING_STRATEGY=legacy` kill switch (decision D-021) plus re-running the
+> deploy job on an earlier commit — not the Coolify redeploy described in this file's
+> Rollback section.
+>
+> The verification commands below address the gateway at its own origin
+> (`https://api.aegis.dev/health`). On the office server the gateway is reached only
+> through nginx's `/api/` prefix, so those become `/api/health` and `/api/ready`, which
+> exist as of 2026-11-02 — before that they answered 404 and this runbook's own checks
+> could not pass (founder action FA-014 is the open question of which public URL to settle
+> on).
 
 ---
 
