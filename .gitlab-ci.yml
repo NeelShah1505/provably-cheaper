@@ -111,14 +111,28 @@ web_checks:
         -v aegis-ci-npm-cache:/root/.npm \
         -e NEXT_TELEMETRY_DISABLED=1 \
         node:22-alpine sh -euc '
+          # Say which step is running and what the host had left when it started. This job
+          # failed in pipeline #28386 with every one of its steps passing locally under the
+          # same conditions and `apps/web` untouched by the commit, which left nothing to
+          # diagnose from: `sh -euc` aborts on the first failure and the log ended mid-run
+          # with no indication of which command died or why. Two Next.js builds in one
+          # container, on the host that also runs production, make resource exhaustion the
+          # first thing to rule out — so record it rather than guess again.
+          step() { echo; echo "=== $1 ==="; df -h /tmp /root 2>/dev/null | tail -2; free -m 2>/dev/null | head -2 || true; }
           mkdir /app
           tar -C /src --exclude=./node_modules --exclude=./.next -cf - . | tar -C /app -xf -
           cd /app
+          step "npm ci"
           npm ci --no-audit --no-fund
+          step "lint"
           npm run lint
+          step "typecheck"
           npm run typecheck
+          step "test"
           npm test
+          step "build (same-host fallback)"
           npm run build
+          step "check:headers (same-host fallback)"
           npm run check:headers
           # Again on the configuration production runs (ST11 review): an https site, so
           # HSTS and upgrade-insecure-requests must be on, and a gateway on an origin of
@@ -128,8 +142,12 @@ web_checks:
           # .next/cache: one more build and a few seconds of checks, not a second job.
           export NEXT_PUBLIC_SITE_URL=https://aegis.example.com
           export NEXT_PUBLIC_AEGIS_API_URL=https://api.aegis.example.com
+          step "build (https, production NEXT_PUBLIC_*)"
           npm run build
+          step "check:headers (https)"
           npm run check:headers
+          echo
+          echo "web_checks finished: all seven steps passed."
         '
 
 PROD_deploy:
