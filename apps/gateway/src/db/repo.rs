@@ -5101,57 +5101,128 @@ mod tests {
         assert!(!format!("{value:?}").contains("plain-a056"));
     }
 
+    /// Every string literal of 20 characters or more in `body` — in this file, the SQL.
+    ///
+    /// Checking the whole function body instead is meaningless: it contains `org_id: Uuid`
+    /// in the signature and `.bind(org_id)` below it, so a test asking whether the *body*
+    /// mentions `org_id` passes for every function whether its SQL constrains by tenant or
+    /// not. An earlier version of this test did exactly that, and passed when a
+    /// deliberately leaky `SELECT id FROM api_keys WHERE revoked_at IS NULL` was injected
+    /// to check it.
+    fn sql_literals(body: &str) -> String {
+        let mut out = String::new();
+        let mut chars = body.chars();
+        while let Some(c) = chars.next() {
+            if c != '"' {
+                continue;
+            }
+            let mut literal = String::new();
+            let mut escaped = false;
+            for c in chars.by_ref() {
+                if escaped {
+                    literal.push(c);
+                    escaped = false;
+                    continue;
+                }
+                match c {
+                    '\\' => escaped = true,
+                    '"' => break,
+                    _ => literal.push(c),
+                }
+            }
+            if literal.len() >= 20 {
+                out.push(' ');
+                out.push_str(&literal);
+            }
+        }
+        out
+    }
+
     #[test]
     fn every_tenant_scoped_query_names_org_id() {
-        // A structural check on this file: any function taking an org_id must mention
-        // org_id in its SQL. Catches the "forgot the WHERE clause" class of bug at the
-        // point where it would otherwise become a cross-tenant leak.
+        // A structural check on this file: any function handed an `org_id` must bind it and
+        // its SQL must constrain by tenant. Catches the "forgot the WHERE clause" class of
+        // bug at the point where it would otherwise become a cross-tenant leak.
+        //
+        // The list is *derived from the source*. It used to be 24 names written out here,
+        // so a newly added tenant-scoped function went unchecked until somebody remembered
+        // to add it — while `docs/compliance/security-whitepaper.md` told readers this test
+        // "reads the repository's own source and fails if a tenant query is added without
+        // an `org_id` predicate" and that "convention is not relied on; the build enforces
+        // it". Deriving the list makes that claim true and raises coverage from 24
+        // functions to every one that takes an `org_id`.
         let source = include_str!("repo.rs");
-        let scoped_fns = [
-            "fn find_api_key",
-            "fn update_api_key",
-            "fn revoke_api_key",
-            "fn list_api_keys",
-            "fn find_credential",
-            "fn delete_credential",
-            "fn list_credentials",
-            "fn find_default_credential",
-            "fn list_teams",
-            "fn delete_team",
-            "fn list_policies",
-            "fn delete_policy",
-            "fn list_budgets",
-            "fn delete_budget",
-            "fn list_team_members_with_usage",
-            "fn usage_summary",
-            "fn list_requests",
-            "fn list_audit_logs",
-            "fn find_org_for_user",
-            "fn get_cache_entry",
-            "fn upsert_cache_entry",
-            "fn get_api_key_copy",
-            "fn count_api_key_copies",
-            "fn set_allow_key_reveal",
+
+        // Queries handed an `org_id` that deliberately do not constrain by it, with the
+        // reason. Anything not named here must, or this test fails.
+        const DELIBERATELY_UNCONSTRAINED: &[&str] = &[
+            // Looks an organisation up by its own primary key: the same boundary, one
+            // column over.
+            "find_org",
+            // Staff-only by design — the platform audit log spans organisations, and
+            // reaching it requires `is_admin`, enforced at the route.
+            "list_audit_logs_all_orgs",
         ];
-        for name in scoped_fns {
-            let start = source
-                .find(name)
-                .unwrap_or_else(|| panic!("{name} not found"));
-            // Look at the function body that follows, bounded generously.
-            let body: String = source[start..].chars().take(1_400).collect();
-            let sql_end = body.find("\n}").unwrap_or(body.len());
-            let body = &body[..sql_end];
+
+        let mut checked = Vec::new();
+        for (at, _) in source.match_indices("pub async fn ") {
+            let after = &source[at..];
+            let Some(sig_end) = after.find('{') else {
+                continue;
+            };
+            let signature = &after[..sig_end];
+            if !signature.contains("org_id: Uuid") {
+                continue;
+            }
+            let name = signature["pub async fn ".len()..]
+                .split('(')
+                .next()
+                .unwrap_or_default()
+                .trim();
+            if DELIBERATELY_UNCONSTRAINED.contains(&name) {
+                continue;
+            }
+            let body = &after[..after.find("\n}").unwrap_or(after.len())];
+
+            // The value must reach the statement at all.
             assert!(
-                body.contains("org_id = $")
-                    || body.contains("m.user_id = $")
-                    // An INSERT-shaped scoped query (upsert_cache_entry) has no WHERE to
-                    // filter by — org_id is a bound column value instead, part of the
-                    // (org_id, fingerprint) uniqueness constraint that makes the upsert
-                    // itself tenant-scoped.
-                    || body.contains("(org_id, fingerprint"),
-                "{name} does not appear to filter by org_id — possible cross-tenant read"
+                body.contains(".bind(org_id)") || body.contains(".bind(&org_id)"),
+                "{name} takes an org_id but never binds it into its statement"
             );
+
+            // And the statement itself must constrain by tenant: a `WHERE org_id = $n`
+            // filter, an INSERT whose column list carries `org_id` (so the row is written
+            // into the tenant and the uniqueness constraint is per tenant), a membership
+            // join on the user, or a query against `organizations` keyed by that table's
+            // own primary key — which *is* the org id (`update_org_plan`,
+            // `get_org_email_settings`, `key_reveal_allowed` and three others).
+            let sql = sql_literals(body);
+            let constrains = sql.contains("org_id = $")
+                || sql.contains("(org_id,")
+                || sql.contains("org_id,")
+                || sql.contains(" org_id ")
+                || sql.contains("org_id)")
+                || sql.contains("m.user_id = $")
+                || (sql.contains("organizations") && sql.contains("WHERE id = $1"));
+            assert!(
+                constrains,
+                "{name} binds an org_id but its SQL never constrains by tenant — possible \
+                 cross-tenant read or write. If that is deliberate, add it to \
+                 DELIBERATELY_UNCONSTRAINED with the reason. SQL seen:{sql}"
+            );
+            checked.push(name.to_string());
         }
+
+        // The derivation must find things: a matcher that silently found nothing would make
+        // this test pass while checking nothing. 24 is what the old hardcoded list covered,
+        // so coverage can never quietly fall below it.
+        assert!(
+            checked.len() >= 24,
+            "only {} tenant-scoped functions were discovered, fewer than the 24 the old \
+             hardcoded list covered — the derivation is broken: {:?}",
+            checked.len(),
+            checked
+        );
     }
 
     #[test]

@@ -17,15 +17,24 @@
 | [`dpa-template.md`](dpa-template.md) | Data processing agreement, GDPR Art. 28 | Legal |
 | [`data-flow.md`](data-flow.md) | What data exists, where it goes, how long it lives | DPIA, security review |
 | [`soc2-readiness.md`](soc2-readiness.md) | Honest gap analysis against SOC 2 Type II | Founders, auditor |
+| [`tenant-isolation.md`](tenant-isolation.md) | The one boundary a leak would end the company on: where it is enforced and which tests prove it | Security reviewer, enterprise buyer |
+| [`enterprise-readiness-review.md`](enterprise-readiness-review.md) | SSO, SCIM, TOTP, residency and billing hooks: what ships, what is only tested, what a review found and fixed | Enterprise buyer, procurement |
 
 ## The three claims a buyer actually cares about
 
 **1. Aegis does not store prompts or completions by default.**
 
-Implemented. `zero_retention` defaults on for every organisation, and content capture is a
-separate opt-in flag. Usage records carry token counts, costs and routing decisions — never
-message content. See `apps/gateway/src/metering/usage.rs` and the `content_capture` column
-in `apps/gateway/migrations/0001_initial_schema.sql`.
+Partly. Usage records carry token counts, costs and routing decisions — never message
+content (`apps/gateway/src/metering/usage.rs`). But **`zero_retention` defaults to `false`**
+(`apps/gateway/migrations/0001_initial_schema.sql:81`), not on, and until a customer turns
+it on their prompts and completions are cached — in Redis in plaintext up to the cache TTL,
+and in the durable tier encrypted under a per-tenant key.
+`security-whitepaper.md` sets out what is retained where, and for how long.
+
+This paragraph claimed the opposite — that `zero_retention` defaults on, and that
+`content_capture` gates storage. Both were wrong: only `zero_retention` gates anything at
+runtime, and it is off by default. Corrected 2026-11-02; the whitepaper had already been
+corrected and this file had not.
 
 The semantic cache is the one place content is retained, and only when a customer enables
 it: cache entries are keyed by a fingerprint that includes `org_id`, so one tenant cannot

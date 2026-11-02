@@ -78,8 +78,9 @@ IPv6 clients are throttled per /64; audit A-007).
 **Plans and features.** Feature gates read one effective plan — the billed plan, raised
 only by an explicit `AEGIS_PLAN_FLOOR` that cloud deployments are not allowed to set. Self-
 service signup always starts on Free; paid plans come only from billing or a platform admin
-(audit A-002, A-006). SCIM token management is being brought under the Enterprise gate
-(audit A-050, in progress).
+(audit A-002, A-006). SCIM token management is behind the Enterprise gate (audit A-050,
+fixed in `72259be`): every SCIM endpoint answers 403 to a plan below Enterprise, pinned by
+`a050_scim_endpoints_answer_403_to_every_plan_below_enterprise`.
 
 **Passwords.** argon2id with parameters set for interactive login. Never logged, never
 returned.
@@ -229,10 +230,10 @@ find them here.
 | SSO/SCIM never tested against a real IdP | Enterprise onboarding may fail | Shapes tested; integration unproven |
 | Backups never restored | Restore path unproven | Runbook + script exist; drill not run |
 | No formal incident response exercise | Response time unknown | Runbooks exist |
-| Load test never executed | P99 overhead claim unverified at scale | Script committed |
+| Load test: run, but from one client | Behaviour under sustained or multi-region load unknown | Run 2026-10-29 against production: 1,500 concurrent cache hits and 300 concurrent misses, 0 errors, gateway overhead flat ~8 ms. The single client machine was what capped the test. `docs/qa/2026-10-29-load/report.md` |
 | Production secrets were printed in CI job logs before the fix (audit A-003) | Anyone with log access could read the master key and database password | Printing removed; rotation and log erasure are an operator action |
 | Seeded demo accounts shipped in a migration (A-001) | Account takeover on deployments that have not applied the fix | Disabled by migration 0024 on next deploy; manual SQL until then |
-| Org email settings store SMTP / Resend secrets in plaintext (A-056) | Database read exposes them | Fix in progress |
+| Org email settings stored SMTP / Resend secrets in plaintext (A-056) | A database read exposed them | **Fixed.** Sealed under the per-tenant key, and the serialiser refuses an unsealed value, so a write cannot regress. Rows written before the fix are sealed on next read or by `rotate-master-key --apply`; until then they remain plaintext on disk |
 | Qdrant runs without an API key (A-046) | Reachable only on the internal network | Open |
 | Tool-call arguments not redacted (LQ-025) | PII in tool-call arguments reaches the provider | See §6; fix not in this release |
 | New CI gate never run on the production runner | Deploy gate unproven | Operator action |

@@ -8,10 +8,10 @@
 > no third-party attestation at all; see [`soc2-readiness.md`](soc2-readiness.md). Not a
 > penetration test; none has been scheduled. It is one engineer reading the enterprise code
 > paths end to end and checking whether the capabilities the pricing table sells could
-> actually be reached by a customer. Three of them could not.
+> actually be reached by a customer. Four of them could not.
 
 This file exists because the review left no record. Its findings are cited in source comments
-(`apps/gateway/src/router.rs:117`, `:197`, `:243`, `:281`, each ending "Found in the enterprise
+(`apps/gateway/src/router.rs:117`, `:197`, `:243`, `:281`, each citing "Found in the enterprise
 readiness audit") and its fixes shipped, but the report itself lived in a claude.ai artifact
 linked from `MEMORY.md`, which was removed from the working tree on 2026-11-02 (D-005). A
 diligence reader following [`roadmap.md`](../roadmap.md) row E3 therefore saw an unexplained
@@ -30,21 +30,25 @@ handlers in `apps/gateway/src/routes/`, and the route table in
 behalf"**, because that is the gap unit tests cannot see.
 
 Out of scope: cryptography review (covered in [`security-whitepaper.md`](security-whitepaper.md)),
-tenant isolation (roadmap E1, the cross-org suite in `apps/gateway/tests/tenant_isolation.rs`),
+tenant isolation ([`tenant-isolation.md`](tenant-isolation.md), roadmap E1),
 subprocessor and data-flow questions ([`subprocessors.md`](subprocessors.md),
 [`data-flow.md`](data-flow.md), [`dpa-template.md`](dpa-template.md)).
 
 ## 2. What ships, and how it is gated
 
-Every capability below is Enterprise-only, and the gate is the **effective plan** — the plan
-stored on the organisation, raised only by an explicit `AEGIS_PLAN_FLOOR`
-(`apps/gateway/src/config.rs:591`). It is never the environment name. That distinction is
-engineering rule 7 in [`CLAUDE.md`](../../CLAUDE.md) and was itself an audit finding (A-006):
+SSO, SCIM and the audit-log export are Enterprise-only. TOTP is **not** plan-gated — a stolen
+password should not be sufficient on any plan — and residency enforcement runs on every request
+regardless of plan, from the region on the organisation record. Where there is a gate, it reads
+the **effective plan**: the plan stored on the organisation, raised only by an explicit
+`AEGIS_PLAN_FLOOR` (`apps/gateway/src/config.rs:591`). It is never the environment name. That
+distinction is engineering rule 7 in [`CLAUDE.md`](../../CLAUDE.md) and was itself an audit
+finding (A-006):
 `require_plan_feature` used to return `Ok` for every `Dev` and `SelfHosted` deployment, and an
 unset `AEGIS_ENV` meant `Dev`, so a cloud deploy missing one variable enforced no plan at all.
-It is now enforced in exactly one place — `apps/gateway/src/routes/management.rs:79` — and
-`AEGIS_PLAN_FLOOR` and `AEGIS_DEFAULT_PLAN` above `free` are refused outright when `AEGIS_ENV`
-is staging or prod (`apps/gateway/src/config.rs:642`, `:661`), so the process will not start
+It is now enforced through one function — `require_plan_feature`
+(`apps/gateway/src/routes/management.rs:79`, 12 call sites) — and `AEGIS_PLAN_FLOOR` and
+`AEGIS_DEFAULT_PLAN` above `free` are refused outright when `AEGIS_ENV` is staging or prod
+(`apps/gateway/src/config.rs:642`, `:661`), so the process will not start
 in a configuration that gives away paid features.
 
 **SSO (OIDC).** `apps/gateway/src/enterprise/sso.rs` validates an assertion: audience, issuer,
@@ -58,7 +62,7 @@ half-handled. 27 unit tests in `sso.rs` cover the validation and JWKS paths.
 
 **SCIM 2.0.** `apps/gateway/src/enterprise/scim.rs` implements RFC 7644 shapes; the wire layer
 is `routes/enterprise.rs` (`ServiceProviderConfig` at `:382`, Users CRUD registered at
-`router.rs:263`-`:275`). A `DELETE` deactivates rather than deletes, because usage records are
+`router.rs:263`-`:274`). A `DELETE` deactivates rather than deletes, because usage records are
 billing history and an audit question needs the user to still resolve. SCIM authenticates in its
 own bearer namespace (`authenticate_scim`, `routes/enterprise.rs:59`) — never a session, never an
 API key — and a token is honoured only while its organisation's effective plan still includes
@@ -105,7 +109,7 @@ neither, so `Stripe-Signature` alone gates it (`management.rs:5254`). Three prop
 - **It verifies the raw bytes.** The handler takes `axum::body::Bytes`, never `Json<T>`: parsing
   reformats the body, the signature covers `timestamp.payload`, and re-serialising is exactly the
   mistake that makes people give up and disable verification
-  (`apps/gateway/src/billing/stripe.rs:1`-`:18`). The timestamp is checked against a 300 s
+  (`apps/gateway/src/billing/stripe.rs:1`-`:17`). The timestamp is checked against a 300 s
   tolerance (`stripe.rs:28`) and comparison is constant-time.
 - **It returns 200 for verified-but-unhandled events.** Stripe sends dozens of event types;
   acknowledging one we do not act on tells Stripe to stop retrying into an endpoint with nothing
@@ -119,8 +123,8 @@ multiple signatures, stale replays, tampered payloads and the fail-closed case.
 **Plan features.** `apps/gateway/src/billing/features.rs` is the single source of truth for the
 plan/feature mapping: six features over four ordered tiers (`:23`, `:59`, `:82`, `:92`), with
 an unrecognised plan name — including the sold-but-not-laddered `"api"` plan — falling to `Free`
-because that can only under-grant (`:40`). `GET /api/billing/plan` (`management.rs:4661`) hands the dashboard the
-same mapping the server enforces, so the nav never hardcodes it.
+because that can only under-grant (`:40`). `GET /api/billing/plan` (`management.rs:4661`)
+hands the dashboard the same mapping the server enforces, so the nav never hardcodes it.
 
 **Invoicing.** `apps/gateway/src/billing/invoice.rs` assembles an invoice from `usage_records`,
 never from the Redis counters, and independently recomputes the period fee from total savings and
@@ -135,7 +139,7 @@ and the endpoint 404s in production.
 | Finding | What was actually wrong | What it meant for a customer | Fixed in |
 |---|---|---|---|
 | SSO could not complete, for two compounding reasons | `sso_start` built an OAuth `redirect_uri` pointing at `/api/auth/sso/callback` — and that route was never registered anywhere in the router, so the IdP's redirect landed on a 404. Tracing it surfaced a second, independent bug: `sso_start` itself was registered at `POST /api/sso/start`, neither the path nor the method its own doc comment and `redirect_uri` assumed. The route-surface test that exists to catch an unregistered handler had encoded the wrong path too, so it asserted the bug's shape instead of catching it | No SSO login could ever succeed, by any route, for any customer — against a feature sold at the Enterprise tier. The callback was not a stub to finish; it did not exist | `7615b8e` (2026-08-26), comment at `router.rs:275`-`:281`, callback at `routes/enterprise.rs:504` |
-| SCIM token issuance was unreachable by API | `repo::create_scim_token` existed and was tested; nothing in the management API ever called it | A customer could not turn SCIM on without us running a direct database write on their behalf — so the headline procurement requirement (automatic deprovisioning of leavers) depended on a manual, unauditable step by Aegis staff | `7380c87` (2026-08-26), comment at `router.rs:195`-`:199` |
+| SCIM token issuance was unreachable by API | `repo::create_scim_token` existed and was tested; nothing in the management API ever called it | A customer could not turn SCIM on without us running a direct database write on their behalf — so the headline procurement requirement (automatic deprovisioning of leavers) depended on a manual, unauditable step by Aegis staff | `7380c87` (2026-08-26), comment at `router.rs:195`-`:198` |
 | The audit-log export had no customer route | `/api/admin/audit` existed but is gated by `is_admin` — a platform-staff flag, not an organisation role — so no customer could ever reach it. The compliance whitepaper's "audit log export (JSONL, SIEM-friendly)" described a capability nothing in the router provided. The admin endpoint was additionally scoped to the wrong organisation for its own stated purpose | A compliance claim already in front of prospects was false. An Enterprise buyer whose SIEM ingestion is a procurement gate would have discovered it during onboarding | `03812be` (2026-08-26), comment at `router.rs:240`-`:244`, handler `management.rs:4550` |
 | TOTP could not be turned on | `totp_enabled` and `totp_secret_encrypted` had been on `users` since the initial schema and the RFC 6238 algorithm was always correct, but no repository function read or wrote the secret, there was no enrolment endpoint, and login never checked the column | An account owner who believed 2FA protected them was protected by a password alone — the worst shape of this bug class, because the schema column implied otherwise | `87a3034` (2026-08-26), comment at `router.rs:114`-`:117` |
 
@@ -182,8 +186,8 @@ Stated plainly, in the same register as [`security-whitepaper.md`](security-whit
   or sent by the gateway.
 - **The webhook is not in the route-surface test.** `apps/gateway/tests/route_surface.rs` covers
   `/api/billing/plan`, `/credits` and `/referral` (`:161`-`:163`) but neither
-  `/api/billing/webhook` nor `/api/billing/checkout` — the exact two routes a previous review found
-  unreachable. `PUT`/`DELETE /api/auth/sso/connection` is likewise absent from that list.
+  `/api/billing/webhook` nor `/api/billing/checkout` — the exact two routes a previous review
+  found unreachable. `PUT`/`DELETE /api/auth/sso/connection` is likewise absent from that list.
 - **The live Stripe call is untested.** Request building and response parsing are covered; the
   `.send()` itself is not, because no Stripe account has been available to test against — the same
   line every provider adapter in this codebase draws.

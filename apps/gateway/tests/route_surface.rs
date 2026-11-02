@@ -161,6 +161,14 @@ fn advertised_routes() -> Vec<(&'static str, &'static str)> {
         ("GET", "/api/billing/plan"),
         ("GET", "/api/billing/credits"),
         ("POST", "/api/billing/referral"),
+        // Both were missing from this list until 2026-11-02, which is the gap this whole
+        // file exists to close: a prior review had already found `checkout_session_body`
+        // reachable from nothing but its own unit test, and the webhook is the one route
+        // here that an outside system calls — if its `.route(...)` line were dropped,
+        // Stripe would get a 404 and no subscription event would ever be processed, with
+        // nothing failing to say so.
+        ("POST", "/api/billing/checkout"),
+        ("POST", "/api/billing/webhook"),
         // Admin.
         ("GET", "/api/admin/metrics"),
         ("GET", "/api/admin/routing"),
@@ -198,6 +206,11 @@ fn advertised_routes() -> Vec<(&'static str, &'static str)> {
         ("GET", "/api/auth/sso/start"),
         ("GET", "/api/auth/sso/callback"),
         ("GET", "/api/auth/sso/connections"),
+        // The write side of the same resource. `sso_connections` was read-only and there
+        // was no way, API or UI, to create the row it reads — the bug noted above for
+        // `sso/start` and `sso/callback`. Listing only the reader is how that recurs.
+        ("PUT", "/api/auth/sso/connection"),
+        ("DELETE", "/api/auth/sso/connection"),
     ]
 }
 

@@ -75,9 +75,9 @@ running log; this file is the checklist. Status: `todo` · `doing` · `done` · 
 
 | ID | Task | Status |
 |----|------|--------|
-| E1 | Org/role/tenant isolation re-verification incl. cache + memory | partial — the verification exists and gates every deploy (16 cross-org tests in `tenant_isolation.rs`, `durable_cache.rs` org-scoping, one Qdrant collection per org, confirmed live under load 2026-10-29); what is missing is the one-page *record* a diligence reader asks for. "memory" has no referent — there is no memory subsystem |
+| E1 | Org/role/tenant isolation re-verification incl. cache + memory | done — [`docs/compliance/tenant-isolation.md`](compliance/tenant-isolation.md): where the boundary is enforced layer by layer, the tests that prove each, the historical cross-tenant findings and their fixes, and its own limits. "memory" in this row has no referent and the record says so — there is no memory subsystem; every "memory" in the source means RAM |
 | E2 | Admin controls for routing policies and per-org budgets/objectives | done — policy CRUD + visual rule builder, budget CRUD across five scopes with money and token ceilings, org-wide `default_routing_mode` inherited by team and key, and a staff `/admin/orgs` surface |
-| E3 | Billing hooks, SSO-ready design review | partial — both shipped well past "ready": Stripe webhook that fails closed without its secret, plus SSO/SCIM/TOTP/residency, plan-gated, with `docs/runbooks/enterprise-administration.md`. The *review record* is missing: an enterprise-readiness audit fixed three shipping blockers and left no paper trail |
+| E3 | Billing hooks, SSO-ready design review | done — [`docs/compliance/enterprise-readiness-review.md`](compliance/enterprise-readiness-review.md) is the record the source comments referred to but no document held: what shipped (Stripe webhook failing closed without its secret; SSO/SCIM/TOTP/residency, plan-gated), the shipping blockers that review found and fixed, and what is implemented versus validated against a real identity provider |
 
 ## 9. Launch and fundraising package
 
