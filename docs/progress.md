@@ -18,8 +18,9 @@ Resume protocol: read `CLAUDE.md`, this file, and `docs/roadmap.md`, then contin
   the verdict (**ready for the company demo**) and the before/after; `10-demo-script.md` is the
   walkthrough; `11-demo-briefing.md` is the full in-and-out reference behind it;
   `03-defect-register.md` has LQ-001..LQ-055.
-- **Still open, highest first** (re-verified against the code 2026-11-02; the five fixed that
-  day are in the log entry below): **A-034** — a request the outer timeout kills leaks its
+- **Audit: 2 of 59 findings open, 2 partial** (every row re-verified against the code on
+  2026-11-02 rather than against the other docs; 12 rows had been stale). Open, highest
+  first: **A-034** — a request the outer timeout kills leaks its
   budget reservation and is never metered, so the customer is over-blocked and work already
   paid for goes unbilled. Needs a drop-guard that spawns the release, or `repair_if_confirmed`
   extended past the org money key. **A-046** — Qdrant runs with no API key and the client
