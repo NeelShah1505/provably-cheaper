@@ -4947,11 +4947,49 @@ pub async fn embeddings(
     // (integration review, release 2).
     let pii_redacted = redact_embedding_pii_if_required(&state, &auth_context, &mut request).await;
 
-    let model = state
-        .pricing()
-        .cheapest_embedding_model()
-        .map(|m| m.model_id.clone())
-        .unwrap_or_else(|| "openai/text-embedding-3-small".to_string());
+    // The model the caller asked for, honoured (audit A-052). This read the caller's choice
+    // only to overwrite it below with `cheapest_embedding_model()`, which filters on
+    // `!supports_chat` alone — so a moderation, TTS or transcription row qualified, and
+    // because it takes a `min_by_key` over a `HashMap`, a price tie resolved differently
+    // per process. A caller who asked for `text-embedding-3-large` and was billed for it
+    // could be served vectors from another model, or from two models across replicas, and
+    // vectors from different models are not comparable.
+    //
+    // Nothing requested falls back to the deployment's configured embedder — the same one
+    // the semantic cache is pinned to (A-036), not the cheapest row of the moment.
+    let requested_model = request
+        .get("model")
+        .and_then(|m| m.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    let model = if requested_model.is_empty() {
+        state.config.embedding_model.clone()
+    } else {
+        // Resolve through the pricing table so an alias or a dated snapshot is accepted,
+        // then insist it really is an embedding model rather than silently serving
+        // something else.
+        let canonical = state
+            .pricing()
+            .get(requested_model)
+            .map(|m| m.model_id.clone())
+            .unwrap_or_else(|| requested_model.to_string());
+        if !crate::cache::embed::is_embedding_model(&canonical) {
+            record_rejection(
+                &state,
+                &auth_context,
+                "/v1/embeddings",
+                400,
+                "not_an_embedding_model",
+            )
+            .await;
+            return AegisError::BadRequest(format!(
+                "`{requested_model}` is not an embedding model; \
+                 request an embedding model or omit `model` to use this deployment's default"
+            ))
+            .into_response();
+        }
+        canonical
+    };
 
     let Some(provider) = state.providers.for_model(&model) else {
         return AegisError::AllProvidersFailed("no embedding provider configured".into())

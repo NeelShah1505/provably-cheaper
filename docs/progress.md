@@ -18,18 +18,17 @@ Resume protocol: read `CLAUDE.md`, this file, and `docs/roadmap.md`, then contin
   the verdict (**ready for the company demo**) and the before/after; `10-demo-script.md` is the
   walkthrough; `11-demo-briefing.md` is the full in-and-out reference behind it;
   `03-defect-register.md` has LQ-001..LQ-055.
-- **Still open, highest first** (re-verified against the code 2026-11-02, see the log entry):
-  **A-019/ST9** — `project_cost` resolves no virtual model name, so a hard *money* budget
-  projects $0 for `auto` and concurrent requests are admitted past the limit (default path;
-  token budgets unaffected). **A-053** — `AEGIS_SEMANTIC_CACHE_ALLOW_REMOTE_EMBEDDING`
-  defaults to `true` in code while every doc says `false`, and only `false`/`0` disable it,
-  so `no`/`off`/a typo reads as enabled. **A-052** — `/v1/embeddings` ignores the requested
-  model. **A-054** — four documented settings are not forwarded by the self-hosted compose.
-  **A-034** — a timed-out request leaks its reservation and is never metered. **A-046**,
-  **A-047**. Then: failed requests missing from the request log (LQ-020, wave 4 D1); the PII
-  detector hardening on `track-h` (LQ-025, round 5, unmerged — structured PII is already
-  redacted everywhere and verified live); Gemini 2.5's 404-versus-410 decision (D-023); the
-  cost header's four decimals above $0.01 (LQ-044); live-provider quality evals (FA-001).
+- **Still open, highest first** (re-verified against the code 2026-11-02; the five fixed that
+  day are in the log entry below): **A-034** — a request the outer timeout kills leaks its
+  budget reservation and is never metered, so the customer is over-blocked and work already
+  paid for goes unbilled. Needs a drop-guard that spawns the release, or `repair_if_confirmed`
+  extended past the org money key. **A-046** — Qdrant runs with no API key and the client
+  cannot send one; bounded only by the port being unpublished, so it needs either the key or
+  an explicit decision record. **LQ-020** — failed requests (400/403/404/503) never reach the
+  request log or analytics, which is demo-visible. Then: the PII detector hardening on
+  `track-h` (LQ-025, round 5, unmerged — structured PII is already redacted everywhere and
+  verified live); Gemini 2.5's 404-versus-410 decision (D-023); the cost header's four
+  decimals above $0.01 (LQ-044); live-provider quality evals (FA-001); evals in CI (D2).
 - **Founder actions:** FA-019 (trim retired models from the key), FA-020 (rotate the QA
   credentials), FA-021 (published keys follow-up), FA-022 (git remote tokens). D-020's open question — named-model behaviour — is
   settled by D-025 (keep passthrough; `auto` routes).
@@ -73,6 +72,64 @@ cd apps/web && npm run typecheck && npm run lint && npm run build
 ```
 
 ## Log
+
+### 2026-11-02 (second pass) — the open findings the re-verification turned up, fixed
+
+Five findings closed, each with a regression test that fails without its fix, plus the
+front-door documentation. Full gate green afterwards: `fmt`, `clippy -D warnings`, and
+**1495 unit + 81 DB-backed security regressions + 41 tenant-isolation tests, 0 failures**
+against `aegis_test` (never the dev `aegis` DB — D-004).
+
+- **A-019, the one that could cost money.** `project_cost` fed `request.model` to
+  `PricingTable::cost`, which resolves aliases and dated snapshots but knows no virtual
+  name, so `auto` priced at `None` and reserved `MicroCents::ZERO`. An org $99 into a $100
+  hard cap admitted every concurrent `auto` request, bounded only by concurrency; the only
+  brake was the `committed >= limit` clause, which engages *after* the cap is breached.
+  Token budgets were never affected. It now projects at `anchor_model_for` — the same
+  counterfactual the savings share is measured against, so a reservation and a saving
+  describe the same thing — capped at the Premium tier. Over-reserving is the safe
+  direction and it corrects when real usage lands. An unknown *concrete* model still
+  projects zero, as its own test says.
+- **A-047.** One `VIRTUAL_MODEL_NAMES` in `types.rs`; the other four sites call it. The
+  list had already drifted: `RoutingHint::from_model_str` has no `speed`, so anything keyed
+  off it treated `speed` as a model to dispatch, and `pipeline_v2::is_virtual_model` existed
+  only to paper over that.
+- **A-052.** `/v1/embeddings` never read the caller's `model` and overwrote it with
+  `cheapest_embedding_model()`, which filters on `!supports_chat` alone — a moderation or
+  TTS row qualified — and takes a `min_by_key` over a `HashMap`, so a price tie resolved
+  differently per process. Vectors from different models are not comparable. It now honours
+  the request, refuses a non-embedding model with a 400, and falls back to
+  `config.embedding_model` when nothing is asked for.
+- **A-053.** The code default was `true` while the field's own doc comment, the handler
+  comment, `.env.example` and every runbook said `false`, and only the literals `false`/`0`
+  disabled it — `no`, `off` or a typo read as *enabled*. Default corrected and a strict
+  `flag()` parser now fails the boot rather than guessing. Because this host has no local
+  ONNX embedder (that is a Cargo feature which is not built, and no model ships in the
+  image), its semantic tier depends on remote embedding, so `.gitlab-ci.yml` now pins it to
+  `true` **explicitly**: fixing the default must not silently switch a live pillar off.
+  Turning it off is a one-variable change and is written up there.
+- **A-054.** All six settings forwarded. The new drift guard immediately caught a seventh,
+  `QDRANT_URL`, which compose hardcoded — so an operator could set it and be ignored. The
+  guard fails whenever the env example documents a setting compose does not pass through.
+- **Also found while fixing these:** `infra/self-hosted.env.example` claimed
+  `AEGIS_SEMANTIC_THRESHOLD` defaults to 0.95 (it is 0.80; cache v2 uses 0.82) and that the
+  durable TTL slides on every hit, which is the legacy behaviour A-031 removed. Both
+  corrected.
+
+**Documentation.** `README.md` rewritten, 674 lines to 245: it described the legacy
+compressor and router, claimed 6 providers against 16, and carried four dead
+`file:///d:/Projects/tokenator/...` links under the project's old name. It also carried
+claims nothing supports — "P99 < 0.9ms" (the load test measured ~8 ms), "89x faster",
+"cut bills 40-70%" — all removed; every performance number now cites
+`docs/evals/HISTORY.md` and says the grading is against the simulated world model. The same
+false "production still runs the legacy pillars" line found in `docs/ai-architecture.md`
+was also in `docs/architecture.md`, `docs/product.md` and
+`docs/investor/how-aegis-works.md` — all three are data-room documents, all three corrected.
+
+**Evals re-run** (rule 6): every figure reproduces the 2026-10-27 merged-tree run exactly —
+routing 94.6% ±0.5 with 0.0 critical downgrades, cache 0 false hits against legacy's 57,
+compression 93.8% facts and 100% of critical facts. Recorded in `docs/evals/HISTORY.md`.
+
 
 ### 2026-11-02 — independent status re-verification; one live defect found and fixed
 

@@ -831,8 +831,28 @@ pub fn project_cost(
     pricing: &crate::metering::pricing::PricingTable,
 ) -> MicroCents {
     let (input_tokens, projected_output) = projected_token_counts(request);
+    if let Some(cost) = pricing.cost(&request.model, input_tokens, projected_output) {
+        return cost;
+    }
+    // A virtual name (`auto`, `balanced`, `quality`, `economy`, `speed`, `cheap`) has no
+    // price row of its own, so `cost` returned `None` and this reserved $0: a hard *money*
+    // budget never held an `auto` request, and concurrent ones were every one admitted
+    // past the limit, bounded only by concurrency (audit A-019). Exactly the defect
+    // `a_dated_snapshot_projects_at_its_models_price_as_it_is_billed` fixed for dated
+    // snapshots, one model-name shape further along.
+    //
+    // Project it at the same anchor the savings baseline uses — the model the request
+    // would have gone to had the caller not asked us to choose. Over-reserving is the safe
+    // direction (rule 4: a budget that holds too hard denies a request, one that holds too
+    // softly spends money the customer capped) and it corrects the moment real usage
+    // lands. `anchor_model_for` caps its last resort at the Premium tier, so this cannot
+    // reserve a frontier model's price for every routed request.
+    //
+    // An unknown *concrete* model still projects zero, because `anchor_model_for` resolves
+    // virtual names only: see `an_unpriced_model_projects_zero_rather_than_guessing`.
     pricing
-        .cost(&request.model, input_tokens, projected_output)
+        .anchor_model_for(&request.model, None)
+        .map(|m| m.cost(input_tokens, projected_output))
         .unwrap_or(MicroCents::ZERO)
 }
 
@@ -1289,6 +1309,41 @@ mod tests {
         assert_eq!(
             project_cost(&dated, &pricing),
             project_cost(&base, &pricing)
+        );
+    }
+
+    #[test]
+    fn a019_a_virtual_model_projects_at_its_anchor_not_zero() {
+        // Audit A-019. `auto` has no price row, so `PricingTable::cost` returns `None` and
+        // the projection used to be $0 — a hard money budget could not hold a routed
+        // request, and concurrent ones were all admitted past the limit.
+        let pricing = PricingTable::with_seed_data();
+        let anchor = pricing
+            .anchor_model_for("auto", None)
+            .expect("the seed table resolves an anchor for a virtual name");
+
+        for name in crate::types::VIRTUAL_MODEL_NAMES {
+            let request = NormalizedRequest::simple(name, "hi there");
+            let projected = project_cost(&request, &pricing);
+            assert!(
+                projected > MicroCents::ZERO,
+                "{name} projected {projected:?}: a hard money budget cannot hold it"
+            );
+        }
+
+        // And it is the anchor's price, not a guess: the same baseline the savings share is
+        // measured against, so a reservation and a saving describe the same counterfactual.
+        let auto = NormalizedRequest::simple("auto", "hi there");
+        let (input_tokens, projected_output) = projected_token_counts(&auto);
+        assert_eq!(
+            project_cost(&auto, &pricing),
+            anchor.cost(input_tokens, projected_output)
+        );
+
+        // Case and whitespace are not a way around it.
+        assert_eq!(
+            project_cost(&NormalizedRequest::simple("  AUTO ", "hi there"), &pricing),
+            project_cost(&auto, &pricing)
         );
     }
 

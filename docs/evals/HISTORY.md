@@ -2,6 +2,36 @@
 
 Every recorded run, newest first. Each entry links its full result set.
 
+## 2026-11-02 — Re-run to confirm the A-019/A-047/A-052/A-053/A-054 fixes moved nothing
+
+Engineering rule 6 run for a batch of fixes that touch the budget projection, the virtual
+model-name list, the embeddings endpoint and the semantic cache's *gate*. The pillar engines
+themselves were not changed, and the harness injects its own embedder straight into the
+engine rather than going through `semantic_lookup_worth_it`, so the flag whose default moved
+(`AEGIS_SEMANTIC_CACHE_ALLOW_REMOTE_EMBEDDING`, audit A-053) is not on the path the eval
+exercises. Re-run anyway, because "it should not matter" is not evidence.
+
+**Every figure reproduces the 2026-10-27 merged-tree run.**
+
+| pillar | measure | 2026-10-27 | 2026-11-02 |
+|---|---|---|---|
+| routing (economy, streaming) | v2 pass / critical downgrades | 94.6% ±0.5 / 0.0 | **94.6% ±0.5 / 0.0** |
+| routing (economy, streaming) | legacy pass / critical downgrades | 89.5% ±1.7 / 4.0 | **89.5% ±1.7 / 4.0** |
+| caching | v2 false hits / legacy false hits | 0 / 57 | **0 / 57** |
+| caching (held-out) | v2 false hits | 0 | **0** |
+| compression (under pressure) | v2 facts / critical facts | 93.8% / 100% | **93.8% / 100%** |
+| compression (under pressure) | legacy facts / critical facts | 34.7% / 33.3% | **34.7% / 33.3%** |
+
+Across all three modes, v2 holds 0.0 critical downgrades on the test split (quality 99.4%,
+balanced 97.9%/98.6%, economy 94.6%/96.1%) against legacy's 3.0-4.0. On the held-out split v2
+records 0.8 critical downgrades — the honest out-of-sample figure, and still below legacy's
+4.0 and `passthrough`'s 2.0.
+
+Cache embedder: `bge-small-en-v1.5 (onnx, mean-pooled)`, so the semantic numbers are the real
+vector space, not the hash fallback. Raw output was written to a scratch directory and not
+copied over `results/latest/`, which stays the 2026-10-28 run: this was a confirmation that
+nothing moved, not a new measurement to supersede it.
+
 ## 2026-10-27 — All three pillars in the request path, merged (release 2c candidate) — `.eval-out/` on `integration-r2`
 
 The branch that puts routing v2, compression v2 and cache v2 on the live request path behind

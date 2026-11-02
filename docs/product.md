@@ -65,9 +65,15 @@ or a platform admin (A-002).
 * **Safe by construction for multi-tenant use.** Tenant and user scoping is in every key,
   query and vector space, pinned by regression tests.
 
-## Current state (2026-10-25)
+## Current state (2026-11-02)
 
-Production-grade foundation (security, tenancy, budgets, CI gate) on the `claude-overhaul`
-branch; new routing, caching and compression engines built and measured offline, with
-request-path integration in progress. See `docs/progress.md`, `docs/roadmap.md`,
-`docs/audit.md`, and the founder actions that gate deployment in `docs/founder-actions.md`.
+Deployed and serving live traffic. The production-grade foundation (security, tenancy,
+budgets, CI gate) and all three rebuilt engines — routing, caching and compression — are in
+the request path behind `AEGIS_ROUTING_STRATEGY`, whose default is `v2`, with `legacy` as
+the kill switch (decision D-021). Measured results are in
+[`docs/evals/HISTORY.md`](evals/HISTORY.md) and the architecture in
+[`docs/ai-architecture.md`](ai-architecture.md).
+
+See `docs/progress.md` for what is still open, `docs/roadmap.md` for the checklist,
+`docs/audit.md` for the findings and their status, and `docs/founder-actions.md` for the
+credential rotations and business decisions that are still outstanding.

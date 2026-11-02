@@ -5384,6 +5384,50 @@ async fn embeddings_fake_recording() -> (String, Arc<std::sync::Mutex<Vec<serde_
 /// the budget reservation, so an organisation over its hard budget could embed without
 /// limit, each request added to spend only after it was served.
 #[tokio::test]
+async fn a052_embeddings_serve_the_requested_model_and_refuse_a_non_embedding_one() {
+    let Some(pool) = common::test_pool().await else {
+        return skip("a052_embeddings_serve_the_requested_model_and_refuse_a_non_embedding_one");
+    };
+    let (base_url, seen) = embeddings_fake_recording().await;
+    let state = streaming_state(pool.clone(), |_| {});
+    let (_fixture, key) = org_with_byok_endpoint(&pool, &state, "embed-model", &base_url).await;
+
+    // A named embedding model is the one dispatched, not the cheapest row of the moment.
+    let (status, _, body) = pq_send(
+        &state,
+        &key,
+        "/v1/embeddings",
+        serde_json::json!({"model": "text-embedding-3-large", "input": ["hello"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let sent = seen.lock().unwrap().last().cloned().expect("forwarded");
+    assert_eq!(sent["model"], "text-embedding-3-large", "{sent}");
+
+    // A chat model is refused rather than quietly answered by an embedder. The handler
+    // used to ignore `model` entirely, so this would have returned 200 and vectors from
+    // something the caller never asked for.
+    let before = seen.lock().unwrap().len();
+    let (status, _, body) = pq_send(
+        &state,
+        &key,
+        "/v1/embeddings",
+        serde_json::json!({"model": "openai/gpt-4o", "input": ["hello"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body.contains("not an embedding model"),
+        "the refusal should say why: {body}"
+    );
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        before,
+        "a refused request must not reach a provider"
+    );
+}
+
+#[tokio::test]
 async fn embeddings_follow_the_pii_policy_and_the_hard_budget() {
     let Some(pool) = common::test_pool().await else {
         return skip("embeddings_follow_the_pii_policy_and_the_hard_budget");
@@ -5412,6 +5456,13 @@ async fn embeddings_follow_the_pii_policy_and_the_hard_budget() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let sent = seen.lock().unwrap().last().cloned().expect("forwarded");
+    // Audit A-052: the model the caller asked for is the model dispatched. This test
+    // already captured the forwarded body and would have passed while the handler
+    // overwrote `model` with whatever row was cheapest.
+    assert_eq!(
+        sent["model"], "text-embedding-3-small",
+        "the requested embedding model was not the one dispatched: {sent}"
+    );
     let forwarded = sent["input"].to_string();
     assert!(!forwarded.contains("a.b@example.com"), "{forwarded}");
     assert!(!forwarded.contains("4111 1111 1111 1111"), "{forwarded}");

@@ -1043,6 +1043,32 @@ pub enum RoutingHint {
     Economy,
 }
 
+/// Every model name the router resolves itself instead of dispatching it to a provider.
+///
+/// One list, in one place, because this was spelled out independently in five
+/// (`RoutingHint::from_model_str`, `engine::fallback`, two chains in `metering::pricing`,
+/// `routes::pipeline_v2`) and they had already drifted: `from_model_str` omits `speed`,
+/// because there is no `RoutingHint::Speed` — `speed` is selectable as a model value but is
+/// not a routing hint — and `pipeline_v2::is_virtual_model` existed to patch that gap back
+/// up. Adding or renaming a virtual model needed five edits and one of them was already
+/// wrong (audit A-047).
+///
+/// `cheap` is here for the same reason [`RoutingHint::parse`] accepts it: it was the
+/// documented spelling before the modes were named.
+pub const VIRTUAL_MODEL_NAMES: [&str; 6] =
+    ["auto", "balanced", "quality", "economy", "speed", "cheap"];
+
+/// Whether `model` names a routing mode rather than a model to dispatch to.
+///
+/// Trimmed and case-insensitive, like every other comparison against a caller-supplied
+/// model string.
+pub fn is_virtual_model(model: &str) -> bool {
+    let trimmed = model.trim();
+    VIRTUAL_MODEL_NAMES
+        .iter()
+        .any(|name| trimmed.eq_ignore_ascii_case(name))
+}
+
 impl RoutingHint {
     /// Parse the header value. Unknown values fall back to `Auto` rather than erroring —
     /// a typo in a hint should not fail a paid request.
@@ -1575,6 +1601,48 @@ mod tests {
             serde_json::json!({"type": "web_search_20250305", "name": "web_search"}),
         ] {
             assert!(with_tool(good.clone()).validate().is_ok(), "{good}");
+        }
+    }
+
+    #[test]
+    fn a047_every_virtual_name_is_recognised_including_the_one_from_model_str_omits() {
+        // Audit A-047. Five places spelled this list out and they had drifted: `speed` is a
+        // selectable model value but not a `RoutingHint`, so `from_model_str` returns
+        // `None` for it. Anything keyed off `from_model_str` alone therefore treated
+        // `speed` as a concrete model to dispatch.
+        for name in VIRTUAL_MODEL_NAMES {
+            assert!(
+                is_virtual_model(name),
+                "{name} is not recognised as virtual"
+            );
+            assert!(
+                is_virtual_model(&name.to_ascii_uppercase()),
+                "{name} is case-sensitive"
+            );
+            assert!(
+                is_virtual_model(&format!("  {name}\t")),
+                "{name} is whitespace-sensitive"
+            );
+        }
+
+        // The specific gap, named so a regression is unambiguous.
+        assert!(is_virtual_model("speed"));
+        assert!(RoutingHint::from_model_str("speed").is_none());
+
+        // Every name `from_model_str` does map must also be virtual, or the two disagree.
+        for name in ["auto", "balanced", "quality", "economy", "cheap"] {
+            assert!(RoutingHint::from_model_str(name).is_some());
+            assert!(is_virtual_model(name));
+        }
+
+        // And a real model is not swallowed by the list.
+        for name in [
+            "openai/gpt-4o",
+            "anthropic/claude-fable-5-1",
+            "autopilot",
+            "",
+        ] {
+            assert!(!is_virtual_model(name), "{name} must stay concrete");
         }
     }
 

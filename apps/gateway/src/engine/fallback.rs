@@ -499,10 +499,7 @@ impl FallbackChain {
         }
 
         if !attempts.iter().any(|a| a.model_id == requested_model) {
-            let is_virtual = matches!(
-                requested_model.trim().to_ascii_lowercase().as_str(),
-                "auto" | "balanced" | "quality" | "economy" | "speed" | "cheap"
-            );
+            let is_virtual = crate::types::is_virtual_model(requested_model);
             let is_allowed = allowed_models.is_none_or(|allowed| {
                 crate::metering::pricing::is_model_in_allowed_list(requested_model, allowed)
             });

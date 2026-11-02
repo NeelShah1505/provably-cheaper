@@ -227,8 +227,12 @@ enum Directive {
 }
 
 /// Virtual model names the router resolves itself.
+///
+/// Delegates to the one list in `types`, which is what this used to work around: there is
+/// no `RoutingHint::Speed`, so `from_model_str` returned `None` for `speed` and the `||`
+/// here patched it back in (audit A-047).
 pub fn is_virtual_model(model: &str) -> bool {
-    RoutingHint::from_model_str(model).is_some() || model.trim().eq_ignore_ascii_case("speed")
+    crate::types::is_virtual_model(model)
 }
 
 fn hint_mode(hint: RoutingHint) -> Mode {

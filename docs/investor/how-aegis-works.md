@@ -79,5 +79,8 @@ a point of that for less than the customer pays today.
 * **On the balanced setting Aegis now spends more than the old engine did** (48% vs 35% of
   baseline cost) — because the old engine saved money by sending hard questions to cheap
   models that got them wrong (13% failures vs 2.5%).
-* **The new engines are built and measured but are being wired into the live request path
-  now**; production still runs the old ones until that lands and is verified.
+* **The measurements above are offline.** The new engines have since been wired into the
+  live request path and have served production traffic since 2026-10-29, re-measured on the
+  merged tree rather than per-track (`docs/evals/HISTORY.md`, 2026-10-27). What is still
+  outstanding is evaluation against *live* providers rather than the simulated world model
+  (founder action FA-001), and production-sampled verification.

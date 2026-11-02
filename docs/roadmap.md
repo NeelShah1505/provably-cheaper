@@ -39,7 +39,7 @@ running log; this file is the checklist. Status: `todo` · `doing` · `done` · 
 | ST6 | Trusted-proxy client IP (A-007) | done (`02e7eb7`, `c05ffc5`) |
 | ST7 | API key reveal off by default, per-tenant key (A-008) | done (`7741acd`) |
 | ST8 | Streaming runaway retry + whole-body timeout (A-015, A-016) | done |
-| ST9 | Budget reservation for `auto`; timeout releases reservation (A-019, A-034) | doing — second repair round |
+| ST9 | Budget reservation for `auto`; timeout releases reservation (A-019, A-034) | doing — A-019 done (`project_cost` resolves a virtual name through its anchor, `a019_*`); A-034 remains: a timed-out request still leaks its reservation and is never metered |
 | ST10 | Master-key rotation tool + `docs/runbooks/master-key-rotation.md` (A-039) | done (with ST7, `7741acd`) |
 | ST11 | CSP + HSTS on the dashboard (A-035); design-token lint (A-040) | done (`e20ecf4`) |
 | ST12 | Review should-fixes for ST4–ST11 + new findings A-050..A-058 (plan/billing, key/crypto, web) | doing — wave 3a tracks B, C, D, G (`wf_a57d58c9-733`); E after ST9 |
@@ -61,7 +61,7 @@ running log; this file is the checklist. Status: `todo` · `doing` · `done` · 
 |----|------|--------|
 | D1 | Validation, error handling, timeouts, structured logging review | todo |
 | D2 | CI: lint, typecheck, test (with DB), build, evals; retire the GitHub `memory` job (MEMORY.md is frozen on this branch) | partial — lint, typecheck, real-DB tests, build and the `memory` retirement are all done in both pipelines; **evals are not in CI** (`scripts/eval.sh` is never invoked). A nightly job, not per-MR: the runner is the production host |
-| D3 | `.env.example` complete; deploy + rollback docs | partial — deploy + rollback runbooks are complete (`docs/runbooks/deploy.md`, `deploy-claude-overhaul.md`, `restore.md`); 13 variables the gateway reads are named in no example file, incl. `AEGIS_ENFORCE_RESIDENCY` and `AEGIS_DEFAULT_ORG_PLAN`. No test asserts the examples cover `Config`, so it will drift again |
+| D3 | `.env.example` complete; deploy + rollback docs | partial — deploy + rollback runbooks complete (`docs/runbooks/deploy.md`, `deploy-claude-overhaul.md`, `restore.md`). The self-hosted example and compose now agree, guarded by `a054_every_documented_setting_reaches_the_container`; ~11 variables the gateway reads are still named in no example file, led by `AEGIS_ENFORCE_RESIDENCY` and `AEGIS_DEFAULT_ORG_PLAN`, and no test yet asserts the examples cover `Config` |
 
 ## 7. Product polish
 
@@ -83,7 +83,7 @@ running log; this file is the checklist. Status: `todo` · `doing` · `done` · 
 
 | ID | Task | Status |
 |----|------|--------|
-| L1 | README, architecture overview, security overview, demo script, QA checklist | partial — 4 of 5 done (`docs/architecture.md`, `docs/compliance/security-whitepaper.md`, the demo script, `docs/qa-checklist.md`). **`README.md` is the gap and the front door**: it still describes the legacy compressor and router, says 6 providers not 16, never mentions the v2 engines, and carries four dead `file:///d:/Projects/tokenator/...` links under the old project name |
+| L1 | README, architecture overview, security overview, demo script, QA checklist | done — `README.md` rewritten 2026-11-02 (674 lines to 245: v2 engines, 16 providers, every number cited to `docs/evals/HISTORY.md`, unsupported latency and savings claims removed, no dead links), alongside `docs/architecture.md`, `docs/compliance/security-whitepaper.md`, the demo script and `docs/qa-checklist.md` |
 
 ## 10. Final verification
 

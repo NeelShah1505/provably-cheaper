@@ -134,7 +134,9 @@ services:
       # External, already-managed Postgres — not bundled in this stack.
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set — connection string for your external Postgres}
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
-      QDRANT_URL: http://qdrant:6333
+      # Interpolated, not hardcoded: the example documents this, so setting it must work
+      # (audit A-054). The default is the Qdrant this file bundles.
+      QDRANT_URL: ${QDRANT_URL:-http://qdrant:6333}
       AEGIS_ONNX_MODEL_PATH: ${AEGIS_ONNX_MODEL_PATH:-/app/models/bge-small-en-v1.5/model.onnx}
       AEGIS_ONNX_TOKENIZER_PATH: ${AEGIS_ONNX_TOKENIZER_PATH:-/app/models/bge-small-en-v1.5/tokenizer.json}
       # Remote embedding model when the ONNX model is not loaded; empty means the
@@ -164,6 +166,21 @@ services:
       # The routing kill switch (decision D-021). `v2` is the default; set `legacy` to restore
       # the previous router without rolling back the image, then restart the gateway.
       AEGIS_ROUTING_STRATEGY: ${AEGIS_ROUTING_STRATEGY:-v2}
+      # Cache settings this file documented in self-hosted.env.example but never passed in,
+      # so an operator's edits were read, validated and then silently ignored — the
+      # container kept 0.80 / REST-only Qdrant / 30 days / 16384 whatever the env file said
+      # (audit A-054). Empty means the gateway's own default in every case.
+      AEGIS_SEMANTIC_THRESHOLD: ${AEGIS_SEMANTIC_THRESHOLD:-}
+      AEGIS_SEMANTIC_CACHE_TTL_SECS: ${AEGIS_SEMANTIC_CACHE_TTL_SECS:-}
+      AEGIS_DURABLE_CACHE_TTL_DAYS: ${AEGIS_DURABLE_CACHE_TTL_DAYS:-}
+      AEGIS_MAX_TOKENS_PER_REQUEST: ${AEGIS_MAX_TOKENS_PER_REQUEST:-}
+      # gRPC is how the Qdrant store purges expired vectors; without this the gateway stays
+      # on REST and the A-055 purge fix is unreachable in a self-hosted install.
+      QDRANT_GRPC_URL: ${QDRANT_GRPC_URL:-http://qdrant:6334}
+      # Sends prompt text to a remote embedder when no local ONNX model is loaded. `false`
+      # by default (audit A-053): a deployment that has not asked for it keeps prompts on
+      # the host. Turning it on is what makes the semantic tier work without ONNX.
+      AEGIS_SEMANTIC_CACHE_ALLOW_REMOTE_EMBEDDING: ${AEGIS_SEMANTIC_CACHE_ALLOW_REMOTE_EMBEDDING:-false}
     healthcheck:
       # The binary checks its own dependencies and exits non-zero if any are unreachable,
       # so this is a real readiness signal rather than "the port is open".

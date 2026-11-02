@@ -59,8 +59,10 @@ flowchart LR
 ## Request pipeline (inference)
 
 The order below is the v2 pipeline (routing before the cache, because the cache admits a
-stored answer only for callers routed to an equal-or-weaker model). Its request-path wiring
-is in progress; until it lands, production runs the legacy order (cache first, then route).
+stored answer only for callers routed to an equal-or-weaker model). It is the order
+production runs, on both wire formats, behind `AEGIS_ROUTING_STRATEGY` (default `v2`);
+`legacy` restores the old order — cache first, then route — as a kill switch that needs no
+rollback (decision D-021).
 
 ```mermaid
 sequenceDiagram

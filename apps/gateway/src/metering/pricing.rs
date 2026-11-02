@@ -710,14 +710,7 @@ impl PricingTable {
         if let Some(concrete) = self.get(requested) {
             return Some(concrete);
         }
-        let norm = requested.trim().to_ascii_lowercase();
-        if norm == "auto"
-            || norm == "balanced"
-            || norm == "quality"
-            || norm == "economy"
-            || norm == "speed"
-            || norm == "cheap"
-        {
+        if crate::types::is_virtual_model(requested) {
             if let Ok(env_anchor) = std::env::var("AEGIS_AUTO_ANCHOR_MODEL") {
                 if let Some(m) = self.get_active(&env_anchor) {
                     return Some(m);
@@ -767,14 +760,7 @@ impl PricingTable {
         if let Some(concrete) = self.get(requested) {
             return Some(concrete);
         }
-        let norm = requested.trim().to_ascii_lowercase();
-        if norm == "auto"
-            || norm == "balanced"
-            || norm == "quality"
-            || norm == "economy"
-            || norm == "speed"
-            || norm == "cheap"
-        {
+        if crate::types::is_virtual_model(requested) {
             if let Some(allowed) = allowed_models {
                 if !allowed.is_empty() {
                     let scoped = self

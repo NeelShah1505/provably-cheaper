@@ -185,6 +185,20 @@ PROD_deploy:
       # Proxies whose X-Forwarded-For is believed (audit A-007). Empty keeps the compose
       # default (private ranges); `none` when the gateway port is reached directly.
       AEGIS_TRUSTED_PROXIES="${PROD_AEGIS_TRUSTED_PROXIES:-}"
+      # Whether a semantic-cache lookup may send prompt text to a remote embedder.
+      #
+      # Set explicitly, and to `true`, to keep this deployment's behaviour exactly as it has
+      # been: the code default was `true` while every document said `false` (audit A-053),
+      # and this host has no local ONNX embedder — local embeddings are behind a Cargo
+      # feature that is not built and the image ships no model — so the semantic tier works
+      # here only via a remote embedder. The code default is now `false`, which is right for
+      # a fresh or self-hosted install; pinning it here means fixing that default did not
+      # silently switch a live pillar off.
+      #
+      # To stop prompt text leaving this host, set the GitLab variable
+      # PROD_AEGIS_SEMANTIC_CACHE_ALLOW_REMOTE_EMBEDDING to `false` and re-run this job. The
+      # exact and durable cache tiers are unaffected; only the vector tier stops.
+      AEGIS_SEMANTIC_CACHE_ALLOW_REMOTE_EMBEDDING="${PROD_AEGIS_SEMANTIC_CACHE_ALLOW_REMOTE_EMBEDDING:-true}"
       EOF
     # Say which required settings are empty, by name only. Never print the file: see the
     # header (audit A-003).

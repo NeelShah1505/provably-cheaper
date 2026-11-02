@@ -485,11 +485,16 @@ impl Config {
                 crate::workers::provider_health::DEFAULT_SWEEP_INTERVAL_HOURS,
             )?,
             semantic_similarity_threshold: fnum("AEGIS_SEMANTIC_THRESHOLD", 0.80)?,
-            semantic_cache_allow_remote_embedding: opt(
+            // `false`, as the field's own documentation, every runbook, `.env.example` and
+            // the `semantic_lookup_worth_it` comment have all said throughout: a deployment
+            // that has not asked to send prompt text to a remote embedder keeps the
+            // behaviour it has today. The code said `true` (audit A-053). The office
+            // deployment, which relies on this for its semantic cache, now sets it
+            // explicitly in `.gitlab-ci.yml` rather than inheriting it by accident.
+            semantic_cache_allow_remote_embedding: flag(
                 "AEGIS_SEMANTIC_CACHE_ALLOW_REMOTE_EMBEDDING",
-            )
-            .map(|v| !v.eq_ignore_ascii_case("false") && v != "0")
-            .unwrap_or(true),
+                false,
+            )?,
             embedding_model: opt("AEGIS_EMBEDDING_MODEL")
                 .map(|v| v.trim().to_string())
                 .unwrap_or_else(|| crate::cache::embed::DEFAULT_EMBEDDING_MODEL.to_string()),
@@ -858,6 +863,27 @@ fn parse_plan_floor(raw: Option<&str>) -> Result<Option<PlanTier>> {
 
 fn opt(key: &str) -> Option<String> {
     env::var(key).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// A boolean setting, parsed strictly.
+///
+/// An unrecognised value is a configuration error rather than a silent default.
+/// `AEGIS_SEMANTIC_CACHE_ALLOW_REMOTE_EMBEDDING` used to read *anything* that was not
+/// `false` or `0` as **enabled**, so `no`, `off`, `disabled` or a typo switched a privacy
+/// control on while the operator believed they had switched it off (audit A-053). Failing
+/// the boot is the honest outcome: the alternative is a deployment that silently does the
+/// opposite of what its env file says.
+fn flag(key: &str, default: bool) -> Result<bool> {
+    match opt(key) {
+        None => Ok(default),
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" => Ok(false),
+            other => Err(AegisError::Config(format!(
+                "{key} must be a boolean (true/false), got {other:?}"
+            ))),
+        },
+    }
 }
 
 fn list(key: &str) -> Vec<String> {
@@ -1313,6 +1339,43 @@ mod tests {
         for raw in ["legcy", "ab:", "ab:101", "ab:-1", "ab:fifty", "v3"] {
             let err = RoutingStrategy::parse(Some(raw)).expect_err(raw);
             assert!(format!("{err}").contains("AEGIS_ROUTING_STRATEGY"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a053_a_boolean_setting_never_guesses() {
+        // `AEGIS_SEMANTIC_CACHE_ALLOW_REMOTE_EMBEDDING` read anything that was not `false`
+        // or `0` as **enabled**, so an operator who wrote `no` or `off` turned a privacy
+        // control on while believing they had turned it off (audit A-053).
+        const KEY: &str = "AEGIS_TEST_A053_FLAG";
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                unsafe { env::remove_var(KEY) };
+            }
+        }
+        let _guard = Guard;
+
+        // Unset means the default, whichever way it is declared.
+        unsafe { env::remove_var(KEY) };
+        assert!(!flag(KEY, false).expect("unset is the default"));
+        assert!(flag(KEY, true).expect("unset is the default"));
+
+        for raw in ["true", "TRUE", " 1 ", "yes", "on"] {
+            unsafe { env::set_var(KEY, raw) };
+            assert!(flag(KEY, false).expect(raw), "{raw:?} should enable");
+        }
+        for raw in ["false", "FALSE", "0", "no", "off"] {
+            unsafe { env::set_var(KEY, raw) };
+            assert!(!flag(KEY, true).expect(raw), "{raw:?} should disable");
+        }
+
+        // The whole point: an unrecognised value fails the boot rather than silently
+        // meaning the opposite of what it looks like.
+        for raw in ["disabled", "nope", "tru", "2", "-1", "off!"] {
+            unsafe { env::set_var(KEY, raw) };
+            let err = flag(KEY, false).expect_err(raw);
+            assert!(format!("{err}").contains(KEY), "{err}");
         }
     }
 }
