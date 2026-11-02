@@ -675,6 +675,8 @@ async fn handle_messages(
     }
 
     // [5]-[9] The same pipeline as the OpenAI endpoint.
+    // Kept before the move so a failure can still say which model was asked for (LQ-020).
+    let requested_model = request.model.clone();
     let outcome = match crate::routes::openai_compat::execute_with_headroom(
         state,
         &auth_context,
@@ -688,6 +690,18 @@ async fn handle_messages(
         Ok(outcome) => outcome,
         Err(e) => {
             reservation.release(state.store.as_ref()).await;
+            // Recorded, for the same reason as on the OpenAI path: a pipeline failure used
+            // to leave no row at all, so the request log and analytics showed nothing had
+            // happened (LQ-020). The event carries no cost and is not billable.
+            crate::routes::openai_compat::record_rejection_for_model(
+                state,
+                &auth_context,
+                &requested_model,
+                "/v1/messages",
+                e.status().as_u16(),
+                e.error_type(),
+            )
+            .await;
             return Err(e);
         }
     };
@@ -953,6 +967,16 @@ async fn stream_messages(
     // non-streaming OpenAI path used to check it.
     if let Err(e) = crate::routes::pipeline_v2::enforce_free_tier(state, auth_context).await {
         reservation.release(state.store.as_ref()).await;
+        // Recorded, as on the OpenAI stream path (LQ-020).
+        crate::routes::openai_compat::record_rejection_for_model(
+            state,
+            auth_context,
+            &request.model,
+            "/v1/messages",
+            e.status().as_u16(),
+            e.error_type(),
+        )
+        .await;
         return Err(e);
     }
     let choice =
@@ -1119,10 +1143,22 @@ async fn stream_messages_v2(
 ) -> Result<Response> {
     use crate::routes::pipeline_v2::{open_planned, plan_stream, stream_cache_v2};
 
+    // Kept before the move so a failure can still name the model asked for (LQ-020).
+    let planning_model = request.model.clone();
     let planned = match plan_stream(state, auth_context, request, hint).await {
         Ok(planned) => planned,
         Err(e) => {
             reservation.release(state.store.as_ref()).await;
+            // A stream that could not even be planned left no row (LQ-020). Cost-free and not billable.
+            crate::routes::openai_compat::record_rejection_for_model(
+                state,
+                auth_context,
+                &planning_model,
+                "/v1/messages",
+                e.status().as_u16(),
+                e.error_type(),
+            )
+            .await;
             return Err(e);
         }
     };
@@ -1152,6 +1188,16 @@ async fn stream_messages_v2(
         Ok(opened) => opened,
         Err(e) => {
             reservation.release(state.store.as_ref()).await;
+            // A planned stream that never opened left no row (LQ-020). Cost-free and not billable.
+            crate::routes::openai_compat::record_rejection_for_model(
+                state,
+                auth_context,
+                &requested_model,
+                "/v1/messages",
+                e.status().as_u16(),
+                e.error_type(),
+            )
+            .await;
             return Err(e);
         }
     };
@@ -1307,6 +1353,16 @@ async fn legacy_stream_messages(
         Ok(decision) => decision,
         Err(e) => {
             reservation.release(state.store.as_ref()).await;
+            // An unroutable stream left no row (LQ-020). Cost-free and not billable.
+            crate::routes::openai_compat::record_rejection_for_model(
+                state,
+                auth_context,
+                &request.model,
+                "/v1/messages",
+                e.status().as_u16(),
+                e.error_type(),
+            )
+            .await;
             return Err(e);
         }
     };
@@ -1344,6 +1400,16 @@ async fn legacy_stream_messages(
         Ok(opened) => opened,
         Err(e) => {
             reservation.release(state.store.as_ref()).await;
+            // A legacy-strategy stream that never opened left no row (LQ-020).
+            crate::routes::openai_compat::record_rejection_for_model(
+                state,
+                auth_context,
+                &requested_model,
+                "/v1/messages",
+                e.status().as_u16(),
+                e.error_type(),
+            )
+            .await;
             return Err(e);
         }
     };

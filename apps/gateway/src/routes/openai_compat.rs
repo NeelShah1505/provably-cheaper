@@ -3118,6 +3118,8 @@ async fn handle_chat(
     }
 
     // ---- [5]-[9] Pipeline --------------------------------------------------------
+    // Kept before the move so a failure can still say which model was asked for (LQ-020).
+    let requested_model = request.model.clone();
     let outcome =
         match execute_with_headroom(state, &auth_context, request, hint, headroom, cache_control)
             .await
@@ -3127,6 +3129,21 @@ async fn handle_chat(
                 // The request never produced a billable response, so give the projection back
                 // rather than leaving it held against the customer's ceiling until it expires.
                 reservation.release(state.store.as_ref()).await;
+                // And record it. A failure inside the pipeline — every provider down, the
+                // model retired, the context longer than anything available — used to
+                // return here having written nothing, so the request was absent from the
+                // request log and from analytics entirely: the customer saw an error their
+                // dashboard said never happened (LQ-020). `UsageEvent::rejected` carries no
+                // cost and is not billable, so this adds the row without touching money.
+                record_rejection_for_model(
+                    state,
+                    &auth_context,
+                    &requested_model,
+                    "/v1/chat/completions",
+                    e.status().as_u16(),
+                    e.error_type(),
+                )
+                .await;
                 return Err(e);
             }
         };
@@ -3214,6 +3231,17 @@ async fn stream_chat(
     // as long as it asked for a stream.
     if let Err(e) = crate::routes::pipeline_v2::enforce_free_tier(state, auth_context).await {
         reservation.release(state.store.as_ref()).await;
+        // Recorded, so a Free organisation can see in its own dashboard that it hit the
+        // allowance rather than only receiving a 402 (LQ-020).
+        record_rejection_for_model(
+            state,
+            auth_context,
+            &request.model,
+            "/v1/chat/completions",
+            e.status().as_u16(),
+            e.error_type(),
+        )
+        .await;
         return Err(e);
     }
     let choice =
@@ -3649,6 +3677,16 @@ async fn legacy_stream_chat(
         Ok(decision) => decision,
         Err(e) => {
             reservation.release(state.store.as_ref()).await;
+            // A streaming request that cannot be routed at all left no row either (LQ-020).
+            record_rejection_for_model(
+                state,
+                auth_context,
+                &request.model,
+                "/v1/chat/completions",
+                e.status().as_u16(),
+                e.error_type(),
+            )
+            .await;
             return Err(e);
         }
     };
@@ -3696,6 +3734,18 @@ async fn legacy_stream_chat(
             Err(e) => {
                 // Nothing was streamed, so nothing is billable. Give the projection back.
                 reservation.release(state.store.as_ref()).await;
+                // Still record it: a stream that never opened — every provider down, the
+                // model gone — produced no row, so the failure was invisible to the
+                // customer's own dashboard (LQ-020).
+                record_rejection_for_model(
+                    state,
+                    auth_context,
+                    &request.model,
+                    "/v1/chat/completions",
+                    e.status().as_u16(),
+                    e.error_type(),
+                )
+                .await;
                 return Err(e);
             }
         };
@@ -5087,13 +5137,34 @@ pub async fn embeddings(
                         }
                     } else {
                         // Refused by the provider: nothing to bill, so the projection goes
-                        // back.
+                        // back. Recorded all the same — a refused embedding used to leave
+                        // no row, so the request log showed nothing happened (LQ-020).
                         reservation.release(state.store.as_ref()).await;
+                        record_rejection_for_model(
+                            &state,
+                            &auth_context,
+                            &model,
+                            "/v1/embeddings",
+                            status.as_u16(),
+                            "provider_error",
+                        )
+                        .await;
                     }
                     (status, Json(json)).into_response()
                 }
                 Err(_) => {
                     reservation.release(state.store.as_ref()).await;
+                    // Unparseable provider body. Recorded, like every other embedding
+                    // failure, so the request is visible rather than absent (LQ-020).
+                    record_rejection_for_model(
+                        &state,
+                        &auth_context,
+                        &model,
+                        "/v1/embeddings",
+                        502,
+                        "provider_error",
+                    )
+                    .await;
                     AegisError::Provider {
                         provider: provider.id().to_string(),
                         status: 502,
@@ -5105,6 +5176,16 @@ pub async fn embeddings(
         }
         Err(e) => {
             reservation.release(state.store.as_ref()).await;
+            // The provider could not be reached at all (LQ-020).
+            record_rejection_for_model(
+                &state,
+                &auth_context,
+                &model,
+                "/v1/embeddings",
+                502,
+                "provider_error",
+            )
+            .await;
             AegisError::Provider {
                 provider: provider.id().to_string(),
                 status: 502,

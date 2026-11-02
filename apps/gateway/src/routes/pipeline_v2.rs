@@ -3763,10 +3763,24 @@ pub async fn stream_chat(
 ) -> Result<axum::response::Response> {
     use crate::routes::openai_compat::serve_openai_stream;
 
+    // Kept before the move so a failure can still name the model asked for (LQ-020).
+    let planning_model = request.model.clone();
     let planned = match plan_stream(state, auth, request, hint).await {
         Ok(planned) => planned,
         Err(e) => {
             reservation.release(state.store.as_ref()).await;
+            // A stream that could not be planned — no reachable model, the named one
+            // retired — used to return here having written nothing, so the request was
+            // absent from the request log entirely (LQ-020). Cost-free, never billed.
+            crate::routes::openai_compat::record_rejection_for_model(
+                state,
+                auth,
+                &planning_model,
+                "/v1/chat/completions",
+                e.status().as_u16(),
+                e.error_type(),
+            )
+            .await;
             return Err(e);
         }
     };
@@ -3797,6 +3811,18 @@ pub async fn stream_chat(
         Err(e) => {
             // Nothing was streamed, so nothing is billable. Give the projection back.
             reservation.release(state.store.as_ref()).await;
+            // Recorded all the same: a stream that never opened, because every candidate
+            // provider failed, is exactly the failure a customer most needs to find in
+            // their own request log (LQ-020).
+            crate::routes::openai_compat::record_rejection_for_model(
+                state,
+                auth,
+                &requested_model,
+                "/v1/chat/completions",
+                e.status().as_u16(),
+                e.error_type(),
+            )
+            .await;
             return Err(e);
         }
     };

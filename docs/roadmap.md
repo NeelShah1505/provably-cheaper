@@ -59,7 +59,7 @@ running log; this file is the checklist. Status: `todo` · `doing` · `done` · 
 
 | ID | Task | Status |
 |----|------|--------|
-| D1 | Validation, error handling, timeouts, structured logging review | todo |
+| D1 | Validation, error handling, timeouts, structured logging review | partial — the mechanics are in place and shipped under ST8/ST11 (structured JSON logging with a boot-time redaction self-check, layered provider/stream/deadline timeouts, a shared pre-routing validation gate for both surfaces). LQ-020, the one defect deferred to this row, is fixed: all 13 failure paths now reach the request log. What remains is the review itself, as a recorded pass rather than piecemeal |
 | D2 | CI: lint, typecheck, test (with DB), build, evals; retire the GitHub `memory` job (MEMORY.md is frozen on this branch) | partial — lint, typecheck, real-DB tests, build and the `memory` retirement are all done in both pipelines; **evals are not in CI** (`scripts/eval.sh` is never invoked). A nightly job, not per-MR: the runner is the production host |
 | D3 | `.env.example` complete; deploy + rollback docs | partial — deploy + rollback runbooks complete (`docs/runbooks/deploy.md`, `deploy-claude-overhaul.md`, `restore.md`). The self-hosted example and compose now agree, guarded by `a054_every_documented_setting_reaches_the_container`; ~11 variables the gateway reads are still named in no example file, led by `AEGIS_ENFORCE_RESIDENCY` and `AEGIS_DEFAULT_ORG_PLAN`, and no test yet asserts the examples cover `Config` |
 

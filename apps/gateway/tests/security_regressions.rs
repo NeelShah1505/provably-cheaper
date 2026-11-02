@@ -5384,6 +5384,72 @@ async fn embeddings_fake_recording() -> (String, Arc<std::sync::Mutex<Vec<serde_
 /// the budget reservation, so an organisation over its hard budget could embed without
 /// limit, each request added to spend only after it was served.
 #[tokio::test]
+async fn lq020_a_request_that_fails_in_the_pipeline_still_reaches_the_request_log() {
+    let Some(pool) = common::test_pool().await else {
+        return skip("lq020_a_request_that_fails_in_the_pipeline_still_reaches_the_request_log");
+    };
+    // A BYOK endpoint on a closed port: every provider attempt fails to connect, so the
+    // pipeline exhausts its candidates and returns rather than producing a response.
+    let state = streaming_state(pool.clone(), |_| {});
+    let (fixture, key) =
+        org_with_byok_endpoint(&pool, &state, "lq020-dead", "http://127.0.0.1:1").await;
+
+    for (label, stream) in [("non-streaming", false), ("streaming", true)] {
+        let before = pq_usage_events(&state).await.len();
+        let (status, _, body) = pq_send(
+            &state,
+            &key,
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": "hello"}],
+                "stream": stream,
+            }),
+        )
+        .await;
+        assert!(
+            !status.is_success(),
+            "{label}: a dead provider must not answer 2xx: {status} {body}"
+        );
+
+        // The point of the test. A failure inside the pipeline used to return the error
+        // having written nothing at all, so the request was absent from the request log and
+        // from analytics: the customer got an error their own dashboard said never happened
+        // (LQ-020). `usage::emit`'s stated principle is that a rejection produces a record
+        // too, and these paths were the exception.
+        let events = pq_usage_events(&state).await;
+        // Exactly one, not merely at least one. Several of these failure paths sit under
+        // handlers that already record their own rejections (`request_checks` for a retired
+        // model, `reserve_budget` for a 402), and a second row for the same request would
+        // show the customer two failures where there was one.
+        assert_eq!(
+            events.len(),
+            before + 1,
+            "{label}: expected exactly one usage event for one failed request ({before} before, {} after) -- none means the failure is invisible in the request log, two means it is double-counted",
+            events.len()
+        );
+        let event = events.last().expect("an event was emitted");
+        assert_eq!(event.org_id, fixture.org_id, "{label}: wrong tenant");
+        assert!(
+            !event.status_code.to_string().starts_with('2'),
+            "{label}: the recorded row should carry the failure status, got {}",
+            event.status_code
+        );
+        assert!(
+            event.error_type.is_some(),
+            "{label}: the row must say why it failed, so the log can show it"
+        );
+        assert_eq!(
+            event.requested_model, "gpt-4o-mini",
+            "{label}: the row must name the model that was asked for"
+        );
+        // And it cost nothing: a rejection is recorded for visibility, never billed.
+        assert_eq!(event.actual_cost_mc, 0, "{label}");
+        assert!(!event.is_billable(), "{label}");
+    }
+}
+
+#[tokio::test]
 async fn a052_embeddings_serve_the_requested_model_and_refuse_a_non_embedding_one() {
     let Some(pool) = common::test_pool().await else {
         return skip("a052_embeddings_serve_the_requested_model_and_refuse_a_non_embedding_one");

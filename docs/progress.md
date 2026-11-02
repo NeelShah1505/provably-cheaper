@@ -24,8 +24,7 @@ Resume protocol: read `CLAUDE.md`, this file, and `docs/roadmap.md`, then contin
   paid for goes unbilled. Needs a drop-guard that spawns the release, or `repair_if_confirmed`
   extended past the org money key. **A-046** — Qdrant runs with no API key and the client
   cannot send one; bounded only by the port being unpublished, so it needs either the key or
-  an explicit decision record. **LQ-020** — failed requests (400/403/404/503) never reach the
-  request log or analytics, which is demo-visible. Then: the PII detector hardening on
+  an explicit decision record. Then: the PII detector hardening on
   `track-h` (LQ-025, round 5, unmerged — structured PII is already redacted everywhere and
   verified live); Gemini 2.5's 404-versus-410 decision (D-023); the cost header's four
   decimals above $0.01 (LQ-044); live-provider quality evals (FA-001); evals in CI (D2).
@@ -72,6 +71,32 @@ cd apps/web && npm run typecheck && npm run lint && npm run build
 ```
 
 ## Log
+
+### 2026-11-02 (third pass) — failed requests are in the request log [LQ-020]
+
+The live QA's P2: a customer got an error and their own dashboard said nothing had
+happened. 14 rows stored for the org, all 200s, while 13 test requests had failed.
+
+The cause was one shape repeated thirteen times. `execute_with_headroom` and the stream
+planners return `Result`, and every caller's `Err` arm released the budget reservation and
+returned — correctly, since nothing was billable — but emitted no usage event. So a request
+that failed *inside* the pipeline (every provider down, the model retired, nothing with a
+big enough window, a Free org past its allowance on a stream) left no trace at all, while
+failures caught *before* the pipeline were recorded properly. `usage.rs` states the
+principle — "a 429 produces a record too" — and these paths were the exception to it.
+
+All thirteen now record: `/v1/chat/completions` and `/v1/messages`, streaming and not, on
+both the v2 and legacy strategies, plus all three `/v1/embeddings` failure paths.
+`UsageEvent::rejected` zeroes every cost field and is not billable, so this is visibility
+only and cannot touch money. `list_requests` never filtered on status, so the rows surface
+in the dashboard with no query change.
+
+The regression test asserts **exactly one** event per failed request, not merely at least
+one: several of these paths sit under handlers that already record their own rejections
+(`request_checks` for a retired model, `reserve_budget` for a 402), and a duplicate row
+would show one failure as two. It caught a real gap while being written — the first fix
+missed `pipeline_v2::stream_chat`, which is the *default* streaming path, and the test
+failed until that was covered too.
 
 ### 2026-11-02 (second pass) — the open findings the re-verification turned up, fixed
 
