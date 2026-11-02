@@ -18,6 +18,7 @@
 stages:
   - check
   - PROD_deploy
+  - evals
 
 # Pipelines run for merge requests (checks only) and for main (checks, then deploy).
 # Other branch pushes start nothing: the checks run on the production host, so they are
@@ -26,6 +27,9 @@ workflow:
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_COMMIT_BRANCH == "main"'
+    # Scheduled pipelines, for the `evals` job below. Without this rule a GitLab schedule
+    # starts nothing at all.
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
 
 gateway_checks:
   stage: check
@@ -219,3 +223,46 @@ PROD_deploy:
     - echo "Starting deployment..."
     - docker compose -f infra/docker-compose.self-hosted.yml --env-file infra/self-hosted.env up -d
     - echo "Deployment completed."
+
+# The three pillars' offline evals (roadmap D2).
+#
+# Deliberately NOT part of the `check` stage that gates a deploy. This runner is the
+# production host, the eval builds `aegis-eval` in release and replays several hundred
+# conversations, and engineering rule 6 already requires the evals to be run and recorded
+# in docs/evals/HISTORY.md for any change to routing, caching or compression. Putting that
+# on every merge request would spend production CPU to re-prove something the author has
+# already measured and written down.
+#
+# So it runs on a schedule, or on demand from the pipeline view, and it can never block a
+# release: it sits in a stage after PROD_deploy and is allowed to fail. What it catches is
+# the case the per-change discipline cannot — a drift nobody attributed to their own commit.
+#
+# To schedule it: GitLab -> CI/CD -> Schedules -> New schedule, on `main`. Nightly is
+# plenty. Compare the summary it prints against the newest entry in docs/evals/HISTORY.md.
+evals:
+  stage: evals
+  tags:
+    - AIT-aapnel-51
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: manual
+      allow_failure: true
+  interruptible: true
+  script:
+    - |
+      docker run --rm \
+        -v "$CI_PROJECT_DIR":/src:ro \
+        -v aegis-ci-cargo-registry:/usr/local/cargo/registry \
+        -v aegis-ci-target:/work/target \
+        -e CARGO_TERM_COLOR=always \
+        rust:1-bookworm bash -euo pipefail -c '
+          tar -C /src --exclude=./target --exclude=./apps/web -cf - . | tar -C /work -xf -
+          cd /work
+          # No database and no provider keys: the harness links the gateway as a library
+          # and drives the real engines against the simulated world model in apps/eval.
+          bash scripts/eval.sh all --out /work/.eval-out
+          echo "--- routing ---"; cat /work/.eval-out/routing.md
+          echo "--- cache ---"; cat /work/.eval-out/cache.md
+          echo "--- compression ---"; cat /work/.eval-out/compression.md
+        '

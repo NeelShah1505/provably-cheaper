@@ -248,5 +248,6 @@ jobs:
       - name: Security headers
         run: npm run check:headers
 
-  # The `memory` job (MEMORY.md freshness) is retired: MEMORY.md is frozen on this branch
-  # and docs/progress.md is the handoff (decision D-005, audit A-048).
+  # The `memory` job (MEMORY.md freshness) is retired, and MEMORY.md itself was deleted on
+  # 2026-11-02: docs/progress.md is the handoff (decision D-005, audit A-048). The file
+  # remains in git history for the older ADRs and source comments that cite it.

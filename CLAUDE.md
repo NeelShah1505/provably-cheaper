@@ -71,9 +71,17 @@ Maintained on this branch:
 Historical, for context only and not maintained here:
 
 - `MASTER_BUILD.md`: the original blueprint and the source of business context (D-003).
-- `MEMORY.md`: the 300 KB pre-handoff log (A-048).
-- `docs/PHASES.md`, `docs/HANDOFF.md`.
 - `docs/adr/`: ADR-0001 to ADR-0013, which stand unless `docs/decisions.md` supersedes one.
+
+**Removed from the working tree, still in git history.** `MEMORY.md` (the 300 KB pre-handoff
+log), `AI_CONTEXT.md`, `docs/PHASES.md`, `docs/HANDOFF.md`, `.aegis/state.json` and
+`docs/superpowers/` were deleted on 2026-11-02: all six were superseded, self-declared
+stale, or working notes from earlier agent sessions rather than project artifacts, and
+`MEMORY.md` was additionally known to contradict the code (A-048, retired by D-005).
+Several older ADRs, runbooks and source comments still cite `MEMORY.md` for historical
+rationale. Those citations are not broken links to fix — read them with
+`git show <rev>:MEMORY.md`, or `git log --all -- MEMORY.md` to find a revision. Nothing
+maintained depends on any of the six.
 
 ## Engineering rules
 

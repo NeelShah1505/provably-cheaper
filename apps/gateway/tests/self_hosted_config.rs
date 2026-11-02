@@ -87,3 +87,111 @@ fn a053_remote_embedding_is_off_unless_the_operator_asks() {
         "self-hosted.env.example must document the remote-embedding switch"
     );
 }
+
+/// Every environment variable the gateway reads is named in an example file.
+///
+/// Twenty-one were not (audit D3): plan gating, the savings anchor, data residency, the L1
+/// cache sizes, the routing-profile override, local-embedding paths and a read replica were
+/// all live configuration whose only documentation was `config.rs` itself. An operator
+/// could not discover them, and `A-054` showed the related failure — a setting that is
+/// documented but not forwarded is read, validated and then ignored.
+#[test]
+fn a054_every_setting_the_gateway_reads_is_documented() {
+    let root: PathBuf = [env!("CARGO_MANIFEST_DIR"), "..", ".."].iter().collect();
+
+    // Names read anywhere in the gateway's source.
+    let mut read = std::collections::BTreeSet::new();
+    let mut stack = vec![root.join("apps/gateway/src")];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let body = std::fs::read_to_string(&path).unwrap_or_default();
+                read.extend(env_names_in(&body));
+            }
+        }
+    }
+    assert!(
+        read.len() > 30,
+        "the scan found only {} names, so it is probably broken rather than the config          being tiny",
+        read.len()
+    );
+
+    let mut documented = String::new();
+    for example in [
+        ".env.example",
+        "infra/self-hosted.env.example",
+        "apps/web/.env.example",
+    ] {
+        documented.push_str(&std::fs::read_to_string(root.join(example)).unwrap_or_default());
+    }
+
+    // Names that are deliberately undocumented, each with its reason.
+    let exempt = [
+        // Set by the test harness and by CI, never by an operator.
+        "AEGIS_TEST_REDIS_URL",
+        // Read only by the eval harness's own benchmarks.
+        "AEGIS_BENCH_ONNX_MODEL",
+        "AEGIS_BENCH_TOKENIZER",
+        // Standard Rust/Cargo and container variables, not ours to document.
+        "RUST_LOG",
+        "RUST_BACKTRACE",
+        "CARGO_MANIFEST_DIR",
+        "HOME",
+        "PATH",
+        "PORT",
+    ];
+
+    let undocumented: Vec<&String> = read
+        .iter()
+        .filter(|name| !documented.contains(name.as_str()))
+        .filter(|name| !exempt.contains(&name.as_str()))
+        .collect();
+
+    assert!(
+        undocumented.is_empty(),
+        "the gateway reads these settings but no example file names them, so an operator          cannot discover them (audit D3):\n  {}",
+        undocumented
+            .iter()
+            .map(|n| n.as_str())
+            .collect::<Vec<_>>()
+            .join("\n  ")
+    );
+}
+
+/// Environment-variable names a Rust source file reads, however it reads them: directly
+/// through `env::var`, or through `config.rs`'s `opt`/`list`/`flag`/`num`/`fnum` helpers.
+fn env_names_in(body: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for marker in [
+        "env::var(\"",
+        "opt(\"",
+        "list(\"",
+        "flag(\"",
+        "num(\"",
+        "fnum(\"",
+    ] {
+        let mut rest = body;
+        while let Some(at) = rest.find(marker) {
+            rest = &rest[at + marker.len()..];
+            if let Some(end) = rest.find('"') {
+                let candidate = &rest[..end];
+                let shouty = !candidate.is_empty()
+                    && candidate
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+                // Only the project's own and the few standard names; a lowercase string is
+                // some other single-argument call that happens to end in these letters.
+                if shouty {
+                    names.push(candidate.to_string());
+                }
+            }
+        }
+    }
+    names
+}
