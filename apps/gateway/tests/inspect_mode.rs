@@ -287,7 +287,9 @@ async fn inspect_redacts_dpdp_pii_across_all_routing_modes_and_named_models() {
     }
 
     // Also works via X-Aegis-Inspect: dry-run on /api/v1/chat/completions and /api/v1/messages.
-    let chat_dry = router
+    // Virtual model names (`auto` = balanced) take precedence over X-Aegis-Routing-Hint, while
+    // named models (like `openai/gpt-4o-mini` when not pinned/passthrough by policy) honor the hint.
+    let chat_dry_hinted = router
         .clone()
         .oneshot(
             Request::builder()
@@ -297,15 +299,34 @@ async fn inspect_redacts_dpdp_pii_across_all_routing_modes_and_named_models() {
                 .header("content-type", "application/json")
                 .header("x-aegis-inspect", "dry-run")
                 .header("x-aegis-routing-hint", "economy")
-                .body(Body::from(payload_with_pii("auto")))
+                .body(Body::from(payload_with_pii("openai/gpt-4o-mini")))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(chat_dry.status(), StatusCode::OK);
-    let chat_dry_body = body_json(chat_dry).await;
-    assert_eq!(chat_dry_body["mode"], "dry_run");
-    assert_eq!(chat_dry_body["routing_mode"], "economy");
+    assert_eq!(chat_dry_hinted.status(), StatusCode::OK);
+    let chat_dry_hinted_body = body_json(chat_dry_hinted).await;
+    assert_eq!(chat_dry_hinted_body["mode"], "dry_run");
+    assert_eq!(chat_dry_hinted_body["routing_mode"], "economy");
+
+    let chat_dry_virtual = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/chat/completions")
+                .header("authorization", format!("Bearer {key}"))
+                .header("content-type", "application/json")
+                .header("x-aegis-inspect", "dry-run")
+                .body(Body::from(payload_with_pii("economy")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_dry_virtual.status(), StatusCode::OK);
+    let chat_dry_virtual_body = body_json(chat_dry_virtual).await;
+    assert_eq!(chat_dry_virtual_body["mode"], "dry_run");
+    assert_eq!(chat_dry_virtual_body["routing_mode"], "economy");
 
     let anthropic_dry = router
         .oneshot(

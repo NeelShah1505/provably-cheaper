@@ -3866,6 +3866,56 @@ async fn inspect_mode_respects_flag_redacts_dpdp_pii_and_works_across_routing_op
         assert!(!outbound.contains("9876543210"), "{outbound}");
         assert!(!outbound.contains("test@example.com"), "{outbound}");
     }
+
+    // Dry-run via header on /api/v1/chat/completions (named model + hint, and virtual model) and /api/v1/messages.
+    let chat_dry_hinted = live
+        .post(
+            "/api/v1/chat/completions",
+            &token,
+            payload("openai/gpt-4o-mini"),
+            &[
+                ("x-aegis-inspect", "dry-run"),
+                ("x-aegis-routing-hint", "economy"),
+            ],
+        )
+        .await;
+    assert_eq!(chat_dry_hinted.status(), StatusCode::OK);
+    let hinted_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(chat_dry_hinted.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(hinted_json["mode"], "dry_run");
+    assert_eq!(hinted_json["routing_mode"], "economy");
+
+    let anthropic_dry = live
+        .post(
+            "/api/v1/messages",
+            &token,
+            serde_json::json!({
+                "model": "auto",
+                "max_tokens": 128,
+                "messages": [{"role": "user", "content": "PAN ABCDE1234F"}]
+            }),
+            &[("x-aegis-inspect", "dry-run")],
+        )
+        .await;
+    assert_eq!(anthropic_dry.status(), StatusCode::OK);
+    let anthropic_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(anthropic_dry.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(anthropic_json["mode"], "dry_run");
+    assert!(anthropic_json["outbound_query"]
+        .to_string()
+        .contains("[REDACTED:PAN]"));
+    assert!(!anthropic_json["outbound_query"]
+        .to_string()
+        .contains("ABCDE1234F"));
+
     assert_eq!(live.calls().len(), 0, "dry-run must not call any provider");
 
     // 3. Live mode on /api/v1/chat/completions attaches exact outbound query alongside answer.
