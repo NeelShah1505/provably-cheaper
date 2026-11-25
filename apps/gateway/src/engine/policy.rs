@@ -264,6 +264,29 @@ impl Action {
             .as_deref()
             .map(|m| crate::types::RoutingHint::parse(Some(m)))
     }
+
+    /// Short description of the routing directive in this action, if any.
+    pub fn routing_summary(&self) -> Option<String> {
+        if self.is_deny() {
+            return Some("deny".to_string());
+        }
+        if self.is_passthrough() {
+            return Some("passthrough".to_string());
+        }
+        if let Some(pin) = &self.pin_model {
+            return Some(format!("pin_model:{pin}"));
+        }
+        if let Some(tier) = &self.model_tier {
+            return Some(format!("model_tier:{tier}"));
+        }
+        if let Some(tier) = &self.max_model_tier {
+            return Some(format!("max_model_tier:{tier}"));
+        }
+        if let Some(mode) = &self.routing_mode {
+            return Some(format!("routing_mode:{mode}"));
+        }
+        None
+    }
 }
 
 /// Match a model name against a pattern with an optional single trailing `*`.

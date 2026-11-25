@@ -111,6 +111,100 @@ pub struct RoutingAnnotations {
     /// (chars/4 tokens), reported on its own header and never part of `gross_savings` or
     /// the savings-share fee (audit A-020).
     pub compression_estimate_mc: i64,
+    /// Temporary DPDP/policy outbound inspection payload, populated only when
+    /// `AEGIS_DEBUG_INSPECT_PROMPT=true` and the caller sends `X-Aegis-Inspect: live`.
+    pub inspect: Option<serde_json::Value>,
+}
+
+/// Temporary testing mode requested via `X-Aegis-Inspect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InspectMode {
+    None,
+    DryRun,
+    Live,
+}
+
+impl InspectMode {
+    pub(crate) fn from_headers(headers: &HeaderMap, enabled: bool) -> Self {
+        if !enabled {
+            return Self::None;
+        }
+        let Some(raw) = headers.get("x-aegis-inspect").and_then(|v| v.to_str().ok()) else {
+            return Self::None;
+        };
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "dry-run" | "dry_run" | "dryrun" => Self::DryRun,
+            "live" => Self::Live,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Build the structured inspection report for `POST /api/v1/inspect` and
+/// `X-Aegis-Inspect: dry-run|live`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_inspect_json(
+    mode: &str,
+    provider_called: bool,
+    cache_status: Option<&str>,
+    requested_model: &str,
+    routed_model: &str,
+    provider: &str,
+    routing_strategy: &str,
+    routing_mode: &str,
+    routing_reason: &str,
+    routing_explanation: &[String],
+    policy_summary: serde_json::Value,
+    compression_summary: serde_json::Value,
+    request: &NormalizedRequest,
+) -> serde_json::Value {
+    let mut outbound = serde_json::json!({
+        "model": routed_model,
+        "messages": request.messages,
+        "max_tokens": request.max_tokens,
+    });
+    if !request.tools.is_empty() {
+        if let Some(obj) = outbound.as_object_mut() {
+            obj.insert("tools".to_string(), serde_json::json!(request.tools));
+        }
+    }
+    let mut root = serde_json::json!({
+        "mode": mode,
+        "provider_called": provider_called,
+        "requested_model": requested_model,
+        "routed_model": routed_model,
+        "provider": provider,
+        "routing_strategy": routing_strategy,
+        "routing_mode": routing_mode,
+        "routing_reason": routing_reason,
+        "routing_explanation": routing_explanation,
+        "policy": policy_summary,
+        "compression": compression_summary,
+        "outbound_query": outbound,
+    });
+    if let Some(cache) = cache_status {
+        if let Some(obj) = root.as_object_mut() {
+            obj.insert("cache".to_string(), serde_json::json!(cache));
+        }
+    }
+    root
+}
+
+pub(crate) fn policy_inspect_json(
+    policy: Option<&RoutingPolicy>,
+    redact_pii_applied: bool,
+    redactions_count: usize,
+    context: &crate::engine::policy::PolicyContext,
+) -> serde_json::Value {
+    let routing_action = policy
+        .and_then(|p| p.evaluate_routing(context))
+        .and_then(|a| a.routing_summary());
+    serde_json::json!({
+        "active_policy": policy.is_some_and(|p| !p.is_empty()),
+        "redact_pii_applied": redact_pii_applied,
+        "redactions_count": redactions_count,
+        "routing_action": routing_action,
+    })
 }
 
 /// One routing explanation line as a header-safe ASCII string.
@@ -1189,16 +1283,37 @@ pub async fn execute(
 pub async fn execute_with_headroom(
     state: &AppState,
     auth: &AuthContext,
+    request: NormalizedRequest,
+    hint: RoutingHint,
+    budget_headroom_mc: Option<i64>,
+    cache_control: crate::cache::v2::CacheControl,
+) -> Result<PipelineOutcome> {
+    execute_with_headroom_inspect(
+        state,
+        auth,
+        request,
+        hint,
+        budget_headroom_mc,
+        cache_control,
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn execute_with_headroom_inspect(
+    state: &AppState,
+    auth: &AuthContext,
     mut request: NormalizedRequest,
     hint: RoutingHint,
     budget_headroom_mc: Option<i64>,
     cache_control: crate::cache::v2::CacheControl,
+    include_inspect: bool,
 ) -> Result<PipelineOutcome> {
     // AEGIS_ROUTING_STRATEGY: v2 (the default), the legacy pipeline below, legacy with a v2
     // shadow plan, or a deterministic per-conversation A/B split.
     let choice = crate::routes::pipeline_v2::choose_strategy(&state.config, auth.org_id, &request);
     if choice.serve_v2 {
-        return crate::routes::pipeline_v2::execute(
+        return crate::routes::pipeline_v2::execute_with_inspect(
             state,
             auth,
             request,
@@ -1206,6 +1321,7 @@ pub async fn execute_with_headroom(
             budget_headroom_mc,
             choice,
             cache_control,
+            include_inspect,
         )
         .await;
     }
@@ -1264,7 +1380,8 @@ pub async fn execute_with_headroom(
     }
 
     // ---- [5] PII redaction, before any cache tier sees the request ------------------
-    let (policy, redact_pii) = apply_pii_policy(state, auth, &mut request, hint).await;
+    let (policy, redact_pii, mut redactions_count) =
+        apply_pii_policy_counted(state, auth, &mut request, hint).await;
 
     // ---- [5a]/[5b] Exact and semantic cache ------------------------------------------
     let CacheMiss {
@@ -1286,6 +1403,37 @@ pub async fn execute_with_headroom(
         CacheLookup::Hit(outcome) => {
             let mut outcome = *outcome;
             outcome.annotations.strategy = Some(choice.header_value());
+            if include_inspect && state.config.debug_inspect_prompt {
+                let policy_ctx = crate::engine::policy::PolicyContext {
+                    complexity: outcome.complexity_score.map(Complexity::from_score),
+                    model_requested: requested_model.clone(),
+                    team: auth.team_name.clone(),
+                    user: auth.user_email.clone(),
+                    routing_mode: Some(hint.as_str().to_string()),
+                    requires_tools: request.requires_tools(),
+                    estimated_input_tokens: request.estimated_input_tokens(),
+                };
+                outcome.annotations.inspect = Some(build_inspect_json(
+                    "live_cache_hit",
+                    false,
+                    Some(outcome.cache.as_str()),
+                    &requested_model,
+                    &outcome.served_model,
+                    &outcome.provider,
+                    &choice.header_value(),
+                    hint.as_str(),
+                    outcome.routing_reason.as_str(),
+                    &outcome.explanation,
+                    policy_inspect_json(policy.as_ref(), redact_pii, redactions_count, &policy_ctx),
+                    serde_json::json!({
+                        "action": "none",
+                        "tokens_before": request.estimated_input_tokens(),
+                        "tokens_after": request.estimated_input_tokens(),
+                        "tokens_saved": 0,
+                    }),
+                    &request,
+                ));
+            }
             return Ok(outcome);
         }
         CacheLookup::Miss(miss) => miss,
@@ -1309,7 +1457,7 @@ pub async fn execute_with_headroom(
     };
     let compression = compressor::compress(&mut request, &compressor_config);
     if redact_pii {
-        crate::engine::pii::redact_request_pii(&mut request);
+        redactions_count += crate::engine::pii::redact_request_pii(&mut request);
     }
     // ---- [6] Routing with Conversation Affinity ----------------------------------
     // `affinity_key` was already computed before the semantic lookup (its
@@ -1543,6 +1691,41 @@ pub async fn execute_with_headroom(
         strategy: Some(choice.header_value()),
         ..RoutingAnnotations::default()
     };
+    if include_inspect && state.config.debug_inspect_prompt {
+        let policy_ctx = crate::engine::policy::PolicyContext {
+            complexity: Some(classification.complexity),
+            model_requested: requested_model.clone(),
+            team: auth.team_name.clone(),
+            user: auth.user_email.clone(),
+            routing_mode: Some(hint.as_str().to_string()),
+            requires_tools: request.requires_tools(),
+            estimated_input_tokens: request.estimated_input_tokens(),
+        };
+        annotations.inspect = Some(build_inspect_json(
+            "live",
+            true,
+            Some(if cache_control.is_bypass() {
+                "bypass"
+            } else {
+                "miss"
+            }),
+            &requested_model,
+            &served_model,
+            &provider_id,
+            &choice.header_value(),
+            hint.as_str(),
+            routing_reason.as_str(),
+            &explanation,
+            policy_inspect_json(policy.as_ref(), redact_pii, redactions_count, &policy_ctx),
+            serde_json::json!({
+                "action": if compression.tokens_saved() > 0 { "compressed" } else { "none" },
+                "tokens_before": compression.tokens_before,
+                "tokens_after": compression.tokens_after,
+                "tokens_saved": compression.tokens_saved(),
+            }),
+            &request,
+        ));
+    }
     if let Some(shadow) = shadow {
         explanation.push(shadow.explanation());
         annotations.decision = Some(shadow.record(&choice));
@@ -2890,8 +3073,19 @@ pub(crate) async fn apply_pii_policy(
     request: &mut NormalizedRequest,
     hint: RoutingHint,
 ) -> (Option<RoutingPolicy>, bool) {
+    let (policy, redact, _) = apply_pii_policy_counted(state, auth, request, hint).await;
+    (policy, redact)
+}
+
+pub(crate) async fn apply_pii_policy_counted(
+    state: &AppState,
+    auth: &AuthContext,
+    request: &mut NormalizedRequest,
+    hint: RoutingHint,
+) -> (Option<RoutingPolicy>, bool, usize) {
     let policy = load_policy(state, auth).await;
     let mut redact = false;
+    let mut count = 0;
     if let Some(policy) = policy.as_ref() {
         let context = crate::engine::policy::PolicyContext {
             complexity: None,
@@ -2903,11 +3097,11 @@ pub(crate) async fn apply_pii_policy(
             estimated_input_tokens: request.estimated_input_tokens(),
         };
         if policy.redacts_pii_for(&context) {
-            crate::engine::pii::redact_request_pii(request);
+            count = crate::engine::pii::redact_request_pii(request);
             redact = true;
         }
     }
-    (policy, redact)
+    (policy, redact, count)
 }
 
 pub(crate) async fn load_policy(state: &AppState, auth: &AuthContext) -> Option<RoutingPolicy> {
@@ -2983,6 +3177,139 @@ pub(crate) fn semantic_lookup_worth_it(
 // ---------------------------------------------------------------------------
 // HTTP handlers
 // ---------------------------------------------------------------------------
+
+/// `POST /api/v1/inspect` — temporary DPDP/policy dry-run inspection endpoint.
+///
+/// Gated behind `AEGIS_DEBUG_INSPECT_PROMPT=true` (returns 404 otherwise). Runs auth,
+/// validation, PII redaction, routing (for any smart-routing mode or explicit model), and
+/// compression without calling an upstream provider or recording usage/billing.
+pub async fn inspect_chat(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !state.config.debug_inspect_prompt {
+        return AegisError::NotFound("not found".into()).into_response();
+    }
+    match handle_inspect(&state, &headers, body).await {
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn handle_inspect(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<serde_json::Value> {
+    let token = auth::extract_bearer(headers).ok_or_else(|| {
+        AegisError::Unauthorized(
+            "missing API key. Send it as: Authorization: Bearer aegis_sk_...".into(),
+        )
+    })?;
+    let auth_context = auth::authenticate_api_key(state, &token).await?;
+    residency::enforce(&state.config.region, &auth_context.region)?;
+    let limit = rate_limit::check(state.store.as_ref(), &auth_context, &state.config).await?;
+    if !limit.allowed {
+        return Err(limit.into_error());
+    }
+    if body.len() > state.config.max_body_bytes {
+        return Err(AegisError::PayloadTooLarge);
+    }
+    let mut request: NormalizedRequest = serde_json::from_slice(&body)
+        .map_err(|e| AegisError::BadRequest(format!("invalid request body: {e}")))?;
+    if request.messages.is_empty() {
+        return Err(AegisError::BadRequest(
+            "messages must contain at least one message".into(),
+        ));
+    }
+    check_model_name(&request.model)?;
+    crate::routes::request_checks::check_request(state, &auth_context, &request, "/v1/inspect")
+        .await?;
+    clamp_max_tokens(&mut request, state.config.max_tokens_per_request);
+    let hint = RoutingHint::resolve(
+        headers
+            .get("x-aegis-routing-hint")
+            .and_then(|v| v.to_str().ok()),
+        auth_context.default_routing_mode.as_deref(),
+    );
+    inspect_normalized(state, &auth_context, request, hint).await
+}
+
+pub(crate) async fn inspect_normalized(
+    state: &AppState,
+    auth: &AuthContext,
+    mut request: NormalizedRequest,
+    hint: RoutingHint,
+) -> Result<serde_json::Value> {
+    let choice = crate::routes::pipeline_v2::choose_strategy(&state.config, auth.org_id, &request);
+    if choice.serve_v2 {
+        return crate::routes::pipeline_v2::inspect(state, auth, request, hint, choice).await;
+    }
+
+    let requested_model = request.model.clone();
+    let (policy, redact_pii, mut redactions_count) =
+        apply_pii_policy_counted(state, auth, &mut request, hint).await;
+
+    let compressor_config = if auth.zero_retention {
+        CompressorConfig::disabled()
+    } else {
+        CompressorConfig::default()
+    };
+    let compression = compressor::compress(&mut request, &compressor_config);
+    if redact_pii {
+        redactions_count += crate::engine::pii::redact_request_pii(&mut request);
+    }
+
+    let reach = load_org_reach(state, auth.org_id, &auth.plan).await;
+    let inputs = RoutingInputs {
+        hint,
+        policy: policy.as_ref(),
+        team: auth.team_name.clone(),
+        user: auth.user_email.clone(),
+        allowed_models: auth.allowed_models.clone(),
+        plan_tier_ceiling: reach.plan_ceiling,
+        budget_headroom_mc: None,
+        bandit: Some(state.bandit.as_ref()),
+        affinity_model: None,
+        configured_providers: reach.configured_providers.clone(),
+        evidence: Some(&reach.evidence),
+        pooled_keys: reach.on_pooled_keys(),
+    };
+    let router = Router::with_classifier(Classifier::new());
+    let pricing = state.pricing();
+    let decision = router.route(&request, &pricing, &state.health, &inputs)?;
+    let classification = router.classify(&request);
+    let policy_ctx = crate::engine::policy::PolicyContext {
+        complexity: Some(classification.complexity),
+        model_requested: requested_model.clone(),
+        team: auth.team_name.clone(),
+        user: auth.user_email.clone(),
+        routing_mode: Some(hint.as_str().to_string()),
+        requires_tools: request.requires_tools(),
+        estimated_input_tokens: request.estimated_input_tokens(),
+    };
+    Ok(build_inspect_json(
+        "dry_run",
+        false,
+        None,
+        &requested_model,
+        &decision.served_model,
+        &decision.provider,
+        &choice.header_value(),
+        hint.as_str(),
+        decision.reason.as_str(),
+        &decision.explanation,
+        policy_inspect_json(policy.as_ref(), redact_pii, redactions_count, &policy_ctx),
+        serde_json::json!({
+            "action": if compression.tokens_saved() > 0 { "compressed" } else { "none" },
+            "tokens_before": compression.tokens_before,
+            "tokens_after": compression.tokens_after,
+            "tokens_saved": compression.tokens_saved(),
+        }),
+        &request,
+    ))
+}
 
 /// `POST /v1/chat/completions`
 pub async fn chat_completions(
@@ -3087,19 +3414,25 @@ async fn handle_chat(
         );
     }
 
-    // ---- [3] Budget --------------------------------------------------------------
-    let (reservation, headroom) =
-        match reserve_budget(state, &auth_context, &request, "/v1/chat/completions").await? {
-            Ok(granted) => granted,
-            Err(error) => return Err(error),
-        };
-
     let hint = RoutingHint::resolve(
         headers
             .get("x-aegis-routing-hint")
             .and_then(|v| v.to_str().ok()),
         auth_context.default_routing_mode.as_deref(),
     );
+
+    let inspect_mode = InspectMode::from_headers(headers, state.config.debug_inspect_prompt);
+    if inspect_mode == InspectMode::DryRun {
+        let inspected = inspect_normalized(state, &auth_context, request, hint).await?;
+        return Ok((StatusCode::OK, Json(inspected)).into_response());
+    }
+
+    // ---- [3] Budget --------------------------------------------------------------
+    let (reservation, headroom) =
+        match reserve_budget(state, &auth_context, &request, "/v1/chat/completions").await? {
+            Ok(granted) => granted,
+            Err(error) => return Err(error),
+        };
 
     // Per-request cache control (LQ-022): the live QA had no way to ask for a fresh
     // answer. Read here, where the headers are, and carried through the pipeline.
@@ -3120,33 +3453,40 @@ async fn handle_chat(
     // ---- [5]-[9] Pipeline --------------------------------------------------------
     // Kept before the move so a failure can still say which model was asked for (LQ-020).
     let requested_model = request.model.clone();
-    let outcome =
-        match execute_with_headroom(state, &auth_context, request, hint, headroom, cache_control)
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(e) => {
-                // The request never produced a billable response, so give the projection back
-                // rather than leaving it held against the customer's ceiling until it expires.
-                reservation.release(state.store.as_ref()).await;
-                // And record it. A failure inside the pipeline — every provider down, the
-                // model retired, the context longer than anything available — used to
-                // return here having written nothing, so the request was absent from the
-                // request log and from analytics entirely: the customer saw an error their
-                // dashboard said never happened (LQ-020). `UsageEvent::rejected` carries no
-                // cost and is not billable, so this adds the row without touching money.
-                record_rejection_for_model(
-                    state,
-                    &auth_context,
-                    &requested_model,
-                    "/v1/chat/completions",
-                    e.status().as_u16(),
-                    e.error_type(),
-                )
-                .await;
-                return Err(e);
-            }
-        };
+    let outcome = match execute_with_headroom_inspect(
+        state,
+        &auth_context,
+        request,
+        hint,
+        headroom,
+        cache_control,
+        inspect_mode == InspectMode::Live,
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            // The request never produced a billable response, so give the projection back
+            // rather than leaving it held against the customer's ceiling until it expires.
+            reservation.release(state.store.as_ref()).await;
+            // And record it. A failure inside the pipeline — every provider down, the
+            // model retired, the context longer than anything available — used to
+            // return here having written nothing, so the request was absent from the
+            // request log and from analytics entirely: the customer saw an error their
+            // dashboard said never happened (LQ-020). `UsageEvent::rejected` carries no
+            // cost and is not billable, so this adds the row without touching money.
+            record_rejection_for_model(
+                state,
+                &auth_context,
+                &requested_model,
+                "/v1/chat/completions",
+                e.status().as_u16(),
+                e.error_type(),
+            )
+            .await;
+            return Err(e);
+        }
+    };
 
     // ---- [10] Usage emission (non-blocking) --------------------------------------
     let mut event = outcome.usage_event(&auth_context, 200, &state.config.region);
@@ -3179,7 +3519,12 @@ async fn handle_chat(
         .record_latency_ms(outcome.total_latency_ms as f64);
 
     // ---- [11] Respond ------------------------------------------------------------
-    let body = to_openai_response(&outcome);
+    let mut body = to_openai_response(&outcome);
+    if let Some(inspect) = outcome.annotations.inspect.as_ref() {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("aegis_inspect".to_string(), inspect.clone());
+        }
+    }
     let mut response = (StatusCode::OK, Json(body)).into_response();
     for (name, value) in outcome.headers() {
         response.headers_mut().insert(name, value);

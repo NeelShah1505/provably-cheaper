@@ -380,6 +380,11 @@ pub struct Config {
     /// load them; adding a query to every request for it is not worth it while this is
     /// an operator switch.
     pub routing_strategy: RoutingStrategy,
+
+    /// Temporary DPDP/policy testing switch: enables `POST /api/v1/inspect` and the
+    /// `X-Aegis-Inspect: dry-run|live` header to return the post-redaction, post-compression
+    /// outbound query sent to the selected model. Off by default.
+    pub debug_inspect_prompt: bool,
 }
 
 impl Config {
@@ -510,6 +515,7 @@ impl Config {
                 .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
                 .unwrap_or(false),
             routing_strategy: RoutingStrategy::parse(opt("AEGIS_ROUTING_STRATEGY").as_deref())?,
+            debug_inspect_prompt: flag("AEGIS_DEBUG_INSPECT_PROMPT", false)?,
         };
 
         config.validate()?;
@@ -572,6 +578,7 @@ impl Config {
             // The production default, so the suite exercises what production runs. Tests
             // that characterise the legacy pipeline set `RoutingStrategy::Legacy`.
             routing_strategy: RoutingStrategy::V2,
+            debug_inspect_prompt: false,
         }
     }
 

@@ -247,6 +247,10 @@ PROD_deploy:
       # PROD_AEGIS_SEMANTIC_CACHE_ALLOW_REMOTE_EMBEDDING to `false` and re-run this job. The
       # exact and durable cache tiers are unaffected; only the vector tier stops.
       AEGIS_SEMANTIC_CACHE_ALLOW_REMOTE_EMBEDDING="${PROD_AEGIS_SEMANTIC_CACHE_ALLOW_REMOTE_EMBEDDING:-true}"
+      # Temporary DPDP redaction/policy inspection mode (`POST /api/v1/inspect` and
+      # `X-Aegis-Inspect: dry-run|live`). To turn off safely without a code commit, set
+      # GitLab CI/CD variable PROD_AEGIS_DEBUG_INSPECT_PROMPT=false and re-run PROD_deploy.
+      AEGIS_DEBUG_INSPECT_PROMPT="${PROD_AEGIS_DEBUG_INSPECT_PROMPT:-true}"
       EOF
     # Say which required settings are empty, by name only. Never print the file: see the
     # header (audit A-003).

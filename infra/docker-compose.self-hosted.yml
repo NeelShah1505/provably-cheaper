@@ -181,6 +181,8 @@ services:
       # by default (audit A-053): a deployment that has not asked for it keeps prompts on
       # the host. Turning it on is what makes the semantic tier work without ONNX.
       AEGIS_SEMANTIC_CACHE_ALLOW_REMOTE_EMBEDDING: ${AEGIS_SEMANTIC_CACHE_ALLOW_REMOTE_EMBEDDING:-false}
+      # Temporary DPDP/policy testing switch: off by default.
+      AEGIS_DEBUG_INSPECT_PROMPT: ${AEGIS_DEBUG_INSPECT_PROMPT:-false}
     healthcheck:
       # The binary checks its own dependencies and exits non-zero if any are unreachable,
       # so this is a real readiness signal rather than "the port is open".

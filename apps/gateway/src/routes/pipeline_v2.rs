@@ -51,9 +51,10 @@ use crate::middleware::budget;
 use crate::money::MicroCents;
 use crate::providers::{Credential, Provider};
 use crate::routes::openai_compat::{
-    apply_pii_policy, clamp_max_tokens, conversation_affinity_key, is_reasoning_model,
-    learn_availability, load_org_reach, resolve_credential, resolve_usage, AbandonedAttempts,
-    OrgReach, OverheadClock, PipelineOutcome, RoutingAnnotations,
+    apply_pii_policy, apply_pii_policy_counted, build_inspect_json, clamp_max_tokens,
+    conversation_affinity_key, is_reasoning_model, learn_availability, load_org_reach,
+    policy_inspect_json, resolve_credential, resolve_usage, AbandonedAttempts, OrgReach,
+    OverheadClock, PipelineOutcome, RoutingAnnotations,
 };
 use crate::types::{
     Complexity, ModelTier, NormalizedRequest, NormalizedResponse, RoutingHint, RoutingReason,
@@ -2060,11 +2061,113 @@ async fn affinity_for(
 pub async fn execute(
     state: &AppState,
     auth: &AuthContext,
+    request: NormalizedRequest,
+    hint: RoutingHint,
+    budget_headroom_mc: Option<i64>,
+    choice: StrategyChoice,
+    cache_control: crate::cache::v2::CacheControl,
+) -> Result<PipelineOutcome> {
+    execute_with_inspect(
+        state,
+        auth,
+        request,
+        hint,
+        budget_headroom_mc,
+        choice,
+        cache_control,
+        false,
+    )
+    .await
+}
+
+/// Dry-run inspection for routing v2: runs PII redaction, policy evaluation, routing,
+/// compression, and post-compression PII redaction without calling any provider.
+pub async fn inspect(
+    state: &AppState,
+    auth: &AuthContext,
+    mut request: NormalizedRequest,
+    hint: RoutingHint,
+    choice: StrategyChoice,
+) -> Result<serde_json::Value> {
+    let requested_model = request.model.clone();
+    clamp_max_tokens(&mut request, state.config.max_tokens_per_request);
+
+    let (policy, redact_pii, mut redactions_count) =
+        apply_pii_policy_counted(state, auth, &mut request, hint).await;
+
+    let ctx = RouteContext::load(state, auth, policy).await;
+    let pricing = state.pricing();
+    let affinity_key = conversation_affinity_key(auth.org_id, &request);
+    let affinity = affinity_for(state, affinity_key.as_deref(), &request).await;
+    let planner = Planner {
+        state,
+        auth,
+        ctx: &ctx,
+        pricing: &pricing,
+        headroom_mc: None,
+        affinity,
+    };
+    let mut route = route_request(&planner, &request, hint)?;
+    let fitted = fit(&planner, request, &mut route)?;
+    let mut outbound = fitted.request.clone();
+    if redact_pii {
+        redactions_count += crate::engine::pii::redact_request_pii(&mut outbound);
+    }
+    let explanation = steps(
+        &choice,
+        &route,
+        &fitted,
+        &[],
+        &route.plan.primary.model_id,
+        None,
+        &[],
+    );
+    let policy_ctx = PolicyContext {
+        complexity: Some(Classifier::new().classify(&outbound).complexity),
+        model_requested: requested_model.clone(),
+        team: auth.team_name.clone(),
+        user: auth.user_email.clone(),
+        routing_mode: Some(hint.as_str().to_string()),
+        requires_tools: outbound.requires_tools(),
+        estimated_input_tokens: outbound.estimated_input_tokens(),
+    };
+    Ok(build_inspect_json(
+        "dry_run",
+        false,
+        None,
+        &requested_model,
+        &route.plan.primary.model_id,
+        &route.plan.primary.provider,
+        &choice.header_value(),
+        route.mode.as_str(),
+        route.reason.as_str(),
+        &explanation,
+        policy_inspect_json(
+            ctx.policy.as_ref(),
+            redact_pii,
+            redactions_count,
+            &policy_ctx,
+        ),
+        json!({
+            "action": fitted.action,
+            "tokens_before": fitted.report.tokens_before,
+            "tokens_after": fitted.report.tokens_after,
+            "tokens_saved": fitted.report.tokens_before.saturating_sub(fitted.report.tokens_after),
+        }),
+        &outbound,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_with_inspect(
+    state: &AppState,
+    auth: &AuthContext,
     mut request: NormalizedRequest,
     hint: RoutingHint,
     budget_headroom_mc: Option<i64>,
     choice: StrategyChoice,
     cache_control: crate::cache::v2::CacheControl,
+    include_inspect: bool,
 ) -> Result<PipelineOutcome> {
     let mut clock = OverheadClock::start();
     let deadline = Deadline::new(&state.config);
@@ -2081,7 +2184,8 @@ pub async fn execute(
     observe_regret(state, auth, &request).await;
 
     // ---- [5] PII redaction, before any cache tier sees the request (LQ-023) ----------
-    let (policy, redact_pii) = apply_pii_policy(state, auth, &mut request, hint).await;
+    let (policy, redact_pii, mut redactions_count) =
+        apply_pii_policy_counted(state, auth, &mut request, hint).await;
 
     // ---- [6] Plan ------------------------------------------------------------------
     let ctx = RouteContext::load(state, auth, policy).await;
@@ -2151,6 +2255,42 @@ pub async fn execute(
             "cache": outcome.cache.as_str(),
             "planned": route.plan.primary.model_id,
         }));
+        if include_inspect && state.config.debug_inspect_prompt {
+            let policy_ctx = PolicyContext {
+                complexity: Some(Classifier::new().classify(&request).complexity),
+                model_requested: requested_model.clone(),
+                team: auth.team_name.clone(),
+                user: auth.user_email.clone(),
+                routing_mode: Some(hint.as_str().to_string()),
+                requires_tools: request.requires_tools(),
+                estimated_input_tokens: request.estimated_input_tokens(),
+            };
+            outcome.annotations.inspect = Some(build_inspect_json(
+                "live_cache_hit",
+                false,
+                Some(outcome.cache.as_str()),
+                &requested_model,
+                &outcome.served_model,
+                &outcome.provider,
+                &choice.header_value(),
+                route.mode.as_str(),
+                outcome.routing_reason.as_str(),
+                &outcome.explanation,
+                policy_inspect_json(
+                    ctx.policy.as_ref(),
+                    redact_pii,
+                    redactions_count,
+                    &policy_ctx,
+                ),
+                json!({
+                    "action": "none",
+                    "tokens_before": request.estimated_input_tokens(),
+                    "tokens_after": request.estimated_input_tokens(),
+                    "tokens_saved": 0,
+                }),
+                &request,
+            ));
+        }
         return Ok(outcome);
     }
 
@@ -2166,7 +2306,7 @@ pub async fn execute(
     // turns into a state block; either can turn text the first redaction pass could not
     // match into text it can (hotfix final review).
     if redact_pii {
-        crate::engine::pii::redact_request_pii(&mut request);
+        redactions_count += crate::engine::pii::redact_request_pii(&mut request);
     }
 
     // ---- [7] Execute -----------------------------------------------------------------
@@ -2515,6 +2655,45 @@ pub async fn execute(
         "routing v2 served a request"
     );
 
+    let inspect_payload = if include_inspect && state.config.debug_inspect_prompt {
+        let policy_ctx = PolicyContext {
+            complexity: Some(Classifier::new().classify(&request).complexity),
+            model_requested: requested_model.clone(),
+            team: auth.team_name.clone(),
+            user: auth.user_email.clone(),
+            routing_mode: Some(hint.as_str().to_string()),
+            requires_tools: request.requires_tools(),
+            estimated_input_tokens: request.estimated_input_tokens(),
+        };
+        Some(build_inspect_json(
+            "live",
+            true,
+            Some(cache.miss_outcome().as_str()),
+            &requested_model,
+            &served_model,
+            &answer.provider,
+            &choice.header_value(),
+            route.mode.as_str(),
+            routing_reason.as_str(),
+            &explanation,
+            policy_inspect_json(
+                ctx.policy.as_ref(),
+                redact_pii,
+                redactions_count,
+                &policy_ctx,
+            ),
+            json!({
+                "action": fitted.action,
+                "tokens_before": fitted.report.tokens_before,
+                "tokens_after": fitted.report.tokens_after,
+                "tokens_saved": fitted.tokens_saved(),
+            }),
+            &request,
+        ))
+    } else {
+        None
+    };
+
     Ok(PipelineOutcome {
         request_id,
         cache_bust_hits: cache_bust_report.count(),
@@ -2541,6 +2720,7 @@ pub async fn execute(
             escalated,
             degraded,
             compression_estimate_mc: compression_estimate.as_i64(),
+            inspect: inspect_payload,
         },
     })
 }
@@ -3276,6 +3456,7 @@ pub async fn open_planned(
             escalated,
             degraded,
             compression_estimate_mc: compression_estimate.as_i64(),
+            inspect: None,
         },
         routing_reason,
         regret_v2,

@@ -604,6 +604,24 @@ async fn handle_messages(
         );
     }
 
+    let hint = RoutingHint::resolve(
+        headers
+            .get("x-aegis-routing-hint")
+            .and_then(|v| v.to_str().ok()),
+        auth_context.default_routing_mode.as_deref(),
+    );
+
+    let inspect_mode = crate::routes::openai_compat::InspectMode::from_headers(
+        headers,
+        state.config.debug_inspect_prompt,
+    );
+    if inspect_mode == crate::routes::openai_compat::InspectMode::DryRun {
+        let inspected =
+            crate::routes::openai_compat::inspect_normalized(state, &auth_context, request, hint)
+                .await?;
+        return Ok((StatusCode::OK, Json(inspected)).into_response());
+    }
+
     // [3] Budget. Atomically reserves this request's projected cost against every ceiling
     // that applies, exactly as the OpenAI-compatible endpoint does. Both endpoints share
     // one implementation so neither can drift into being the lenient one.
@@ -618,13 +636,6 @@ async fn handle_messages(
         Ok(granted) => granted,
         Err(error) => return Err(error),
     };
-
-    let hint = RoutingHint::resolve(
-        headers
-            .get("x-aegis-routing-hint")
-            .and_then(|v| v.to_str().ok()),
-        auth_context.default_routing_mode.as_deref(),
-    );
 
     // Check for regret on non-streaming Anthropic requests. Routing v2 observes regret
     // itself (as negative feedback for the previous answer's model and task), so the
@@ -677,13 +688,14 @@ async fn handle_messages(
     // [5]-[9] The same pipeline as the OpenAI endpoint.
     // Kept before the move so a failure can still say which model was asked for (LQ-020).
     let requested_model = request.model.clone();
-    let outcome = match crate::routes::openai_compat::execute_with_headroom(
+    let outcome = match crate::routes::openai_compat::execute_with_headroom_inspect(
         state,
         &auth_context,
         request,
         hint,
         headroom,
         cache_control,
+        inspect_mode == crate::routes::openai_compat::InspectMode::Live,
     )
     .await
     {
@@ -733,7 +745,13 @@ async fn handle_messages(
         .record_latency_ms(outcome.total_latency_ms as f64);
 
     // [11] Respond.
-    let mut response = (StatusCode::OK, Json(to_anthropic_response(&outcome))).into_response();
+    let mut body = to_anthropic_response(&outcome);
+    if let Some(inspect) = outcome.annotations.inspect.as_ref() {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("aegis_inspect".to_string(), inspect.clone());
+        }
+    }
+    let mut response = (StatusCode::OK, Json(body)).into_response();
     for (name, value) in outcome.headers() {
         response.headers_mut().insert(name, value);
     }

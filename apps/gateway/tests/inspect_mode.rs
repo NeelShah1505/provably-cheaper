@@ -1,0 +1,382 @@
+//! Tests for the temporary DPDP/policy outbound query inspection mode
+//! (`AEGIS_DEBUG_INSPECT_PROMPT`).
+
+mod common;
+
+use aegis_gateway::config::Config;
+use aegis_gateway::db::repo;
+use aegis_gateway::providers::mock::MockProvider;
+use aegis_gateway::providers::ProviderRegistry;
+use aegis_gateway::AppState;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use std::sync::Arc;
+use tower::ServiceExt;
+
+async fn body_json(response: axum::response::Response) -> serde_json::Value {
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body");
+    serde_json::from_slice(&bytes).expect("valid json body")
+}
+
+fn state_with_mocks(
+    pool: sqlx::PgPool,
+    debug_inspect_prompt: bool,
+) -> (AppState, Arc<MockProvider>) {
+    let openai = Arc::new(MockProvider::serving("openai"));
+    let anthropic = Arc::new(MockProvider::serving("anthropic"));
+    let google = Arc::new(MockProvider::serving("google"));
+    let mut registry = ProviderRegistry::with_builtins();
+    registry.register(openai.clone());
+    registry.register(anthropic);
+    registry.register(google);
+
+    let mut config = Config::for_tests();
+    config.debug_inspect_prompt = debug_inspect_prompt;
+    config
+        .shared_provider_keys
+        .insert("openai".into(), vec!["pooled-openai-key".into()]);
+    config
+        .shared_provider_keys
+        .insert("anthropic".into(), vec!["pooled-anthropic-key".into()]);
+    config
+        .shared_provider_keys
+        .insert("google".into(), vec!["pooled-google-key".into()]);
+
+    let mut state = common::state_with(pool);
+    state.config = Arc::new(config);
+    state.providers = Arc::new(registry);
+    (state, openai)
+}
+
+#[tokio::test]
+async fn inspect_is_disabled_by_default_and_leaves_zero_trace() {
+    let Some(pool) = common::test_pool().await else {
+        return common::skip("inspect_is_disabled_by_default_and_leaves_zero_trace");
+    };
+    let (state, mock) = state_with_mocks(pool.clone(), false);
+    let fixture = common::create_org_on_plan(&pool, "inspect-off", "enterprise").await;
+    let (key, _) = common::create_key(&pool, &fixture, "inspect-off-key").await;
+    let router = aegis_gateway::build_router(state);
+
+    let res = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/inspect")
+                .header("authorization", format!("Bearer {key}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "auto",
+                        "messages": [{"role": "user", "content": "hi"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    // When disabled, X-Aegis-Inspect headers on /v1/chat/completions are ignored.
+    let chat_res = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/chat/completions")
+                .header("authorization", format!("Bearer {key}"))
+                .header("content-type", "application/json")
+                .header("x-aegis-inspect", "dry-run")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "openai/gpt-4o-mini",
+                        "messages": [{"role": "user", "content": "hi"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_res.status(), StatusCode::OK);
+    let body = body_json(chat_res).await;
+    assert!(body.get("aegis_inspect").is_none(), "{body}");
+    assert!(body.get("choices").is_some(), "{body}");
+    assert_eq!(mock.call_count(), 1);
+
+    common::cleanup(&pool, &fixture).await;
+}
+
+#[tokio::test]
+async fn inspect_requires_auth_when_enabled() {
+    let Some(pool) = common::test_pool().await else {
+        return common::skip("inspect_requires_auth_when_enabled");
+    };
+    let (state, _) = state_with_mocks(pool, true);
+    let router = aegis_gateway::build_router(state);
+
+    let res = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/inspect")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "auto",
+                        "messages": [{"role": "user", "content": "hi"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn inspect_redacts_dpdp_pii_across_all_routing_modes_and_named_models() {
+    let Some(pool) = common::test_pool().await else {
+        return common::skip("inspect_redacts_dpdp_pii_across_all_routing_modes_and_named_models");
+    };
+    let (state, mock) = state_with_mocks(pool.clone(), true);
+    let fixture = common::create_org_on_plan(&pool, "inspect-on", "enterprise").await;
+    let (key, _) = common::create_key(&pool, &fixture, "inspect-on-key").await;
+
+    repo::create_policy(
+        &pool,
+        fixture.org_id,
+        "DPDP Redaction + Tier Policy",
+        &serde_json::json!([
+            {"when": {}, "then": {"redact_pii": true}},
+            {"when": {"model_requested": "openai/gpt-4o"}, "then": {"passthrough": true}}
+        ]),
+    )
+    .await
+    .expect("policy created");
+
+    let router = aegis_gateway::build_router(state);
+    let payload_with_pii = |model: &str| {
+        serde_json::json!({
+            "model": model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Verify Aadhaar 2345 6789 0123, PAN ABCDE1234F, Mobile +91 9876543210, Email test@example.com"
+                },
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "lookup_kyc",
+                            "arguments": "{\"pan\":\"ABCDE1234F\"}"
+                        }
+                    }]
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_1",
+                    "content": "ok"
+                }
+            ]
+        })
+        .to_string()
+    };
+
+    for model in [
+        "auto",
+        "economy",
+        "balanced",
+        "quality",
+        "speed",
+        "openai/gpt-4o",
+    ] {
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/inspect")
+                    .header("authorization", format!("Bearer {key}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload_with_pii(model)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "model={model}");
+        let body = body_json(res).await;
+        assert_eq!(body["mode"], "dry_run");
+        assert_eq!(body["provider_called"], false);
+        assert_eq!(body["requested_model"], model);
+        assert_eq!(body["policy"]["active_policy"], true);
+        assert_eq!(body["policy"]["redact_pii_applied"], true);
+        assert!(
+            body["policy"]["redactions_count"].as_u64().unwrap_or(0) >= 2,
+            "{body}"
+        );
+        if model == "openai/gpt-4o" {
+            assert_eq!(body["routed_model"], "openai/gpt-4o");
+            assert_eq!(body["policy"]["routing_action"], "passthrough");
+        }
+        let serialized_outbound = body["outbound_query"].to_string();
+        assert!(
+            serialized_outbound.contains("[REDACTED:AADHAAR]"),
+            "{serialized_outbound}"
+        );
+        assert!(
+            serialized_outbound.contains("[REDACTED:PAN]"),
+            "{serialized_outbound}"
+        );
+        assert!(
+            serialized_outbound.contains("[REDACTED:PHONE]"),
+            "{serialized_outbound}"
+        );
+        assert!(
+            serialized_outbound.contains("[REDACTED:EMAIL]"),
+            "{serialized_outbound}"
+        );
+        assert!(
+            !serialized_outbound.contains("2345 6789 0123"),
+            "{serialized_outbound}"
+        );
+        assert!(
+            !serialized_outbound.contains("ABCDE1234F"),
+            "{serialized_outbound}"
+        );
+        assert!(
+            !serialized_outbound.contains("9876543210"),
+            "{serialized_outbound}"
+        );
+        assert!(
+            !serialized_outbound.contains("test@example.com"),
+            "{serialized_outbound}"
+        );
+    }
+
+    // Also works via X-Aegis-Inspect: dry-run on /api/v1/chat/completions and /api/v1/messages.
+    let chat_dry = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/chat/completions")
+                .header("authorization", format!("Bearer {key}"))
+                .header("content-type", "application/json")
+                .header("x-aegis-inspect", "dry-run")
+                .header("x-aegis-routing-hint", "economy")
+                .body(Body::from(payload_with_pii("auto")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_dry.status(), StatusCode::OK);
+    let chat_dry_body = body_json(chat_dry).await;
+    assert_eq!(chat_dry_body["mode"], "dry_run");
+    assert_eq!(chat_dry_body["routing_mode"], "economy");
+
+    let anthropic_dry = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/messages")
+                .header("x-api-key", &key)
+                .header("content-type", "application/json")
+                .header("x-aegis-inspect", "dry-run")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "auto",
+                        "max_tokens": 128,
+                        "messages": [{"role": "user", "content": "PAN ABCDE1234F"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(anthropic_dry.status(), StatusCode::OK);
+    let anthropic_dry_body = body_json(anthropic_dry).await;
+    assert_eq!(anthropic_dry_body["mode"], "dry_run");
+    assert!(anthropic_dry_body["outbound_query"]
+        .to_string()
+        .contains("[REDACTED:PAN]"));
+    assert!(!anthropic_dry_body["outbound_query"]
+        .to_string()
+        .contains("ABCDE1234F"));
+
+    assert_eq!(
+        mock.call_count(),
+        0,
+        "dry-run must never call upstream providers"
+    );
+    common::cleanup(&pool, &fixture).await;
+}
+
+#[tokio::test]
+async fn inspect_live_mode_returns_exact_redacted_query_alongside_model_answer() {
+    let Some(pool) = common::test_pool().await else {
+        return common::skip(
+            "inspect_live_mode_returns_exact_redacted_query_alongside_model_answer",
+        );
+    };
+    let (state, mock) = state_with_mocks(pool.clone(), true);
+    let fixture = common::create_org_on_plan(&pool, "inspect-live", "enterprise").await;
+    let (key, _) = common::create_key(&pool, &fixture, "inspect-live-key").await;
+
+    repo::create_policy(
+        &pool,
+        fixture.org_id,
+        "DPDP Redaction",
+        &serde_json::json!([{"when": {}, "then": {"redact_pii": true}}]),
+    )
+    .await
+    .expect("policy created");
+
+    let router = aegis_gateway::build_router(state);
+    let res = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/chat/completions")
+                .header("authorization", format!("Bearer {key}"))
+                .header("content-type", "application/json")
+                .header("x-aegis-inspect", "live")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "openai/gpt-4o-mini",
+                        "messages": [{"role": "user", "content": "Check Aadhaar 2345 6789 0123 and PAN ABCDE1234F"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = body_json(res).await;
+    assert!(body.get("choices").is_some(), "{body}");
+    assert_eq!(body["aegis_inspect"]["mode"], "live");
+    assert_eq!(body["aegis_inspect"]["provider_called"], true);
+    let outbound = body["aegis_inspect"]["outbound_query"].to_string();
+    assert!(outbound.contains("[REDACTED:AADHAAR]"), "{outbound}");
+    assert!(outbound.contains("[REDACTED:PAN]"), "{outbound}");
+    assert!(!outbound.contains("2345 6789 0123"), "{outbound}");
+    assert!(!outbound.contains("ABCDE1234F"), "{outbound}");
+
+    let calls = mock.calls();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].sent_text.contains("[REDACTED:AADHAAR]"));
+    assert!(calls[0].sent_text.contains("[REDACTED:PAN]"));
+    assert!(!calls[0].sent_text.contains("2345 6789 0123"));
+    assert!(!calls[0].sent_text.contains("ABCDE1234F"));
+
+    common::cleanup(&pool, &fixture).await;
+}

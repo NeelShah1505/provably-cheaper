@@ -100,6 +100,13 @@ impl Live {
         self
     }
 
+    fn with_inspect_prompt(mut self, enabled: bool) -> Live {
+        let mut config = (*self.state.config).clone();
+        config.debug_inspect_prompt = enabled;
+        self.state.config = Arc::new(config);
+        self
+    }
+
     fn mock(&self, provider: &str) -> &MockProvider {
         match provider {
             "openai" => &self.openai,
@@ -3751,4 +3758,149 @@ async fn a_cheaper_alternate_answering_for_a_named_model_claims_no_savings_and_n
             "{status}: and the response says the answer was degraded"
         );
     }
+}
+
+#[tokio::test]
+async fn inspect_mode_respects_flag_redacts_dpdp_pii_and_works_across_routing_options() {
+    // 1. Disabled by default: /api/v1/inspect returns 404 and X-Aegis-Inspect is ignored.
+    let disabled = Live::new(PriceSheet::Production20261025);
+    let (token, org_id) = disabled.key("enterprise");
+    let res_404 = disabled
+        .post(
+            "/api/v1/inspect",
+            &token,
+            serde_json::json!({
+                "model": "auto",
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            &[],
+        )
+        .await;
+    assert_eq!(res_404.status(), StatusCode::NOT_FOUND);
+
+    let res_normal = disabled
+        .post(
+            "/api/v1/chat/completions",
+            &token,
+            serde_json::json!({
+                "model": "openai/gpt-4o-mini",
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            &[("x-aegis-inspect", "dry-run")],
+        )
+        .await;
+    assert_eq!(res_normal.status(), StatusCode::OK);
+    let normal_bytes = axum::body::to_bytes(res_normal.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let normal_json: serde_json::Value = serde_json::from_slice(&normal_bytes).unwrap();
+    assert!(normal_json.get("aegis_inspect").is_none(), "{normal_json}");
+    assert!(normal_json.get("choices").is_some(), "{normal_json}");
+    assert_eq!(disabled.calls().len(), 1);
+    let _ = org_id;
+
+    // 2. Enabled: seed DPDP redaction + passthrough policy and test every routing mode & model.
+    let live = Live::new(PriceSheet::Production20261025).with_inspect_prompt(true);
+    let (token, org_id) = live.key("enterprise");
+    live.state
+        .store
+        .set_ex(
+            &format!("aegis:policy:{org_id}"),
+            r#"[{"when":{},"then":{"redact_pii":true}},{"when":{"model_requested":"openai/gpt-4o-mini"},"then":{"passthrough":true}}]"#,
+            Duration::from_secs(300),
+        )
+        .await
+        .expect("policy seeded");
+
+    let payload = |model: &str| {
+        serde_json::json!({
+            "model": model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Aadhaar 2345 6789 0123, PAN ABCDE1234F, Mobile +91 9876543210, Email test@example.com"
+                },
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "kyc", "arguments": "{\"pan\":\"ABCDE1234F\"}"}
+                    }]
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "ok"}
+            ]
+        })
+    };
+
+    for model in [
+        "auto",
+        "economy",
+        "balanced",
+        "quality",
+        "speed",
+        "openai/gpt-4o-mini",
+    ] {
+        let res = live
+            .post("/api/v1/inspect", &token, payload(model), &[])
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "model={model}");
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["mode"], "dry_run");
+        assert_eq!(body["provider_called"], false);
+        assert_eq!(body["requested_model"], model);
+        assert_eq!(body["policy"]["active_policy"], true);
+        assert_eq!(body["policy"]["redact_pii_applied"], true);
+        assert!(body["policy"]["redactions_count"].as_u64().unwrap_or(0) >= 2);
+        let outbound = body["outbound_query"].to_string();
+        assert!(outbound.contains("[REDACTED:AADHAAR]"), "{outbound}");
+        assert!(outbound.contains("[REDACTED:PAN]"), "{outbound}");
+        assert!(outbound.contains("[REDACTED:PHONE]"), "{outbound}");
+        assert!(outbound.contains("[REDACTED:EMAIL]"), "{outbound}");
+        assert!(!outbound.contains("2345 6789 0123"), "{outbound}");
+        assert!(!outbound.contains("ABCDE1234F"), "{outbound}");
+        assert!(!outbound.contains("9876543210"), "{outbound}");
+        assert!(!outbound.contains("test@example.com"), "{outbound}");
+    }
+    assert_eq!(live.calls().len(), 0, "dry-run must not call any provider");
+
+    // 3. Live mode on /api/v1/chat/completions attaches exact outbound query alongside answer.
+    let res_live = live
+        .post(
+            "/api/v1/chat/completions",
+            &token,
+            serde_json::json!({
+                "model": "auto",
+                "messages": [{"role": "user", "content": "Verify Aadhaar 2345 6789 0123 and PAN ABCDE1234F"}]
+            }),
+            &[("x-aegis-inspect", "live")],
+        )
+        .await;
+    assert_eq!(res_live.status(), StatusCode::OK);
+    let live_bytes = axum::body::to_bytes(res_live.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let live_json: serde_json::Value = serde_json::from_slice(&live_bytes).unwrap();
+    assert!(live_json.get("choices").is_some(), "{live_json}");
+    assert_eq!(live_json["aegis_inspect"]["mode"], "live");
+    assert_eq!(live_json["aegis_inspect"]["provider_called"], true);
+    let live_outbound = live_json["aegis_inspect"]["outbound_query"].to_string();
+    assert!(
+        live_outbound.contains("[REDACTED:AADHAAR]"),
+        "{live_outbound}"
+    );
+    assert!(live_outbound.contains("[REDACTED:PAN]"), "{live_outbound}");
+    assert!(!live_outbound.contains("2345 6789 0123"), "{live_outbound}");
+    assert!(!live_outbound.contains("ABCDE1234F"), "{live_outbound}");
+
+    let calls = live.calls();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].1.sent_text.contains("[REDACTED:AADHAAR]"));
+    assert!(calls[0].1.sent_text.contains("[REDACTED:PAN]"));
+    assert!(!calls[0].1.sent_text.contains("2345 6789 0123"));
+    assert!(!calls[0].1.sent_text.contains("ABCDE1234F"));
 }

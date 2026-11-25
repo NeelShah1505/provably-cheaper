@@ -103,7 +103,11 @@ pub fn build_router(state: AppState) -> Router {
         // Explicit ratings for routing v2's feedback book (API key or session).
         .route("/v1/feedback", post(feedback::submit))
         .route("/feedback", post(feedback::submit))
-        .route("/api/v1/feedback", post(feedback::submit));
+        .route("/api/v1/feedback", post(feedback::submit))
+        // Temporary DPDP/policy dry-run inspection (404 unless AEGIS_DEBUG_INSPECT_PROMPT=true).
+        .route("/v1/inspect", post(openai_compat::inspect_chat))
+        .route("/api/v1/inspect", post(openai_compat::inspect_chat))
+        .route("/api/inspect", post(openai_compat::inspect_chat));
 
     let api = Router::new()
         .route("/api/auth/signup", post(management::signup))
