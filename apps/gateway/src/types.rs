@@ -1123,6 +1123,16 @@ impl RoutingHint {
         }
     }
 
+    /// Effective routing mode string for policy matching and inspection telemetry,
+    /// resolving virtual model names (`auto`, `balanced`, `quality`, `economy`, `cheap`,
+    /// `speed`) ahead of the caller's routing hint header.
+    pub fn effective_mode_str(model: &str, hint: RoutingHint) -> &'static str {
+        if model.trim().eq_ignore_ascii_case("speed") {
+            return "speed";
+        }
+        RoutingHint::from_model_str(model).unwrap_or(hint).as_str()
+    }
+
     /// The tier this mode targets for a given complexity band.
     ///
     /// `None` means "do not substitute at all" — serve the requested model. Complex is
@@ -1634,6 +1644,23 @@ mod tests {
             assert!(RoutingHint::from_model_str(name).is_some());
             assert!(is_virtual_model(name));
         }
+
+        assert_eq!(
+            RoutingHint::effective_mode_str("economy", RoutingHint::Auto),
+            "economy"
+        );
+        assert_eq!(
+            RoutingHint::effective_mode_str("speed", RoutingHint::Auto),
+            "speed"
+        );
+        assert_eq!(
+            RoutingHint::effective_mode_str("auto", RoutingHint::Economy),
+            "auto"
+        );
+        assert_eq!(
+            RoutingHint::effective_mode_str("openai/gpt-4o", RoutingHint::Passthrough),
+            "passthrough"
+        );
 
         // And a real model is not swallowed by the list.
         for name in [

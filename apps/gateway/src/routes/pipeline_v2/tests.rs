@@ -3867,12 +3867,12 @@ async fn inspect_mode_respects_flag_redacts_dpdp_pii_and_works_across_routing_op
         assert!(!outbound.contains("test@example.com"), "{outbound}");
     }
 
-    // Dry-run via header on /api/v1/chat/completions (named model + hint, and virtual model) and /api/v1/messages.
+    // Dry-run via header on /api/v1/chat/completions (named model + hint, policy passthrough precedence, and virtual model) and /api/v1/messages.
     let chat_dry_hinted = live
         .post(
             "/api/v1/chat/completions",
             &token,
-            payload("openai/gpt-4o-mini"),
+            payload("openai/gpt-4.1"),
             &[
                 ("x-aegis-inspect", "dry-run"),
                 ("x-aegis-routing-hint", "economy"),
@@ -3953,4 +3953,120 @@ async fn inspect_mode_respects_flag_redacts_dpdp_pii_and_works_across_routing_op
     assert!(calls[0].1.sent_text.contains("[REDACTED:PAN]"));
     assert!(!calls[0].1.sent_text.contains("2345 6789 0123"));
     assert!(!calls[0].1.sent_text.contains("ABCDE1234F"));
+}
+
+#[tokio::test]
+async fn inspect_reports_passthrough_mode_and_matches_virtual_routing_mode_policies() {
+    let live = Live::new(PriceSheet::Production20261025).with_inspect_prompt(true);
+    let (token, org_id) = live.key_with("enterprise", None, false);
+
+    // 1. Policy matching `when.routing_mode: "economy"` must match `"model": "economy"`
+    //    even without an `X-Aegis-Routing-Hint` header.
+    live.state
+        .store
+        .set_ex(
+            &format!("aegis:policy:{org_id}"),
+            r#"[
+                {"when": {"routing_mode": "economy"}, "then": {"redact_pii": true, "pin_model": "openai/gpt-4o-mini"}}
+            ]"#,
+            Duration::from_secs(300),
+        )
+        .await
+        .expect("economy policy seeded");
+
+    let res_econ = live
+        .post(
+            "/api/v1/inspect",
+            &token,
+            serde_json::json!({
+                "model": "economy",
+                "messages": [{"role": "user", "content": "PAN ABCDE1234F"}]
+            }),
+            &[],
+        )
+        .await;
+    assert_eq!(res_econ.status(), StatusCode::OK);
+    let econ_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(res_econ.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        econ_body["routed_model"], "openai/gpt-4o-mini",
+        "{econ_body}"
+    );
+    assert_eq!(
+        econ_body["policy"]["routing_action"], "pin_model:openai/gpt-4o-mini",
+        "{econ_body}"
+    );
+    assert_eq!(
+        econ_body["policy"]["redact_pii_applied"], true,
+        "{econ_body}"
+    );
+    assert!(
+        econ_body["outbound_query"]
+            .to_string()
+            .contains("[REDACTED:PAN]"),
+        "{econ_body}"
+    );
+
+    // 2. Named model + `X-Aegis-Routing-Hint: passthrough` reports `routing_mode: "passthrough"`.
+    let res_pass = live
+        .post(
+            "/api/v1/inspect",
+            &token,
+            serde_json::json!({
+                "model": "openai/gpt-4o",
+                "messages": [{"role": "user", "content": "hello"}]
+            }),
+            &[("x-aegis-routing-hint", "passthrough")],
+        )
+        .await;
+    assert_eq!(res_pass.status(), StatusCode::OK);
+    let pass_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(res_pass.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pass_body["routing_mode"], "passthrough", "{pass_body}");
+    assert_eq!(pass_body["routed_model"], "openai/gpt-4o", "{pass_body}");
+
+    // 3. Policy `passthrough: true` also reports `routing_mode: "passthrough"`.
+    live.state
+        .store
+        .set_ex(
+            &format!("aegis:policy:{org_id}"),
+            r#"[{"when": {}, "then": {"redact_pii": true, "passthrough": true}}]"#,
+            Duration::from_secs(300),
+        )
+        .await
+        .expect("passthrough policy seeded");
+    let res_pol_pass = live
+        .post(
+            "/api/v1/inspect",
+            &token,
+            serde_json::json!({
+                "model": "openai/gpt-4o-mini",
+                "messages": [{"role": "user", "content": "PAN ABCDE1234F"}]
+            }),
+            &[],
+        )
+        .await;
+    assert_eq!(res_pol_pass.status(), StatusCode::OK);
+    let pol_pass_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(res_pol_pass.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        pol_pass_body["routing_mode"], "passthrough",
+        "{pol_pass_body}"
+    );
+    assert_eq!(
+        pol_pass_body["policy"]["routing_action"], "passthrough",
+        "{pol_pass_body}"
+    );
 }

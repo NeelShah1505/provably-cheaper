@@ -207,6 +207,58 @@ pub(crate) fn policy_inspect_json(
     })
 }
 
+pub(crate) fn policy_context_for(
+    complexity: Option<Complexity>,
+    model_requested: &str,
+    auth: &AuthContext,
+    hint: RoutingHint,
+    request: &NormalizedRequest,
+) -> crate::engine::policy::PolicyContext {
+    crate::engine::policy::PolicyContext {
+        complexity,
+        model_requested: model_requested.to_string(),
+        team: auth.team_name.clone(),
+        user: auth.user_email.clone(),
+        routing_mode: Some(RoutingHint::effective_mode_str(model_requested, hint).to_string()),
+        requires_tools: request.requires_tools(),
+        estimated_input_tokens: request.estimated_input_tokens(),
+    }
+}
+
+pub(crate) fn inspect_routing_mode(
+    requested_model: &str,
+    hint: RoutingHint,
+    planned_mode: Option<&str>,
+    reason: RoutingReason,
+    policy: Option<&RoutingPolicy>,
+    policy_ctx: &crate::engine::policy::PolicyContext,
+) -> &'static str {
+    let policy_action = policy.and_then(|p| p.evaluate_routing(policy_ctx));
+    if reason == RoutingReason::UserOverride
+        || (reason == RoutingReason::Policy
+            && policy_action.as_ref().is_some_and(|a| {
+                a.is_passthrough() || a.routing_mode_hint() == Some(RoutingHint::Passthrough)
+            }))
+    {
+        return "passthrough";
+    }
+    if let Some(mode) = planned_mode {
+        match mode {
+            "quality" => return "quality",
+            "balanced" => return "balanced",
+            "economy" => return "economy",
+            "speed" => return "speed",
+            _ => {}
+        }
+    }
+    if reason == RoutingReason::Policy {
+        if let Some(action_hint) = policy_action.and_then(|a| a.routing_mode_hint()) {
+            return action_hint.as_str();
+        }
+    }
+    RoutingHint::effective_mode_str(requested_model, hint)
+}
+
 /// One routing explanation line as a header-safe ASCII string.
 ///
 /// Header values must be printable ASCII. The previous sanitiser replaced every other
@@ -1404,15 +1456,21 @@ pub(crate) async fn execute_with_headroom_inspect(
             let mut outcome = *outcome;
             outcome.annotations.strategy = Some(choice.header_value());
             if include_inspect && state.config.debug_inspect_prompt {
-                let policy_ctx = crate::engine::policy::PolicyContext {
-                    complexity: outcome.complexity_score.map(Complexity::from_score),
-                    model_requested: requested_model.clone(),
-                    team: auth.team_name.clone(),
-                    user: auth.user_email.clone(),
-                    routing_mode: Some(hint.as_str().to_string()),
-                    requires_tools: request.requires_tools(),
-                    estimated_input_tokens: request.estimated_input_tokens(),
-                };
+                let policy_ctx = policy_context_for(
+                    outcome.complexity_score.map(Complexity::from_score),
+                    &requested_model,
+                    auth,
+                    hint,
+                    &request,
+                );
+                let routing_mode = inspect_routing_mode(
+                    &requested_model,
+                    hint,
+                    None,
+                    outcome.routing_reason,
+                    policy.as_ref(),
+                    &policy_ctx,
+                );
                 outcome.annotations.inspect = Some(build_inspect_json(
                     "live_cache_hit",
                     false,
@@ -1421,7 +1479,7 @@ pub(crate) async fn execute_with_headroom_inspect(
                     &outcome.served_model,
                     &outcome.provider,
                     &choice.header_value(),
-                    hint.as_str(),
+                    routing_mode,
                     outcome.routing_reason.as_str(),
                     &outcome.explanation,
                     policy_inspect_json(policy.as_ref(), redact_pii, redactions_count, &policy_ctx),
@@ -1692,15 +1750,21 @@ pub(crate) async fn execute_with_headroom_inspect(
         ..RoutingAnnotations::default()
     };
     if include_inspect && state.config.debug_inspect_prompt {
-        let policy_ctx = crate::engine::policy::PolicyContext {
-            complexity: Some(classification.complexity),
-            model_requested: requested_model.clone(),
-            team: auth.team_name.clone(),
-            user: auth.user_email.clone(),
-            routing_mode: Some(hint.as_str().to_string()),
-            requires_tools: request.requires_tools(),
-            estimated_input_tokens: request.estimated_input_tokens(),
-        };
+        let policy_ctx = policy_context_for(
+            Some(classification.complexity),
+            &requested_model,
+            auth,
+            hint,
+            &request,
+        );
+        let routing_mode = inspect_routing_mode(
+            &requested_model,
+            hint,
+            None,
+            routing_reason,
+            policy.as_ref(),
+            &policy_ctx,
+        );
         annotations.inspect = Some(build_inspect_json(
             "live",
             true,
@@ -1713,7 +1777,7 @@ pub(crate) async fn execute_with_headroom_inspect(
             &served_model,
             &provider_id,
             &choice.header_value(),
-            hint.as_str(),
+            routing_mode,
             routing_reason.as_str(),
             &explanation,
             policy_inspect_json(policy.as_ref(), redact_pii, redactions_count, &policy_ctx),
@@ -3087,15 +3151,7 @@ pub(crate) async fn apply_pii_policy_counted(
     let mut redact = false;
     let mut count = 0;
     if let Some(policy) = policy.as_ref() {
-        let context = crate::engine::policy::PolicyContext {
-            complexity: None,
-            model_requested: request.model.clone(),
-            team: auth.team_name.clone(),
-            user: auth.user_email.clone(),
-            routing_mode: Some(hint.as_str().to_string()),
-            requires_tools: request.requires_tools(),
-            estimated_input_tokens: request.estimated_input_tokens(),
-        };
+        let context = policy_context_for(None, &request.model, auth, hint, request);
         if policy.redacts_pii_for(&context) {
             count = crate::engine::pii::redact_request_pii(request);
             redact = true;
@@ -3280,15 +3336,21 @@ pub(crate) async fn inspect_normalized(
     let pricing = state.pricing();
     let decision = router.route(&request, &pricing, &state.health, &inputs)?;
     let classification = router.classify(&request);
-    let policy_ctx = crate::engine::policy::PolicyContext {
-        complexity: Some(classification.complexity),
-        model_requested: requested_model.clone(),
-        team: auth.team_name.clone(),
-        user: auth.user_email.clone(),
-        routing_mode: Some(hint.as_str().to_string()),
-        requires_tools: request.requires_tools(),
-        estimated_input_tokens: request.estimated_input_tokens(),
-    };
+    let policy_ctx = policy_context_for(
+        Some(classification.complexity),
+        &requested_model,
+        auth,
+        hint,
+        &request,
+    );
+    let routing_mode = inspect_routing_mode(
+        &requested_model,
+        hint,
+        None,
+        decision.reason,
+        policy.as_ref(),
+        &policy_ctx,
+    );
     Ok(build_inspect_json(
         "dry_run",
         false,
@@ -3297,7 +3359,7 @@ pub(crate) async fn inspect_normalized(
         &decision.served_model,
         &decision.provider,
         &choice.header_value(),
-        hint.as_str(),
+        routing_mode,
         decision.reason.as_str(),
         &decision.explanation,
         policy_inspect_json(policy.as_ref(), redact_pii, redactions_count, &policy_ctx),

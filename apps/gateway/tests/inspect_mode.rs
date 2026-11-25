@@ -426,3 +426,84 @@ async fn inspect_live_mode_returns_exact_redacted_query_alongside_model_answer()
 
     common::cleanup(&pool, &fixture).await;
 }
+
+#[tokio::test]
+async fn inspect_matches_virtual_model_policies_and_reports_passthrough_mode() {
+    let Some(pool) = common::test_pool().await else {
+        return common::skip("inspect_matches_virtual_model_policies_and_reports_passthrough_mode");
+    };
+    let (state, mocks) = state_with_mocks(pool.clone(), true);
+    let fixture = common::create_org_on_plan(&pool, "inspect-vpolicy", "enterprise").await;
+    let (key, _) = common::create_key(&pool, &fixture, "inspect-vpolicy-key").await;
+
+    repo::create_policy(
+        &pool,
+        fixture.org_id,
+        "Economy Pin + DPDP",
+        &serde_json::json!([{
+            "when": {"routing_mode": "economy"},
+            "then": {"redact_pii": true, "pin_model": "openai/gpt-4o-mini"}
+        }]),
+    )
+    .await
+    .expect("policy created");
+
+    let router = aegis_gateway::build_router(state);
+    let econ_res = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/inspect")
+                .header("authorization", format!("Bearer {key}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "economy",
+                        "messages": [{"role": "user", "content": "PAN ABCDE1234F"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(econ_res.status(), StatusCode::OK);
+    let econ_body = body_json(econ_res).await;
+    assert_eq!(econ_body["routed_model"], "openai/gpt-4o-mini");
+    assert_eq!(
+        econ_body["policy"]["routing_action"],
+        "pin_model:openai/gpt-4o-mini"
+    );
+    assert_eq!(econ_body["policy"]["redact_pii_applied"], true);
+    assert!(econ_body["outbound_query"]
+        .to_string()
+        .contains("[REDACTED:PAN]"));
+
+    let pass_res = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/inspect")
+                .header("authorization", format!("Bearer {key}"))
+                .header("content-type", "application/json")
+                .header("x-aegis-routing-hint", "passthrough")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "openai/gpt-4o",
+                        "messages": [{"role": "user", "content": "hello"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pass_res.status(), StatusCode::OK);
+    let pass_body = body_json(pass_res).await;
+    assert_eq!(pass_body["routing_mode"], "passthrough");
+    assert_eq!(pass_body["routed_model"], "openai/gpt-4o");
+    assert_eq!(mocks.total_calls(), 0);
+
+    common::cleanup(&pool, &fixture).await;
+}

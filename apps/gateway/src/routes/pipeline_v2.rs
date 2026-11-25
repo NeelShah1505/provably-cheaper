@@ -32,7 +32,7 @@ use crate::config::{Config, RoutingStrategy};
 use crate::engine::classifier::Classifier;
 use crate::engine::compression::{self, Report as CompressionReport};
 use crate::engine::fallback;
-use crate::engine::policy::{PolicyContext, RoutingPolicy};
+use crate::engine::policy::RoutingPolicy;
 use crate::engine::reachability;
 use crate::engine::regret::{RegretSubject, RegretV2};
 use crate::engine::router::{
@@ -52,9 +52,9 @@ use crate::money::MicroCents;
 use crate::providers::{Credential, Provider};
 use crate::routes::openai_compat::{
     apply_pii_policy, apply_pii_policy_counted, build_inspect_json, clamp_max_tokens,
-    conversation_affinity_key, is_reasoning_model, learn_availability, load_org_reach,
-    policy_inspect_json, resolve_credential, resolve_usage, AbandonedAttempts, OrgReach,
-    OverheadClock, PipelineOutcome, RoutingAnnotations,
+    conversation_affinity_key, inspect_routing_mode, is_reasoning_model, learn_availability,
+    load_org_reach, policy_context_for, policy_inspect_json, resolve_credential, resolve_usage,
+    AbandonedAttempts, OrgReach, OverheadClock, PipelineOutcome, RoutingAnnotations,
 };
 use crate::types::{
     Complexity, ModelTier, NormalizedRequest, NormalizedResponse, RoutingHint, RoutingReason,
@@ -333,15 +333,13 @@ fn directive(
         // Policies are written against the legacy classifier's complexity bands, so they
         // are matched with it on both strategies: a rule means the same thing whichever
         // router serves the request.
-        let context = PolicyContext {
-            complexity: Some(Classifier::new().classify(request).complexity),
-            model_requested: request.model.clone(),
-            team: auth.team_name.clone(),
-            user: auth.user_email.clone(),
-            routing_mode: Some(hint.as_str().to_string()),
-            requires_tools: request.requires_tools(),
-            estimated_input_tokens: request.estimated_input_tokens(),
-        };
+        let context = policy_context_for(
+            Some(Classifier::new().classify(request).complexity),
+            &request.model,
+            auth,
+            hint,
+            request,
+        );
         if let Some(action) = policy.evaluate_routing(&context) {
             if action.is_deny() {
                 return Err(AegisError::ModelNotAllowed(format!(
@@ -2122,15 +2120,21 @@ pub async fn inspect(
         None,
         &[],
     );
-    let policy_ctx = PolicyContext {
-        complexity: Some(Classifier::new().classify(&outbound).complexity),
-        model_requested: requested_model.clone(),
-        team: auth.team_name.clone(),
-        user: auth.user_email.clone(),
-        routing_mode: Some(hint.as_str().to_string()),
-        requires_tools: outbound.requires_tools(),
-        estimated_input_tokens: outbound.estimated_input_tokens(),
-    };
+    let policy_ctx = policy_context_for(
+        Some(Classifier::new().classify(&outbound).complexity),
+        &requested_model,
+        auth,
+        hint,
+        &outbound,
+    );
+    let routing_mode = inspect_routing_mode(
+        &requested_model,
+        hint,
+        Some(route.mode.as_str()),
+        route.reason,
+        ctx.policy.as_ref(),
+        &policy_ctx,
+    );
     Ok(build_inspect_json(
         "dry_run",
         false,
@@ -2139,7 +2143,7 @@ pub async fn inspect(
         &route.plan.primary.model_id,
         &route.plan.primary.provider,
         &choice.header_value(),
-        route.mode.as_str(),
+        routing_mode,
         route.reason.as_str(),
         &explanation,
         policy_inspect_json(
@@ -2256,15 +2260,21 @@ pub async fn execute_with_inspect(
             "planned": route.plan.primary.model_id,
         }));
         if include_inspect && state.config.debug_inspect_prompt {
-            let policy_ctx = PolicyContext {
-                complexity: Some(Classifier::new().classify(&request).complexity),
-                model_requested: requested_model.clone(),
-                team: auth.team_name.clone(),
-                user: auth.user_email.clone(),
-                routing_mode: Some(hint.as_str().to_string()),
-                requires_tools: request.requires_tools(),
-                estimated_input_tokens: request.estimated_input_tokens(),
-            };
+            let policy_ctx = policy_context_for(
+                Some(Classifier::new().classify(&request).complexity),
+                &requested_model,
+                auth,
+                hint,
+                &request,
+            );
+            let routing_mode = inspect_routing_mode(
+                &requested_model,
+                hint,
+                Some(route.mode.as_str()),
+                outcome.routing_reason,
+                ctx.policy.as_ref(),
+                &policy_ctx,
+            );
             outcome.annotations.inspect = Some(build_inspect_json(
                 "live_cache_hit",
                 false,
@@ -2273,7 +2283,7 @@ pub async fn execute_with_inspect(
                 &outcome.served_model,
                 &outcome.provider,
                 &choice.header_value(),
-                route.mode.as_str(),
+                routing_mode,
                 outcome.routing_reason.as_str(),
                 &outcome.explanation,
                 policy_inspect_json(
@@ -2656,15 +2666,21 @@ pub async fn execute_with_inspect(
     );
 
     let inspect_payload = if include_inspect && state.config.debug_inspect_prompt {
-        let policy_ctx = PolicyContext {
-            complexity: Some(Classifier::new().classify(&request).complexity),
-            model_requested: requested_model.clone(),
-            team: auth.team_name.clone(),
-            user: auth.user_email.clone(),
-            routing_mode: Some(hint.as_str().to_string()),
-            requires_tools: request.requires_tools(),
-            estimated_input_tokens: request.estimated_input_tokens(),
-        };
+        let policy_ctx = policy_context_for(
+            Some(Classifier::new().classify(&request).complexity),
+            &requested_model,
+            auth,
+            hint,
+            &request,
+        );
+        let routing_mode = inspect_routing_mode(
+            &requested_model,
+            hint,
+            Some(route.mode.as_str()),
+            routing_reason,
+            ctx.policy.as_ref(),
+            &policy_ctx,
+        );
         Some(build_inspect_json(
             "live",
             true,
@@ -2673,7 +2689,7 @@ pub async fn execute_with_inspect(
             &served_model,
             &answer.provider,
             &choice.header_value(),
-            route.mode.as_str(),
+            routing_mode,
             routing_reason.as_str(),
             &explanation,
             policy_inspect_json(

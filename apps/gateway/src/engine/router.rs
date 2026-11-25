@@ -343,7 +343,9 @@ impl Router {
                 model_requested: request.model.clone(),
                 team: inputs.team.clone(),
                 user: inputs.user.clone(),
-                routing_mode: Some(inputs.hint.as_str().to_string()),
+                routing_mode: Some(
+                    RoutingHint::effective_mode_str(&request.model, inputs.hint).to_string(),
+                ),
                 requires_tools: request.requires_tools(),
                 estimated_input_tokens: request.estimated_input_tokens(),
             };
@@ -2091,6 +2093,25 @@ mod tests {
             .route(&simple_request(), &pricing(), &healthy(), &inputs_other)
             .unwrap();
         assert_ne!(decision_other.reason, RoutingReason::Policy);
+    }
+
+    #[test]
+    fn policy_routing_mode_condition_matches_virtual_model_without_header() {
+        let policy = RoutingPolicy::from_json(
+            r#"[{"when": {"routing_mode": "economy"}, "then": {"pin_model": "openai/gpt-4o-mini"}}]"#,
+        );
+        let inputs = RoutingInputs {
+            policy: Some(&policy),
+            hint: RoutingHint::Auto,
+            ..Default::default()
+        };
+        let mut req = simple_request();
+        req.model = "economy".to_string();
+        let decision = Router::new()
+            .route(&req, &pricing(), &healthy(), &inputs)
+            .unwrap();
+        assert_eq!(decision.reason, RoutingReason::Policy);
+        assert_eq!(decision.served_model, "openai/gpt-4o-mini");
     }
 
     /// The table a deployment serves from: the seed with every provider retirement
