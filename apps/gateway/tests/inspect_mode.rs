@@ -5,7 +5,7 @@ mod common;
 
 use aegis_gateway::config::Config;
 use aegis_gateway::db::repo;
-use aegis_gateway::providers::mock::MockProvider;
+use aegis_gateway::providers::mock::{MockProvider, RecordedCall};
 use aegis_gateway::providers::ProviderRegistry;
 use aegis_gateway::AppState;
 use axum::body::Body;
@@ -20,19 +20,37 @@ async fn body_json(response: axum::response::Response) -> serde_json::Value {
     serde_json::from_slice(&bytes).expect("valid json body")
 }
 
-fn state_with_mocks(
-    pool: sqlx::PgPool,
-    debug_inspect_prompt: bool,
-) -> (AppState, Arc<MockProvider>) {
+struct MockPool {
+    openai: Arc<MockProvider>,
+    anthropic: Arc<MockProvider>,
+    google: Arc<MockProvider>,
+}
+
+impl MockPool {
+    fn total_calls(&self) -> u64 {
+        self.openai.call_count() + self.anthropic.call_count() + self.google.call_count()
+    }
+
+    fn all_calls(&self) -> Vec<RecordedCall> {
+        let mut out = self.openai.calls();
+        out.extend(self.anthropic.calls());
+        out.extend(self.google.calls());
+        out
+    }
+}
+
+fn state_with_mocks(pool: sqlx::PgPool, debug_inspect_prompt: bool) -> (AppState, MockPool) {
     let openai = Arc::new(MockProvider::serving("openai"));
     let anthropic = Arc::new(MockProvider::serving("anthropic"));
     let google = Arc::new(MockProvider::serving("google"));
     let mut registry = ProviderRegistry::with_builtins();
     registry.register(openai.clone());
-    registry.register(anthropic);
-    registry.register(google);
+    registry.register(anthropic.clone());
+    registry.register(google.clone());
 
     let mut config = Config::for_tests();
+    // Fixture organisations are created in the schema's default region.
+    config.region = "eu-central".to_string();
     config.debug_inspect_prompt = debug_inspect_prompt;
     config
         .shared_provider_keys
@@ -47,7 +65,14 @@ fn state_with_mocks(
     let mut state = common::state_with(pool);
     state.config = Arc::new(config);
     state.providers = Arc::new(registry);
-    (state, openai)
+    (
+        state,
+        MockPool {
+            openai,
+            anthropic,
+            google,
+        },
+    )
 }
 
 #[tokio::test]
@@ -55,7 +80,7 @@ async fn inspect_is_disabled_by_default_and_leaves_zero_trace() {
     let Some(pool) = common::test_pool().await else {
         return common::skip("inspect_is_disabled_by_default_and_leaves_zero_trace");
     };
-    let (state, mock) = state_with_mocks(pool.clone(), false);
+    let (state, mocks) = state_with_mocks(pool.clone(), false);
     let fixture = common::create_org_on_plan(&pool, "inspect-off", "enterprise").await;
     let (key, _) = common::create_key(&pool, &fixture, "inspect-off-key").await;
     let router = aegis_gateway::build_router(state);
@@ -105,7 +130,7 @@ async fn inspect_is_disabled_by_default_and_leaves_zero_trace() {
     let body = body_json(chat_res).await;
     assert!(body.get("aegis_inspect").is_none(), "{body}");
     assert!(body.get("choices").is_some(), "{body}");
-    assert_eq!(mock.call_count(), 1);
+    assert_eq!(mocks.total_calls(), 1);
 
     common::cleanup(&pool, &fixture).await;
 }
@@ -143,7 +168,7 @@ async fn inspect_redacts_dpdp_pii_across_all_routing_modes_and_named_models() {
     let Some(pool) = common::test_pool().await else {
         return common::skip("inspect_redacts_dpdp_pii_across_all_routing_modes_and_named_models");
     };
-    let (state, mock) = state_with_mocks(pool.clone(), true);
+    let (state, mocks) = state_with_mocks(pool.clone(), true);
     let fixture = common::create_org_on_plan(&pool, "inspect-on", "enterprise").await;
     let (key, _) = common::create_key(&pool, &fixture, "inspect-on-key").await;
 
@@ -313,7 +338,7 @@ async fn inspect_redacts_dpdp_pii_across_all_routing_modes_and_named_models() {
         .contains("ABCDE1234F"));
 
     assert_eq!(
-        mock.call_count(),
+        mocks.total_calls(),
         0,
         "dry-run must never call upstream providers"
     );
@@ -327,7 +352,7 @@ async fn inspect_live_mode_returns_exact_redacted_query_alongside_model_answer()
             "inspect_live_mode_returns_exact_redacted_query_alongside_model_answer",
         );
     };
-    let (state, mock) = state_with_mocks(pool.clone(), true);
+    let (state, mocks) = state_with_mocks(pool.clone(), true);
     let fixture = common::create_org_on_plan(&pool, "inspect-live", "enterprise").await;
     let (key, _) = common::create_key(&pool, &fixture, "inspect-live-key").await;
 
@@ -351,7 +376,7 @@ async fn inspect_live_mode_returns_exact_redacted_query_alongside_model_answer()
                 .header("x-aegis-inspect", "live")
                 .body(Body::from(
                     serde_json::json!({
-                        "model": "openai/gpt-4o-mini",
+                        "model": "auto",
                         "messages": [{"role": "user", "content": "Check Aadhaar 2345 6789 0123 and PAN ABCDE1234F"}]
                     })
                     .to_string(),
@@ -371,7 +396,7 @@ async fn inspect_live_mode_returns_exact_redacted_query_alongside_model_answer()
     assert!(!outbound.contains("2345 6789 0123"), "{outbound}");
     assert!(!outbound.contains("ABCDE1234F"), "{outbound}");
 
-    let calls = mock.calls();
+    let calls = mocks.all_calls();
     assert_eq!(calls.len(), 1);
     assert!(calls[0].sent_text.contains("[REDACTED:AADHAAR]"));
     assert!(calls[0].sent_text.contains("[REDACTED:PAN]"));
