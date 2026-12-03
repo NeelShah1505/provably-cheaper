@@ -28,6 +28,26 @@ function configuredApiUrl(): string | undefined {
   return process.env.NEXT_PUBLIC_AEGIS_API_URL?.replace(/\/+$/, "") || undefined;
 }
 
+function configuredSiteUrl(): string | undefined {
+  return process.env.NEXT_PUBLIC_SITE_URL?.replace(/\/+$/, "") || undefined;
+}
+
+function normalizedOrigin(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  try {
+    return new URL(raw).origin;
+  } catch {
+    return raw.replace(/\/+$/, "").toLowerCase();
+  }
+}
+
+function browserOrigin(): string | undefined {
+  if (typeof window === "undefined") return undefined;
+  const { origin, protocol, hostname, port } = window.location;
+  if (origin && origin !== "null") return origin.replace(/\/+$/, "");
+  return `${protocol}//${hostname}${port ? `:${port}` : ""}`;
+}
+
 /** Base URL of the gateway. */
 export function getApiUrl(): string {
   if (typeof window !== "undefined") {
@@ -42,6 +62,47 @@ export function getApiUrl(): string {
     return `${protocol}//${hostname}:8080`;
   }
   return configuredApiUrl() ?? "http://localhost:8080";
+}
+
+/**
+ * Public SDK base URLs displayed on `/connect` and `/docs`.
+ *
+ * When the dashboard and gateway share the same public origin (e.g. reverse proxy routes
+ * `/api/*` on `https://aegis.aitglobalindia.com` to the gateway), external SDKs use
+ * `<origin>/api/v1` (OpenAI) and `<origin>/api` (Anthropic). Separate-origin deployments
+ * use `<apiOrigin>/v1` and `<apiOrigin>`. Pass `includeBrowserOrigin = false` during initial
+ * state so SSR and initial client render match before `useEffect`.
+ */
+export function getConnectUrls(includeBrowserOrigin = true): {
+  openaiBaseUrl: string;
+  rawHost: string;
+} {
+  const configuredApi = configuredApiUrl();
+  const siteOrBrowserOrigin =
+    (includeBrowserOrigin ? browserOrigin() : undefined) ?? configuredSiteUrl();
+
+  if (configuredApi) {
+    const apiOrigin = normalizedOrigin(configuredApi);
+    const pageOrigin = normalizedOrigin(siteOrBrowserOrigin);
+    if (apiOrigin && pageOrigin && apiOrigin === pageOrigin) {
+      return {
+        rawHost: `${configuredApi}/api`,
+        openaiBaseUrl: `${configuredApi}/api/v1`,
+      };
+    }
+    return {
+      rawHost: configuredApi,
+      openaiBaseUrl: `${configuredApi}/v1`,
+    };
+  }
+
+  const fallback = includeBrowserOrigin
+    ? getApiUrl()
+    : (configuredApiUrl() ?? "http://localhost:8080");
+  return {
+    rawHost: fallback,
+    openaiBaseUrl: `${fallback}/v1`,
+  };
 }
 
 export const API_URL = configuredApiUrl() ?? "http://localhost:8080";

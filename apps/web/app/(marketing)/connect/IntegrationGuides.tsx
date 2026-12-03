@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { CodeBlock } from "@/components/ui";
+import { getConnectUrls } from "@/lib/api";
 
 /**
  * Real, provider-organized integration docs.
@@ -18,17 +19,13 @@ const PROVIDERS: { id: ProviderId; label: string; sub: string }[] = [
 
 export function IntegrationGuides() {
   const [active, setActive] = useState<ProviderId>("openai");
-  const [baseUrl, setBaseUrl] = useState("http://129.121.135.39:8080/v1");
-  const [rawHost, setRawHost] = useState("http://129.121.135.39:8080");
+  const [urls, setUrls] = useState(() => getConnectUrls(false));
 
   useEffect(() => {
-    if (typeof window !== "undefined") {
-      const hostname = window.location.hostname;
-      const protocol = window.location.protocol;
-      setBaseUrl(`${protocol}//${hostname}:8080/v1`);
-      setRawHost(`${protocol}//${hostname}:8080`);
-    }
+    setUrls(getConnectUrls(true));
   }, []);
+
+  const { openaiBaseUrl: baseUrl, rawHost } = urls;
 
   return (
     <div className="mx-auto max-w-3xl space-y-5">

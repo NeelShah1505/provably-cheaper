@@ -1,17 +1,14 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { getConnectUrls } from "@/lib/api";
 
 export function BaseUrlCard() {
   const [copied, setCopied] = useState(false);
-  const [baseUrl, setBaseUrl] = useState("http://129.121.135.39:8080/v1");
+  const [baseUrl, setBaseUrl] = useState(() => getConnectUrls(false).openaiBaseUrl);
 
   useEffect(() => {
-    if (typeof window !== "undefined") {
-      const hostname = window.location.hostname;
-      const protocol = window.location.protocol;
-      setBaseUrl(`${protocol}//${hostname}:8080/v1`);
-    }
+    setBaseUrl(getConnectUrls(true).openaiBaseUrl);
   }, []);
 
   function handleCopy() {
