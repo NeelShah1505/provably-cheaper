@@ -5,13 +5,8 @@ Resume protocol: read `CLAUDE.md`, this file, and `docs/roadmap.md`, then contin
 
 ## Current state
 
-- **Branch:** `claude-overhaul` = `origin/main` = **live in production** (`704d415`, 2026-11-02).
-  Deployed and verified against the live site: the `/api/` health/readiness aliases answer 200
-  (they 404'd before — the runbook's own checks could not pass), the `auto` hard-budget fix,
-  failed requests now in the request log, the embeddings model honoured, and the earlier
-  releases (2a/2b/2c, the compression-preview fix, the four demo-hardening fixes). `web_checks`
-  failed environmentally once on this shared runner (#28386) before passing; the check jobs now
-  carry a one-time auto-retry so a transient runner failure no longer blocks a deploy.
+- **Branch:** `claude-overhaul` = `origin/main` (latest code commit `27467ab`, 2026-12-03; KT docs updated 2026-12-04).
+  Recent production updates since `704d415`: temporary env-gated DPDP/policy outbound query inspection (`AEGIS_DEBUG_INSPECT_PROMPT`, `56819ba`..`7a56254`, live-verified against `https://aegis.aitglobalindia.com` with 47 API + 11 Playwright UI assertions passing) and `/connect` + `/docs` same-origin `/api/v1` base URL derivation (`27467ab`, locally verified; confirm `PROD_deploy` completed in GitLab). Earlier `2026-11-02` fixes (`/api/` health aliases, `auto` hard-budget fix, failed requests in `/api/requests`, embeddings model enforcement, and CI auto-retry) remain live. See [`docs/KT.md`](KT.md) for the full handoff summary.
 - **All three pillars serve live traffic** behind `AEGIS_ROUTING_STRATEGY` (default `v2`;
   `legacy` is the kill switch and the deploy sets it from `PROD_AEGIS_ROUTING_STRATEGY` —
   D-021). Live: strategy header and explanation, time-sensitive questions not cached, an
@@ -75,6 +70,28 @@ cd apps/web && npm run typecheck && npm run lint && npm run build
 ```
 
 ## Log
+
+### 2026-12-04 — DPDP/policy inspect mode, `/connect` URL fix, and engineering KT handoff
+
+- **Temporary DPDP/policy outbound query inspection (`56819ba`, `e1e6250`, `e448939`, `d38caef`, `7a56254`):**
+  Added `AEGIS_DEBUG_INSPECT_PROMPT` (default `false` in config/compose/examples; temporarily
+  defaulted `true` in `.gitlab-ci.yml` via `PROD_AEGIS_DEBUG_INSPECT_PROMPT`) exposing
+  `POST /api/v1/inspect` (`/v1/inspect`, `/api/inspect`) and `X-Aegis-Inspect: dry-run|live`
+  on OpenAI and Anthropic endpoints so QA can inspect the exact post-redaction,
+  post-compression `outbound_query`. Live QA caught and `7a56254` fixed two issues:
+  `PolicyContext.routing_mode` now resolves virtual model names (`RoutingHint::effective_mode_str`)
+  across v2 and legacy routers, and `build_inspect_json` reports `routing_mode: "passthrough"`
+  when passthrough governs the route (`inspect_routing_mode`). Verified live (`47` API + `11`
+  Playwright UI checks, `0` failures). Turn off after QA by setting
+  `PROD_AEGIS_DEBUG_INSPECT_PROMPT=false` and re-running `PROD_deploy`.
+- **`/connect` and `/docs` base URL fix (`27467ab`):**
+  Replaced hardcoded `:8080` and legacy IP fallback in `BaseUrlCard.tsx` and
+  `IntegrationGuides.tsx` with `getConnectUrls()` (`apps/web/lib/api.ts`), rendering
+  `<origin>/api/v1` and `<origin>/api` when dashboard and gateway share the same origin.
+  Verified locally (`npm test`, `lint`, `typecheck`, both `next build` + `check:headers` modes).
+- **Engineering KT (`docs/KT.md`, `README.md`, `docs/architecture.md`):**
+  Added [`docs/KT.md`](KT.md) summarizing architecture, pipeline order, recent changes,
+  inspection shutoff procedure, CI/CD, verification commands, and operational gotchas.
 
 ### 2026-11-02 (third pass) — failed requests are in the request log [LQ-020]
 

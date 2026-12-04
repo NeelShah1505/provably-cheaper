@@ -166,9 +166,13 @@ For a self-hosted install — the whole product, built from source, against an e
 Postgres — see [`infra/docker-compose.self-hosted.yml`](infra/docker-compose.self-hosted.yml)
 and [`infra/self-hosted.env.example`](infra/self-hosted.env.example), which document every
 variable the stack reads (`DATABASE_URL`, `AEGIS_MASTER_KEY`, `REDIS_PASSWORD`,
-`AEGIS_ROUTING_STRATEGY`, `AEGIS_DEFAULT_PLAN`, `AEGIS_PLAN_FLOOR` among them). Plans are
-unlocked by explicit configuration, never by the environment name. Deployment and recovery
-procedures are in [`docs/runbooks/`](docs/runbooks/).
+`AEGIS_ROUTING_STRATEGY`, `AEGIS_DEFAULT_PLAN`, `AEGIS_PLAN_FLOOR`,
+`AEGIS_DEBUG_INSPECT_PROMPT` among them). Plans are unlocked by explicit configuration,
+never by the environment name. On same-origin reverse-proxy deployments where `/api/*`
+forwards to the gateway (as shown on `/connect`), external OpenAI SDKs point at
+`<origin>/api/v1` and Anthropic SDKs at `<origin>/api`. Deployment, recovery, and
+engineering handoff procedures are in [`docs/runbooks/`](docs/runbooks/) and
+[`docs/KT.md`](docs/KT.md).
 
 ## Governance and enterprise
 
@@ -226,6 +230,7 @@ sdks/                   python/ and typescript/ client packages
 | [`docs/audit.md`](docs/audit.md) | Security and correctness findings with evidence and status |
 | [`docs/runbooks/`](docs/runbooks/) | Deploy, restore, master-key rotation, local embeddings |
 | [`docs/decisions.md`](docs/decisions.md) | Decisions and recorded assumptions (D-001 onward) |
+| [`docs/KT.md`](docs/KT.md) | Engineering KT & handoff guide (recent changes, flags, operations, gotchas) |
 | [`CLAUDE.md`](CLAUDE.md) | Engineering rules, where things live, the commands that gate a change |
 
 ## Checks

@@ -2,7 +2,8 @@
 
 What runs, where data lives, how a request flows, and where the security boundaries
 are. For the three decision engines (routing, caching, compression) see
-[`ai-architecture.md`](ai-architecture.md). For operations see [`runbooks/`](runbooks/).
+[`ai-architecture.md`](ai-architecture.md). For operations see [`runbooks/`](runbooks/), and
+for the developer handoff see [`KT.md`](KT.md).
 
 ## Components
 
